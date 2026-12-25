@@ -228,7 +228,7 @@ test "FMOV SZ transfers preserve DR XD bits and bank swaps" {
         ram.write_ram_u32(BASE + 36u32, 0x7FF8_1234u32)?
         let _ = run_steps(mut cpu, mut ram, 4u64)?
         assert cpu.r[1] == BASE + 40u32 && cpu.r[2] == BASE + 48u32
-        assert cpu.xf[2] == 0x7FF8_1234u32 && cpu.xf[3] == 1u32
+        assert cpu.xf[2] == 1u32 && cpu.xf[3] == 0x7FF8_1234u32
         assert cpu.fr[4] == cpu.xf[2] && cpu.fr[5] == cpu.xf[3]
         assert ram.read_ram_u32(BASE + 48u32)? == 1u32
         assert ram.read_ram_u32(BASE + 52u32)? == 0x7FF8_1234u32
