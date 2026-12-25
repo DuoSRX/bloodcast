@@ -1,0 +1,392 @@
+namespace bc_core
+
+/// Dreamcast standard controller state (active-low button bitfield matching Maple protocol).
+/// Bit 0: C, 1: B, 2: A, 3: START, 4: UP, 5: DOWN, 6: LEFT, 7: RIGHT,
+/// 8: Z, 9: Y, 10: X, 11: D. 1 = released, 0 = pressed.
+@derive(Copy, Eq)
+pub struct PadState {
+    pub buttons: u16 = 0xFFFFu16
+    pub l_trigger: u8 = 0u8
+    pub r_trigger: u8 = 0u8
+    pub joy_x: u8 = 128u8
+    pub joy_y: u8 = 128u8
+}
+
+/// Live visual & timing enhancement switches shared between runtime and Recompiler Studio.
+@derive(Copy, Eq)
+pub struct Enhancements {
+    pub widescreen_16_9: bool = false
+    pub res_scale: u8 = 1u8
+    pub fps_cap: u16 = 60u16
+    pub wireframe: bool = false
+}
+
+/// Holly, SH-4 on-chip, and general system bus MMIO effect.
+pub service Bus default Bus.Stub {
+    fn read8(addr: u32) -> u8 fails { GuestTrap }
+    fn read16(addr: u32) -> u16 fails { GuestTrap }
+    fn read32(addr: u32) -> u32 fails { GuestTrap }
+    fn write8(addr: u32, val: u8) fails { GuestTrap }
+    fn write16(addr: u32, val: u16) fails { GuestTrap }
+    fn write32(addr: u32, val: u32) fails { GuestTrap }
+    fn sq_burst(dest_addr: u32, words: [u32; 8]) fails { GuestTrap }
+    fn vblank_poll() -> bool
+}
+
+/// PowerVR2 CLX2 Tile Accelerator, VRAM, and display effect.
+pub service Pvr default Pvr.Stub {
+    fn reg_read(offset: u32) -> u32 fails { GuestTrap }
+    fn reg_write(offset: u32, val: u32) fails { GuestTrap }
+    fn vram_read32(offset: u32) -> u32 fails { GuestTrap }
+    fn vram_write32(offset: u32, val: u32) fails { GuestTrap }
+    fn ta_submit_32(words: [u32; 8]) fails { GuestTrap }
+    fn present_frame()
+}
+
+/// Yamaha AICA sound processor and 2 MB wave RAM effect.
+pub service Audio default Audio.Stub {
+    fn reg_read(offset: u32) -> u32 fails { GuestTrap }
+    fn reg_write(offset: u32, val: u32) fails { GuestTrap }
+    fn ram_read32(offset: u32) -> u32 fails { GuestTrap }
+    fn ram_write32(offset: u32, val: u32) fails { GuestTrap }
+}
+
+/// Dreamcast Maple bus and controller input effect.
+pub service Input default Input.Stub {
+    fn poll_pad(port: u8) -> PadState
+    fn maple_dma(mut ram: GuestRam, dma_addr: u32) fails { GuestTrap }
+}
+
+/// Deterministic zero/no-op layers for unit and differential testing.
+pub layer Bus.Stub: Bus {
+    fn read8(_addr: u32) -> u8 { 0u8 }
+    fn read16(_addr: u32) -> u16 { 0u16 }
+    fn read32(_addr: u32) -> u32 { 0u32 }
+    fn write8(_addr: u32, _val: u8) {}
+    fn write16(_addr: u32, _val: u16) {}
+    fn write32(_addr: u32, _val: u32) {}
+    fn sq_burst(_dest_addr: u32, _words: [u32; 8]) {}
+    fn vblank_poll() -> bool { false }
+}
+
+pub layer Pvr.Stub: Pvr {
+    fn reg_read(_offset: u32) -> u32 { 0u32 }
+    fn reg_write(_offset: u32, _val: u32) {}
+    fn vram_read32(_offset: u32) -> u32 { 0u32 }
+    fn vram_write32(_offset: u32, _val: u32) {}
+    fn ta_submit_32(_words: [u32; 8]) {}
+    fn present_frame() {}
+}
+
+pub layer Audio.Stub: Audio {
+    fn reg_read(_offset: u32) -> u32 { 0u32 }
+    fn reg_write(_offset: u32, _val: u32) {}
+    fn ram_read32(_offset: u32) -> u32 { 0u32 }
+    fn ram_write32(_offset: u32, _val: u32) {}
+}
+
+pub layer Input.Stub: Input {
+    fn poll_pad(_port: u8) -> PadState { PadState {} }
+    fn maple_dma(mut _ram: GuestRam, _dma_addr: u32) {}
+}
+
+/// Convenience layer bundle for tests and headless verification.
+pub bundle StubHw = { Bus.Stub, Pvr.Stub, Audio.Stub, Input.Stub }
+
+// SH-4 QACR0/QACR1 on-chip register offsets (within 0xFF00_0000 space)
+const SH4_QACR0_OFF: u32 = 0x0000_0038u32
+const SH4_QACR1_OFF: u32 = 0x0000_003Cu32
+
+// Holly PVR2 register window inside 0x005F_6800..0x005F_9FFF
+const HOLLY_PVR_START: u32 = 0x005F_8000u32
+const HOLLY_PVR_END: u32 = 0x005F_9FFFu32
+// Holly Maple DMA address and trigger registers
+pub const HOLLY_SB_MDSTAR: u32 = 0x005F_6C04u32
+pub const HOLLY_SB_MDST: u32 = 0x005F_6C18u32
+
+/// Unified guest byte load: fast-paths 16 MB main RAM directly on `ram`,
+/// and dispatches MMIO/VRAM/AICA/Holly through hardware services.
+pub fn mem_read_u8(ram: GuestRam, addr: u32) -> u8
+    needs { Bus, Pvr, Audio }
+    fails { GuestTrap }
+{
+    match classify_addr(addr) {
+        AddrSpace.MainRam { offset } => ram.read_ram_u8(offset)
+        AddrSpace.StoreQueue { offset } => {
+            let idx = (offset & 0x1Fu32).to_u64()
+            if (offset & 0x20u32) == 0u32 { ram.sq0[idx] } else { ram.sq1[idx] }
+        }
+        AddrSpace.Vram64 { offset } | AddrSpace.Vram32 { offset } => {
+            let word = Pvr.vram_read32(offset & 0xFFFF_FFFCu32)?
+            let shift = (offset & 3u32) * 8u32
+            ((word >> shift) & 0xFFu32).to_u8()
+        }
+        AddrSpace.MmioAicaRam { offset } => {
+            let word = Audio.ram_read32(offset & 0xFFFF_FFFCu32)?
+            let shift = (offset & 3u32) * 8u32
+            ((word >> shift) & 0xFFu32).to_u8()
+        }
+        AddrSpace.MmioAicaReg { offset } => {
+            let word = Audio.reg_read(offset & 0xFFFF_FFFCu32)?
+            let shift = (offset & 3u32) * 8u32
+            ((word >> shift) & 0xFFu32).to_u8()
+        }
+        AddrSpace.MmioHolly { offset } => {
+            if offset >= HOLLY_PVR_START && offset <= HOLLY_PVR_END {
+                let word = Pvr.reg_read(offset & 0xFFFF_FFFCu32)?
+                let shift = (offset & 3u32) * 8u32
+                ((word >> shift) & 0xFFu32).to_u8()
+            } else {
+                Bus.read8(addr)?
+            }
+        }
+        AddrSpace.MmioSh4 { .. } | AddrSpace.BootRom { .. } | AddrSpace.TaFifo { .. } => {
+            Bus.read8(addr)?
+        }
+        AddrSpace.Unmapped { .. } => fail GuestTrap.UnmappedRead { addr, size: 1u8 }
+    }
+}
+
+/// Unified guest 16-bit little-endian load.
+pub fn mem_read_u16(ram: GuestRam, addr: u32) -> u16
+    needs { Bus, Pvr, Audio }
+    fails { GuestTrap }
+{
+    if (addr & 1u32) != 0u32 {
+        fail GuestTrap.AlignmentFault { addr, size: 2u8 }
+    }
+    match classify_addr(addr) {
+        AddrSpace.MainRam { offset } => ram.read_ram_u16(offset)?
+        AddrSpace.StoreQueue { offset } => {
+            let idx = (offset & 0x1Fu32).to_u64()
+            if (offset & 0x20u32) == 0u32 {
+                ram.sq0[idx].to_u16() | (ram.sq0[idx + 1u64].to_u16() << 8u16)
+            } else {
+                ram.sq1[idx].to_u16() | (ram.sq1[idx + 1u64].to_u16() << 8u16)
+            }
+        }
+        AddrSpace.Vram64 { offset } | AddrSpace.Vram32 { offset } => {
+            let word = Pvr.vram_read32(offset & 0xFFFF_FFFCu32)?
+            let shift = (offset & 2u32) * 8u32
+            ((word >> shift) & 0xFFFFu32).to_u16()
+        }
+        AddrSpace.MmioAicaRam { offset } => {
+            let word = Audio.ram_read32(offset & 0xFFFF_FFFCu32)?
+            let shift = (offset & 2u32) * 8u32
+            ((word >> shift) & 0xFFFFu32).to_u16()
+        }
+        AddrSpace.MmioAicaReg { offset } => {
+            let word = Audio.reg_read(offset & 0xFFFF_FFFCu32)?
+            let shift = (offset & 2u32) * 8u32
+            ((word >> shift) & 0xFFFFu32).to_u16()
+        }
+        AddrSpace.MmioHolly { offset } => {
+            if offset >= HOLLY_PVR_START && offset <= HOLLY_PVR_END {
+                let word = Pvr.reg_read(offset & 0xFFFF_FFFCu32)?
+                let shift = (offset & 2u32) * 8u32
+                ((word >> shift) & 0xFFFFu32).to_u16()
+            } else {
+                Bus.read16(addr)?
+            }
+        }
+        AddrSpace.MmioSh4 { .. } | AddrSpace.BootRom { .. } | AddrSpace.TaFifo { .. } => {
+            Bus.read16(addr)?
+        }
+        AddrSpace.Unmapped { .. } => fail GuestTrap.UnmappedRead { addr, size: 2u8 }
+    }
+}
+
+/// Unified guest 32-bit little-endian load.
+pub fn mem_read_u32(ram: GuestRam, addr: u32) -> u32
+    needs { Bus, Pvr, Audio }
+    fails { GuestTrap }
+{
+    if (addr & 3u32) != 0u32 {
+        fail GuestTrap.AlignmentFault { addr, size: 4u8 }
+    }
+    match classify_addr(addr) {
+        AddrSpace.MainRam { offset } => ram.read_ram_u32(offset)?
+        AddrSpace.StoreQueue { offset } => ram.sq_read_u32(offset)?
+        AddrSpace.Vram64 { offset } | AddrSpace.Vram32 { offset } => Pvr.vram_read32(offset)?
+        AddrSpace.MmioAicaRam { offset } => Audio.ram_read32(offset)?
+        AddrSpace.MmioAicaReg { offset } => Audio.reg_read(offset)?
+        AddrSpace.MmioHolly { offset } => {
+            if offset >= HOLLY_PVR_START && offset <= HOLLY_PVR_END {
+                Pvr.reg_read(offset)?
+            } else {
+                Bus.read32(addr)?
+            }
+        }
+        AddrSpace.MmioSh4 { offset } => {
+            if offset == SH4_QACR0_OFF {
+                ram.qacr0
+            } else if offset == SH4_QACR1_OFF {
+                ram.qacr1
+            } else {
+                Bus.read32(addr)?
+            }
+        }
+        AddrSpace.BootRom { .. } | AddrSpace.TaFifo { .. } => Bus.read32(addr)?
+        AddrSpace.Unmapped { .. } => fail GuestTrap.UnmappedRead { addr, size: 4u8 }
+    }
+}
+
+/// Unified guest byte store.
+@overflow(wrap)
+pub fn mem_write_u8(mut ram: GuestRam, addr: u32, val: u8)
+    needs { Bus, Pvr, Audio }
+    fails { GuestTrap }
+{
+    match classify_addr(addr) {
+        AddrSpace.MainRam { offset } => ram.write_ram_u8(offset, val)
+        AddrSpace.StoreQueue { offset } => {
+            let idx = (offset & 0x1Fu32).to_u64()
+            if (offset & 0x20u32) == 0u32 { ram.sq0[idx] = val } else { ram.sq1[idx] = val }
+        }
+        AddrSpace.Vram64 { offset } | AddrSpace.Vram32 { offset } => {
+            let aligned = offset & 0xFFFF_FFFCu32
+            let shift = (offset & 3u32) * 8u32
+            let old = Pvr.vram_read32(aligned)?
+            let mask = 0xFFFF_FFFFu32 ^ (0xFFu32 << shift)
+            Pvr.vram_write32(aligned, (old & mask) | (val.to_u32() << shift))?
+        }
+        AddrSpace.MmioAicaRam { offset } => {
+            let aligned = offset & 0xFFFF_FFFCu32
+            let shift = (offset & 3u32) * 8u32
+            let old = Audio.ram_read32(aligned)?
+            let mask = 0xFFFF_FFFFu32 ^ (0xFFu32 << shift)
+            Audio.ram_write32(aligned, (old & mask) | (val.to_u32() << shift))?
+        }
+        AddrSpace.MmioAicaReg { offset } => Audio.reg_write(offset, val.to_u32())?
+        AddrSpace.MmioHolly { offset } => {
+            if offset >= HOLLY_PVR_START && offset <= HOLLY_PVR_END {
+                Pvr.reg_write(offset, val.to_u32())?
+            } else {
+                Bus.write8(addr, val)?
+            }
+        }
+        AddrSpace.MmioSh4 { .. } | AddrSpace.TaFifo { .. } | AddrSpace.BootRom { .. } => {
+            Bus.write8(addr, val)?
+        }
+        AddrSpace.Unmapped { .. } => fail GuestTrap.UnmappedWrite { addr, size: 1u8 }
+    }
+}
+
+/// Unified guest 16-bit little-endian store.
+@overflow(wrap)
+pub fn mem_write_u16(mut ram: GuestRam, addr: u32, val: u16)
+    needs { Bus, Pvr, Audio }
+    fails { GuestTrap }
+{
+    if (addr & 1u32) != 0u32 {
+        fail GuestTrap.AlignmentFault { addr, size: 2u8 }
+    }
+    match classify_addr(addr) {
+        AddrSpace.MainRam { offset } => ram.write_ram_u16(offset, val)?
+        AddrSpace.StoreQueue { offset } => {
+            let idx = (offset & 0x1Fu32).to_u64()
+            let lo = (val & 0xFFu16).to_u8()
+            let hi = (val >> 8u16).to_u8()
+            if (offset & 0x20u32) == 0u32 {
+                ram.sq0[idx] = lo
+                ram.sq0[idx + 1u64] = hi
+            } else {
+                ram.sq1[idx] = lo
+                ram.sq1[idx + 1u64] = hi
+            }
+        }
+        AddrSpace.Vram64 { offset } | AddrSpace.Vram32 { offset } => {
+            let aligned = offset & 0xFFFF_FFFCu32
+            let shift = (offset & 2u32) * 8u32
+            let old = Pvr.vram_read32(aligned)?
+            let mask = 0xFFFF_FFFFu32 ^ (0xFFFFu32 << shift)
+            Pvr.vram_write32(aligned, (old & mask) | (val.to_u32() << shift))?
+        }
+        AddrSpace.MmioAicaRam { offset } => {
+            let aligned = offset & 0xFFFF_FFFCu32
+            let shift = (offset & 2u32) * 8u32
+            let old = Audio.ram_read32(aligned)?
+            let mask = 0xFFFF_FFFFu32 ^ (0xFFFFu32 << shift)
+            Audio.ram_write32(aligned, (old & mask) | (val.to_u32() << shift))?
+        }
+        AddrSpace.MmioAicaReg { offset } => Audio.reg_write(offset, val.to_u32())?
+        AddrSpace.MmioHolly { offset } => {
+            if offset >= HOLLY_PVR_START && offset <= HOLLY_PVR_END {
+                Pvr.reg_write(offset, val.to_u32())?
+            } else {
+                Bus.write16(addr, val)?
+            }
+        }
+        AddrSpace.MmioSh4 { .. } | AddrSpace.TaFifo { .. } | AddrSpace.BootRom { .. } => {
+            Bus.write16(addr, val)?
+        }
+        AddrSpace.Unmapped { .. } => fail GuestTrap.UnmappedWrite { addr, size: 2u8 }
+    }
+}
+
+/// Unified guest 32-bit little-endian store.
+pub fn mem_write_u32(mut ram: GuestRam, addr: u32, val: u32)
+    needs { Bus, Pvr, Audio, Input }
+    fails { GuestTrap }
+{
+    if (addr & 3u32) != 0u32 {
+        fail GuestTrap.AlignmentFault { addr, size: 4u8 }
+    }
+    match classify_addr(addr) {
+        AddrSpace.MainRam { offset } => ram.write_ram_u32(offset, val)?
+        AddrSpace.StoreQueue { offset } => ram.sq_write_u32(offset, val)?
+        AddrSpace.Vram64 { offset } | AddrSpace.Vram32 { offset } => Pvr.vram_write32(offset, val)?
+        AddrSpace.MmioAicaRam { offset } => Audio.ram_write32(offset, val)?
+        AddrSpace.MmioAicaReg { offset } => Audio.reg_write(offset, val)?
+        AddrSpace.MmioHolly { offset } => {
+            if offset >= HOLLY_PVR_START && offset <= HOLLY_PVR_END {
+                Pvr.reg_write(offset, val)?
+            } else {
+                Bus.write32(addr, val)?
+                if offset == HOLLY_SB_MDST && (val & 1u32) != 0u32 {
+                    let mdstar = Bus.read32(0xA000_0000u32 | HOLLY_SB_MDSTAR)?
+                    Input.maple_dma(mut ram, mdstar)?
+                }
+            }
+        }
+        AddrSpace.MmioSh4 { offset } => {
+            if offset == SH4_QACR0_OFF {
+                ram.qacr0 = val
+            } else if offset == SH4_QACR1_OFF {
+                ram.qacr1 = val
+            } else {
+                Bus.write32(addr, val)?
+            }
+        }
+        AddrSpace.TaFifo { .. } | AddrSpace.BootRom { .. } => Bus.write32(addr, val)?
+        AddrSpace.Unmapped { .. } => fail GuestTrap.UnmappedWrite { addr, size: 4u8 }
+    }
+}
+
+/// Executes SH-4 `PREF @Rn`: if `addr` lies in the Store Queue window (`0xE000_0000..0xE3FF_FFFF`),
+/// flushes the 32-byte burst to the destination selected by QACR0/QACR1.
+@overflow(wrap)
+pub fn mem_pref(mut ram: GuestRam, addr: u32)
+    needs { Bus, Pvr }
+    fails { GuestTrap }
+{
+    if addr < 0xE000_0000u32 || addr > 0xE3FF_FFFFu32 {
+        return
+    }
+    let dest = ram.sq_target_addr(addr)
+    let words = ram.sq_words(addr)
+    match classify_addr(dest) {
+        AddrSpace.TaFifo { .. } => Pvr.ta_submit_32(words)?
+        AddrSpace.MainRam { offset } => {
+            for i in 0u64..8u64 {
+                ram.write_ram_u32(offset + (i * 4u64).to_u32(), words[i])?
+            }
+        }
+        AddrSpace.Vram64 { offset } | AddrSpace.Vram32 { offset } => {
+            for i in 0u64..8u64 {
+                Pvr.vram_write32(offset + (i * 4u64).to_u32(), words[i])?
+            }
+        }
+        _ => Bus.sq_burst(dest, words)?
+    }
+}

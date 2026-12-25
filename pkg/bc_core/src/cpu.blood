@@ -1,0 +1,237 @@
+namespace bc_core
+
+// SH-4 Status Register (SR) bit masks
+pub const SR_T: u32 = 0x0000_0001u32
+pub const SR_S: u32 = 0x0000_0002u32
+pub const SR_IMASK: u32 = 0x0000_00F0u32
+pub const SR_Q: u32 = 0x0000_0100u32
+pub const SR_M: u32 = 0x0000_0200u32
+pub const SR_FD: u32 = 0x0000_8000u32
+pub const SR_BL: u32 = 0x1000_0000u32
+pub const SR_RB: u32 = 0x2000_0000u32
+pub const SR_MD: u32 = 0x4000_0000u32
+pub const SR_WRITE_MASK: u32 = 0x7000_83F3u32
+
+// SH-4 Floating-Point Status and Control Register (FPSCR) bit masks
+pub const FPSCR_RM_MASK: u32 = 0x0000_0003u32
+pub const FPSCR_DN: u32 = 0x0004_0000u32
+pub const FPSCR_PR: u32 = 0x0008_0000u32
+pub const FPSCR_SZ: u32 = 0x0010_0000u32
+pub const FPSCR_FR: u32 = 0x0020_0000u32
+pub const FPSCR_WRITE_MASK: u32 = 0x003F_FFFFu32
+
+// Default Dreamcast entry and stack addresses (P1 cached main RAM)
+pub const DC_DEFAULT_ENTRY_PC: u32 = 0x8C01_0000u32
+pub const DC_DEFAULT_STACK_PTR: u32 = 0x8D00_0000u32
+
+/// Architectural state of a Hitachi SH-4 (Dreamcast) CPU.
+/// FPU registers are stored as raw IEEE-754 u32 bit patterns so that
+/// bit-preserving ops (FMOV, FNEG, FABS, FRCHG, PR/SZ modes, NaN payloads)
+/// match hardware bit-for-bit.
+@derive(Eq)
+pub struct CpuState {
+    pub r: [u32; 16] = [0u32; 16]
+    pub r_bank: [u32; 8] = [0u32; 8]
+    pub fr: [u32; 16] = [0u32; 16]
+    pub xf: [u32; 16] = [0u32; 16]
+    pub pc: u32 = DC_DEFAULT_ENTRY_PC
+    pub pr: u32 = 0u32
+    pub gbr: u32 = 0u32
+    pub vbr: u32 = 0u32
+    pub sr: u32 = 0x4000_00F0u32
+    pub ssr: u32 = 0u32
+    pub spc: u32 = 0u32
+    pub sgr: u32 = 0u32
+    pub dbr: u32 = 0u32
+    pub mach: u32 = 0u32
+    pub macl: u32 = 0u32
+    pub fpscr: u32 = 0x0004_0001u32
+    pub fpul: u32 = 0u32
+    pub in_delay_slot: bool = false
+    pub delay_target: u32 = 0u32
+    pub cycles: u64 = 0u64
+}
+
+/// Control-flow outcome returned by a single stepped instruction or lifted block/function.
+@derive(Copy, Eq)
+pub enum StepExit {
+    Continue
+    Branch { target: u32 }
+    Call { target: u32, ret_pc: u32 }
+    IndirectCall { target: u32, ret_pc: u32 }
+    IndirectJump { target: u32 }
+    Return { target: u32 }
+    Trap { code: u8 }
+    Halt
+    FallbackInterp { pc: u32 }
+}
+
+pub fn CpuState.new(entry_pc: u32) -> CpuState {
+    let cpu = CpuState { pc: entry_pc }
+    cpu.r[15] = DC_DEFAULT_STACK_PTR
+    cpu
+}
+
+pub fn CpuState.t_flag(c: CpuState) -> bool {
+    (c.sr & SR_T) != 0u32
+}
+
+pub fn CpuState.set_t(mut c: CpuState, v: bool) {
+    if v {
+        c.sr = c.sr | SR_T
+    } else {
+        c.sr = c.sr & (0xFFFF_FFFFu32 ^ SR_T)
+    }
+}
+
+pub fn CpuState.s_flag(c: CpuState) -> bool {
+    (c.sr & SR_S) != 0u32
+}
+
+pub fn CpuState.set_s(mut c: CpuState, v: bool) {
+    if v {
+        c.sr = c.sr | SR_S
+    } else {
+        c.sr = c.sr & (0xFFFF_FFFFu32 ^ SR_S)
+    }
+}
+
+pub fn CpuState.q_flag(c: CpuState) -> bool {
+    (c.sr & SR_Q) != 0u32
+}
+
+pub fn CpuState.set_q(mut c: CpuState, v: bool) {
+    if v {
+        c.sr = c.sr | SR_Q
+    } else {
+        c.sr = c.sr & (0xFFFF_FFFFu32 ^ SR_Q)
+    }
+}
+
+pub fn CpuState.m_flag(c: CpuState) -> bool {
+    (c.sr & SR_M) != 0u32
+}
+
+pub fn CpuState.set_m(mut c: CpuState, v: bool) {
+    if v {
+        c.sr = c.sr | SR_M
+    } else {
+        c.sr = c.sr & (0xFFFF_FFFFu32 ^ SR_M)
+    }
+}
+
+pub fn CpuState.rb_flag(c: CpuState) -> bool {
+    (c.sr & SR_RB) != 0u32
+}
+
+pub fn CpuState.bl_flag(c: CpuState) -> bool {
+    (c.sr & SR_BL) != 0u32
+}
+
+pub fn CpuState.md_flag(c: CpuState) -> bool {
+    (c.sr & SR_MD) != 0u32
+}
+
+pub fn CpuState.fd_flag(c: CpuState) -> bool {
+    (c.sr & SR_FD) != 0u32
+}
+
+pub fn CpuState.swap_r_banks(mut c: CpuState) {
+    for i in 0u64..8u64 {
+        let tmp = c.r[i]
+        c.r[i] = c.r_bank[i]
+        c.r_bank[i] = tmp
+    }
+}
+
+/// Writes SR with SH-4 writable bit mask and swaps R0..R7 <-> R0_BANK..R7_BANK
+/// whenever SR.RB changes.
+pub fn CpuState.set_sr(mut c: CpuState, val: u32) {
+    let masked = val & SR_WRITE_MASK
+    let old_rb = (c.sr & SR_RB) != 0u32
+    let new_rb = (masked & SR_RB) != 0u32
+    if old_rb != new_rb {
+        c.swap_r_banks()
+    }
+    c.sr = masked
+}
+
+pub fn CpuState.fpscr_pr(c: CpuState) -> bool {
+    (c.fpscr & FPSCR_PR) != 0u32
+}
+
+pub fn CpuState.fpscr_sz(c: CpuState) -> bool {
+    (c.fpscr & FPSCR_SZ) != 0u32
+}
+
+pub fn CpuState.fpscr_fr(c: CpuState) -> bool {
+    (c.fpscr & FPSCR_FR) != 0u32
+}
+
+pub fn CpuState.fpscr_dn(c: CpuState) -> bool {
+    (c.fpscr & FPSCR_DN) != 0u32
+}
+
+pub fn CpuState.fpscr_rm(c: CpuState) -> u32 {
+    c.fpscr & FPSCR_RM_MASK
+}
+
+pub fn CpuState.swap_fr_banks(mut c: CpuState) {
+    for i in 0u64..16u64 {
+        let tmp = c.fr[i]
+        c.fr[i] = c.xf[i]
+        c.xf[i] = tmp
+    }
+}
+
+/// Writes FPSCR and swaps FR0..FR15 <-> XF0..XF15 whenever FPSCR.FR toggles.
+pub fn CpuState.set_fpscr(mut c: CpuState, val: u32) {
+    let masked = val & FPSCR_WRITE_MASK
+    let old_fr = (c.fpscr & FPSCR_FR) != 0u32
+    let new_fr = (masked & FPSCR_FR) != 0u32
+    if old_fr != new_fr {
+        c.swap_fr_banks()
+    }
+    c.fpscr = masked
+}
+
+/// Toggles FPSCR.FR and swaps FR/XF register banks (SH-4 FRCHG instruction).
+pub fn CpuState.frchg(mut c: CpuState) {
+    c.fpscr = c.fpscr ^ FPSCR_FR
+    c.swap_fr_banks()
+}
+
+/// Toggles FPSCR.SZ (SH-4 FSCHG instruction).
+pub fn CpuState.fschg(mut c: CpuState) {
+    c.fpscr = c.fpscr ^ FPSCR_SZ
+}
+
+pub fn CpuState.get_f32(c: CpuState, reg: u8) -> f32 {
+    let idx = (reg & 0x0Fu8).to_u64()
+    std.f32.from_bits(c.fr[idx])
+}
+
+pub fn CpuState.set_f32(mut c: CpuState, reg: u8, val: f32) {
+    let idx = (reg & 0x0Fu8).to_u64()
+    c.fr[idx] = std.f32.to_bits(val)
+}
+
+/// Reads an SH-4 double-precision register DR(2k):
+/// FR[2k] holds the high 32 bits and FR[2k + 1] holds the low 32 bits.
+@overflow(wrap)
+pub fn CpuState.get_f64(c: CpuState, even_reg: u8) -> f64 {
+    let idx = (even_reg & 0x0Eu8).to_u64()
+    let hi = c.fr[idx].to_u64()
+    let lo = c.fr[idx + 1u64].to_u64()
+    std.f64.from_bits((hi << 32u64) | lo)
+}
+
+/// Writes an SH-4 double-precision register DR(2k):
+/// high 32 bits into FR[2k], low 32 bits into FR[2k + 1].
+@overflow(wrap)
+pub fn CpuState.set_f64(mut c: CpuState, even_reg: u8, val: f64) {
+    let idx = (even_reg & 0x0Eu8).to_u64()
+    let bits = std.f64.to_bits(val)
+    c.fr[idx] = (bits >> 32u64).to_u32()
+    c.fr[idx + 1u64] = (bits & 0xFFFF_FFFFu64).to_u32()
+}

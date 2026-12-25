@@ -1,0 +1,149 @@
+namespace bc_core
+
+@derive(Copy, Eq)
+pub enum BinaryFormat {
+    Elf32Sh4
+    RawBin
+    GdiDisc
+}
+
+@derive(Copy, Eq)
+pub enum SymbolKind {
+    Function
+    Object
+    Label
+    Unknown
+}
+
+pub struct Symbol {
+    pub name: str
+    pub addr: u32
+    pub size: u32
+    pub kind: SymbolKind = SymbolKind.Function
+}
+
+pub struct Segment {
+    pub name: str
+    pub vaddr: u32
+    pub mem_size: u32
+    pub executable: bool = false
+    pub writable: bool = false
+    pub data: Vec<u8> = []
+}
+
+/// Loaded Dreamcast binary image produced by `bc_loader` and consumed by `bc_lift`,
+/// `bc_runtime`, and `bc_studio`.
+pub struct BinaryImage {
+    pub name: str
+    pub format: BinaryFormat
+    pub entry_pc: u32
+    pub segments: Vec<Segment> = []
+    pub symbols: Vec<Symbol> = []
+}
+
+/// One decoded 16-bit SH-4 instruction slot inside a basic block.
+@derive(Copy, Eq)
+pub struct InsnSlot {
+    pub pc: u32
+    pub raw: u16
+    pub is_delay_slot: bool = false
+}
+
+/// Recovered switch/jump-table target list.
+pub struct JumpTable {
+    pub branch_pc: u32
+    pub table_addr: u32
+    pub index_reg: u8
+    pub targets: Vec<u32> = []
+}
+
+/// Control-flow terminator of a recovered SH-4 basic block.
+pub enum Terminator {
+    Fallthrough { next_pc: u32 }
+    Jump { target: u32, delayed: bool }
+    CondBranch { taken: u32, fallthrough: u32, delayed: bool }
+    Call { target: u32, ret_pc: u32 }
+    IndirectCall { reg: u8, ret_pc: u32 }
+    IndirectJump { reg: u8, table: Option<JumpTable> }
+    Return
+    Trap { code: u8 }
+    Unresolved { pc: u32 }
+}
+
+pub struct BasicBlock {
+    pub id: u32
+    pub start_pc: u32
+    pub end_pc: u32
+    pub insns: Vec<InsnSlot> = []
+    pub term: Terminator = Terminator.Return
+}
+
+pub struct FunctionIr {
+    pub name: str
+    pub entry_pc: u32
+    pub blocks: Vec<BasicBlock> = []
+    pub calls: Vec<u32> = []
+    pub has_indirect_jump: bool = false
+    pub has_unresolved: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum CoverageKind {
+    LiftedCode
+    UnreachedCode
+    JumpTableData
+    ReadOnlyData
+    WritableData
+    Bss
+    Unmapped
+}
+
+@derive(Copy, Eq)
+pub struct CoverageSpan {
+    pub start_addr: u32
+    pub end_addr: u32
+    pub kind: CoverageKind
+}
+
+/// Summary & address-range map powering the Recompiler Studio coverage strip.
+pub struct LiftCoverage {
+    pub total_code_bytes: u64 = 0u64
+    pub lifted_code_bytes: u64 = 0u64
+    pub function_count: u64 = 0u64
+    pub block_count: u64 = 0u64
+    pub unresolved_count: u64 = 0u64
+    pub spans: Vec<CoverageSpan> = []
+}
+
+pub struct ProgramGraph {
+    pub entry_pc: u32
+    pub functions: Vec<FunctionIr> = []
+    pub coverage: LiftCoverage = LiftCoverage {}
+}
+
+/// Loads all segments of a `BinaryImage` into `GuestRam` (zero-filling BSS tails).
+pub fn load_image_into_ram(image: BinaryImage, mut ram: GuestRam) fails { GuestTrap } {
+    for seg in image.segments {
+        if seg.data.len() > 0u64 {
+            ram.load_segment(seg.vaddr, seg.data)?
+        }
+        let data_len = seg.data.len()
+        let mem_len = seg.mem_size.to_u64()
+        if mem_len > data_len {
+            let bss_start = seg.vaddr + data_len.to_u32()
+            let bss_len = mem_len - data_len
+            match classify_addr(bss_start) {
+                AddrSpace.MainRam { offset } => {
+                    let start = offset.to_u64()
+                    if start + bss_len > RAM_SIZE {
+                        fail GuestTrap.UnmappedWrite { addr: bss_start, size: 1u8 }
+                    }
+                    for i in 0u64..bss_len {
+                        ram.data[start + i] = 0u8
+                    }
+                }
+                _ => fail GuestTrap.UnmappedWrite { addr: bss_start, size: 1u8 }
+            }
+        }
+    }
+}

@@ -1,0 +1,17 @@
+# Blood build/cache artifacts
+.blood/
+*.o
+*.a
+*.dylib
+*.so
+*.wasm
+*.dSYM/
+bloodcast
+bc_cli
+bc_studio
+
+# OS / editor noise
+.DS_Store
+*.swp
+*.swo
+*.tmp

@@ -1,0 +1,132 @@
+namespace bc_core
+
+test "cpu_sr_and_rb_bank_swap" {
+    let cpu = CpuState.new(0x8C01_0000u32)
+    assert cpu.pc == 0x8C01_0000u32
+    assert cpu.r[15] == DC_DEFAULT_STACK_PTR
+    assert cpu.md_flag()
+    assert !cpu.rb_flag()
+    assert !cpu.t_flag()
+
+    cpu.set_t(true)
+    assert cpu.t_flag()
+    cpu.r[0] = 0x1111_2222u32
+    cpu.r_bank[0] = 0xAAAA_BBBBu32
+
+    // Toggle SR.RB -> swaps R0..R7 with R0_BANK..R7_BANK
+    cpu.set_sr(cpu.sr | SR_RB)
+    assert cpu.rb_flag()
+    assert cpu.r[0] == 0xAAAA_BBBBu32
+    assert cpu.r_bank[0] == 0x1111_2222u32
+
+    // Toggle back
+    cpu.set_sr(cpu.sr & (0xFFFF_FFFFu32 ^ SR_RB))
+    assert !cpu.rb_flag()
+    assert cpu.r[0] == 0x1111_2222u32
+    assert cpu.r_bank[0] == 0xAAAA_BBBBu32
+}
+
+test "cpu_fpu_banks_and_dr_layout" {
+    let cpu = CpuState.new(0x8C01_0000u32)
+    cpu.set_f32(0u8, 1.5f32)
+    assert cpu.get_f32(0u8) == 1.5f32
+    assert cpu.fr[0] == 0x3FC0_0000u32
+
+    // Double precision DR2 -> FR2 (high) + FR3 (low)
+    cpu.set_f64(2u8, -3.25f64)
+    assert cpu.get_f64(2u8) == -3.25f64
+    let bits = std.f64.to_bits(-3.25f64)
+    assert cpu.fr[2] == (bits >> 32u64).to_u32()
+    assert cpu.fr[3] == (bits & 0xFFFF_FFFFu64).to_u32()
+
+    // FRCHG swaps FR <-> XF
+    cpu.frchg()
+    assert cpu.fpscr_fr()
+    assert cpu.fr[0] == 0u32
+    assert cpu.xf[0] == 0x3FC0_0000u32
+
+    cpu.frchg()
+    assert !cpu.fpscr_fr()
+    assert cpu.fr[0] == 0x3FC0_0000u32
+}
+
+test "dreamcast_address_classification" {
+    assert classify_addr(0x0C01_0000u32) == AddrSpace.MainRam { offset: 0x0001_0000u32 }
+    assert classify_addr(0x8C01_0000u32) == AddrSpace.MainRam { offset: 0x0001_0000u32 }
+    assert classify_addr(0xAC01_0000u32) == AddrSpace.MainRam { offset: 0x0001_0000u32 }
+    // 16 MB mirror at 0x8D00_0000 wraps to offset 0
+    assert classify_addr(0x8D00_0004u32) == AddrSpace.MainRam { offset: 4u32 }
+    assert classify_addr(0xA400_0010u32) == AddrSpace.Vram64 { offset: 0x10u32 }
+    assert classify_addr(0xA500_0020u32) == AddrSpace.Vram32 { offset: 0x20u32 }
+    assert classify_addr(0x1000_0000u32) == AddrSpace.TaFifo { offset: 0u32 }
+    assert classify_addr(0xE000_0020u32) == AddrSpace.StoreQueue { offset: 0x20u32 }
+    assert classify_addr(0xA05F_8000u32) == AddrSpace.MmioHolly { offset: 0x005F_8000u32 }
+    assert classify_addr(0xA070_2800u32) == AddrSpace.MmioAicaReg { offset: 0x2800u32 }
+    assert classify_addr(0xA080_0100u32) == AddrSpace.MmioAicaRam { offset: 0x0100u32 }
+    assert classify_addr(0xFF00_0038u32) == AddrSpace.MmioSh4 { offset: 0x38u32 }
+}
+
+test "guest_ram_little_endian_and_alignment" {
+    provide { StubHw } {
+        let ram = GuestRam.new()
+        mem_write_u32(mut ram, 0x8C01_0000u32, 0xDEADBEEFu32)?
+        assert mem_read_u32(ram, 0x0C01_0000u32)? == 0xDEADBEEFu32
+        assert mem_read_u16(ram, 0xAC01_0000u32)? == 0xBEEFu16
+        assert mem_read_u16(ram, 0xAC01_0002u32)? == 0xDEADu16
+        assert mem_read_u8(ram, 0x8C01_0000u32)? == 0xEFu8
+        assert mem_read_u8(ram, 0x8C01_0003u32)? == 0xDEu8
+
+        let misaligned = try {
+            let _ = mem_read_u32(ram, 0x8C01_0002u32)?
+            false
+        } catch {
+            GuestTrap.AlignmentFault { addr, size } => addr == 0x8C01_0002u32 && size == 4u8
+            _ => ?
+        }
+        assert misaligned
+    }
+}
+
+test "store_queue_pref_burst_to_ram" {
+    provide { StubHw } {
+        let ram = GuestRam.new()
+        // Point QACR0 to main RAM area (0x0C00_0000 -> bits [4:2] = 0x0C)
+        mem_write_u32(mut ram, 0xFF00_0038u32, 0x0Cu32)?
+        assert mem_read_u32(ram, 0xFF00_0038u32)? == 0x0Cu32
+
+        for i in 0u32..8u32 {
+            mem_write_u32(mut ram, 0xE002_0000u32 + i * 4u32, 0x1000u32 + i)?
+        }
+        mem_pref(mut ram, 0xE002_0000u32)?
+
+        for i in 0u32..8u32 {
+            assert mem_read_u32(ram, 0x8C02_0000u32 + i * 4u32)? == 0x1000u32 + i
+        }
+    }
+}
+
+test "load_image_into_ram_and_bss" {
+    provide { StubHw } {
+        let ram = GuestRam.new()
+        mem_write_u32(mut ram, 0x8C01_0004u32, 0xFFFF_FFFFu32)?
+
+        let seg = Segment {
+            name: ".text"
+            vaddr: 0x8C01_0000u32
+            mem_size: 8u32
+            executable: true
+            data: [0x09u8, 0x00u8, 0x0Bu8, 0x00u8]
+        }
+        let img = BinaryImage {
+            name: "test.elf"
+            format: BinaryFormat.Elf32Sh4
+            entry_pc: 0x8C01_0000u32
+            segments: [move seg]
+        }
+        load_image_into_ram(img, mut ram)?
+        assert mem_read_u16(ram, 0x8C01_0000u32)? == 0x0009u16
+        assert mem_read_u16(ram, 0x8C01_0002u32)? == 0x000Bu16
+        // BSS tail [0x8C01_0004..0x8C01_0008) must be zeroed
+        assert mem_read_u32(ram, 0x8C01_0004u32)? == 0u32
+    }
+}
