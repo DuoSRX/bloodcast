@@ -1,0 +1,117 @@
+namespace bc_lift
+
+const BASE: u32 = 0x8C00_0000u32
+
+fn test_ram() -> bc_core.GuestRam {
+    // The cases only address the first 512 bytes of the RAM mirror.
+    bc_core.GuestRam { data: std.Vec.filled<u8>(512u64, 0u8) }
+}
+
+fn test_image(words: [u16]) -> bc_core.BinaryImage {
+    let data: Vec<u8> = []
+    for w in words {
+        data.push(w.to_u8())
+        data.push((w >> 8u16).to_u8())
+    }
+    bc_core.BinaryImage {
+        name: "lift", format: .RawBin, entry_pc: BASE,
+        segments: [bc_core.Segment { name: ".text", vaddr: BASE,
+            executable: true, mem_size: data.len().to_u32(), data }]
+    }
+}
+
+test "split interior loop leader and find calls, symbols and ordered coverage" {
+    let image = test_image([
+        0xE103u16, 0x4110u16, 0x8BFDu16, 0xB003u16, 0x0009u16, 0x000Bu16, 0x0009u16, 0u16,
+        0x000Bu16, 0x0009u16, 0x422Bu16, 0x0009u16, 0u16
+    ])
+    image.segments.push(bc_core.Segment { name: ".data", vaddr: BASE + 64u32, mem_size: 8u32,
+        writable: true, data: [1u8, 2u8] })
+    image.segments.push(bc_core.Segment { name: ".rodata", vaddr: BASE + 48u32, mem_size: 1u32, data: [1u8] })
+    image.symbols.push(bc_core.Symbol { addr: BASE + 20u32, size: 4u32, name: "hook" })
+    image.symbols.push(bc_core.Symbol { addr: BASE + 64u32, size: 2u32, name: "ignored" })
+    let ram = test_ram()
+    bc_core.load_image_into_ram(image, mut ram)?
+    let graph = recover_program(image, ram)?
+    assert graph.functions.len() == 3u64
+    assert graph.functions[0].calls[0] == BASE + 16u32
+    assert graph.functions[0].blocks.len() == 4u64
+    assert graph.functions[0].blocks[0].term is .Fallthrough { next_pc } && next_pc == BASE + 2u32
+    assert graph.functions[0].blocks[1].term is .CondBranch { taken, .. } && taken == BASE + 2u32
+    assert graph.functions[0].blocks[2].insns[1].is_delay_slot
+    assert graph.functions[1].name == "hook" && graph.functions[1].has_unresolved
+    assert graph.functions[2].entry_pc == BASE + 16u32
+    let cov = graph.coverage
+    assert cov.function_count == 3u64 && cov.block_count == 6u64 && cov.unresolved_count == 1u64
+    assert cov.total_code_bytes == 26u64 && cov.lifted_code_bytes == 22u64
+    assert cov.spans.len() == 7u64
+    assert cov.spans[1].kind == bc_core.CoverageKind.UnreachedCode
+    assert cov.spans[4].kind == bc_core.CoverageKind.ReadOnlyData
+    assert cov.spans[5].kind == bc_core.CoverageKind.WritableData
+    assert cov.spans[6].kind == bc_core.CoverageKind.Bss
+    assert cov.spans[6].start_addr == BASE + 66u32 && cov.spans[6].end_addr == BASE + 72u32
+}
+
+test "indexed absolute JMP via a long pointer literal and ADD" {
+    let image = test_image([
+        0xD103u16, 0x4208u16, 0x312Cu16, 0x6312u16, 0x432Bu16, 0x0009u16, 0u16, 0u16,
+        20u16, 0x8C00u16, 28u16, 0x8C00u16, 32u16, 0x8C00u16,
+        0x000Bu16, 0x0009u16, 0x000Bu16, 0x0009u16
+    ])
+    let ram = test_ram()
+    bc_core.load_image_into_ram(image, mut ram)?
+    let graph = recover_program(image, ram)?
+    assert graph.functions[0].blocks.len() == 3u64
+    assert graph.coverage.unresolved_count == 0u64
+    assert graph.coverage.spans[2].kind == bc_core.CoverageKind.JumpTableData
+    assert graph.coverage.spans[2].end_addr == BASE + 28u32
+    let term = graph.functions[0].blocks[0].term
+    assert term is .IndirectJump { table: .Some(t), .. } && t.index_reg == 2u8 && t.targets.len() == 2u64
+}
+
+test "literal BRAF and independent branch into a delay slot" {
+    let image = test_image([0x9102u16, 0x0123u16, 0x0009u16, 0u16, 4u16, 0x89FBu16, 0x000Bu16, 0x0009u16])
+    let ram = test_ram()
+    bc_core.load_image_into_ram(image, mut ram)?
+    let graph = recover_program(image, ram)?
+    assert graph.functions[0].blocks[0].term is .IndirectJump { table: .Some(t), .. } && t.targets[0] == BASE + 10u32
+    assert graph.functions[0].blocks[0].insns[2].is_delay_slot
+    assert graph.functions[0].blocks[2].start_pc == BASE + 4u32
+    assert !graph.functions[0].blocks[2].insns[0].is_delay_slot
+    assert graph.coverage.lifted_code_bytes == 12u64
+}
+
+test "CMP/HI guard bounds an indexed switch before adjacent valid offsets" {
+    // The third entry is a plausible branch target but outside 0..=1.
+    let image = test_image([
+        0xE301u16, 0x3136u16, 0x890Bu16, 0xC702u16, 0x4100u16, 0x021Du16, 0x0223u16, 0x0009u16,
+        8u16, 12u16, 16u16, 0u16, 0x000Bu16, 0x0009u16, 0x000Bu16, 0x0009u16, 0x000Bu16, 0x0009u16
+    ])
+    let ram = test_ram()
+    bc_core.load_image_into_ram(image, mut ram)?
+    let graph = recover_program(image, ram)?
+    assert graph.functions[0].blocks[2].term is .IndirectJump { table: .Some(t), .. } && t.targets.len() == 2u64
+    assert graph.coverage.spans[1].kind == bc_core.CoverageKind.JumpTableData
+    assert graph.coverage.spans[1].end_addr == BASE + 20u32
+}
+
+test "loader image with a truncated delayed transfer stays unresolved" {
+    let image = bc_loader.load_raw_bin("truncated", b"\x09\x00\x0b\x00", BASE)?
+    let ram = test_ram()
+    bc_core.load_image_into_ram(image, mut ram)?
+    let graph = recover_program(image, ram)?
+    assert graph.coverage.unresolved_count == 1u64
+    assert graph.coverage.lifted_code_bytes == 2u64 && graph.coverage.total_code_bytes == 4u64
+    assert graph.functions[0].blocks[0].term is .Unresolved { pc } && pc == BASE + 2u32
+}
+
+test "PC-relative long literal and BRAF recover a negative displacement" {
+    let image = test_image([0x000Bu16, 0x0009u16, 0xD101u16, 0x0009u16, 0x0123u16, 0x0009u16, 0xFFF4u16, 0xFFFFu16])
+    image.entry_pc = BASE + 4u32
+    let ram = test_ram()
+    bc_core.load_image_into_ram(image, mut ram)?
+    let graph = recover_program(image, ram)?
+    assert graph.functions[0].blocks[0].term is .IndirectJump { table: .Some(t), .. } && t.targets[0] == BASE
+    assert graph.coverage.lifted_code_bytes == 12u64
+    assert graph.coverage.spans[1].kind == bc_core.CoverageKind.JumpTableData
+}

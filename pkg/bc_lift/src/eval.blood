@@ -1,0 +1,237 @@
+namespace bc_lift
+
+fn width_bytes(width: bc_sh4.Width) -> u32 {
+    match width {
+        .Byte => 1u32
+        .Word => 2u32
+        .Long => 4u32
+    }
+}
+
+@overflow(wrap)
+fn effective(cpu: bc_core.CpuState, addr: bc_sh4.Address, width: bc_sh4.Width) -> u32 {
+    match addr {
+        .Pc(disp) => pc_address(cpu.pc, disp, width)
+        .Gbr(disp) => cpu.gbr + disp
+        .Disp { base, disp } => cpu.r[base.to_u64()] + disp
+        .Indexed(r) => cpu.r[0] + cpu.r[r.to_u64()]
+        .PreDec(r) => cpu.r[r.to_u64()] - width_bytes(width)
+        .Indirect(r) | .PostInc(r) => cpu.r[r.to_u64()]
+    }
+}
+
+// Execute a single non-control operation, including PC and cycle retirement.
+// Keep unlowered system operations on the public single-instruction path.
+@overflow(wrap)
+fn linear(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, inst: bc_sh4.Inst, raw: u16)
+    -> bc_core.StepExit needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+    fails { bc_core.GuestTrap }
+{
+    if raw >= 0xF000u16 {
+        bc_lift.rt.fpu_step(mut cpu, mut ram, raw)?
+        return .Continue
+    }
+    match inst {
+        .MovImm { imm, n } => cpu.r[n.to_u64()] = imm.to_i32().to_u32()
+        .AddImm { imm, n } => cpu.r[n.to_u64()] = cpu.r[n.to_u64()] + imm.to_i32().to_u32()
+        .CmpEqImm { imm } => {
+            let equal = cpu.r[0] == imm.to_i32().to_u32()
+            cpu.set_t(equal)
+        }
+        .Mova { disp } => cpu.r[0] = pc_address(cpu.pc, disp, .Long)
+        .Load { addr, width, n } => {
+            let ptr = effective(cpu, addr, width)
+            cpu.r[n.to_u64()] = match width {
+                .Byte => bc_core.mem_read_u8(ram, ptr)?.to_i8().to_i32().to_u32()
+                .Word => bc_core.mem_read_u16(ram, ptr)?.to_i16().to_i32().to_u32()
+                .Long => bc_core.mem_read_u32(ram, ptr)?
+            }
+            if addr is .PostInc(m) && m != n { cpu.r[m.to_u64()] = ptr + width_bytes(width) }
+        }
+        .Store { addr, width, m } => {
+            let ptr = effective(cpu, addr, width)
+            let value = cpu.r[m.to_u64()]
+            match width {
+                .Byte => bc_core.mem_write_u8(mut ram, ptr, value.to_u8())?
+                .Word => bc_core.mem_write_u16(mut ram, ptr, value.to_u16())?
+                .Long => bc_core.mem_write_u32(mut ram, ptr, value)?
+            }
+            if addr is .PreDec(n) { cpu.r[n.to_u64()] = ptr }
+        }
+        .Alu { op, m, n } => {
+            let i = n.to_u64()
+            let a = cpu.r[i]
+            let b = cpu.r[m.to_u64()]
+            match op {
+                .Mov => cpu.r[i] = b
+                .Add => cpu.r[i] = a + b
+                .Sub => cpu.r[i] = a - b
+                .And => cpu.r[i] = a & b
+                .Or => cpu.r[i] = a | b
+                .Xor => cpu.r[i] = a ^ b
+                .Neg => cpu.r[i] = 0u32 - b
+                .Not => cpu.r[i] = b ^ 0xFFFF_FFFFu32
+                .Tst => cpu.set_t((a & b) == 0u32)
+                .CmpEq => cpu.set_t(a == b)
+                .CmpHs => cpu.set_t(a >= b)
+                .CmpHi => cpu.set_t(a > b)
+                .CmpGe => cpu.set_t(a.to_i32() >= b.to_i32())
+                .CmpGt => cpu.set_t(a.to_i32() > b.to_i32())
+                .Addc => bc_lift.rt.addc(mut cpu, m, n)
+                .Addv => bc_lift.rt.addv(mut cpu, m, n)
+                .Subc => bc_lift.rt.subc(mut cpu, m, n)
+                .Subv => bc_lift.rt.subv(mut cpu, m, n)
+                .Div0s => bc_lift.rt.div0s(mut cpu, m, n)
+                .Div1 => bc_lift.rt.div1(mut cpu, m, n)
+                .Shad => bc_lift.rt.shad(mut cpu, m, n)
+                .Shld => bc_lift.rt.shld(mut cpu, m, n)
+                .MulL => cpu.macl = a * b
+                _ => return bc_lift.rt.step_fallback(mut cpu, mut ram)?
+            }
+        }
+        .Unary { op, n } => match op {
+            .Dt => bc_lift.rt.dt(mut cpu, n)
+            .Shll | .Shal => bc_lift.rt.shll(mut cpu, n)
+            .Shll2 => cpu.r[n.to_u64()] = cpu.r[n.to_u64()] << 2u32
+            .Movt => cpu.r[n.to_u64()] = cpu.sr & 1u32
+            _ => return bc_lift.rt.step_fallback(mut cpu, mut ram)?
+        }
+        .Div0u => bc_lift.rt.div0u(mut cpu)
+        .MacW { m, n } => bc_lift.rt.mac_w(mut cpu, ram, m, n)?
+        .MacL { m, n } => bc_lift.rt.mac_l(mut cpu, ram, m, n)?
+        .Nop => {}
+        .Sett => cpu.set_t(true)
+        .Clrt => cpu.set_t(false)
+        .Sets => cpu.set_s(true)
+        .Clrs => cpu.set_s(false)
+        .Clrmac => {
+            cpu.mach = 0u32
+            cpu.macl = 0u32
+        }
+        .Sts { reg: .Pr, n, memory: false } => cpu.r[n.to_u64()] = cpu.pr
+        .Lds { reg: .Pr, m, memory: false } => cpu.pr = cpu.r[m.to_u64()]
+        _ => return bc_lift.rt.step_fallback(mut cpu, mut ram)?
+    }
+    cpu.pc = cpu.pc + 2u32
+    cpu.cycles = cpu.cycles + 1u64
+    .Continue
+}
+
+@overflow(wrap)
+fn transfer(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, inst: bc_sh4.Inst,
+    block: bc_core.BasicBlock, i: u64) -> bc_core.StepExit
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input } fails { bc_core.GuestTrap }
+{
+    let pc = cpu.pc
+    let link = pc + 4u32
+    let target = 0u32
+    let exit: bc_core.StepExit = match inst {
+        .Bf { .. } | .Bt { .. } | .BfS { .. } | .BtS { .. } => {
+            let .CondBranch { taken, .. } = block.term else { return bc_sh4.step(mut cpu, mut ram)? }
+            let when_set = inst is .Bt { .. } | .BtS { .. }
+            if cpu.t_flag() != when_set {
+                // In step units the untaken /S slot is the next ordinary step.
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = pc + 2u32
+                return .Continue
+            }
+            target = taken
+            .Branch { target }
+        }
+        .Bra { .. } => {
+            let .Jump { target: dest, .. } = block.term else { return bc_sh4.step(mut cpu, mut ram)? }
+            target = dest
+            .Branch { target }
+        }
+        .Bsr { .. } => {
+            let .Call { target: dest, .. } = block.term else { return bc_sh4.step(mut cpu, mut ram)? }
+            target = dest
+            cpu.pr = link
+            .Call { target, ret_pc: link }
+        }
+        .Jsr { m } | .Bsrf { m } => {
+            target = cpu.r[m.to_u64()]
+            if inst is .Bsrf { .. } { target = target + link }
+            cpu.pr = link
+            .IndirectCall { target, ret_pc: link }
+        }
+        .Braf { m } | .Jmp { m } => {
+            target = cpu.r[m.to_u64()]
+            if inst is .Braf { .. } { target = target + link }
+            .IndirectJump { target }
+        }
+        .Rts => {
+            target = cpu.pr
+            .Return { target }
+        }
+        .Rte => {
+            if !cpu.md_flag() { return bc_sh4.step(mut cpu, mut ram)? }
+            target = cpu.spc
+            let saved = cpu.ssr
+            cpu.set_sr(saved)
+            .Return { target }
+        }
+        _ => return bc_sh4.step(mut cpu, mut ram)?
+    }
+    cpu.cycles = cpu.cycles + 1u64
+    if inst.has_delay_slot() {
+        cpu.pc = pc + 2u32
+        cpu.in_delay_slot = true
+        cpu.delay_target = target
+        defer {
+            cpu.in_delay_slot = false
+            cpu.delay_target = 0u32
+        }
+        let raw = bc_core.mem_read_u16(ram, cpu.pc)?
+        let slot = bc_sh4.decode(raw, cpu.fpscr)
+        if slot.is_illegal_in_delay_slot() { fail bc_core.GuestTrap.DelaySlotIllegal { pc: cpu.pc, raw } }
+        let result = if i + 1u64 < block.insns.len() && block.insns[i + 1u64].raw == raw {
+            linear(mut cpu, mut ram, slot, raw)?
+        } else { bc_sh4.step(mut cpu, mut ram)? }
+        if result == bc_core.StepExit.Halt {
+            cpu.pc = pc + 2u32
+            return result
+        }
+    }
+    cpu.pc = target
+    exit
+}
+
+/// Run a bounded IR trace in the same units as bc_sh4.run_steps. Index
+/// individual slots so indirect entries and untaken /S paths can resume.
+pub fn eval_steps(prog: bc_core.ProgramGraph, mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam,
+    max_steps: u64) -> bc_core.StepExit
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input } fails { bc_core.GuestTrap }
+{
+    let index = std.Map.new<u32, (u64, u64, u64)>()
+    for f in 0u64..prog.functions.len() {
+        for b in 0u64..prog.functions[f].blocks.len() {
+            let slots = prog.functions[f].blocks[b].insns.view_of()
+            for i in 0u64..slots.len() {
+                if !slots[i].is_delay_slot || !index.contains(slots[i].pc) {
+                    index.insert(slots[i].pc, (f, b, i))
+                }
+            }
+        }
+    }
+    let result = bc_core.StepExit.Continue
+    for _ in 0u64..max_steps {
+        if index.lookup(cpu.pc) is .Some(pos) {
+            let block: view bc_core.BasicBlock = prog.functions[pos.0].blocks[pos.1]
+            let raw = block.insns[pos.2].raw
+            let inst = bc_sh4.decode(raw, cpu.fpscr)
+            result = if bc_core.mem_read_u16(ram, cpu.pc)? != raw
+                || (block.insns[pos.2].is_delay_slot && inst.is_branch_or_jump()) {
+                bc_sh4.step(mut cpu, mut ram)?
+            } else if inst.is_branch_or_jump() {
+                transfer(mut cpu, mut ram, inst, block, pos.2)?
+            } else {
+                linear(mut cpu, mut ram, inst, raw)?
+            }
+        } else {
+            result = bc_sh4.step(mut cpu, mut ram)?
+        }
+        if result is .Trap { .. } | .Halt | .FallbackInterp { .. } { break }
+    }
+    result
+}

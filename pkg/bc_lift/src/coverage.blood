@@ -1,0 +1,75 @@
+namespace bc_lift
+
+// Sweep half-open intervals, so shared tails and separately reachable
+// delay slots count once. Code takes priority over speculative table data.
+@derive(Copy)
+struct Boundary {
+    addr: u32
+    kind: bc_core.CoverageKind
+    delta: i32
+}
+
+fn mark(mut events: Vec<Boundary>, start: u32, end: u32, kind: bc_core.CoverageKind) {
+    if start >= end { return }
+    events.push(Boundary { addr: start, kind, delta: 1i32 })
+    events.push(Boundary { addr: end, kind, delta: -1i32 })
+}
+
+fn span(mut coverage: bc_core.LiftCoverage, start: u32, end: u32, kind: bc_core.CoverageKind) {
+    let bytes = (end - start).to_u64()
+    if kind == bc_core.CoverageKind.LiftedCode {
+        coverage.lifted_code_bytes = coverage.lifted_code_bytes + bytes
+    }
+    if kind == bc_core.CoverageKind.LiftedCode || kind == bc_core.CoverageKind.UnreachedCode {
+        coverage.total_code_bytes = coverage.total_code_bytes + bytes
+    }
+    let size = coverage.spans.len()
+    if size > 0u64 && coverage.spans[size - 1u64].end_addr == start && coverage.spans[size - 1u64].kind == kind {
+        coverage.spans[size - 1u64].end_addr = end
+        return
+    }
+    coverage.spans.push(bc_core.CoverageSpan { start_addr: start, end_addr: end, kind })
+}
+
+fn build_coverage(mut coverage: bc_core.LiftCoverage, functions: Vec<bc_core.FunctionIr>,
+    image: bc_core.BinaryImage, tables: Vec<bc_core.CoverageSpan>)
+{
+    let events: Vec<Boundary> = []
+    for seg in image.segments {
+        let end = seg.vaddr + seg.data.len().to_u32()
+        let kind: bc_core.CoverageKind = if seg.executable { .UnreachedCode }
+            else if seg.writable { .WritableData } else { .ReadOnlyData }
+        mark(mut events, seg.vaddr, end, kind)
+        mark(mut events, end, seg.vaddr + seg.mem_size, .Bss)
+    }
+    for func in functions {
+        for block in func.blocks {
+            let end = match block.term {
+                .Unresolved { pc } => pc
+                _ => block.end_pc
+            }
+            mark(mut events, block.start_pc, end, .LiftedCode)
+        }
+    }
+    for table in tables { mark(mut events, table.start_addr, table.end_addr, .JumpTableData) }
+    events.sort_by_key({ e => e.addr })
+    let kinds: [bc_core.CoverageKind; 6] = [
+        .LiftedCode, .JumpTableData, .UnreachedCode, .ReadOnlyData, .WritableData, .Bss
+    ]
+    let depth = [0i32; 6]
+    let prev = 0u32
+    for event in events {
+        if event.addr > prev {
+            for i in 0u64..6u64 {
+                if depth[i] > 0i32 {
+                    span(mut coverage, prev, event.addr, kinds[i])
+                    break
+                }
+            }
+            prev = event.addr
+        }
+        for i in 0u64..6u64 {
+            if event.kind == kinds[i] { depth[i] = depth[i] + event.delta }
+        }
+    }
+}

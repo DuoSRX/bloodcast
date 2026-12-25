@@ -1,0 +1,769 @@
+namespace bc_lift.fixture
+
+@overflow(wrap)
+pub fn fn_8c000000(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_core.StepExit
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+    fails { bc_core.GuestTrap }
+{
+    if cpu.pc != 0x8c000000u32 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+    loop (block_pc: u32 = 0x8c000000u32) {
+        match block_pc {
+            0x8c000000u32 => {
+                // 8c000000: mov #3, r1
+                if ram.read_ram_u16(cpu.pc)? != 0xe103u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                cpu.r[1] = 0x00000003u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000002u32
+                continue(cpu.pc)
+            }
+            0x8c000002u32 => {
+                // 8c000002: add r2, r0
+                if ram.read_ram_u16(cpu.pc)? != 0x302cu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                cpu.r[0] = cpu.r[0] + cpu.r[2]
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000004u32
+                // 8c000004: dt r1
+                if ram.read_ram_u16(cpu.pc)? != 0x4110u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_lift.rt.dt(mut cpu, 1u8)
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000006u32
+                // 8c000006: bf 0x8c000002
+                if ram.read_ram_u16(cpu.pc)? != 0x8bfcu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                let cond = !cpu.t_flag()
+                let target = if cond { 0x8c000002u32 } else { 0x8c000008u32 }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = target
+                continue(target)
+            }
+            0x8c000008u32 => {
+                // 8c000008: rts
+                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.read_ram_u16(0x8c00000au32)? != 0x7001u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                let target = cpu.pr
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c00000au32
+                cpu.in_delay_slot = true
+                cpu.delay_target = target
+                defer {
+                    cpu.in_delay_slot = false
+                    cpu.delay_target = 0u32
+                }
+                // 8c00000a: add #1, r0  [delay slot]
+                cpu.r[0] = cpu.r[0] + 1u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = target
+                return .Return { target }
+            }
+            _ => return .Branch { target: block_pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_8c000010(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_core.StepExit
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+    fails { bc_core.GuestTrap }
+{
+    if cpu.pc != 0x8c000010u32 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+    loop (block_pc: u32 = 0x8c000010u32) {
+        match block_pc {
+            0x8c000010u32 => {
+                // 8c000010: bt/s 0x8c000016
+                if ram.read_ram_u16(cpu.pc)? != 0x8d01u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.read_ram_u16(0x8c000012u32)? != 0x0008u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                let cond = cpu.t_flag()
+                let target = if cond { 0x8c000016u32 } else { 0x8c000014u32 }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000012u32
+                cpu.in_delay_slot = cond
+                cpu.delay_target = if cond { target } else { 0u32 }
+                defer {
+                    cpu.in_delay_slot = false
+                    cpu.delay_target = 0u32
+                }
+                // 8c000012: clrt  [delay slot]
+                cpu.set_t(false)
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = target
+                continue(target)
+            }
+            0x8c000016u32 => {
+                // 8c000016: bf/s 0x8c00001c
+                if ram.read_ram_u16(cpu.pc)? != 0x8f01u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.read_ram_u16(0x8c000018u32)? != 0x0018u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                let cond = !cpu.t_flag()
+                let target = if cond { 0x8c00001cu32 } else { 0x8c00001au32 }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000018u32
+                cpu.in_delay_slot = cond
+                cpu.delay_target = if cond { target } else { 0u32 }
+                defer {
+                    cpu.in_delay_slot = false
+                    cpu.delay_target = 0u32
+                }
+                // 8c000018: sett  [delay slot]
+                cpu.set_t(true)
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = target
+                continue(target)
+            }
+            0x8c000014u32 => {
+                // 8c000014: sett
+                if ram.read_ram_u16(cpu.pc)? != 0x0018u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                cpu.set_t(true)
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000016u32
+                continue(cpu.pc)
+            }
+            0x8c00001cu32 => {
+                // 8c00001c: rts
+                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.read_ram_u16(0x8c00001eu32)? != 0x0329u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                let target = cpu.pr
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c00001eu32
+                cpu.in_delay_slot = true
+                cpu.delay_target = target
+                defer {
+                    cpu.in_delay_slot = false
+                    cpu.delay_target = 0u32
+                }
+                // 8c00001e: movt r3  [delay slot]
+                cpu.r[3] = cpu.sr & 1u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = target
+                return .Return { target }
+            }
+            0x8c00001au32 => {
+                // 8c00001a: add #-1, r0
+                if ram.read_ram_u16(cpu.pc)? != 0x70ffu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                cpu.r[0] = cpu.r[0] - 1u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c00001cu32
+                continue(cpu.pc)
+            }
+            _ => return .Branch { target: block_pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_8c000020(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_core.StepExit
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+    fails { bc_core.GuestTrap }
+{
+    if cpu.pc != 0x8c000020u32 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+    loop (block_pc: u32 = 0x8c000020u32) {
+        match block_pc {
+            0x8c000020u32 => {
+                // 8c000020: sts pr, r9
+                if ram.read_ram_u16(cpu.pc)? != 0x092au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                cpu.r[9] = cpu.pr
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000022u32
+                // 8c000022: bsr 0x8c000040
+                if ram.read_ram_u16(cpu.pc)? != 0xb00du16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.read_ram_u16(0x8c000024u32)? != 0x0a2au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                let target = 0x8c000040u32
+                cpu.pr = 0x8c000026u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000024u32
+                cpu.in_delay_slot = true
+                cpu.delay_target = target
+                defer {
+                    cpu.in_delay_slot = false
+                    cpu.delay_target = 0u32
+                }
+                // 8c000024: sts pr, r10  [delay slot]
+                cpu.r[10] = cpu.pr
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = target
+                return .Call { target, ret_pc: 0x8c000026u32 }
+            }
+            0x8c000026u32 => {
+                // 8c000026: lds r9, pr
+                if ram.read_ram_u16(cpu.pc)? != 0x492au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                cpu.pr = cpu.r[9]
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000028u32
+                // 8c000028: rts
+                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.read_ram_u16(0x8c00002au32)? != 0x7001u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                let target = cpu.pr
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c00002au32
+                cpu.in_delay_slot = true
+                cpu.delay_target = target
+                defer {
+                    cpu.in_delay_slot = false
+                    cpu.delay_target = 0u32
+                }
+                // 8c00002a: add #1, r0  [delay slot]
+                cpu.r[0] = cpu.r[0] + 1u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = target
+                return .Return { target }
+            }
+            _ => return .Branch { target: block_pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_8c000030(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_core.StepExit
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+    fails { bc_core.GuestTrap }
+{
+    if cpu.pc != 0x8c000030u32 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+    loop (block_pc: u32 = 0x8c000030u32) {
+        match block_pc {
+            0x8c000030u32 => {
+                // 8c000030: sts pr, r9
+                if ram.read_ram_u16(cpu.pc)? != 0x092au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                cpu.r[9] = cpu.pr
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000032u32
+                // 8c000032: jsr @r8
+                if ram.read_ram_u16(cpu.pc)? != 0x480bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.read_ram_u16(0x8c000034u32)? != 0xe8ffu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                let target = cpu.r[8]
+                cpu.pr = 0x8c000036u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000034u32
+                cpu.in_delay_slot = true
+                cpu.delay_target = target
+                defer {
+                    cpu.in_delay_slot = false
+                    cpu.delay_target = 0u32
+                }
+                // 8c000034: mov #-1, r8  [delay slot]
+                cpu.r[8] = 0xffffffffu32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = target
+                return .IndirectCall { target, ret_pc: 0x8c000036u32 }
+            }
+            0x8c000036u32 => {
+                // 8c000036: lds r9, pr
+                if ram.read_ram_u16(cpu.pc)? != 0x492au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                cpu.pr = cpu.r[9]
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000038u32
+                // 8c000038: rts
+                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.read_ram_u16(0x8c00003au32)? != 0x7001u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                let target = cpu.pr
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c00003au32
+                cpu.in_delay_slot = true
+                cpu.delay_target = target
+                defer {
+                    cpu.in_delay_slot = false
+                    cpu.delay_target = 0u32
+                }
+                // 8c00003a: add #1, r0  [delay slot]
+                cpu.r[0] = cpu.r[0] + 1u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = target
+                return .Return { target }
+            }
+            _ => return .Branch { target: block_pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_8c000050(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_core.StepExit
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+    fails { bc_core.GuestTrap }
+{
+    if cpu.pc != 0x8c000050u32 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+    loop (block_pc: u32 = 0x8c000050u32) {
+        match block_pc {
+            0x8c000050u32 => {
+                // 8c000050: mova @(0xc,pc), r0
+                if ram.read_ram_u16(cpu.pc)? != 0xc703u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                cpu.r[0] = 0x8c000060u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000052u32
+                // 8c000052: shll r1
+                if ram.read_ram_u16(cpu.pc)? != 0x4100u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_lift.rt.shll(mut cpu, 1u8)
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000054u32
+                // 8c000054: mov.w @(r0,r1), r2
+                if ram.read_ram_u16(cpu.pc)? != 0x021du16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                cpu.r[2] = bc_core.mem_read_u16(ram, cpu.r[0] + cpu.r[1])?.to_i16().to_i32().to_u32()
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000056u32
+                // 8c000056: braf r2
+                if ram.read_ram_u16(cpu.pc)? != 0x0223u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.read_ram_u16(0x8c000058u32)? != 0xe200u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                let target = 0x8c00005au32 + cpu.r[2]
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000058u32
+                cpu.in_delay_slot = true
+                cpu.delay_target = target
+                defer {
+                    cpu.in_delay_slot = false
+                    cpu.delay_target = 0u32
+                }
+                // 8c000058: mov #0, r2  [delay slot]
+                cpu.r[2] = 0x00000000u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = target
+                match target {
+                    0x8c000064u32 => continue(target)
+                    0x8c00006au32 => continue(target)
+                    _ => return .IndirectJump { target }
+                }
+            }
+            0x8c000064u32 => {
+                // 8c000064: add #1, r3
+                if ram.read_ram_u16(cpu.pc)? != 0x7301u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                cpu.r[3] = cpu.r[3] + 1u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000066u32
+                // 8c000066: rts
+                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.read_ram_u16(0x8c000068u32)? != 0x0009u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                let target = cpu.pr
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000068u32
+                cpu.in_delay_slot = true
+                cpu.delay_target = target
+                defer {
+                    cpu.in_delay_slot = false
+                    cpu.delay_target = 0u32
+                }
+                // 8c000068: nop  [delay slot]
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = target
+                return .Return { target }
+            }
+            0x8c00006au32 => {
+                // 8c00006a: add #2, r3
+                if ram.read_ram_u16(cpu.pc)? != 0x7302u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                cpu.r[3] = cpu.r[3] + 2u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c00006cu32
+                // 8c00006c: rts
+                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.read_ram_u16(0x8c00006eu32)? != 0x0009u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                let target = cpu.pr
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c00006eu32
+                cpu.in_delay_slot = true
+                cpu.delay_target = target
+                defer {
+                    cpu.in_delay_slot = false
+                    cpu.delay_target = 0u32
+                }
+                // 8c00006e: nop  [delay slot]
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = target
+                return .Return { target }
+            }
+            _ => return .Branch { target: block_pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_8c000070(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_core.StepExit
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+    fails { bc_core.GuestTrap }
+{
+    if cpu.pc != 0x8c000070u32 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+    loop (block_pc: u32 = 0x8c000070u32) {
+        match block_pc {
+            0x8c000070u32 => {
+                // 8c000070: fmac fr0, fr2, fr4
+                if ram.read_ram_u16(cpu.pc)? != 0xf42eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_lift.rt.fpu_step(mut cpu, mut ram, 0xf42eu16)?
+                // 8c000072: fipr fv0, fv4
+                if ram.read_ram_u16(cpu.pc)? != 0xf4edu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_lift.rt.fpu_step(mut cpu, mut ram, 0xf4edu16)?
+                // 8c000074: ftrv xmtrx, fv4
+                if ram.read_ram_u16(cpu.pc)? != 0xf5fdu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_lift.rt.fpu_step(mut cpu, mut ram, 0xf5fdu16)?
+                // 8c000076: frchg
+                if ram.read_ram_u16(cpu.pc)? != 0xfbfdu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_lift.rt.fpu_step(mut cpu, mut ram, 0xfbfdu16)?
+                // 8c000078: fmov fr2, fr4
+                if ram.read_ram_u16(cpu.pc)? != 0xf42cu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_lift.rt.fpu_step(mut cpu, mut ram, 0xf42cu16)?
+                // 8c00007a: fschg
+                if ram.read_ram_u16(cpu.pc)? != 0xf3fdu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_lift.rt.fpu_step(mut cpu, mut ram, 0xf3fdu16)?
+                // 8c00007c: fmov fr3, fr4
+                if ram.read_ram_u16(cpu.pc)? != 0xf43cu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_lift.rt.fpu_step(mut cpu, mut ram, 0xf43cu16)?
+                // 8c00007e: rts
+                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.read_ram_u16(0x8c000080u32)? != 0xf41du16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                let target = cpu.pr
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000080u32
+                cpu.in_delay_slot = true
+                cpu.delay_target = target
+                defer {
+                    cpu.in_delay_slot = false
+                    cpu.delay_target = 0u32
+                }
+                // 8c000080: flds fr4, fpul  [delay slot]
+                bc_lift.rt.fpu_step(mut cpu, mut ram, 0xf41du16)?
+                cpu.pc = target
+                return .Return { target }
+            }
+            _ => return .Branch { target: block_pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_8c000090(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_core.StepExit
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+    fails { bc_core.GuestTrap }
+{
+    if cpu.pc != 0x8c000090u32 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+    loop (block_pc: u32 = 0x8c000090u32) {
+        match block_pc {
+            0x8c000090u32 => {
+                // 8c000090: mov.w @(0x14,pc), r1
+                if ram.read_ram_u16(cpu.pc)? != 0x910au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                cpu.r[1] = bc_core.mem_read_u16(ram, 0x8c0000a8u32)?.to_i16().to_i32().to_u32()
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000092u32
+                // 8c000092: mov.l @(0x18,pc), r2
+                if ram.read_ram_u16(cpu.pc)? != 0xd206u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                cpu.r[2] = bc_core.mem_read_u32(ram, 0x8c0000acu32)?
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000094u32
+                // 8c000094: mov.l r1, @r4
+                if ram.read_ram_u16(cpu.pc)? != 0x2412u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_core.mem_write_u32(mut ram, cpu.r[4], cpu.r[1])?
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000096u32
+                // 8c000096: mov.l @r4+, r3
+                if ram.read_ram_u16(cpu.pc)? != 0x6346u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                cpu.r[3] = bc_core.mem_read_u32(ram, cpu.r[4])?
+                cpu.r[4] = cpu.r[4] + 4u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000098u32
+                // 8c000098: mov.l r2, @-r4
+                if ram.read_ram_u16(cpu.pc)? != 0x2426u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_core.mem_write_u32(mut ram, cpu.r[4] - 4u32, cpu.r[2])?
+                cpu.r[4] = cpu.r[4] - 4u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c00009au32
+                // 8c00009a: mov r3, r5
+                if ram.read_ram_u16(cpu.pc)? != 0x6533u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                cpu.r[5] = cpu.r[3]
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c00009cu32
+                // 8c00009c: rts
+                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.read_ram_u16(0x8c00009eu32)? != 0x6053u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                let target = cpu.pr
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c00009eu32
+                cpu.in_delay_slot = true
+                cpu.delay_target = target
+                defer {
+                    cpu.in_delay_slot = false
+                    cpu.delay_target = 0u32
+                }
+                // 8c00009e: mov r5, r0  [delay slot]
+                cpu.r[0] = cpu.r[5]
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = target
+                return .Return { target }
+            }
+            _ => return .Branch { target: block_pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_8c0000b0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_core.StepExit
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+    fails { bc_core.GuestTrap }
+{
+    if cpu.pc != 0x8c0000b0u32 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+    loop (block_pc: u32 = 0x8c0000b0u32) {
+        match block_pc {
+            0x8c0000b0u32 => {
+                // 8c0000b0: addc r2, r1
+                if ram.read_ram_u16(cpu.pc)? != 0x312eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_lift.rt.addc(mut cpu, 2u8, 1u8)
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c0000b2u32
+                // 8c0000b2: addv r3, r2
+                if ram.read_ram_u16(cpu.pc)? != 0x323fu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_lift.rt.addv(mut cpu, 3u8, 2u8)
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c0000b4u32
+                // 8c0000b4: subc r1, r3
+                if ram.read_ram_u16(cpu.pc)? != 0x331au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_lift.rt.subc(mut cpu, 1u8, 3u8)
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c0000b6u32
+                // 8c0000b6: subv r1, r0
+                if ram.read_ram_u16(cpu.pc)? != 0x301bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_lift.rt.subv(mut cpu, 1u8, 0u8)
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c0000b8u32
+                // 8c0000b8: shad r1, r0
+                if ram.read_ram_u16(cpu.pc)? != 0x401cu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_lift.rt.shad(mut cpu, 1u8, 0u8)
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c0000bau32
+                // 8c0000ba: shld r1, r2
+                if ram.read_ram_u16(cpu.pc)? != 0x421du16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_lift.rt.shld(mut cpu, 1u8, 2u8)
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c0000bcu32
+                // 8c0000bc: div0u
+                if ram.read_ram_u16(cpu.pc)? != 0x0019u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_lift.rt.div0u(mut cpu)
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c0000beu32
+                // 8c0000be: div0s r2, r1
+                if ram.read_ram_u16(cpu.pc)? != 0x2127u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_lift.rt.div0s(mut cpu, 2u8, 1u8)
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c0000c0u32
+                // 8c0000c0: div1 r2, r1
+                if ram.read_ram_u16(cpu.pc)? != 0x3124u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_lift.rt.div1(mut cpu, 2u8, 1u8)
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c0000c2u32
+                // 8c0000c2: mac.l @r5+, @r4+
+                if ram.read_ram_u16(cpu.pc)? != 0x045fu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_lift.rt.mac_l(mut cpu, ram, 5u8, 4u8)?
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c0000c4u32
+                // 8c0000c4: mac.w @r5+, @r4+
+                if ram.read_ram_u16(cpu.pc)? != 0x445fu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_lift.rt.mac_w(mut cpu, ram, 5u8, 4u8)?
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c0000c6u32
+                // 8c0000c6: rts
+                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.read_ram_u16(0x8c0000c8u32)? != 0x3124u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                let target = cpu.pr
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c0000c8u32
+                cpu.in_delay_slot = true
+                cpu.delay_target = target
+                defer {
+                    cpu.in_delay_slot = false
+                    cpu.delay_target = 0u32
+                }
+                // 8c0000c8: div1 r2, r1  [delay slot]
+                bc_lift.rt.div1(mut cpu, 2u8, 1u8)
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = target
+                return .Return { target }
+            }
+            _ => return .Branch { target: block_pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_8c0000d0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_core.StepExit
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+    fails { bc_core.GuestTrap }
+{
+    if cpu.pc != 0x8c0000d0u32 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+    loop (block_pc: u32 = 0x8c0000d0u32) {
+        match block_pc {
+            0x8c0000d0u32 => {
+                // 8c0000d0: jmp @r8
+                if ram.read_ram_u16(cpu.pc)? != 0x482bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.read_ram_u16(0x8c0000d2u32)? != 0xe800u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                let target = cpu.r[8]
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c0000d2u32
+                cpu.in_delay_slot = true
+                cpu.delay_target = target
+                defer {
+                    cpu.in_delay_slot = false
+                    cpu.delay_target = 0u32
+                }
+                // 8c0000d2: mov #0, r8  [delay slot]
+                cpu.r[8] = 0x00000000u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = target
+                return .IndirectJump { target }
+            }
+            _ => return .Branch { target: block_pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_8c0000e0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_core.StepExit
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+    fails { bc_core.GuestTrap }
+{
+    if cpu.pc != 0x8c0000e0u32 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+    loop (block_pc: u32 = 0x8c0000e0u32) {
+        match block_pc {
+            0x8c0000e0u32 => {
+                // 8c0000e0: bt 0x8c0000e6
+                if ram.read_ram_u16(cpu.pc)? != 0x8901u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                let cond = cpu.t_flag()
+                let target = if cond { 0x8c0000e6u32 } else { 0x8c0000e2u32 }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = target
+                continue(target)
+            }
+            0x8c0000e6u32 => {
+                // 8c0000e6: bra 0x8c0000ea
+                if ram.read_ram_u16(cpu.pc)? != 0xa000u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.read_ram_u16(0x8c0000e8u32)? != 0x7001u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                let target = 0x8c0000eau32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c0000e8u32
+                cpu.in_delay_slot = true
+                cpu.delay_target = target
+                defer {
+                    cpu.in_delay_slot = false
+                    cpu.delay_target = 0u32
+                }
+                // 8c0000e8: add #1, r0  [delay slot]
+                cpu.r[0] = cpu.r[0] + 1u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = target
+                continue(target)
+            }
+            0x8c0000e2u32 => {
+                // 8c0000e2: cmp/eq r0, r1
+                if ram.read_ram_u16(cpu.pc)? != 0x3100u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                cpu.set_t(cpu.r[1] == cpu.r[0])
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c0000e4u32
+                // 8c0000e4: add #2, r0
+                if ram.read_ram_u16(cpu.pc)? != 0x7002u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                cpu.r[0] = cpu.r[0] + 2u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c0000e6u32
+                continue(cpu.pc)
+            }
+            0x8c0000eau32 => {
+                // 8c0000ea: rts
+                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.read_ram_u16(0x8c0000ecu32)? != 0x0009u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                let target = cpu.pr
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c0000ecu32
+                cpu.in_delay_slot = true
+                cpu.delay_target = target
+                defer {
+                    cpu.in_delay_slot = false
+                    cpu.delay_target = 0u32
+                }
+                // 8c0000ec: nop  [delay slot]
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = target
+                return .Return { target }
+            }
+            _ => return .Branch { target: block_pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_8c0000f0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_core.StepExit
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+    fails { bc_core.GuestTrap }
+{
+    if cpu.pc != 0x8c0000f0u32 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+    loop (block_pc: u32 = 0x8c0000f0u32) {
+        match block_pc {
+            0x8c0000f0u32 => {
+                // 8c0000f0: rte
+                if ram.read_ram_u16(cpu.pc)? != 0x002bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.read_ram_u16(0x8c0000f2u32)? != 0x7001u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if !cpu.md_flag() { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                let target = cpu.spc
+                let saved = cpu.ssr
+                cpu.set_sr(saved)
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c0000f2u32
+                cpu.in_delay_slot = true
+                cpu.delay_target = target
+                defer {
+                    cpu.in_delay_slot = false
+                    cpu.delay_target = 0u32
+                }
+                // 8c0000f2: add #1, r0  [delay slot]
+                cpu.r[0] = cpu.r[0] + 1u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = target
+                return .Return { target }
+            }
+            _ => return .Branch { target: block_pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_8c000040(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_core.StepExit
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+    fails { bc_core.GuestTrap }
+{
+    if cpu.pc != 0x8c000040u32 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+    loop (block_pc: u32 = 0x8c000040u32) {
+        match block_pc {
+            0x8c000040u32 => {
+                // 8c000040: addc r2, r1
+                if ram.read_ram_u16(cpu.pc)? != 0x312eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                bc_lift.rt.addc(mut cpu, 2u8, 1u8)
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000042u32
+                // 8c000042: rts
+                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.read_ram_u16(0x8c000044u32)? != 0x301cu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                let target = cpu.pr
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000044u32
+                cpu.in_delay_slot = true
+                cpu.delay_target = target
+                defer {
+                    cpu.in_delay_slot = false
+                    cpu.delay_target = 0u32
+                }
+                // 8c000044: add r1, r0  [delay slot]
+                cpu.r[0] = cpu.r[0] + cpu.r[1]
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = target
+                return .Return { target }
+            }
+            _ => return .Branch { target: block_pc }
+        }
+    }
+}
+
+pub fn dispatch(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_core.StepExit
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+    fails { bc_core.GuestTrap }
+{
+    match cpu.pc {
+        0x8c000000u32 => fn_8c000000(mut cpu, mut ram)?
+        0x8c000010u32 => fn_8c000010(mut cpu, mut ram)?
+        0x8c000020u32 => fn_8c000020(mut cpu, mut ram)?
+        0x8c000030u32 => fn_8c000030(mut cpu, mut ram)?
+        0x8c000050u32 => fn_8c000050(mut cpu, mut ram)?
+        0x8c000070u32 => fn_8c000070(mut cpu, mut ram)?
+        0x8c000090u32 => fn_8c000090(mut cpu, mut ram)?
+        0x8c0000b0u32 => fn_8c0000b0(mut cpu, mut ram)?
+        0x8c0000d0u32 => fn_8c0000d0(mut cpu, mut ram)?
+        0x8c0000e0u32 => fn_8c0000e0(mut cpu, mut ram)?
+        0x8c0000f0u32 => fn_8c0000f0(mut cpu, mut ram)?
+        0x8c000040u32 => fn_8c000040(mut cpu, mut ram)?
+        _ => bc_sh4.step(mut cpu, mut ram)?
+    }
+}

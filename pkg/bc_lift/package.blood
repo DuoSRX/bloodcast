@@ -1,0 +1,9 @@
+Package {
+    name: "bc_lift"
+    deps: [
+        Dep { name: "bc_core", source: .Path { path: "../bc_core" } },
+        Dep { name: "bc_sh4", source: .Path { path: "../bc_sh4" } },
+        Dep { name: "bc_loader", source: .Path { path: "../bc_loader" } }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

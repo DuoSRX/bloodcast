@@ -1,0 +1,398 @@
+namespace bc_lift
+
+fn put_words(mut words: Vec<u16>, offset: u64, code: [u16]) {
+    for i in 0u64..code.len() { words[offset / 2u64 + i] = code[i] }
+}
+
+// Real SH-4 encodings. Each entry has a bounded path to RTS, a call or
+// a trap. The function at 0x40 is discovered solely through BSR.
+fn fixture_image() -> bc_core.BinaryImage {
+    let words = std.Vec.filled<u16>(128u64, 0u16)
+    put_words(mut words, 0u64, [
+        0xE103u16, 0x302Cu16, 0x4110u16, 0x8BFCu16, 0x000Bu16, 0x7001u16
+    ])
+    put_words(mut words, 0x10u64, [
+        0x8D01u16, 0x0008u16, 0x0018u16, 0x8F01u16, 0x0018u16, 0x70FFu16, 0x000Bu16, 0x0329u16
+    ])
+    put_words(mut words, 0x20u64, [
+        0x092Au16, 0xB00Du16, 0x0A2Au16, 0x492Au16, 0x000Bu16, 0x7001u16
+    ])
+    put_words(mut words, 0x30u64, [
+        0x092Au16, 0x480Bu16, 0xE8FFu16, 0x492Au16, 0x000Bu16, 0x7001u16
+    ])
+    put_words(mut words, 0x40u64, [0x312Eu16, 0x000Bu16, 0x301Cu16])
+    put_words(mut words, 0x50u64, [
+        0xC703u16, 0x4100u16, 0x021Du16, 0x0223u16, 0xE200u16, 0u16, 0u16, 0u16,
+        10u16, 16u16, 0x7301u16, 0x000Bu16, 0x0009u16, 0x7302u16, 0x000Bu16, 0x0009u16
+    ])
+    put_words(mut words, 0x70u64, [
+        0xF42Eu16, 0xF4EDu16, 0xF5FDu16, 0xFBFDu16, 0xF42Cu16, 0xF3FDu16, 0xF43Cu16,
+        0x000Bu16, 0xF41Du16
+    ])
+    put_words(mut words, 0x90u64, [
+        0x910Au16, 0xD206u16, 0x2412u16, 0x6346u16, 0x2426u16, 0x6533u16,
+        0x000Bu16, 0x6053u16
+    ])
+    put_words(mut words, 0xA8u64, [0xFFE0u16, 0u16, 0x5678u16, 0x1234u16])
+    put_words(mut words, 0xB0u64, [
+        0x312Eu16, 0x323Fu16, 0x331Au16, 0x301Bu16, 0x401Cu16, 0x421Du16, 0x0019u16,
+        0x2127u16, 0x3124u16, 0x045Fu16, 0x445Fu16, 0x000Bu16, 0x3124u16
+    ])
+    put_words(mut words, 0xD0u64, [0x482Bu16, 0xE800u16])
+    put_words(mut words, 0xE0u64, [0x8901u16, 0x3100u16, 0x7002u16, 0xA000u16, 0x7001u16, 0x000Bu16, 0x0009u16])
+    put_words(mut words, 0xF0u64, [0x002Bu16, 0x7001u16])
+    let image = test_image(words)
+    let offsets = [0x10u32, 0x20u32, 0x30u32, 0x50u32, 0x70u32, 0x90u32, 0xB0u32, 0xD0u32, 0xE0u32, 0xF0u32]
+    for offset in offsets {
+        image.symbols.push(bc_core.Symbol { addr: BASE + offset, name: "case_$offset", size: 0u32 })
+    }
+    image
+}
+
+test "compiled fixture is exactly the emitted program" {
+    let ram = test_ram()
+    let image = fixture_image()
+    bc_core.load_image_into_ram(image, mut ram)?
+    let prog = recover_program(image, ram)?
+    let source = emit_program(prog, ram, "bc_lift.fixture")
+    provide { std.sys.Host } {
+        let path = if std.sys.Fs.exists("pkg/bc_lift")? {
+            "pkg/bc_lift/src/fixture_tests.blood"
+        } else { "src/fixture_tests.blood" }
+        if std.sys.Env.var("BC_UPDATE_LIFT_FIXTURE") == Option.Some("1") {
+            std.sys.write_text(path, source)?
+        } else {
+            assert std.sys.Fs.read_text(path)? == source
+        }
+    }
+    assert prog.functions.len() == 12u64
+}
+
+@derive(Show)
+struct Trial {
+    words: Vec<u16>
+    state: Vec<u32>
+    offset: u32
+    steps: u64
+    sequence: Vec<u32> = []
+}
+
+fn draw_state(mut t: std.Tape) -> Vec<u32> {
+    let state: Vec<u32> = []
+    for _ in 0u64..80u64 { state.push(t.pick(0x1_0000_0000u64).to_u32()) }
+    state
+}
+
+fn fixture_trial(mut t: std.Tape) -> Trial {
+    let offsets = [0u32, 16u32, 32u32, 48u32, 64u32, 80u32, 112u32, 144u32, 176u32, 208u32, 224u32, 240u32]
+    let offset = offsets[t.pick(offsets.len())]
+    let state = draw_state(mut t)
+    let steps = fixture_steps(offset, (state[56] & 1u32) != 0u32)
+    Trial { words: [], state, offset, steps }
+}
+
+fn fixture_steps(offset: u32, flag: bool) -> u64 {
+    // Budgets are in interpreter steps, so a taken /S consumes one
+    // step and an untaken /S followed by its ordinary successor takes two.
+    match offset {
+        0u32 => 11u64
+        16u32 => if flag { 3u64 } else { 7u64 }
+        32u32 | 48u32 | 80u32 => 6u64
+        64u32 => 2u64
+        112u32 => 8u64
+        144u32 => 7u64
+        176u32 => 12u64
+        224u32 => if flag { 3u64 } else { 5u64 }
+        _ => 1u64
+    }
+}
+
+// Draw valid instruction boundaries and operands independently. R4/R5
+// are reserved for the randomized memory window, R0..R3 for arithmetic.
+// Both forward paths rejoin, and TRAPA bounds even a long step budget.
+fn random_op(mut t: std.Tape) -> u16 {
+    let ops = [
+        0x0009u16, 0x0008u16, 0x0018u16, 0x0019u16, 0x312Eu16, 0x312Fu16, 0x312Au16,
+        0x312Bu16, 0x2127u16, 0x3124u16, 0x412Cu16, 0x412Du16, 0x312Cu16, 0x3128u16,
+        0x2128u16, 0x2129u16, 0x212Au16, 0x212Bu16, 0x3120u16, 0x3127u16, 0x6113u16,
+        0x4110u16, 0x4100u16, 0x4108u16, 0x0127u16, 0x2412u16, 0x6142u16, 0x2511u16,
+        0x6251u16, 0x2410u16, 0x6240u16, 0x045Fu16, 0xF42Eu16, 0xF4EDu16, 0xF5FDu16,
+        0xF40Cu16, 0xFBFDu16, 0xF3FDu16, 0xF420u16, 0xF41Du16, 0xF40Du16, 0xE100u16,
+        0x7100u16, 0x8800u16, 0x7000u16, 0xE000u16
+    ]
+    let op = ops[t.pick(ops.len())]
+    if op >= 0xE000u16 && op < 0xF000u16 || op == 0x8800u16 || (op & 0xF000u16) == 0x7000u16 {
+        return op | t.pick(256u64).to_u16()
+    }
+    if (op & 0x0FF0u16) == 0x0120u16 && op < 0x5000u16 {
+        return (op & 0xF00Fu16) | (t.pick(4u64).to_u16() << 8u16) | (t.pick(4u64).to_u16() << 4u16)
+    }
+    op
+}
+
+fn random_trial(mut t: std.Tape) -> Trial {
+    let words: Vec<u16> = []
+    let branches = [0x8D01u16, 0x8F01u16, 0x8901u16, 0x8B01u16, 0xA001u16]
+    let count = 1u64 + t.pick(4u64)
+    for _ in 0u64..count {
+        let len = t.pick(6u64)
+        for _ in 0u64..len { words.push(random_op(mut t)) }
+        words.push(branches[t.pick(branches.len())])
+        words.push(random_op(mut t))
+        words.push(random_op(mut t))
+    }
+    words.push(0xC320u16)
+    let steps = if t.bool() { words.len() } else { t.pick(words.len()) }
+    Trial { words, state: draw_state(mut t), offset: 0u32, steps }
+}
+
+fn initial_cpu(c: Trial) -> bc_core.CpuState {
+    let cpu = bc_core.CpuState.new(BASE + c.offset)
+    for i in 0u64..16u64 {
+        cpu.r[i] = c.state[i]
+        cpu.fr[i] = c.state[i + 16u64]
+        cpu.xf[i] = c.state[i + 32u64]
+    }
+    for i in 0u64..8u64 { cpu.r_bank[i] = c.state[i + 48u64] }
+    cpu.sr = c.state[56] & bc_core.SR_WRITE_MASK
+    cpu.fpscr = c.state[57] & bc_core.FPSCR_WRITE_MASK
+    // Keep a mix of disabled-FPU, exception-enabled and normal execution.
+    if (c.state[58] & 3u32) != 0u32 {
+        cpu.sr = (cpu.sr & 0xFFFF_7FFFu32) | bc_core.SR_MD
+        cpu.fpscr = cpu.fpscr & 0xFFF7_F07Fu32
+    }
+    cpu.pr = c.state[59]
+    cpu.fpul = c.state[60]
+    cpu.macl = c.state[61]
+    cpu.mach = c.state[62]
+    cpu.spc = c.state[63]
+    cpu.ssr = c.state[64]
+    cpu.cycles = c.state[65].to_u64()
+    cpu.r[4] = BASE + 288u32
+    cpu.r[5] = BASE + 384u32
+    cpu.r[8] = BASE + 64u32
+    if c.offset == 80u32 { cpu.r[1] = cpu.r[1] & 1u32 }
+    cpu
+}
+
+@derive(Eq)
+struct Observation {
+    cpu: bc_core.CpuState
+    bytes: Vec<u8>
+    sq0: [u8; 32]
+    sq1: [u8; 32]
+    qacr0: u32
+    qacr1: u32
+    outcome: str
+}
+
+impl std.Show for Observation {
+    fn show(o: Observation, mut out: str) {
+        let c: view bc_core.CpuState = o.cpu
+        out.push("${o.outcome} pc=${c.pc} cycles=${c.cycles} slot=${c.in_delay_slot}/${c.delay_target}")
+        out.push(" r=${std.slice.to_vec(c.r)} bank=${std.slice.to_vec(c.r_bank)} sr=${c.sr} pr=${c.pr} mac=${c.mach}/${c.macl}")
+        out.push(" fpscr=${c.fpscr} fpul=${c.fpul} fr=${std.slice.to_vec(c.fr)} xf=${std.slice.to_vec(c.xf)} ram=${o.bytes}")
+    }
+}
+
+fn outcome_text(exit: bc_core.StepExit) -> str {
+    match exit {
+        .Continue => "continue"
+        .Branch { target } => "branch $target"
+        .Call { target, ret_pc } => "call $target $ret_pc"
+        .IndirectCall { target, ret_pc } => "jsr $target $ret_pc"
+        .IndirectJump { target } => "jmp $target"
+        .Return { target } => "return $target"
+        .Trap { code } => "trap $code"
+        .Halt => "halt"
+        .FallbackInterp { pc } => "fallback $pc"
+    }
+}
+
+@derive(Copy)
+enum Backend { Reference, Ir, Compiled }
+
+fn run_trial(c: Trial, backend: Backend, mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam)
+    -> bc_core.StepExit needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+    fails { bc_core.GuestTrap }
+{
+    let image = if c.words.is_empty() { fixture_image() } else { test_image(c.words) }
+    bc_core.load_image_into_ram(image, mut ram)?
+    for i in 0u64..10u64 {
+        ram.write_ram_u32(BASE + 288u32 + i.to_u32() * 4u32, c.state[66u64 + i])?
+        ram.write_ram_u32(BASE + 384u32 + i.to_u32() * 4u32, c.state[70u64 + i])?
+    }
+    if c.offset == 144u32 {
+        ram.write_ram_u32(BASE + 168u32, c.state[66])?
+        ram.write_ram_u32(BASE + 172u32, c.state[67])?
+    }
+    if !c.sequence.is_empty() {
+        // Compose the same lifted functions in arbitrary orders. Feed the
+        // register file, T bit and memory from each invocation into the next.
+        let result = bc_core.StepExit.Continue
+        for offset in c.sequence {
+            cpu.pc = BASE + offset
+            if offset == 80u32 { cpu.r[1] = cpu.r[1] & 1u32 }
+            let steps = fixture_steps(offset, cpu.t_flag())
+            result = if backend is .Reference {
+                bc_sh4.run_steps(mut cpu, mut ram, steps)?
+            } else { bc_lift.fixture.dispatch(mut cpu, mut ram)? }
+            if !(result is .Return { .. }) { break }
+        }
+        return result
+    }
+    match backend {
+        .Reference => bc_sh4.run_steps(mut cpu, mut ram, c.steps)?
+        .Ir => {
+            let prog = recover_program(image, ram)?
+            eval_steps(prog, mut cpu, mut ram, c.steps)?
+        }
+        .Compiled => {
+            let result = bc_lift.fixture.dispatch(mut cpu, mut ram)?
+            if result is .Call { .. } | .IndirectCall { .. } {
+                // Callee, PR restore at the mid-function continuation, RTS.
+                for _ in 0u64..3u64 { result = bc_lift.fixture.dispatch(mut cpu, mut ram)? }
+            }
+            result
+        }
+    }
+}
+
+fn observe(c: Trial, backend: Backend) -> Observation {
+    let cpu = initial_cpu(c)
+    let ram = test_ram()
+    let outcome = provide { bc_core.StubHw } {
+        try { outcome_text(run_trial(c, backend, mut cpu, mut ram)?) } catch {
+            bc_core.GuestTrap.AlignmentFault { addr, size } => "alignment $addr $size"
+            bc_core.GuestTrap.UnmappedRead { addr, size } => "read $addr $size"
+            bc_core.GuestTrap.UnmappedWrite { addr, size } => "write $addr $size"
+            bc_core.GuestTrap.IllegalInstruction { pc, raw } => "illegal $pc $raw"
+            bc_core.GuestTrap.DelaySlotIllegal { pc, raw } => "slot $pc $raw"
+            bc_core.GuestTrap.FpuException { pc } => "fpu $pc"
+            bc_core.GuestTrap.DivisionByZero { pc } => "division $pc"
+            bc_core.GuestTrap.UnimplementedOpcode { pc, raw } => "unimplemented $pc $raw"
+            bc_core.GuestTrap.StepBudgetExceeded { pc } => "budget $pc"
+            bc_core.GuestTrap.HostFault { addr, code } => "host $addr $code"
+        }
+    }
+    Observation { cpu, bytes: ram.data, sq0: ram.sq0, sq1: ram.sq1,
+        qacr0: ram.qacr0, qacr1: ram.qacr1, outcome }
+}
+
+test "compare compiled lifted functions against run_steps" {
+    verify.compare(
+        verify.TrialOptions { seed: 226u64, trials: 1024u64 },
+        { mut t => fixture_trial(mut t) },
+        { c => observe(c, .Compiled) },
+        { c => observe(c, .Reference) },
+    )
+}
+
+test "compare randomized IR functions against run_steps" {
+    verify.compare(
+        verify.TrialOptions { seed: 413u64, trials: 2048u64 },
+        { mut t => random_trial(mut t) },
+        { c => observe(c, .Ir) },
+        { c => observe(c, .Reference) },
+    )
+}
+
+test "compare IR call chains, return slots and switch cases against run_steps" {
+    verify.compare(
+        verify.TrialOptions { seed: 1123u64, trials: 1024u64 },
+        { mut t => fixture_trial(mut t) },
+        { c => observe(c, .Ir) },
+        { c => observe(c, .Reference) },
+    )
+}
+
+test "compare compiled FMAC and vector operations across rounding and exception modes" {
+    verify.compare(
+        verify.TrialOptions { seed: 305u64, trials: 1024u64 },
+        { mut t => Trial { words: [], state: draw_state(mut t), offset: 112u32, steps: 8u64 } },
+        { c => observe(c, .Compiled) },
+        { c => observe(c, .Reference) },
+    )
+}
+
+test "compiled dispatch captures both call targets and exposes new PR in the slot" {
+    let ram = test_ram()
+    bc_core.load_image_into_ram(fixture_image(), mut ram)?
+    provide { bc_core.StubHw } {
+        let cpu = bc_core.CpuState.new(BASE + 32u32)
+        cpu.pr = 123u32
+        let call = bc_lift.fixture.dispatch(mut cpu, mut ram)?
+        assert call == bc_core.StepExit.Call { target: BASE + 64u32, ret_pc: BASE + 38u32 }
+        assert cpu.r[9] == 123u32 && cpu.r[10] == BASE + 38u32
+        cpu.pc = BASE + 48u32
+        cpu.r[8] = BASE + 64u32
+        let jsr = bc_lift.fixture.dispatch(mut cpu, mut ram)?
+        assert jsr == bc_core.StepExit.IndirectCall { target: BASE + 64u32, ret_pc: BASE + 54u32 }
+        assert cpu.r[8] == 0xFFFF_FFFFu32 && cpu.pc == BASE + 64u32
+    }
+}
+
+test "overlay guards fall back at a changed instruction and a changed slot" {
+    let ram = test_ram()
+    let image = fixture_image()
+    bc_core.load_image_into_ram(image, mut ram)?
+    let graph = recover_program(image, ram)?
+    ram.write_ram_u16(BASE + 2u32, 0xE32Au16)?
+    ram.write_ram_u16(BASE + 210u32, 0xE82Au16)?
+    provide { bc_core.StubHw } {
+        let cpu = bc_core.CpuState.new(BASE)
+        assert bc_lift.fixture.dispatch(mut cpu, mut ram)? == bc_core.StepExit.Continue
+        assert cpu.r[1] == 3u32 && cpu.r[3] == 42u32 && cpu.pc == BASE + 4u32
+        let ir = bc_core.CpuState.new(BASE)
+        let _ = eval_steps(graph, mut ir, mut ram, 2u64)?
+        assert ir == cpu
+        cpu.pc = BASE + 208u32
+        cpu.r[8] = BASE + 16u32
+        let result = bc_lift.fixture.dispatch(mut cpu, mut ram)?
+        assert result == bc_core.StepExit.IndirectJump { target: BASE + 16u32 }
+        assert cpu.r[8] == 42u32 && cpu.pc == BASE + 16u32
+    }
+}
+
+test "faulting delay slots retain fault PC and clear transient state" {
+    let image = test_image([0x000Bu16, 0x6042u16])
+    let ram = test_ram()
+    bc_core.load_image_into_ram(image, mut ram)?
+    let graph = recover_program(image, ram)?
+    provide { bc_core.StubHw } {
+        let cpu = bc_core.CpuState.new(BASE)
+        cpu.r[4] = BASE + 3u32
+        let expected = cpu.clone()
+        let fault = try {
+            let _ = eval_steps(graph, mut cpu, mut ram, 1u64)?
+            false
+        } catch {
+            bc_core.GuestTrap.AlignmentFault { addr, size } => addr == BASE + 3u32 && size == 4u8
+            _ => ?
+        }
+        let reference = try {
+            let _ = bc_sh4.run_steps(mut expected, mut ram, 1u64)?
+            false
+        } catch {
+            bc_core.GuestTrap.AlignmentFault { addr, size } => addr == BASE + 3u32 && size == 4u8
+            _ => ?
+        }
+        assert fault && reference && cpu == expected
+        assert cpu.cycles == 1u64 && cpu.pc == BASE + 2u32 && !cpu.in_delay_slot && cpu.delay_target == 0u32
+    }
+}
+
+test "compare random sequences of compiled functions with shared registers and RAM" {
+    verify.compare(
+        verify.TrialOptions { seed: 912u64, trials: 1024u64 },
+        { mut t =>
+            let entries = [0u32, 16u32, 64u32, 80u32, 144u32, 224u32]
+            let sequence: Vec<u32> = []
+            let count = t.pick(12u64) + 1u64
+            for _ in 0u64..count { sequence.push(entries[t.pick(entries.len())]) }
+            Trial { words: [], state: draw_state(mut t), offset: 0u32, steps: 0u64, sequence }
+        },
+        { c => observe(c, .Compiled) },
+        { c => observe(c, .Reference) },
+    )
+}

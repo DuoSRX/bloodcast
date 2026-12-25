@@ -1,0 +1,218 @@
+namespace bc_lift
+
+fn hex_pc(pc: u32) -> str {
+    std.text.fmt_hex_u64(pc.to_u64(), 8u64)
+}
+
+// Only file-backed bytes can hold instructions or table entries. Do not
+// speculate across a segment boundary or into the zero-filled BSS tail.
+fn contains_bytes(seg: bc_core.Segment, addr: u32, size: u32) -> bool {
+    addr >= seg.vaddr && (addr - seg.vaddr).to_u64() + size.to_u64() <= seg.data.len()
+}
+
+fn executable(image: bc_core.BinaryImage, pc: u32) -> bool {
+    if (pc & 1u32) != 0u32 { return false }
+    for seg in image.segments {
+        if seg.executable && contains_bytes(seg, pc, 2u32) { return true }
+    }
+    false
+}
+
+fn fetch(ram: bc_core.GuestRam, pc: u32) -> u16 fails { bc_core.GuestTrap } {
+    if !(bc_core.classify_addr(pc) is .MainRam { .. }) {
+        fail bc_core.GuestTrap.UnmappedRead { addr: pc, size: 2u8 }
+    }
+    ram.read_ram_u16(pc)?
+}
+
+// Sets double as insertion-ordered work lists. Never hold an items_view
+// across an insertion. A slot is not visited as an ordinary instruction
+// unless an independent edge also enters it.
+struct Discovery {
+    entries: Set<u32>
+    tables: Vec<bc_core.CoverageSpan> = []
+}
+
+struct Body {
+    heads: Set<u32>
+    visited: Set<u32>
+    calls: Set<u32>
+    bounds: Map<u32, (u8, u32)>
+    indirect: bool = false
+    unresolved: u64 = 0u64
+}
+
+fn Body.edge(mut body: Body, image: bc_core.BinaryImage, entries: Set<u32>, pc: u32) {
+    if !executable(image, pc) {
+        body.unresolved = body.unresolved + 1u64
+    } else if !entries.contains(pc) || body.heads.contains(pc) {
+        let _ = body.heads.insert(pc)
+    }
+}
+
+@overflow(wrap)
+fn scan(mut body: Body, mut discovery: Discovery, image: bc_core.BinaryImage,
+    ram: bc_core.GuestRam, start: u32) -> bc_core.BasicBlock fails { bc_core.GuestTrap }
+{
+    let block = bc_core.BasicBlock { id: 0u32, start_pc: start, end_pc: start }
+    loop (pc: u32 = start) {
+        if !executable(image, pc) {
+            block.term = .Unresolved { pc }
+            body.unresolved = body.unresolved + 1u64
+            break
+        }
+        if pc != start && (body.heads.contains(pc) || discovery.entries.contains(pc) || body.visited.contains(pc)) {
+            block.term = .Fallthrough { next_pc: pc }
+            break
+        }
+        let _ = body.visited.insert(pc)
+        let raw = fetch(ram, pc)?
+        let inst = decode_static(raw)
+        block.insns.push(bc_core.InsnSlot { pc, raw })
+        let delayed = inst.has_delay_slot()
+        let after = pc + 4u32
+        let next = if delayed { after } else { pc + 2u32 }
+        block.end_pc = pc + 2u32
+        if delayed {
+            if !executable(image, pc + 2u32) {
+                block.term = .Unresolved { pc }
+                body.unresolved = body.unresolved + 1u64
+                break
+            }
+            let slot = fetch(ram, pc + 2u32)?
+            block.insns.push(bc_core.InsnSlot { pc: pc + 2u32, raw: slot, is_delay_slot: true })
+            block.end_pc = after
+        }
+        match inst {
+            .Bra { disp } => {
+                let target = bc_sh4.branch_target(pc, disp)
+                block.term = .Jump { target, delayed }
+                body.edge(image, discovery.entries, target)
+            }
+            .Bf { disp } | .Bt { disp } | .BfS { disp } | .BtS { disp } => {
+                let taken = bc_sh4.branch_target(pc, disp)
+                block.term = .CondBranch { taken, fallthrough: next, delayed }
+                record_bound(mut body.bounds, block, inst, taken, next)
+                body.edge(image, discovery.entries, taken)
+                body.edge(image, discovery.entries, next)
+            }
+            .Bsr { disp } => {
+                let target = bc_sh4.branch_target(pc, disp)
+                block.term = .Call { target, ret_pc: next }
+                let _ = body.calls.insert(target)
+                if executable(image, target) {
+                    let _ = discovery.entries.insert(target)
+                } else {
+                    body.unresolved = body.unresolved + 1u64
+                }
+                body.edge(image, discovery.entries, next)
+            }
+            .Jsr { m } | .Bsrf { m } => {
+                block.term = .IndirectCall { reg: m, ret_pc: next }
+                body.unresolved = body.unresolved + 1u64
+                body.edge(image, discovery.entries, next)
+            }
+            .Jmp { m } | .Braf { m } => {
+                body.indirect = true
+                let table = recover_table(image, ram, block, pc, m, inst is .Braf { .. },
+                    body.bounds.lookup(start), mut discovery.tables)?
+                if table is .Some(found) {
+                    for target in found.targets { body.edge(image, discovery.entries, target) }
+                } else {
+                    body.unresolved = body.unresolved + 1u64
+                }
+                block.term = .IndirectJump { reg: m, table }
+            }
+            .Rts | .Rte => block.term = .Return
+            .Trapa { imm } => block.term = .Trap { code: imm }
+            // The shared IR has no Halt terminator. SLEEP retires at next,
+            // but stops discovery. Both backends return the actual Halt.
+            .Sleep => block.term = .Fallthrough { next_pc: next }
+            .Unknown { .. } => {
+                body.unresolved = body.unresolved + 1u64
+                block.term = .Unresolved { pc }
+            }
+            _ => continue(next)
+        }
+        break
+    }
+    block
+}
+
+// FCNVDS/FCNVSD are only defined in PR mode. Static discovery must not
+// terminate a valid function because the runtime mode is not yet known.
+fn decode_static(raw: u16) -> bc_sh4.Inst {
+    let inst = bc_sh4.decode_default(raw)
+    if raw >= 0xF000u16 && inst is .Unknown { .. } {
+        return bc_sh4.decode(raw, bc_core.FPSCR_PR)
+    }
+    inst
+}
+
+// Back edges may have discovered leaders after a linear scan passed them.
+// Split once at the end, preserving the original terminator on the suffix.
+fn split_blocks(mut func: bc_core.FunctionIr, heads: Set<u32>, blocks: Vec<bc_core.BasicBlock>) {
+    for block in blocks {
+        let start = block.start_pc
+        let insns: Vec<bc_core.InsnSlot> = []
+        for slot in block.insns {
+            if !slot.is_delay_slot && slot.pc != start && heads.contains(slot.pc) {
+                func.blocks.push(bc_core.BasicBlock {
+                    id: func.blocks.len().to_u32(), start_pc: start, end_pc: slot.pc,
+                    insns, term: .Fallthrough { next_pc: slot.pc }
+                })
+                start = slot.pc
+                insns = []
+            }
+            insns.push(slot)
+        }
+        func.blocks.push(bc_core.BasicBlock {
+            id: func.blocks.len().to_u32(), start_pc: start, end_pc: block.end_pc,
+            insns, term: block.term.clone()
+        })
+    }
+}
+
+pub fn recover_program(image: bc_core.BinaryImage, ram: bc_core.GuestRam) -> bc_core.ProgramGraph
+    fails { bc_core.GuestTrap }
+{
+    let graph = bc_core.ProgramGraph { entry_pc: image.entry_pc }
+    let discovery = Discovery { entries: std.Set.new<u32>() }
+    let names = std.Map.new<u32, str>()
+    if executable(image, image.entry_pc) { let _ = discovery.entries.insert(image.entry_pc) }
+    for sym in image.symbols {
+        if sym.kind == bc_core.SymbolKind.Function && executable(image, sym.addr) {
+            let _ = discovery.entries.insert(sym.addr)
+            names.insert(sym.addr, sym.name.clone())
+        }
+    }
+    loop (i: u64 = 0u64) {
+        if i == discovery.entries.len() { break }
+        let entry_pc = discovery.entries.items_view()[i]
+        let body = Body { heads: std.Set.new<u32>(), visited: std.Set.new<u32>(), calls: std.Set.new<u32>(),
+            bounds: std.Map.new<u32, (u8, u32)>() }
+        let _ = body.heads.insert(entry_pc)
+        let blocks: Vec<bc_core.BasicBlock> = []
+        loop (j: u64 = 0u64) {
+            if j == body.heads.len() { break }
+            let head = body.heads.items_view()[j]
+            if !body.visited.contains(head) {
+                blocks.push(scan(mut body, mut discovery, image, ram, head)?)
+            }
+            continue(j + 1u64)
+        }
+        let name = names.get(entry_pc) ?? "fn_${hex_pc(entry_pc)}"
+        let func = bc_core.FunctionIr {
+            name, entry_pc, calls: body.calls.items(), has_indirect_jump: body.indirect,
+            has_unresolved: body.unresolved != 0u64
+        }
+        split_blocks(mut func, body.heads, blocks)
+        graph.coverage.unresolved_count = graph.coverage.unresolved_count + body.unresolved
+        graph.coverage.block_count = graph.coverage.block_count + func.blocks.len()
+        graph.functions.push(move func)
+        continue(i + 1u64)
+    }
+    graph.coverage.function_count = graph.functions.len()
+    build_coverage(mut graph.coverage, graph.functions, image, discovery.tables)
+    graph
+}

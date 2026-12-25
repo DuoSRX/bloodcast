@@ -1,0 +1,315 @@
+namespace bc_lift
+
+const INDENT: str = "                "
+const STEP: str = "bc_lift.rt.step_fallback(mut cpu, mut ram)?"
+
+fn literal(pc: u32) -> str { "0x${hex_pc(pc)}u32" }
+
+fn opcode(raw: u16) -> str {
+    "0x${std.text.fmt_hex_u64(raw.to_u64(), 4u64)}u16"
+}
+
+struct FunctionSource {
+    body: std.text.Builder
+    wraps: bool = false
+    local: Set<u32>
+}
+
+fn line(mut out: FunctionSource, text: str) {
+    out.body.push_str(INDENT)
+    out.body.push_line(text)
+}
+
+// All inline arithmetic retires here. Functions consisting entirely of
+// service calls or fallback exits do not need a wrapping annotation.
+fn retire(mut out: FunctionSource) {
+    out.wraps = true
+    line(mut out, "cpu.cycles = cpu.cycles + 1u64")
+}
+
+fn signature(mut out: std.text.Builder, name: str) {
+    out.push_line("pub fn ${name}(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_core.StepExit")
+    out.push_line("    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }")
+    out.push_line("    fails { bc_core.GuestTrap }")
+    out.push_line("{")
+}
+
+fn comment(mut out: FunctionSource, slot: bc_core.InsnSlot, hint: u32) {
+    let inst = bc_sh4.decode(slot.raw, hint)
+    if inst is .Unknown { .. } { inst = decode_static(slot.raw) }
+    let suffix = if slot.is_delay_slot { "  [delay slot]" } else { "" }
+    line(mut out, "// ${hex_pc(slot.pc)}: ${bc_sh4.format_inst(slot.pc, inst)}$suffix")
+}
+
+fn address_text(pc: u32, width: bc_sh4.Width, addr: bc_sh4.Address) -> str {
+    match addr {
+        .Pc(disp) => literal(pc_address(pc, disp, width))
+        .Indirect(r) | .PostInc(r) => "cpu.r[$r]"
+        .PreDec(r) => "cpu.r[$r] - ${width_bytes(width)}u32"
+        .Disp { base, disp } => "cpu.r[$base] + ${disp}u32"
+        .Indexed(r) => "cpu.r[0] + cpu.r[$r]"
+        .Gbr(disp) => "cpu.gbr + ${disp}u32"
+    }
+}
+
+fn alu_text(op: bc_sh4.Alu, m: u8, n: u8) -> str {
+    let a = "cpu.r[$n]"
+    let b = "cpu.r[$m]"
+    match op {
+        .Mov => "$a = $b"
+        .Add => "$a = $a + $b"
+        .Sub => "$a = $a - $b"
+        .And => "$a = $a & $b"
+        .Or => "$a = $a | $b"
+        .Xor => "$a = $a ^ $b"
+        .Neg => "$a = 0u32 - $b"
+        .Not => "$a = $b ^ 0xFFFF_FFFFu32"
+        .MulL => "cpu.macl = $a * $b"
+        .CmpEq => "cpu.set_t($a == $b)"
+        .CmpHs => "cpu.set_t($a >= $b)"
+        .CmpHi => "cpu.set_t($a > $b)"
+        .CmpGe => "cpu.set_t(${a}.to_i32() >= ${b}.to_i32())"
+        .CmpGt => "cpu.set_t(${a}.to_i32() > ${b}.to_i32())"
+        .Tst => "cpu.set_t(($a & $b) == 0u32)"
+        .Addc | .Addv | .Subc | .Subv | .Shad | .Shld | .Div0s | .Div1 => {
+            let name = match op {
+                .Addc => "addc"
+                .Addv => "addv"
+                .Subc => "subc"
+                .Subv => "subv"
+                .Shad => "shad"
+                .Shld => "shld"
+                .Div0s => "div0s"
+                _ => "div1"
+            }
+            "bc_lift.rt.${name}(mut cpu, ${m}u8, ${n}u8)"
+        }
+        _ => ""
+    }
+}
+
+@overflow(wrap)
+fn emit_linear(mut out: FunctionSource, slot: bc_core.InsnSlot) {
+    if slot.raw >= 0xF000u16 {
+        line(mut out, "bc_lift.rt.fpu_step(mut cpu, mut ram, ${opcode(slot.raw)})?")
+        return
+    }
+    let inst = bc_sh4.decode_default(slot.raw)
+    let text = match inst {
+        .MovImm { imm, n } => "cpu.r[$n] = ${literal(imm.to_i32().to_u32())}"
+        .AddImm { imm, n } => if imm < 0i8 {
+            "cpu.r[$n] = cpu.r[$n] - ${-imm.to_i32()}u32"
+        } else { "cpu.r[$n] = cpu.r[$n] + ${imm}u32" }
+        .CmpEqImm { imm } => "cpu.set_t(cpu.r[0] == ${literal(imm.to_i32().to_u32())})"
+        .Mova { disp } => "cpu.r[0] = ${literal(pc_address(slot.pc, disp, .Long))}"
+        .Load { width, addr, n } => {
+            let ptr = address_text(slot.pc, width, addr)
+            let read = match width {
+                .Byte => "bc_core.mem_read_u8(ram, $ptr)?.to_i8().to_i32().to_u32()"
+                .Word => "bc_core.mem_read_u16(ram, $ptr)?.to_i16().to_i32().to_u32()"
+                .Long => "bc_core.mem_read_u32(ram, $ptr)?"
+            }
+            let load = "cpu.r[$n] = $read"
+            if addr is .PostInc(m) && m != n {
+                line(mut out, load)
+                "$ptr = $ptr + ${width_bytes(width)}u32"
+            } else { load }
+        }
+        .Store { width, addr, m } => {
+            let ptr = address_text(slot.pc, width, addr)
+            let store = match width {
+                .Byte => "bc_core.mem_write_u8(mut ram, $ptr, cpu.r[$m].to_u8())?"
+                .Word => "bc_core.mem_write_u16(mut ram, $ptr, cpu.r[$m].to_u16())?"
+                .Long => "bc_core.mem_write_u32(mut ram, $ptr, cpu.r[$m])?"
+            }
+            if addr is .PreDec(n) {
+                line(mut out, store)
+                "cpu.r[$n] = $ptr"
+            } else { store }
+        }
+        .Alu { op, m, n } => alu_text(op, m, n)
+        .Unary { op, n } => match op {
+            .Dt => "bc_lift.rt.dt(mut cpu, ${n}u8)"
+            .Shll | .Shal => "bc_lift.rt.shll(mut cpu, ${n}u8)"
+            .Shll2 => "cpu.r[$n] = cpu.r[$n] << 2u32"
+            .Movt => "cpu.r[$n] = cpu.sr & 1u32"
+            _ => ""
+        }
+        .MacW { m, n } => "bc_lift.rt.mac_w(mut cpu, ram, ${m}u8, ${n}u8)?"
+        .MacL { m, n } => "bc_lift.rt.mac_l(mut cpu, ram, ${m}u8, ${n}u8)?"
+        .Div0u => "bc_lift.rt.div0u(mut cpu)"
+        .Sett => "cpu.set_t(true)"
+        .Clrt => "cpu.set_t(false)"
+        .Sets => "cpu.set_s(true)"
+        .Clrs => "cpu.set_s(false)"
+        .Sts { reg: .Pr, n, memory: false } => "cpu.r[$n] = cpu.pr"
+        .Lds { reg: .Pr, m, memory: false } => "cpu.pr = cpu.r[$m]"
+        .Clrmac => {
+            line(mut out, "cpu.mach = 0u32")
+            "cpu.macl = 0u32"
+        }
+        _ => ""
+    }
+    if text != "" { line(mut out, text) }
+    else if !(inst is .Nop) {
+        line(mut out, "let _ = $STEP")
+        return
+    }
+    retire(mut out)
+    if !slot.is_delay_slot { line(mut out, "cpu.pc = ${literal(slot.pc + 2u32)}") }
+}
+
+@overflow(wrap)
+fn emit_transfer(mut out: FunctionSource, block: bc_core.BasicBlock, i: u64, hint: u32) {
+    let branch = block.insns[i]
+    let pc = branch.pc
+    let link = literal(pc + 4u32)
+    let inst = bc_sh4.decode_default(branch.raw)
+    let delayed = inst.has_delay_slot()
+    if delayed {
+        if i + 1u64 >= block.insns.len() {
+            line(mut out, "return $STEP")
+            return
+        }
+        let slot = block.insns[i + 1u64]
+        let op = decode_static(slot.raw)
+        if op.is_illegal_in_delay_slot() || op is .Sleep {
+            comment(mut out, slot, hint)
+            line(mut out, "return $STEP")
+            return
+        }
+        line(mut out, "if ram.read_ram_u16(${literal(slot.pc)})? != ${opcode(slot.raw)} { return $STEP }")
+    }
+    let conditional = block.term is .CondBranch { .. }
+    let target = match inst {
+        .Bf { disp } | .Bt { disp } | .BfS { disp } | .BtS { disp } => {
+            let condition = if inst is .Bt { .. } | .BtS { .. } { "cpu.t_flag()" } else { "!cpu.t_flag()" }
+            line(mut out, "let cond = $condition")
+            let taken = literal(bc_sh4.branch_target(pc, disp))
+            "if cond { $taken } else { ${literal(block.end_pc)} }"
+        }
+        .Bra { disp } | .Bsr { disp } => literal(bc_sh4.branch_target(pc, disp))
+        .Braf { m } | .Bsrf { m } => "$link + cpu.r[$m]"
+        .Jmp { m } | .Jsr { m } => "cpu.r[$m]"
+        .Rts => "cpu.pr"
+        .Rte => {
+            line(mut out, "if !cpu.md_flag() { return $STEP }")
+            "cpu.spc"
+        }
+        _ => {
+            line(mut out, "return $STEP")
+            return
+        }
+    }
+    line(mut out, "let target = $target")
+    if inst is .Bsr { .. } | .Jsr { .. } | .Bsrf { .. } { line(mut out, "cpu.pr = $link") }
+    if inst is .Rte {
+        line(mut out, "let saved = cpu.ssr")
+        line(mut out, "cpu.set_sr(saved)")
+    }
+    retire(mut out)
+    if delayed {
+        let slot = block.insns[i + 1u64]
+        line(mut out, "cpu.pc = ${literal(slot.pc)}")
+        if conditional {
+            line(mut out, "cpu.in_delay_slot = cond")
+            line(mut out, "cpu.delay_target = if cond { target } else { 0u32 }")
+        } else {
+            line(mut out, "cpu.in_delay_slot = true")
+            line(mut out, "cpu.delay_target = target")
+        }
+        line(mut out, "defer {")
+        line(mut out, "    cpu.in_delay_slot = false")
+        line(mut out, "    cpu.delay_target = 0u32")
+        line(mut out, "}")
+        comment(mut out, slot, hint)
+        emit_linear(mut out, slot)
+    }
+    line(mut out, "cpu.pc = target")
+    match inst {
+        .Bsr { .. } => line(mut out, "return .Call { target, ret_pc: $link }")
+        .Bsrf { .. } | .Jsr { .. } => line(mut out, "return .IndirectCall { target, ret_pc: $link }")
+        .Rts | .Rte => line(mut out, "return .Return { target }")
+        .Braf { .. } | .Jmp { .. } => {
+            if block.term is .IndirectJump { table: .Some(table), .. } {
+                let seen = std.Set.new<u32>()
+                line(mut out, "match target {")
+                for dest in table.targets {
+                    if out.local.contains(dest) && seen.insert(dest) {
+                        line(mut out, "    ${literal(dest)} => continue(target)")
+                    }
+                }
+                line(mut out, "    _ => return .IndirectJump { target }")
+                line(mut out, "}")
+            } else { line(mut out, "return .IndirectJump { target }") }
+        }
+        _ => {
+            if conditional && !out.local.contains(block.end_pc) {
+                line(mut out, "if !cond { return .Continue }")
+            }
+            line(mut out, "continue(target)")
+        }
+    }
+}
+
+fn emit_block(mut out: FunctionSource, block: bc_core.BasicBlock, hint: u32) {
+    for i in 0u64..block.insns.len() {
+        let slot = block.insns[i]
+        let inst = decode_static(slot.raw)
+        comment(mut out, slot, hint)
+        if inst is .Unknown { .. } | .Trapa { .. } | .Sleep {
+            line(mut out, "return $STEP")
+            return
+        }
+        // Validate just before use: an earlier store or DMA can replace
+        // code even within the current block.
+        line(mut out, "if ram.read_ram_u16(cpu.pc)? != ${opcode(slot.raw)} { return $STEP }")
+        if inst.is_branch_or_jump() {
+            emit_transfer(mut out, block, i, hint)
+            return
+        }
+        emit_linear(mut out, slot)
+    }
+    if block.term is .Unresolved { .. } { line(mut out, "return .FallbackInterp { pc: cpu.pc }") }
+    else if out.local.contains(block.end_pc) { line(mut out, "continue(cpu.pc)") }
+    else { line(mut out, "return .Continue") }
+}
+
+/// The IR owns the instruction snapshot. Data, FPSCR and code guards use
+/// the live guest state. The hint affects disassembly only.
+pub fn emit_function(func: bc_core.FunctionIr, _ram: bc_core.GuestRam, fpscr_hint: u32) -> str {
+    let out = FunctionSource { body: std.text.Builder.new(), local: std.Set.new<u32>() }
+    for block in func.blocks { let _ = out.local.insert(block.start_pc) }
+    let entry = literal(func.entry_pc)
+    signature(mut out.body, "fn_${hex_pc(func.entry_pc)}")
+    out.body.push_line("    if cpu.pc != $entry { return $STEP }")
+    out.body.push_line("    loop (block_pc: u32 = $entry) {")
+    out.body.push_line("        match block_pc {")
+    for block in func.blocks {
+        out.body.push_line("            ${literal(block.start_pc)} => {")
+        emit_block(mut out, block, fpscr_hint)
+        out.body.push_line("            }")
+    }
+    out.body.push_line("            _ => return .Branch { target: block_pc }")
+    out.body.push_line("        }")
+    out.body.push_line("    }")
+    out.body.push_line("}")
+    let source = out.body.finish()
+    if out.wraps { "@overflow(wrap)\n$source" } else { source }
+}
+
+pub fn emit_program(prog: bc_core.ProgramGraph, ram: bc_core.GuestRam, module_name: str) -> str {
+    let out = std.text.Builder.new()
+    out.push_line("namespace $module_name")
+    out.push_line("")
+    for func in prog.functions { out.push_line(emit_function(func, ram, 0u32)) }
+    signature(mut out, "dispatch")
+    out.push_line("    match cpu.pc {")
+    for func in prog.functions {
+        out.push_line("        ${literal(func.entry_pc)} => fn_${hex_pc(func.entry_pc)}(mut cpu, mut ram)?")
+    }
+    out.push_line("        _ => bc_sh4.step(mut cpu, mut ram)?")
+    out.push_line("    }")
+    out.push_line("}")
+    out.finish()
+}
