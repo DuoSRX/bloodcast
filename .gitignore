@@ -7,7 +7,7 @@
 *.wasm
 *.dSYM/
 bloodcast
-bc_cli
+/bc_cli
 bc_studio
 
 # OS / editor noise

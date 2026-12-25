@@ -1,0 +1,80 @@
+namespace bc_cli
+
+// SPDX-License-Identifier: MIT
+// Minimal SH-4 ET_EXEC writer for the homebrew demo. Section and program
+// headers describe the same contiguous payloads, with one PT_LOAD per access mode.
+const ENTRY: u32 = bc_core.DC_DEFAULT_ENTRY_PC
+const RODATA: u32 = ENTRY + 0x300u32
+const DATA: u32 = ENTRY + 0x10000u32
+
+fn string_offset(mut strings: Vec<u8>, name: str) -> u32 {
+    let start = strings.len().to_u32()
+    strings.push_str(name)
+    strings.push_byte(0u8)
+    start
+}
+
+struct Elf {
+    bytes: Vec<u8>
+    names: Vec<u8> = [0u8]
+}
+
+fn Elf.section(mut e: Elf, index: u64, name: str, kind: u32, flags: u32, addr: u32, payload: [u8]) {
+    let pos = 148u64 + 40u64 * index
+    let offset = e.bytes.len().to_u32()
+    let size = payload.len().to_u32()
+    let label = string_offset(mut e.names, name)
+    e.bytes.put_u32_le(pos, label)
+    e.bytes.put_u32_le(pos + 4u64, kind)
+    e.bytes.put_u32_le(pos + 8u64, flags)
+    e.bytes.put_u32_le(pos + 12u64, addr)
+    e.bytes.put_u32_le(pos + 16u64, offset)
+    e.bytes.put_u32_le(pos + 20u64, size)
+    e.bytes.put_u32_le(pos + 32u64, 4u32)
+    if kind == 2u32 {
+        e.bytes.put_u32_le(pos + 24u64, 5u32) // sh_link -> .strtab
+        e.bytes.put_u32_le(pos + 28u64, 1u32)
+        e.bytes.put_u32_le(pos + 36u64, 16u32)
+    }
+    if index <= 3u64 {
+        let ph = 52u64 + 32u64 * (index - 1u64)
+        let access = [5u32, 4u32, 6u32]
+        let fields = [1u32, offset, addr, addr, size, size, access[index - 1u64], 4u32]
+        for i in 0u64..8u64 { e.bytes.put_u32_le(ph + i * 4u64, fields[i]) }
+    }
+    e.bytes.push_bytes(payload)
+    while e.bytes.len() % 4u64 != 0u64 { e.bytes.push_byte(0u8) }
+}
+
+fn demo_elf(code: [u8], rodata: [u8], data: [u8], symbols: [bc_core.Symbol]) -> Vec<u8> {
+    let e = Elf { bytes: std.Vec.filled(428u64, 0u8) }
+    e.bytes.copy_from_slice(0u64, b"\x7fELF\x01\x01\x01", 0u64, 7u64)
+    e.bytes.put_u16_le(16u64, 2u16)
+    e.bytes.put_u16_le(18u64, 42u16)
+    e.bytes.put_u32_le(20u64, 1u32)
+    e.bytes.put_u32_le(24u64, ENTRY)
+    e.bytes.put_u32_le(28u64, 52u32)
+    e.bytes.put_u32_le(32u64, 148u32)
+    e.bytes.put_u32_le(36u64, 9u32) // EF_SH4
+    let layout = [52u16, 32u16, 3u16, 40u16, 7u16, 6u16]
+    for i in 0u64..layout.len() { e.bytes.put_u16_le(40u64 + i * 2u64, layout[i]) }
+    e.section(1u64, ".text", 1u32, 6u32, ENTRY, code)
+    e.section(2u64, ".rodata", 1u32, 2u32, RODATA, rodata)
+    e.section(3u64, ".data", 1u32, 3u32, DATA, data)
+    let strings: Vec<u8> = [0u8]
+    let table = std.Vec.filled(16u64, 0u8)
+    for sym in symbols {
+        table.push_u32_le(string_offset(mut strings, sym.name))
+        table.push_u32_le(sym.addr)
+        table.push_u32_le(sym.size)
+        table.push_byte(if sym.kind == bc_core.SymbolKind.Function { 0x12u8 } else { 0x11u8 })
+        table.push_byte(0u8)
+        table.push_u16_le(if sym.addr < RODATA { 1u16 } else if sym.addr < DATA { 2u16 } else { 3u16 })
+    }
+    e.section(4u64, ".symtab", 2u32, 0u32, 0u32, table)
+    e.section(5u64, ".strtab", 3u32, 0u32, 0u32, strings)
+    let names = e.names.clone()
+    let _ = string_offset(mut names, ".shstrtab")
+    e.section(6u64, ".shstrtab", 3u32, 0u32, 0u32, names)
+    e.bytes
+}

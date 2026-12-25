@@ -1,0 +1,176 @@
+namespace bc_cli
+
+fn fixture() -> str needs { std.sys.Fs } fails { Usage, std.sys.IoError } {
+    "${workspace_root()?}/fixtures/kos_demo.elf"
+}
+
+test "inspect reproduces the ELF, its three load segments and its four-way switch" {
+    provide { std.sys.Host } {
+        let path = fixture()?
+        let bytes = std.sys.Fs.read(path)?
+        assert std.bytes.eq(bytes, build_demo()?)
+        let summary = execute(["inspect", path.clone()])?
+        assert summary.contains("ELF32 SH-4") && summary.contains("0x8c010000")
+        assert summary.contains(".text") && summary.contains(".rodata") && summary.contains(".data")
+        assert summary.contains("9 symbols") && summary.contains("7 functions")
+        assert summary.contains("0 unresolved") && summary.contains("100.00%")
+        let image = bc_loader.load_elf32(path, bytes)?
+        let ram = bc_core.GuestRam.new()
+        bc_core.load_image_into_ram(image, mut ram)?
+        let graph = bc_lift.recover_program(image, ram)?
+        let cases = 0u64
+        for f in graph.functions {
+            for b in f.blocks {
+                if b.term is .IndirectJump { table: .Some(t), .. } {
+                    assert f.name == "render_frame" && t.table_addr == TABLE
+                    cases = t.targets.len()
+                }
+            }
+        }
+        assert cases == 4u64
+    }
+}
+
+test "disasm by symbol, uppercase hex entry and unknown function" {
+    provide { std.sys.Host } {
+        let path = fixture()?
+        let listing = execute(["disasm", path.clone(), "--fn", "render_frame"])?
+        assert listing.contains("fsca") && listing.contains("fmac") && listing.contains("pref @r2")
+        assert listing.contains("jmp @r3") && !listing.contains("<main>")
+        assert execute(["disasm", path.clone(), "--fn", "0x8C010000"])? == execute(["disasm", path.clone(), "--fn", "_start"])?
+        let missing: Option<str> = try execute(["disasm", path.clone(), "--fn", "absent"])
+        assert missing.is_none()
+    }
+}
+
+test "lift emits guarded Blood with a selectable namespace to stdout and file" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = fixture()?
+        let out = temp.join("game.blood")?
+        let source = execute(["lift", path.clone(), "--module", "example.guest"])?
+        assert source.starts_with("namespace example.guest\n")
+        assert source.contains("pub fn dispatch") && source.contains("bc_lift.rt.fpu_step")
+        assert !source.contains("unsafe") && !source.contains("Unsafe")
+        let _ = execute(["lift", path.clone(), "--module", "example.guest", "-o", out.clone()])?
+        assert std.sys.Fs.read_text(out)? == source
+    }
+}
+
+test "run compares lifted and interpreter PNGs and sustained input" {
+    provide { std.sys.Host } {
+        let path = fixture()?
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let out = temp.join("frame.png")?
+        let a = execute(["run", path.clone(), "--lifted", "--frames", "2", "--pad", "right,a", "--png", out.clone()])?
+        let lifted = std.sys.Fs.read(out)?
+        let b = execute(["run", path.clone(), "--interp", "--frames", "2", "--pad", "right,a", "--png", out.clone()])?
+        assert a == "Bloodcast KOS Demo Ready\n" && b == a
+        assert std.bytes.eq(lifted, std.sys.Fs.read(out)?)
+        assert std.bytes.load_u32_be(lifted, 16u64) == 640u32 && std.bytes.load_u32_be(lifted, 20u64) == 480u32
+        let _ = execute(["run", path.clone(), "--frames", "2", "--png", out.clone()])?
+        assert !std.bytes.eq(lifted, std.sys.Fs.read(out)?)
+        let _ = execute(["run", path.clone(), "--fps", "120", "--scale", "2", "--wireframe", "--widescreen", "--png", out.clone()])?
+        let wide = std.sys.Fs.read(out)?
+        assert std.bytes.load_u32_be(wide, 16u64) == 1708u32 && std.bytes.load_u32_be(wide, 20u64) == 960u32
+    }
+}
+
+test "guest actually renders a rotating crystal, updates position and keys on PCM" {
+    provide { std.sys.Host } {
+        let image = read_binary(fixture()?, false)?
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        m.load_binary(image)?
+        let graph = bc_lift.recover_program(image, m.ram)?
+        let _ = run_frame(mut m, graph, true)?
+        let first = m.framebuffer_rgba()
+        let center = (240u64 * 640u64 + 320u64) * 4u64
+        assert first[center] > 100u8 && first[center + 3u64] == 255u8 && first[0] < 32u8
+        let audio = m.mix_audio_frames(12000u64)
+        assert audio.all_finite() && std.f32.abs(audio.samples[24]) > 0.01f32
+        assert audio.samples[23999] == 0.0f32
+        let _ = run_frame(mut m, graph, true)?
+        assert !std.bytes.eq(first, m.framebuffer_rgba())
+        m.set_pad(0u8, bc_core.PadState { buttons: pad_buttons("up,left,b")? })
+        let _ = run_frame(mut m, graph, true)?
+        assert m.ram.read_ram_u32(DATA + 16u32)? == 316u32 && m.ram.read_ram_u32(DATA + 20u32)? == 204u32
+        assert std.f32.abs(m.mix_audio_frames(32u64).samples[24]) > 0.01f32
+    }
+}
+
+test "GDI locates IP.BIN boot file relative to the descriptor and honors the track offset" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let desc = temp.join("demo.GDI")?
+        let track = std.Vec.filled(16u64 + 20u64 * 2048u64, 0u8)
+        track.copy_from_str(16u64, "SEGA SEGAKATANA", 0u64, 15u64)
+        track.copy_from_str(112u64, "GAME.BIN", 0u64, 8u64)
+        let pvd = 16u64 + 16u64 * 2048u64
+        track.copy_from_slice(pvd, b"\x01CD001\x01", 0u64, 7u64)
+        track.put_u16_le(pvd + 128u64, 2048u16)
+        track[pvd + 156u64] = 34u8
+        track.put_u32_le(pvd + 158u64, 45018u32)
+        track.put_u32_le(pvd + 166u64, 2048u32)
+        let record = 16u64 + 18u64 * 2048u64
+        track[record] = 44u8
+        track.put_u32_le(record + 2u64, 45019u32)
+        track.put_u32_le(record + 10u64, 2u32)
+        track[record + 32u64] = 10u8
+        track.copy_from_str(record + 33u64, "GAME.BIN;1", 0u64, 10u64)
+        track.put_u16_le(record + 2048u64, 0x001Bu16)
+        std.sys.Fs.write(temp.join("Track 03.iso")?, track)?
+        std.sys.write_text(desc, "2\n1 0 4 2352 unused.bin 0\n2 45000 4 2048 \"Track 03.iso\" 16\n")?
+        assert execute(["inspect", desc.clone()])?.contains("GDI disc")
+        assert execute(["disasm", desc.clone()])?.contains("sleep")
+        let bin = temp.join("1ST_READ.BIN")?
+        std.sys.Fs.write(bin, [27u8, 0u8])?
+        assert execute(["inspect", bin.clone()])?.contains("Raw binary")
+        assert execute(["run", bin.clone()])? == ""
+    }
+}
+
+test "invalid flags fail before attempting to read guest bytes" {
+    provide { std.sys.Host } {
+        for args in [["--scale", "3"], ["--fps", "90"], ["--frames", "0"], ["--lifted", "--interp"],
+                     ["--pad", "unknown"], ["--png", "--lifted"]] {
+            let invalid: Option<RunOptions> = try run_options(args, false)
+            assert invalid.is_none()
+        }
+        let invalid: Option<()> = try check_namespace("a\nnamespace bad")
+        assert invalid.is_none()
+    }
+}
+
+test "export-native and export-wasm include the emitted program, host, runtime and web assets" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = fixture()?
+        let lifted = execute(["lift", path.clone(), "--module", "game.lifted"])?
+        for cmd in ["export-native", "export-wasm"] {
+            let dir = temp.join(cmd)?
+            let _ = execute([cmd.clone(), path.clone(), "-o", dir.clone()])?
+            assert std.sys.Fs.read_text("$dir/src/lifted.blood")? == lifted
+            assert std.sys.Fs.read_text("$dir/src/host.blood")?.contains("game.lifted.dispatch")
+            assert std.sys.Fs.exists("$dir/pkg/bc_runtime/src/machine.blood")?
+            assert std.sys.Fs.exists("$dir/package.lock")?
+            let manifest = std.sys.Fs.read_text("$dir/package.blood")?
+            assert manifest.contains("caps: [.Fs]")
+            if cmd == "export-native" {
+                assert manifest.contains("game.main") && std.sys.Fs.exists("$dir/src/main.blood")?
+            } else {
+                let wasm = std.sys.Fs.read_text("$dir/src/wasm_entry.blood")?
+                assert wasm.contains("@export(\"bc_step_frame\")") && wasm.contains("PVR2_WGSL_SOURCE")
+                assert std.sys.Fs.read_text("$dir/web/display.js")?.contains("createRenderPipelineAsync")
+                assert std.sys.Fs.read_text("$dir/web/boot.js")?.contains("getGamepads")
+                assert std.sys.Fs.exists("$dir/web/index.html")?
+            }
+            let repeat: Option<str> = try execute([cmd.clone(), path.clone(), "-o", dir.clone()])
+            assert repeat.is_none()
+        }
+    }
+}

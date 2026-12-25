@@ -1,0 +1,81 @@
+namespace bc_cli
+
+// Embed only file-backed segment payloads. Fresh RAM supplies zeroed BSS.
+// The generated host needs no input files and never re-runs CFG analysis.
+fn boot_source(image: bc_core.BinaryImage) -> str {
+    let body = std.text.Builder.new()
+    body.push_line("namespace game\n")
+    body.push_line("fn boot(mut m: bc_runtime.DreamcastMachine) fails { bc_core.GuestTrap, std.Malformed } {")
+    body.push_line("    m.cpu = bc_core.CpuState.new(0x${hex(image.entry_pc)}u32)")
+    for seg in image.segments {
+        let offset = 0u64
+        while offset < seg.data.len() {
+            let end = std.num.min(offset + 16384u64, seg.data.len())
+            let addr = hex(seg.vaddr + offset.to_u32())
+            let encoded = std.enc.hex_str(seg.data[offset..end])
+            body.push_line("    m.ram.load_segment(0x${addr}u32, std.enc.hex_decode_vec(\"$encoded\")?)?")
+            offset = end
+        }
+    }
+    body.push_line("}")
+    body.finish()
+}
+
+fn workspace_root() -> str needs { std.sys.Fs } fails { std.sys.IoError, Usage } {
+    for dir in [".", "..", "../.."] {
+        if std.sys.Fs.exists("$dir/pkg/bc_cli/templates/host.blood")? { return dir.clone() }
+    }
+    fail Usage { message: "Run export from the Bloodcast workspace so the package sources are available" }
+}
+
+fn copy_file(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(dst, std.sys.Fs.read(src)?)?
+}
+
+fn copy_runtime(root: str, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Blood only resolves .Path dependencies inside a common workspace.
+    std.sys.write_text("$dir/workspace.blood", "Workspace { members: [\".\", \"pkg/*\"] }\n")?
+    copy_file("$root/package.lock", "$dir/package.lock")?
+    for name in ["bc_core", "bc_sh4", "bc_loader", "bc_lift", "bc_runtime"] {
+        let src = "$root/pkg/$name"
+        let dst = "$dir/pkg/$name"
+        std.sys.Fs.make_dir_all("$dst/src")?
+        copy_file("$src/package.blood", "$dst/package.blood")?
+        for entry in std.sys.Fs.list("$src/src")? {
+            let file = entry.name
+            if file.ends_with(".blood") && !file.ends_with("_tests.blood") {
+                copy_file("$src/src/$file", "$dst/src/$file")?
+            }
+        }
+    }
+    let license = "pkg/bc_sh4/LICENSE-sh4-fpu"
+    copy_file("$root/$license", "$dir/$license")?
+}
+
+fn export_package(dir: str, image: bc_core.BinaryImage, source: str, wasm: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError, Usage }
+{
+    let root = workspace_root()?
+    if std.sys.Fs.exists(dir)? && !std.sys.Fs.list(dir)?.is_empty() {
+        fail Usage { message: "Export requires an empty directory to avoid overwriting existing files" }
+    }
+    let cli = "$root/pkg/bc_cli"
+    let templates = "$cli/templates"
+    let manifest = std.sys.Fs.read_text("$templates/package.blood") ?? fail Usage { message: "Cannot load package template" }
+    let target = if wasm { "ffi: Ffi { symbols: [\"bc_*\"] }" } else { "entry: \"game.main\"" }
+    std.sys.Fs.make_dir_all("$dir/src")?
+    copy_runtime(root, dir)?
+    std.sys.write_text("$dir/package.blood", manifest.replace("TARGET", target))?
+    std.sys.write_text("$dir/src/lifted.blood", source)?
+    std.sys.write_text("$dir/src/guest.blood", boot_source(image))?
+    copy_file("$templates/host.blood", "$dir/src/host.blood")?
+    if wasm {
+        copy_file("$templates/wasm_entry.blood", "$dir/src/wasm_entry.blood")?
+        std.sys.Fs.make_dir_all("$dir/web")?
+        for file in ["index.html", "boot.js", "display.js"] { copy_file("$cli/web/$file", "$dir/web/$file")? }
+    } else {
+        copy_file("$templates/main.blood", "$dir/src/main.blood")?
+        let options = std.sys.Fs.read_text("$cli/src/options.blood") ?? fail Usage { message: "Cannot load run options" }
+        std.sys.write_text("$dir/src/options.blood", options.replace("namespace bc_cli", "namespace game"))?
+    }
+}

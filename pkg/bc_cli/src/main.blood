@@ -1,0 +1,185 @@
+namespace bc_cli
+
+const HELP: str = "bloodcast inspect <binary>
+bloodcast disasm <binary> [--fn <name|hex>]
+bloodcast lift <binary> [-o <file>] [--module <namespace>]
+bloodcast run <binary> [--frames N] [--png <file>] [--pad a,right]
+    [--widescreen] [--scale 1|2|4] [--wireframe] [--fps 60|120] [--lifted|--interp]
+bloodcast export-native <binary> -o <dir>
+bloodcast export-wasm <binary> -o <dir>
+bloodcast make-demo -o <file>
+Place --scrambled immediately after the input to descramble a raw or disc boot file.
+"
+
+fn hex(addr: u32) -> str { std.text.fmt_hex_u64(addr.to_u64(), 8u64) }
+
+fn inspect(image: bc_core.BinaryImage, graph: bc_core.ProgramGraph) -> str {
+    let out = std.text.Builder.new()
+    let format = match image.format {
+        .Elf32Sh4 => "ELF32 SH-4"
+        .RawBin => "Raw binary"
+        .GdiDisc => "GDI disc"
+    }
+    out.push_line("$format   entry PC 0x${hex(image.entry_pc)}")
+    out.push_line("Segments (${image.segments.len()})")
+    for s in image.segments {
+        let w = if s.writable { "w" } else { "-" }
+        let x = if s.executable { "x" } else { "-" }
+        out.push_line("  0x${hex(s.vaddr)}  r$w$x  ${s.name}  ${s.data.len()} file / ${s.mem_size} memory bytes")
+    }
+    let c = graph.coverage
+    let pct = if c.total_code_bytes == 0u64 { 0u64 } else { 10000u64 * c.lifted_code_bytes / c.total_code_bytes }
+    let digits = if pct % 100u64 < 10u64 { "0" } else { "" }
+    out.push_line("${image.symbols.len()} symbols   ${c.function_count} functions   ${c.block_count} blocks   ${c.unresolved_count} unresolved")
+    out.push_line("Code coverage ${pct / 100u64}.$digits${pct % 100u64}% (${c.lifted_code_bytes}/${c.total_code_bytes} bytes)")
+    out.finish()
+}
+
+fn matches_function(f: bc_core.FunctionIr, name: str) -> bool {
+    if name.is_empty() || name == f.name { return true }
+    let s = std.text.ascii_lower_str(name)
+    let i = if s.starts_with("0x") { 2u64 } else { 0u64 }
+    if i == s.len() || s.len() - i > 8u64 { return false }
+    let pc = 0u32
+    while i < s.len() {
+        let .Some(n) = std.enc.hex_nibble(s.byte(i)) else { return false }
+        pc = pc * 16u32 + n.to_u32()
+        i = i + 1u64
+    }
+    pc == f.entry_pc
+}
+
+fn disasm(graph: bc_core.ProgramGraph, name: str) -> str fails { Usage } {
+    let out = std.text.Builder.new()
+    let found = false
+    for f in graph.functions {
+        if !matches_function(f, name) { continue }
+        found = true
+        out.push_line("${hex(f.entry_pc)} <${f.name}>:")
+        for block in f.blocks {
+            for slot in block.insns {
+                let raw = std.text.fmt_hex_u64(slot.raw.to_u64(), 4u64)
+                let asm = bc_sh4.format_inst(slot.pc, bc_sh4.decode_default(slot.raw))
+                let note = if slot.is_delay_slot { "  [delay]" } else { "" }
+                out.push_line("  ${hex(slot.pc)}  $raw    $asm$note")
+            }
+        }
+        out.push_line("")
+    }
+    if !found { fail Usage { message: "No recovered function matches $name" } }
+    out.finish()
+}
+
+fn run_frame(mut m: bc_runtime.DreamcastMachine, graph: bc_core.ProgramGraph, lifted: bool)
+    -> bc_core.StepExit fails { bc_core.GuestTrap }
+{
+    let budget = (199999999u64 / m.frame_hz()) + 1u64
+    if !lifted { return m.step_frame(budget)? }
+    // Retire after each instruction, including MMIO writes. Batching across
+    // STARTRENDER can consume the next frame or miss an interrupt.
+    m.step_frame_with(budget, { mut cpu, mut ram, rt =>
+        provide {
+            bc_runtime.Bus.Live(rt), bc_runtime.Pvr.Live(rt),
+            bc_runtime.Audio.Live(rt), bc_runtime.Input.Live(rt)
+        } {
+            bc_lift.eval_steps(graph, mut cpu, mut ram, 1u64)?
+        }
+    })?
+}
+
+fn run_image(image: bc_core.BinaryImage, options: RunOptions) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, bc_core.GuestTrap, Usage }
+{
+    let m = bc_runtime.DreamcastMachine.new(options.enhancements)
+    defer m.release()
+    m.load_binary(image)?
+    m.set_pad(0u8, bc_core.PadState { buttons: options.pad })
+    let lifted = options.engine == "--lifted"
+    let graph = if lifted { bc_lift.recover_program(image, m.ram)? }
+        else { bc_core.ProgramGraph { entry_pc: image.entry_pc } }
+    for _ in 0u64..options.frames {
+        let result = run_frame(mut m, graph, lifted)?
+        let _ = m.mix_audio_frames(48000u64 / m.frame_hz())
+        if result is .Trap { .. } | .Halt { break }
+    }
+    save_frame(m, options.png)?
+    m.scif_output()
+}
+
+fn check_namespace(name: str) fails { Usage } {
+    for part in name.split(".") {
+        if part.is_empty() || !std.text.is_ascii_lower(part.byte(0u64)) {
+            fail Usage { message: "Expected a lowercase namespace" }
+        }
+        for i in 1u64..part.len() {
+            let b = part.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '_' { fail Usage { message: "Invalid namespace $name" } }
+        }
+    }
+}
+
+fn execute(args: [str]) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, Usage, bc_core.GuestTrap, bc_loader.LoadError, std.NotFound }
+{
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" { return HELP }
+    let cmd = args[0]
+    if cmd == "make-demo" && args.len() == 3u64 && args[1] == "-o" {
+        std.sys.Fs.write(args[2], build_demo()?)?
+        return ""
+    }
+    if args.len() < 2u64 { fail Usage { message: HELP } }
+    let scrambled = args.len() > 2u64 && args[2] == "--scrambled"
+    let first = if scrambled { 3u64 } else { 2u64 }
+    if cmd == "run" {
+        let options = run_options(args[first..], false)?
+        return run_image(read_binary(args[1], scrambled)?, options)?
+    }
+    let export = cmd == "export-native" || cmd == "export-wasm"
+    if !export && cmd != "lift" && cmd != "inspect" && cmd != "disasm" {
+        fail Usage { message: HELP }
+    }
+    let i = first
+    let module_name = if export { "game.lifted" } else { "lifted" }
+    let output = ""
+    let name = ""
+    while i < args.len() {
+        let opt = args[i]
+        if opt == "-o" && (cmd == "lift" || export) { output = argument(args, mut i)? }
+        else if opt == "--module" && cmd == "lift" { module_name = argument(args, mut i)? }
+        else if opt == "--fn" && cmd == "disasm" { name = argument(args, mut i)? }
+        else { fail Usage { message: "Unexpected option $opt for $cmd" } }
+        i = i + 1u64
+    }
+    if export && output.is_empty() { fail Usage { message: "$cmd requires -o <dir>" } }
+    check_namespace(module_name)?
+    let image = read_binary(args[1], scrambled)?
+    let ram = bc_core.GuestRam.new()
+    bc_core.load_image_into_ram(image, mut ram)?
+    let graph = bc_lift.recover_program(image, ram)?
+    if cmd == "inspect" { return inspect(image, graph) }
+    if cmd == "disasm" { return disasm(graph, name)? }
+    let source = bc_lift.emit_program(graph, ram, module_name)
+    if output.is_empty() { return source }
+    if export {
+        export_package(output, image, source, cmd == "export-wasm")?
+        return ""
+    }
+    std.sys.write_text(output, source)?
+    ""
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, bc_core.GuestTrap, bc_loader.LoadError, std.NotFound }
+{
+    try {
+        let output = execute(std.os.args())?
+        std.sys.Stdio.write_out(output)?
+        0u8
+    } catch {
+        Usage { message } => {
+            std.sys.Stdio.eprintln("bloodcast: $message")
+            2u8
+        }
+        _ => ?
+    }
+}

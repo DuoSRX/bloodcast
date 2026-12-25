@@ -1,0 +1,27 @@
+namespace game
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs }
+    fails { bc_core.GuestTrap, std.sys.IoError, std.Malformed }
+{
+    try {
+        let options = run_options(std.os.args(), true)?
+        let m = bc_runtime.DreamcastMachine.new(options.enhancements)
+        defer m.release()
+        boot(mut m)?
+        m.set_pad(0u8, bc_core.PadState { buttons: options.pad })
+        for _ in 0u64..options.frames {
+            let result = step(mut m)?
+            let _ = m.mix_audio_frames(48000u64 / m.frame_hz())
+            if result is .Halt | .Trap { .. } { break }
+        }
+        std.sys.Stdio.write_out(m.scif_output())?
+        save_frame(m, options.png)?
+        0u8
+    } catch {
+        Usage { message } => {
+            std.sys.Stdio.eprintln(message)
+            2u8
+        }
+        _ => ?
+    }
+}
