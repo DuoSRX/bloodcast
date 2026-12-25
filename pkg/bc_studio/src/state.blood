@@ -86,6 +86,9 @@ pub struct StudioState {
     pub playing: bool = false
     /// Guest frames presented since reset.
     pub frame: u64 = 0u64
+    pending_cycles: u64 = 0u64
+    pub bios_calls: u64 = 0u64
+    pub sectors_read: u64 = 0u64
     /// Frames drawn per second while playing, or zero when unknown.
     pub measured_fps: u64 = 0u64
     pub enhancements: bc_core.Enhancements = bc_core.Enhancements {}
@@ -187,10 +190,7 @@ pub fn StudioState.notify(mut s: StudioState, tone: NoticeTone, move text: str) 
 
 // Pulls registers, console and pixels out of the machine for display.
 fn StudioState.refresh(mut s: StudioState, m: bc_runtime.DreamcastMachine) {
-    s.cpu = CpuSnapshot {
-        r: m.cpu.r, pc: m.cpu.pc, pr: m.cpu.pr, sr: m.cpu.sr, fpscr: m.cpu.fpscr, cycles: m.cpu.cycles
-    }
-    s.console = m.scif_output().lines()
+    s.telemetry(m)
     m.render_into(mut s.viewport.rgba)
     let size = bc_runtime.frame_size(m.enhancements)
     s.viewport.w = size.width
@@ -198,19 +198,42 @@ fn StudioState.refresh(mut s: StudioState, m: bc_runtime.DreamcastMachine) {
     s.viewport.rev = s.viewport.rev + 1u64
 }
 
+fn StudioState.telemetry(mut s: StudioState, m: bc_runtime.DreamcastMachine) {
+    s.bios_calls = m.bios_calls
+    s.sectors_read = m.sectors_read
+    s.cpu = CpuSnapshot {
+        r: m.cpu.r, pc: m.cpu.pc, pr: m.cpu.pr, sr: m.cpu.sr, fpscr: m.cpu.fpscr, cycles: m.cpu.cycles
+    }
+    s.console = m.scif_output().lines()
+}
+
+// The interpreter can take much longer than one host tick to reach VBlank.
+// Keep transport and input responsive and count only finished guest frames.
+fn StudioState.tick_guest(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, count: u64) needs { std.sys.Fs } {
+    let start = std.perf.now_ns()
+    let frame = s.frame
+    m.set_pad(0u8, bc_core.PadState { buttons: s.buttons })
+    while s.frame - frame < count {
+        if !s.run_slice(mut m, 100000u64) || std.perf.now_ns() - start >= 12000000u64 { break }
+    }
+    if frame == s.frame && s.fault is .None { s.telemetry(m) } else { s.refresh(m) }
+}
+
 /// Runs up to `count` guest frames and shows the last one. A fast host asks
 /// for one. A slow renderer asks for more so the guest keeps real time.
-pub fn StudioState.advance(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, count: u64) {
+pub fn StudioState.advance(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, count: u64) needs { std.sys.Fs } {
     m.set_pad(0u8, bc_core.PadState { buttons: s.buttons })
     for _ in 0u64..count {
-        if !s.run_frame(mut m) { break }
+        if !s.run_slice(mut m, 3333334u64) { break }
     }
     s.refresh(m)
 }
 
 // False once the guest cannot go on.
-fn StudioState.run_frame(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) -> bool {
-    let exit = m.step_frame() catch {
+fn StudioState.run_slice(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, budget: u64) -> bool needs { std.sys.Fs } {
+    if s.pending_cycles == 0u64 { s.pending_cycles = 199999999u64 / m.frame_hz() + 1u64 }
+    let before = m.cpu.cycles
+    let exit = m.step_disc_frame(std.num.min(s.pending_cycles, budget)) catch {
         trap => {
             s.stop_with(trap_text(trap))
             return false
@@ -220,7 +243,11 @@ fn StudioState.run_frame(mut s: StudioState, mut m: bc_runtime.DreamcastMachine)
         .Halt => s.stop_with("Guest halted at ${address(m.cpu.pc)}")
         .Trap { code } => s.stop_with("Guest trap ${code} at ${address(m.cpu.pc)}")
         _ => {
-            s.frame = s.frame + 1u64
+            s.pending_cycles = s.pending_cycles.saturating_sub(m.cpu.cycles.wrapping_sub(before))
+            if m.presented || s.pending_cycles == 0u64 {
+                s.frame = s.frame + 1u64
+                s.pending_cycles = 0u64
+            }
             return true
         }
     }
@@ -229,7 +256,7 @@ fn StudioState.run_frame(mut s: StudioState, mut m: bc_runtime.DreamcastMachine)
 
 fn StudioState.stop_with(mut s: StudioState, move reason: str) {
     s.playing = false
-    s.notify(.Failure, reason.clone())
+    s.notify(.Failure, "$reason. Press Play to restart or open another image.")
     s.fault = .Some(move reason)
 }
 
@@ -242,6 +269,8 @@ fn StudioState.set_enhancements(mut s: StudioState, mut m: bc_runtime.DreamcastM
 
 fn StudioState.reboot(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) {
     s.frame = 0u64
+    s.measured_fps = 0u64
+    s.pending_cycles = 0u64
     s.fault = .None
     m.load_binary(s.program.image) catch {
         trap => {
@@ -259,7 +288,7 @@ pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, 
         s.notify(.Info, "Type a path to an .elf, .bin or .gdi file, or browse for one")
         return
     }
-    let image = open_binary(wanted) catch {
+    let (image, disc) = open_source(wanted) catch {
         err => {
             s.notify(.Failure, err.text())
             return
@@ -272,8 +301,11 @@ pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, 
             return
         }
     }
+    m.attach_disc(move disc)
     s.program = move program
     s.frame = 0u64
+    s.measured_fps = 0u64
+    s.pending_cycles = 0u64
     s.fault = .None
     s.hover = .None
     s.filter = ""
@@ -297,8 +329,11 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
     match msg {
         .Tick => if s.playing { s.advance(mut m, 1u64) }
         .TogglePlay => {
-            if s.fault is .Some(_) { s.reboot(mut m) }
-            s.playing = !s.playing
+            if s.fault is .Some(_) {
+                s.notice = .None
+                s.reboot(mut m)
+            }
+            s.playing = !s.playing && s.fault is .None
             s.measured_fps = 0u64
         }
         .StepFrame => {
@@ -307,7 +342,7 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
         }
         .Reset => {
             s.reboot(mut m)
-            s.notify(.Info, "Guest reset")
+            if s.fault is .None { s.notify(.Info, "Guest reset") }
         }
         .Select(index) => s.select(index, m)
         .GoTo(addr) => if s.program.function_at(addr) is .Some(index) { s.select(index, m) }

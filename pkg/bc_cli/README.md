@@ -16,7 +16,7 @@ elf=fixtures/kos_demo.elf
 ```
 
 - `inspect`, `disasm`, `lift`, `run` and both exports accept SH-4 ELF32, raw
-  binaries and GDI descriptors. For GDI, keep the data track beside the
+  binaries and GDI descriptors. For GDI, keep the tracks beside the
   descriptor. The loader reads the boot filename in IP.BIN when present,
   otherwise `1ST_READ.BIN`. It supports contiguous ISO9660 root files.
   For scrambled raw or disc boot files put `--scrambled` after the input.
@@ -28,6 +28,24 @@ elf=fixtures/kos_demo.elf
   60 and 120 set the emulated frame budget. Headless runs do not sleep.
   `--pad` holds a comma-separated list of up, down, left, right, start, a, b.
   The PNG shows the final frame at 1×, 2× or 4×.
+
+## Running a disc
+
+```sh
+blood build bc_cli.main --release -o ./bloodcast
+./bloodcast run path/to/game.gdi --frames 300 --press-start 80 --png frame.png --trace boot.log
+```
+
+`run` mounts the descriptor and streams data sectors as the guest requests
+them. The optional `--press-start N` holds Start for four frames after N
+completed frames. Use this to acknowledge a prompt that needs a fresh
+button press, such as the missing memory card warning in Sonic Adventure.
+
+`--trace` creates a new file with BIOS calls, drive commands, IRQs, bus,
+PVR2 and AICA register operations and per-frame CPU and disc counters.
+Repeated register accesses are counted. Each frame has a 1 MiB trace limit
+and a marker if truncated. Standalone exports embed the executable only
+and do not mount tracks.
 
 ## Standalone builds
 

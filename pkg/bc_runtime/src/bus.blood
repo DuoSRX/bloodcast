@@ -13,14 +13,22 @@ pub const INTEVT: u32 = 0xFF00_0028u32
 const IPRA: u32 = 0xFFD0_0004u32
 const TSTR: u32 = 0xFFD8_0004u32
 priv const TCOR0: u32 = 0xFFD8_0008u32
+// Deterministic initial RTC value, in seconds since 1950.
+const RTC_EPOCH: u32 = 1577836800u32
 priv const CPU_HZ: u64 = 200_000_000u64
-// The TA FIFO area repeats every 32 MB: polygons, YUV converter (which is not
-// modeled and discards its input), then a direct path to texture memory.
+// The TA FIFO area repeats every 32 MB: polygons, YUV converter, then a direct path to texture memory.
 priv const TA_YUV: u32 = 0x0080_0000u32
 priv const TA_TEXTURE: u32 = 0x0100_0000u32
 priv const LOG_SIZE: u64 = 65536u64
 
 pub struct RuntimeState {
+    log_state: HardwareTrace = HardwareTrace {}
+    yuv: [u8; 384] = [0u8; 384]
+    yuv_used: u64 = 0u64
+    g2_pending: bool = false
+    rtc: u32 = RTC_EPOCH
+    rtc_cycles: u64 = 0u64
+    flash: Vec<u8>
     pub pvr: PvrState
     pub aica: Aica
     pads: [bc_core.PadState; 4] = [bc_core.PadState {}; 4]
@@ -39,7 +47,7 @@ pub struct RuntimeState {
 }
 
 fn RuntimeState.new() -> RuntimeState {
-    let s = RuntimeState { pvr: PvrState.new(), aica: Aica.new(), registers: std.Map.new() }
+    let s = RuntimeState { flash: new_flash(), pvr: PvrState.new(), aica: Aica.new(), registers: std.Map.new() }
     for i in 0u32..3u32 {
         s.store(TCOR0 + i * 12u32, 0xFFFF_FFFFu32)
         s.store(TCOR0 + i * 12u32 + 4u32, 0xFFFF_FFFFu32)
@@ -120,6 +128,7 @@ priv fn RuntimeState.interrupt(mut s: RuntimeState, mut cpu: bc_core.CpuState) -
     cpu.pc = cpu.vbr + 0x600u32
     let event = s.event
     s.store(INTEVT, event)
+    s.log("irq", event, cpu.spc)
     true
 }
 
@@ -146,6 +155,11 @@ priv fn register_address(addr: u32) -> u32 {
 
 fn RuntimeState.read(s: RuntimeState, addr: u32) -> u32 {
     let key = register_address(addr)
+    if key == 0x0071_0000u32 { return s.rtc >> 16u32 }
+    if key == 0x0071_0004u32 { return s.rtc & 65535u32 }
+    if key >= 0x0020_0000u32 && key < 0x0024_0000u32 {
+        return std.bytes.load_u32_le(s.flash, (key & 0x1FFFFu32).to_u64()) >> ((addr & 3u32) * 8u32)
+    }
     let word = s.get(key)
     if key == SB_ISTNRM {
         let ext = if s.get(SB_ISTEXT) != 0u32 { 0x4000_0000u32 } else { 0u32 }
@@ -159,7 +173,22 @@ fn RuntimeState.read(s: RuntimeState, addr: u32) -> u32 {
 fn RuntimeState.write(mut s: RuntimeState, addr: u32, val: u32, mask: u32) {
     let key = register_address(addr)
     let shift = (addr & 3u32) * 8u32
+    s.log("w", addr, val)
     let old = s.get(key)
+    if key == 0x0071_0008u32 {
+        s.store(key, val & 1u32)
+        return
+    }
+    if (key == 0x0071_0000u32 || key == 0x0071_0004u32) && s.get(0x0071_0008u32) != 0u32 {
+        if key == 0x0071_0004u32 {
+            s.rtc = (s.rtc & 0xFFFF_0000u32) | (val & 65535u32)
+            s.rtc_cycles = 0u64
+        } else {
+            s.rtc = (s.rtc & 65535u32) | (val << 16u32)
+            s.store(0x0071_0008u32, 0u32)
+        }
+        return
+    }
     if addr >= 0xE400_0000u32 && addr < 0xFF00_0000u32 { return } // cache and TLB arrays
     let v = (old & (0xFFFF_FFFFu32 ^ (mask << shift))) | (val << shift)
     if key == SB_ISTNRM || key == SB_ISTERR {
@@ -180,18 +209,23 @@ fn RuntimeState.write(mut s: RuntimeState, addr: u32, val: u32, mask: u32) {
             let at = (area & bc_core.VRAM_MASK).to_u64()
             let word = std.bytes.load_u32_le(s.pvr.vram, at) & (0xFFFF_FFFFu32 ^ (mask << shift))
             std.bytes.store_u32_le_slice(mut s.pvr.vram, at, word | (val << shift))
+            return
         }
-        if area >= TA_YUV { return }
         let index = ((key >> 2u32) & 7u32).to_u64()
         s.fifo[index] = v
         if index == 7u64 {
             let packet = s.fifo
-            s.submit(packet)
+            if area >= TA_YUV {
+                let bytes = [0u8; 32]
+                for i in 0u64..8u64 { std.bytes.store_u32_le_slice(mut bytes, 4u64 * i, packet[i]) }
+                s.yuv_packet(bytes)
+            } else { s.submit(packet) }
         }
         return
     }
     // Keep only real register windows. Boot ROM is read-only, and storing
     // every address a guest touches would let it exhaust host memory.
+    if key == ADST { s.g2_pending = (v & 1u32) != 0u32 }
     let onchip = key >= 0xFF00_0000u32 && (key & 0xFFFFu32) < 0x100u32
     if onchip || (key >= 0x005F_6800u32 && key < 0x005F_8000u32) { s.store(key, v) }
 }
@@ -210,9 +244,9 @@ pub fn Runtime.scif_output(rt: Runtime) -> str {
 }
 
 pub layer Bus.Live(rt: view Runtime): bc_core.Bus {
-    fn read8(addr: u32) -> u8 { rt.access({ mut s => (s.read(addr) & 255u32).to_u8() }) }
-    fn read16(addr: u32) -> u16 { rt.access({ mut s => (s.read(addr) & 65535u32).to_u16() }) }
-    fn read32(addr: u32) -> u32 { rt.access({ mut s => s.read(addr) }) }
+    fn read8(addr: u32) -> u8 { rt.access({ mut s => (s.traced_read(addr) & 255u32).to_u8() }) }
+    fn read16(addr: u32) -> u16 { rt.access({ mut s => (s.traced_read(addr) & 65535u32).to_u16() }) }
+    fn read32(addr: u32) -> u32 { rt.access({ mut s => s.traced_read(addr) }) }
     fn write8(addr: u32, val: u8) { rt.access({ mut s => s.write(addr, val.to_u32(), 255u32) }) }
     fn write16(addr: u32, val: u16) { rt.access({ mut s => s.write(addr, val.to_u32(), 65535u32) }) }
     fn write32(addr: u32, val: u32) { rt.access({ mut s => s.write(addr, val, 0xFFFF_FFFFu32) }) }
@@ -224,8 +258,12 @@ pub layer Bus.Live(rt: view Runtime): bc_core.Bus {
                 match bc_core.classify_addr(addr) {
                     .MmioAicaRam { offset } =>
                         std.bytes.store_u32_le_slice(mut s.aica.ram, offset.to_u64(), words[i])
-                    .MmioAicaReg { offset } => s.aica.write(offset, words[i])
-                    .MmioHolly { offset } if offset >= 0x005F_8000u32 => s.pvr_write(offset, words[i])
+                    .MmioAicaReg { offset } => {
+                        s.log("aw", offset, words[i])
+                        s.aica.write(offset, words[i])
+                    }
+                    .MmioHolly { offset } if offset >= 0x005F_8000u32 && offset <= 0x005F_9FFFu32 =>
+                        s.pvr_write(offset, words[i])
                     _ => s.write(addr, words[i], 0xFFFF_FFFFu32)
                 }
             }
@@ -261,6 +299,11 @@ priv fn RuntimeState.timers(mut s: RuntimeState, cycles: u64) {
 }
 
 priv fn RuntimeState.advance(mut s: RuntimeState, cycles: u64) {
+    s.rtc_cycles = s.rtc_cycles + cycles
+    if s.rtc_cycles >= CPU_HZ {
+        s.rtc = s.rtc.wrapping_add((s.rtc_cycles / CPU_HZ).to_u32())
+        s.rtc_cycles = s.rtc_cycles % CPU_HZ
+    }
     s.timers(cycles)
     let lines = ((s.pvr.reg(PVR_SPG_LOAD) >> 16u32) & 1023u32) + 1u32
     let interrupt = s.pvr.reg(PVR_SPG_VBLANK_INT)
@@ -288,13 +331,15 @@ priv fn RuntimeState.channel2(mut s: RuntimeState, ram: bc_core.GuestRam) {
     let src = s.get(SAR2) & 0x1FFF_FFE0u32
     let dst = s.get(SB_C2DSTAT) & 0x01FF_FFE0u32
     let length = s.get(SB_C2DLEN) & 0x00FF_FFE0u32
-    let count = if main_ram(src) && !(dst >= TA_YUV && dst < TA_TEXTURE) { length / 32u32 } else { 0u32 }
+    let count = if main_ram(src) { length / 32u32 } else { 0u32 }
     for i in 0u32..count {
         let offset = i * 32u32
         let at = ((src + offset) & bc_core.RAM_MASK).to_u64()
         if dst >= TA_TEXTURE {
             let dest = ((dst + offset) & bc_core.VRAM_MASK).to_u64()
             s.pvr.vram.copy_from_slice(dest, ram.data, at, 32u64)
+        } else if dst >= TA_YUV {
+            s.yuv_packet(ram.data[at..at + 32u64])
         } else {
             let packet = [0u32; 8]
             for j in 0u64..8u64 { packet[j] = std.bytes.load_u32_le(ram.data, at + 4u64 * j) }
@@ -319,11 +364,12 @@ pub fn Runtime.tick(rt: Runtime, ram: bc_core.GuestRam, cycles: u32) -> bool {
 }
 
 // An interrupt resumes a sleeping CPU, so its SLEEP is not a halt to report.
-fn Runtime.retire(rt: Runtime, ram: bc_core.GuestRam, cycles: u32, mut cpu: bc_core.CpuState,
+fn Runtime.retire(rt: Runtime, mut ram: bc_core.GuestRam, cycles: u32, mut cpu: bc_core.CpuState,
     mut outcome: bc_core.StepExit) -> bool
 {
     rt.access({ mut s =>
         s.channel2(ram)
+        if s.g2_pending { s.aica_dma(mut ram) }
         s.advance(cycles.to_u64())
         let halted = outcome is .Halt
         if s.interrupt(mut cpu) {
@@ -334,5 +380,58 @@ fn Runtime.retire(rt: Runtime, ram: bc_core.GuestRam, cycles: u32, mut cpu: bc_c
             outcome = .Continue
         }
         std.mem.replace(mut s.presented, false)
+    })
+}
+
+// G2 channel 0 transfers between main memory and the AICA wave RAM.
+// Like channel 2, complete at the triggering instruction boundary.
+const ADSTAG: u32 = 0x005F_7800u32
+const ADST: u32 = 0x005F_7818u32
+priv fn RuntimeState.aica_dma(mut s: RuntimeState, mut ram: bc_core.GuestRam) {
+    let wave = s.get(ADSTAG) & 0x1FFF_FFE0u32
+    let main = s.get(ADSTAG + 4u32) & 0x1FFF_FFE0u32
+    let len = s.get(ADSTAG + 8u32)
+    let size = len & 0x01FF_FFE0u32
+    let reverse = (s.get(ADSTAG + 12u32) & 1u32) != 0u32
+    if main_ram(main) && wave >= 0x0080_0000u32 && wave < 0x00A0_0000u32 {
+        let pos = 0u32
+        while pos < size {
+            let src = ((main + pos) & bc_core.RAM_MASK).to_u64()
+            let dst = ((wave + pos) & bc_core.AICA_RAM_MASK).to_u64()
+            let span = std.num.min((size - pos).to_u64(), std.num.min(bc_core.RAM_SIZE - src, s.aica.ram.len() - dst))
+            if reverse { ram.data.copy_from_slice(src, s.aica.ram, dst, span) }
+            else { s.aica.ram.copy_from_slice(dst, ram.data, src, span) }
+            pos = pos + span.to_u32()
+        }
+        s.store(ADSTAG, wave + size)
+        s.store(ADSTAG + 4u32, main + size)
+        s.raise_irq(1u32 << 15u32)
+    } else {
+        let errors = s.get(SB_ISTERR)
+        s.store(SB_ISTERR, errors | (1u32 << 15u32))
+    }
+    if (len >> 31u32) != 0u32 { s.store(ADSTAG + 20u32, 0u32) }
+    s.store(ADSTAG + 8u32, 0u32)
+    s.store(ADST, 0u32)
+    s.g2_pending = false
+}
+
+// Stop before the next scanline or interrupt-enabled timer underflow. The
+// interpreter retires the instruction on the event boundary normally.
+fn Runtime.poll_limit(rt: Runtime, budget: u64) -> u64 {
+    rt.access({ mut s =>
+        let lines = ((s.pvr.reg(PVR_SPG_LOAD) >> 16u32) & 1023u32) + 1u32
+        let limit = std.num.min(budget, (CPU_HZ - s.line_phase - 1u64) / (s.fps * lines.to_u64()))
+        for i in 0u32..3u32 {
+            if (s.get(TSTR) & (1u32 << i)) == 0u32 { continue }
+            let base = TCOR0 + i * 12u32
+            let tcr = s.get(base + 8u32)
+            let scale = tcr & 7u32
+            if scale > 4u32 || (tcr & 0x20u32) == 0u32 { continue }
+            let ticks = s.get(base + 4u32).to_u64() + 1u64
+            let until = ticks * (16u64 << (scale * 2u32).to_u64())
+            limit = std.num.min(limit, until.saturating_sub(s.timer_phase[i.to_u64()] + 1u64))
+        }
+        limit
     })
 }

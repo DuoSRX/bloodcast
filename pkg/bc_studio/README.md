@@ -5,7 +5,7 @@ its SH-4 code beside the Blood it was lifted to, and the program running on the
 PVR2 runtime.
 
 ```sh
-blood build bc_studio.main -o /tmp/bc_studio
+blood build bc_studio.main --release -o /tmp/bc_studio
 /tmp/bc_studio                          # built-in demo guest
 /tmp/bc_studio path/to/game.gdi         # or an .elf, or a raw 1ST_READ.BIN
 /tmp/bc_studio --headless-render studio.png --widescreen --wireframe
@@ -26,6 +26,22 @@ blood build bc_studio.main -o /tmp/bc_studio
 
 Click the viewport to send keys to the pad in port A: arrows for the D-pad, Return
 for Start, and Z, X, A, S for the A, B, X, Y buttons.
+
+## Playing a GDI disc
+
+Open the descriptor with its track files in place. Studio reads the boot
+executable and streams later sectors on demand. Use Play to resume a paused
+guest. During startup, watch the SH-4 cycle count and the BIOS and sector
+counters above the serial log. Play after a fault restarts the guest.
+
+Sonic Adventure asks about the missing memory card because the runtime has
+no VMU. Once the prompt appears, click the viewport and press Return or Z.
+The interpreter can run below real time, particularly during movie playback.
+For a reproducible headless run, send Start for four frames after frame 80.
+
+```sh
+/tmp/bc_studio path/to/game.gdi --frames 2060 --press-start 80 --headless-render title.png --dpr 1
+```
 
 ## Exported projects
 

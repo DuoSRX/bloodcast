@@ -113,6 +113,7 @@ test "Maple DMA chained info, GetCondition and Reset" {
     }
     assert m.ram.read_ram_u32(0x2000u32)? == 0x1C20_0005u32
     assert m.ram.read_ram_u32(0x2004u32)? == FT0_CONTROLLER
+    assert m.ram.read_ram_u32(0x2008u32)? == 0xFE06_0F00u32
     assert m.ram.read_ram_u32(0x2100u32)? == 0x0320_0008u32
     assert m.ram.read_ram_u32(0x2104u32)? == FT0_CONTROLLER
     assert m.ram.read_ram_u32(0x2108u32)? == 0x0B40_FFF3u32

@@ -91,6 +91,10 @@ pub fn classify_addr(addr: u32) -> AddrSpace {
     if phys >= 0x005F_6800u32 && phys <= 0x005F_9FFFu32 {
         return AddrSpace.MmioHolly { offset: phys }
     }
+    // Battery-backed AICA RTC is on the G2 bus beyond the sound registers.
+    if phys >= 0x0071_0000u32 && phys < 0x0071_000Cu32 {
+        return AddrSpace.MmioHolly { offset: phys }
+    }
     // AICA sound registers: 0x0070_0000 .. 0x0070_FFFF
     if phys >= 0x0070_0000u32 && phys <= 0x0070_FFFFu32 {
         return AddrSpace.MmioAicaReg { offset: phys & 0x0000_FFFFu32 }

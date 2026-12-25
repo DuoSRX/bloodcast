@@ -5,6 +5,8 @@ struct Usage { message: str }
 struct RunOptions {
     frames: u64 = 1u64
     png: str = ""
+    trace: str = ""
+    press_start: Option<u64> = .None
     pad: u16 = 65535u16
     enhancements: bc_core.Enhancements = bc_core.Enhancements {}
     engine: str = ""
@@ -47,6 +49,11 @@ fn run_options(args: [str], compiled: bool) -> RunOptions fails { Usage } {
                 let value = argument(args, mut i)?
                 run.frames = std.num.parse_u64(value) ?? 0u64
                 if run.frames == 0u64 { fail Usage { message: "Expected a positive frame count" } }
+            }
+            "--trace" if !compiled => run.trace = argument(args, mut i)?
+            "--press-start" if !compiled => {
+                let n = std.num.parse_u32(argument(args, mut i)?) ?? fail Usage { message: "Expected a frame number" }
+                run.press_start = .Some(n.to_u64())
             }
             "--png" => run.png = argument(args, mut i)?
             "--pad" => run.pad = pad_buttons(argument(args, mut i)?)?

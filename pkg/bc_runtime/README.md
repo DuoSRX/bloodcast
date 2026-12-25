@@ -46,6 +46,44 @@ let samples = m.mix_audio_frames(48000u64 / m.frame_hz())
   boxes, several times the hardware's rate. Triangles past that are dropped.
   The CPU renderer is deterministic and needs no graphics device.
 
+## Booting a disc
+
+Use a host with `std.sys.Fs`. The reader fetches the IP.BIN header, ISO9660
+directory records and boot executable using positional reads. The machine
+keeps the track layout for later BIOS requests. A reset through `load_binary`
+keeps the disc mounted and clears pending transfers and counters.
+
+```blood
+let disc = bc_runtime.GdromDisc.open(path)?
+let image = disc.boot_image()?
+m.load_binary(image)?
+m.attach_disc(.Some(move disc))
+let exit = m.step_disc_frame(3333334u64)?
+```
+
+If the image is already loaded, call `m.attach_gdi(path)?`. Eject with
+`m.attach_disc(.None)`. Use `step_disc_frame_with` for a lifted dispatcher.
+The filesystem-free `step_frame` and `step_frame_with` are suitable for Wasm
+and embedded images. A guest sector read through either returns a drive error.
+
+The loader accepts cooked 2048-byte and raw 2352-byte Mode 1 and Mode 2
+data tracks. A contiguous file can span data tracks. `disc.read(fad, count)?`
+returns 2048 bytes per sector, with FAD equal to LBA plus 150. Requests that
+cross an audio track, hit a short sector or exceed guest RAM capacity fail.
+
+Images starting at or above `0x8C010000` that leave low RAM free receive
+BIOS vectors for SYSINFO, ROMFONT, FLASHROM, GD-ROM and SYSTEM. Only the
+installed trap instructions inside those stubs invoke the host services.
+The HLE uses synthetic settings, volatile flash and blank font and icon data.
+The drive handles command and transfer status, DMA and PIO reads, TOCs,
+sessions and subcode. CD audio commands update drive state without playing
+audio. No VMU is attached.
+
+`m.bios_calls` and `m.sectors_read` report guest activity since load.
+`m.presented` distinguishes a present or VBlank from a short cycle slice.
+Enable optional diagnostics with `m.rt.enable_trace()` and drain them with
+`m.rt.take_trace()` after each frame.
+
 ## Lifted blocks and hardware services
 
 A lifted callback updates PC and cycles and returns `bc_core.StepExit`.
@@ -88,11 +126,12 @@ bindings and submission. Hosts can also upload the CPU framebuffer directly.
 
 ## Scope
 
-This is an instruction-clocked homebrew runtime. It models the two VRAM
+This is an instruction-clocked runtime. It models the two VRAM
 aliases with the common offset supplied by `bc_core`. TA output goes to the
 host framebuffer. It supports single-volume shadows and submission-order
 translucency. Textures may be twiddled, linear, VQ, paletted or mipmapped, and
-always sample the top mip level. It does not implement the YUV converter (its
-input is discarded), bump maps, linear texture strides, render-to-texture,
+always sample the top mip level. The YUV converter writes planar 4:2:0 input
+to linear UYVY textures. Linear textures support programmable row stride.
+The runtime does not implement bump maps, render-to-texture,
 dual-volume shading, order-independent transparency, the AICA ARM processor or
 its effects DSP.

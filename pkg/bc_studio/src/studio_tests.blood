@@ -47,7 +47,7 @@ test "the demo opens lifted, rendered and logging" {
     for name in ["_start", "render_swirl", "update_camera", "poll_maple", "scif_banner"] {
         assert s.program.index_of(name) is .Some(_)
     }
-    s.advance(mut m, 8u64)
+    provide { std.sys.MemFs } { s.advance(mut m, 8u64) }
     assert s.frame == 8u64 && s.fault is .None
     assert s.viewport.w == 640u32 && s.viewport.h == 480u32
     assert s.viewport.rgba.len() == 640u64 * 480u64 * 4u64
@@ -229,7 +229,7 @@ test "a trap stops playback and play restarts the guest" {
         let Option.Some(notice) = s.notice else { assert false; return }
         assert notice.tone == NoticeTone.Failure && notice.text.contains("8C010002")
         update(mut s, mut m, Msg.TogglePlay)
-        assert s.playing && s.fault is .None && s.frame == 0u64
+        assert s.playing && s.fault is .None && s.frame == 0u64 && s.notice is .None
     }
 }
 
@@ -267,6 +267,39 @@ test "opens elf, raw and gdi files, and survives bad ones" {
         update(mut s, mut m, Msg.OpenPath)
         assert s.program.graph.functions.len() == 20u64 && s.program.image.name == "guest.elf"
         assert s.program.graph.functions[s.selected].name == "_start"
+    }
+}
+
+test "Studio disc playback keeps the drive on reset and reports BIOS calls during live ticks" {
+    provide { std.sys.MemFs } {
+        // bra -2 / nop keeps the guest running after GET_DRV_STAT returns.
+        let wait: Vec<u8> = [0xFEu8, 0xAFu8, 9u8, 0u8]
+        std.sys.write_text("/boot.gdi", "1\n1 45000 4 2048 boot.iso 0\n")?
+        std.sys.Fs.write("/boot.iso", data_track(wait, 45000u32))?
+        std.sys.Fs.write("/wait.bin", wait)?
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        s.open(mut m, "/boot.gdi")
+        for stage in 0u64..3u64 {
+            if stage == 1u64 { update(mut s, mut m, Msg.Reset) }
+            if stage == 2u64 { s.open(mut m, "/wait.bin") }
+            assert s.frame == 0u64 && s.bios_calls == 0u64
+            m.cpu.pc = m.ram.read_ram_u32(0xBCu32)?
+            m.cpu.pr = bc_core.DC_DEFAULT_ENTRY_PC
+            m.cpu.r[4] = 0x8C02_0000u32
+            m.cpu.r[7] = 4u32
+            update(mut s, mut m, Msg.TogglePlay)
+            s.tick_guest(mut m, 1u64)
+            assert s.playing && s.fault is .None && s.bios_calls == 1u64 && s.cpu.cycles == m.cpu.cycles
+            assert m.ram.read_ram_u32(0x20004u32)? == (if stage < 2u64 { 128u32 } else { 0u32 })
+            update(mut s, mut m, Msg.TogglePlay)
+            let before = s.cpu.cycles
+            update(mut s, mut m, Msg.Tick)
+            assert !s.playing && s.cpu.cycles == before
+            if s.frame == 0u64 { update(mut s, mut m, Msg.StepFrame) }
+            assert s.frame == 1u64 && s.fault is .None
+        }
     }
 }
 
@@ -541,7 +574,7 @@ test "clicks, wheel, keys and typing drive the real view" {
 }
 
 test "headless studio frame is a full, live PNG" {
-    provide { ui.WindowHost } {
+    provide { ui.WindowHost, std.sys.MemFs } {
         let m = bc_runtime.DreamcastMachine.new()
         defer m.release()
         let s = session(mut m)?

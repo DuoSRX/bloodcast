@@ -87,8 +87,13 @@ fn PvrState.set(mut p: PvrState, offset: u32, val: u32) { p.regs[((offset & 8191
 fn PvrState.reg(p: PvrState, offset: u32) -> u32 { p.regs[((offset & 8191u32) >> 2u32).to_u64()] }
 
 fn RuntimeState.pvr_write(mut s: RuntimeState, offset: u32, val: u32) {
+    s.log("pw", offset, val)
     let key = offset & 0x1FFCu32
-    if key == PVR_ID || key == PVR_REVISION || key == PVR_SPG_STATUS { return }
+    if key == YUV_BASE {
+        s.pvr.set(YUV_COUNT, 0u32)
+        s.yuv_used = 0u64
+    }
+    if key == YUV_COUNT || key == PVR_ID || key == PVR_REVISION || key == PVR_SPG_STATUS { return }
     if key == PVR_TA_LIST_INIT || (key == 8u32 && (val & 1u32) != 0u32) {
         s.pvr.ta = TileAccelerator {}
         s.pvr.set(key, 0u32)
@@ -111,9 +116,11 @@ fn RuntimeState.pvr_write(mut s: RuntimeState, offset: u32, val: u32) {
 pub layer Pvr.Live(rt: view Runtime): bc_core.Pvr {
     fn reg_read(offset: u32) -> u32 {
         rt.access({ mut s =>
-            if (offset & 0x1FFCu32) == PVR_SPG_STATUS {
+            let value = if (offset & 0x1FFCu32) == PVR_SPG_STATUS {
                 s.pvr.line | if s.vblank { 0x2000u32 } else { 0u32 }
             } else { s.pvr.reg(offset) }
+            s.log("pr", offset, value)
+            value
         })
     }
     fn reg_write(offset: u32, val: u32) { rt.access({ mut s => s.pvr_write(offset, val) }) }

@@ -295,3 +295,24 @@ test "iso9660_rejects_missing_truncated_and_malformed_files" {
         false
     } catch { LoadError.MalformedHeader => true, _ => ? }
 }
+
+test "GDI opening checks file bounds and paths and reads fresh sector data on demand" {
+    provide { std.sys.MemFs } {
+        for track in ["1 0 4 2048 ../outside.bin 0", "1 0 4 2048 /absolute.iso 0",
+            "1 0 4 2048 track.bin 18446744073709551615", "1 0 4 0 track.bin 0"] {
+            std.sys.write_text("/demo.gdi", "1\n$track\n")?
+            let rejected: Option<GdiReader> = try open_gdi("/demo.gdi")
+            assert rejected.is_none()
+        }
+        std.sys.write_text("/demo.gdi", "1\n1 0 4 2048 track.bin 0\n")?
+        let disc = open_gdi("/demo.gdi")?
+        let track = std.Vec.filled(2048u64, 0xABu8)
+        std.sys.Fs.write("/track.bin", track)?
+        assert disc.read_blocks(0u64, 1u64)?[0] == 0xABu8
+        track[0] = 0xCDu8
+        std.sys.Fs.write("/track.bin", track)?
+        assert disc.read_blocks(0u64, 1u64)?[0] == 0xCDu8
+        let short: Option<Vec<u8>> = try disc.read_blocks(0u64, 2u64)
+        assert short.is_none()
+    }
+}
