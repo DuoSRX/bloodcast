@@ -217,6 +217,7 @@ pub fn Inst.is_branch_or_jump(inst: Inst) -> bool {
 pub fn Inst.is_illegal_in_delay_slot(inst: Inst) -> bool {
     match inst {
         .Load { addr: .Pc(_), .. } | .Mova { .. } | .Trapa { .. } | .Unknown { .. } => true
+        .Ldc { reg, .. } => reg == Special.Sr
         _ => inst.is_branch_or_jump()
     }
 }

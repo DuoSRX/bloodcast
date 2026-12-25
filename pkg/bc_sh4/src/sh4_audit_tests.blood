@@ -1,0 +1,1759 @@
+namespace bc_sh4
+
+// Adversarial audit. Oracles come from the SH-4 programming manual (Hitachi
+// Rev. 3.0, Renesas Rev. 6.00), never from the code under test. A runtime trap
+// (overflow, shift, bounds, division) on any guest input is a test failure.
+
+const SR_USER: u32 = 0u32
+const SR_KERNEL: u32 = 0x4000_0000u32
+const FP_PR: u32 = 0x0008_0000u32
+const FP_SZ: u32 = 0x0010_0000u32
+const FP_DN: u32 = 0x0004_0000u32
+
+// Every SH-4 encoding: a mode, the bit pattern and the assembly text.
+// Modes: * any, s PR=0, d PR=1, 4 SZ=0, 8 SZ=1. In the text, #s is a signed and
+// #u an unsigned immediate, dN a displacement scaled by N, T8/T12 a target.
+const ENCODINGS: [str; 238] = [
+    "* 0110nnnnmmmm0011 mov Rm, Rn", "* 1110nnnniiiiiiii mov #s, Rn",
+    "* 1001nnnndddddddd mov.w @(d2,pc), Rn", "* 1101nnnndddddddd mov.l @(d4,pc), Rn",
+    "* 0010nnnnmmmm0000 mov.b Rm, @Rn", "* 0010nnnnmmmm0001 mov.w Rm, @Rn",
+    "* 0010nnnnmmmm0010 mov.l Rm, @Rn", "* 0110nnnnmmmm0000 mov.b @Rm, Rn",
+    "* 0110nnnnmmmm0001 mov.w @Rm, Rn", "* 0110nnnnmmmm0010 mov.l @Rm, Rn",
+    "* 0010nnnnmmmm0100 mov.b Rm, @-Rn", "* 0010nnnnmmmm0101 mov.w Rm, @-Rn",
+    "* 0010nnnnmmmm0110 mov.l Rm, @-Rn", "* 0110nnnnmmmm0100 mov.b @Rm+, Rn",
+    "* 0110nnnnmmmm0101 mov.w @Rm+, Rn", "* 0110nnnnmmmm0110 mov.l @Rm+, Rn",
+    "* 10000000nnnndddd mov.b r0, @(d1,Rn)", "* 10000001nnnndddd mov.w r0, @(d2,Rn)",
+    "* 0001nnnnmmmmdddd mov.l Rm, @(d4,Rn)", "* 10000100mmmmdddd mov.b @(d1,Rm), r0",
+    "* 10000101mmmmdddd mov.w @(d2,Rm), r0", "* 0101nnnnmmmmdddd mov.l @(d4,Rm), Rn",
+    "* 0000nnnnmmmm0100 mov.b Rm, @(r0,Rn)", "* 0000nnnnmmmm0101 mov.w Rm, @(r0,Rn)",
+    "* 0000nnnnmmmm0110 mov.l Rm, @(r0,Rn)", "* 0000nnnnmmmm1100 mov.b @(r0,Rm), Rn",
+    "* 0000nnnnmmmm1101 mov.w @(r0,Rm), Rn", "* 0000nnnnmmmm1110 mov.l @(r0,Rm), Rn",
+    "* 11000000dddddddd mov.b r0, @(d1,gbr)", "* 11000001dddddddd mov.w r0, @(d2,gbr)",
+    "* 11000010dddddddd mov.l r0, @(d4,gbr)", "* 11000100dddddddd mov.b @(d1,gbr), r0",
+    "* 11000101dddddddd mov.w @(d2,gbr), r0", "* 11000110dddddddd mov.l @(d4,gbr), r0",
+    "* 11000111dddddddd mova @(d4,pc), r0", "* 0000nnnn00101001 movt Rn",
+    "* 0110nnnnmmmm1000 swap.b Rm, Rn", "* 0110nnnnmmmm1001 swap.w Rm, Rn",
+    "* 0010nnnnmmmm1101 xtrct Rm, Rn", "* 0011nnnnmmmm1100 add Rm, Rn",
+    "* 0111nnnniiiiiiii add #s, Rn", "* 0011nnnnmmmm1110 addc Rm, Rn",
+    "* 0011nnnnmmmm1111 addv Rm, Rn", "* 10001000iiiiiiii cmp/eq #s, r0",
+    "* 0011nnnnmmmm0000 cmp/eq Rm, Rn", "* 0011nnnnmmmm0010 cmp/hs Rm, Rn",
+    "* 0011nnnnmmmm0011 cmp/ge Rm, Rn", "* 0011nnnnmmmm0110 cmp/hi Rm, Rn",
+    "* 0011nnnnmmmm0111 cmp/gt Rm, Rn", "* 0100nnnn00010001 cmp/pz Rn",
+    "* 0100nnnn00010101 cmp/pl Rn", "* 0010nnnnmmmm1100 cmp/str Rm, Rn",
+    "* 0011nnnnmmmm0100 div1 Rm, Rn", "* 0010nnnnmmmm0111 div0s Rm, Rn",
+    "* 0000000000011001 div0u", "* 0011nnnnmmmm1101 dmuls.l Rm, Rn",
+    "* 0011nnnnmmmm0101 dmulu.l Rm, Rn", "* 0100nnnn00010000 dt Rn",
+    "* 0110nnnnmmmm1110 exts.b Rm, Rn", "* 0110nnnnmmmm1111 exts.w Rm, Rn",
+    "* 0110nnnnmmmm1100 extu.b Rm, Rn", "* 0110nnnnmmmm1101 extu.w Rm, Rn",
+    "* 0000nnnnmmmm1111 mac.l @Rm+, @Rn+", "* 0100nnnnmmmm1111 mac.w @Rm+, @Rn+",
+    "* 0000nnnnmmmm0111 mul.l Rm, Rn", "* 0010nnnnmmmm1111 muls.w Rm, Rn",
+    "* 0010nnnnmmmm1110 mulu.w Rm, Rn", "* 0110nnnnmmmm1011 neg Rm, Rn",
+    "* 0110nnnnmmmm1010 negc Rm, Rn", "* 0011nnnnmmmm1000 sub Rm, Rn",
+    "* 0011nnnnmmmm1010 subc Rm, Rn", "* 0011nnnnmmmm1011 subv Rm, Rn",
+    "* 0010nnnnmmmm1001 and Rm, Rn", "* 11001001iiiiiiii and #u, r0",
+    "* 11001101iiiiiiii and.b #u, @(r0,gbr)", "* 0110nnnnmmmm0111 not Rm, Rn",
+    "* 0010nnnnmmmm1011 or Rm, Rn", "* 11001011iiiiiiii or #u, r0",
+    "* 11001111iiiiiiii or.b #u, @(r0,gbr)", "* 0100nnnn00011011 tas.b @Rn",
+    "* 0010nnnnmmmm1000 tst Rm, Rn", "* 11001000iiiiiiii tst #u, r0",
+    "* 11001100iiiiiiii tst.b #u, @(r0,gbr)", "* 0010nnnnmmmm1010 xor Rm, Rn",
+    "* 11001010iiiiiiii xor #u, r0", "* 11001110iiiiiiii xor.b #u, @(r0,gbr)",
+    "* 0100nnnn00000100 rotl Rn", "* 0100nnnn00000101 rotr Rn",
+    "* 0100nnnn00100100 rotcl Rn", "* 0100nnnn00100101 rotcr Rn",
+    "* 0100nnnnmmmm1100 shad Rm, Rn", "* 0100nnnn00100000 shal Rn",
+    "* 0100nnnn00100001 shar Rn", "* 0100nnnnmmmm1101 shld Rm, Rn",
+    "* 0100nnnn00000000 shll Rn", "* 0100nnnn00000001 shlr Rn",
+    "* 0100nnnn00001000 shll2 Rn", "* 0100nnnn00001001 shlr2 Rn",
+    "* 0100nnnn00011000 shll8 Rn", "* 0100nnnn00011001 shlr8 Rn",
+    "* 0100nnnn00101000 shll16 Rn", "* 0100nnnn00101001 shlr16 Rn",
+    "* 10001011dddddddd bf T8", "* 10001111dddddddd bf/s T8",
+    "* 10001001dddddddd bt T8", "* 10001101dddddddd bt/s T8",
+    "* 1010dddddddddddd bra T12", "* 0000nnnn00100011 braf Rn",
+    "* 1011dddddddddddd bsr T12", "* 0000nnnn00000011 bsrf Rn",
+    "* 0100nnnn00101011 jmp @Rn", "* 0100nnnn00001011 jsr @Rn",
+    "* 0000000000001011 rts", "* 0000000000101000 clrmac",
+    "* 0000000001001000 clrs", "* 0000000000001000 clrt",
+    "* 0100mmmm00001110 ldc Rm, sr", "* 0100mmmm00011110 ldc Rm, gbr",
+    "* 0100mmmm00101110 ldc Rm, vbr", "* 0100mmmm00111110 ldc Rm, ssr",
+    "* 0100mmmm01001110 ldc Rm, spc", "* 0100mmmm11111010 ldc Rm, dbr",
+    "* 0100mmmm1nnn1110 ldc Rm, Rn_bank", "* 0100mmmm00000111 ldc.l @Rm+, sr",
+    "* 0100mmmm00010111 ldc.l @Rm+, gbr", "* 0100mmmm00100111 ldc.l @Rm+, vbr",
+    "* 0100mmmm00110111 ldc.l @Rm+, ssr", "* 0100mmmm01000111 ldc.l @Rm+, spc",
+    "* 0100mmmm11110110 ldc.l @Rm+, dbr", "* 0100mmmm1nnn0111 ldc.l @Rm+, Rn_bank",
+    "* 0100mmmm00111010 ldc Rm, sgr", "* 0100mmmm00110110 ldc.l @Rm+, sgr",
+    "* 0100mmmm00001010 lds Rm, mach", "* 0100mmmm00011010 lds Rm, macl",
+    "* 0100mmmm00101010 lds Rm, pr", "* 0100mmmm00000110 lds.l @Rm+, mach",
+    "* 0100mmmm00010110 lds.l @Rm+, macl", "* 0100mmmm00100110 lds.l @Rm+, pr",
+    "* 0000000000111000 ldtlb", "* 0000nnnn11000011 movca.l r0, @Rn",
+    "* 0000000000001001 nop", "* 0000nnnn10010011 ocbi @Rn",
+    "* 0000nnnn10100011 ocbp @Rn", "* 0000nnnn10110011 ocbwb @Rn",
+    "* 0000nnnn10000011 pref @Rn", "* 0000000000101011 rte",
+    "* 0000000001011000 sets", "* 0000000000011000 sett",
+    "* 0000000000011011 sleep", "* 0000nnnn00000010 stc sr, Rn",
+    "* 0000nnnn00010010 stc gbr, Rn", "* 0000nnnn00100010 stc vbr, Rn",
+    "* 0000nnnn00110010 stc ssr, Rn", "* 0000nnnn01000010 stc spc, Rn",
+    "* 0000nnnn00111010 stc sgr, Rn", "* 0000nnnn11111010 stc dbr, Rn",
+    "* 0000nnnn1mmm0010 stc Rm_bank, Rn", "* 0100nnnn00000011 stc.l sr, @-Rn",
+    "* 0100nnnn00010011 stc.l gbr, @-Rn", "* 0100nnnn00100011 stc.l vbr, @-Rn",
+    "* 0100nnnn00110011 stc.l ssr, @-Rn", "* 0100nnnn01000011 stc.l spc, @-Rn",
+    "* 0100nnnn00110010 stc.l sgr, @-Rn", "* 0100nnnn11110010 stc.l dbr, @-Rn",
+    "* 0100nnnn1mmm0011 stc.l Rm_bank, @-Rn", "* 0000nnnn00001010 sts mach, Rn",
+    "* 0000nnnn00011010 sts macl, Rn", "* 0000nnnn00101010 sts pr, Rn",
+    "* 0100nnnn00000010 sts.l mach, @-Rn", "* 0100nnnn00010010 sts.l macl, @-Rn",
+    "* 0100nnnn00100010 sts.l pr, @-Rn", "* 11000011iiiiiiii trapa #u",
+    "* 0100mmmm01101010 lds Rm, fpscr", "* 0100mmmm01011010 lds Rm, fpul",
+    "* 0100mmmm01100110 lds.l @Rm+, fpscr", "* 0100mmmm01010110 lds.l @Rm+, fpul",
+    "* 0000nnnn01101010 sts fpscr, Rn", "* 0000nnnn01011010 sts fpul, Rn",
+    "* 0100nnnn01100010 sts.l fpscr, @-Rn", "* 0100nnnn01010010 sts.l fpul, @-Rn",
+    "s 1111nnnn10001101 fldi0 FRn", "s 1111nnnn10011101 fldi1 FRn",
+    "4 1111nnnnmmmm1100 fmov FRm, FRn", "4 1111nnnnmmmm1000 fmov.s @Rm, FRn",
+    "4 1111nnnnmmmm0110 fmov.s @(r0,Rm), FRn", "4 1111nnnnmmmm1001 fmov.s @Rm+, FRn",
+    "4 1111nnnnmmmm1010 fmov.s FRm, @Rn", "4 1111nnnnmmmm1011 fmov.s FRm, @-Rn",
+    "4 1111nnnnmmmm0111 fmov.s FRm, @(r0,Rn)", "8 1111nnn0mmm01100 fmov DRm, DRn",
+    "8 1111nnn0mmmm1000 fmov @Rm, DRn", "8 1111nnn0mmmm0110 fmov @(r0,Rm), DRn",
+    "8 1111nnn0mmmm1001 fmov @Rm+, DRn", "8 1111nnnnmmm01010 fmov DRm, @Rn",
+    "8 1111nnnnmmm01011 fmov DRm, @-Rn", "8 1111nnnnmmm00111 fmov DRm, @(r0,Rn)",
+    "8 1111nnn1mmm01100 fmov DRm, XDn", "8 1111nnn0mmm11100 fmov XDm, DRn",
+    "8 1111nnn1mmm11100 fmov XDm, XDn", "8 1111nnn1mmmm1000 fmov @Rm, XDn",
+    "8 1111nnn1mmmm1001 fmov @Rm+, XDn", "8 1111nnn1mmmm0110 fmov @(r0,Rm), XDn",
+    "8 1111nnnnmmm11010 fmov XDm, @Rn", "8 1111nnnnmmm11011 fmov XDm, @-Rn",
+    "8 1111nnnnmmm10111 fmov XDm, @(r0,Rn)", "* 1111mmmm00011101 flds FRm, fpul",
+    "* 1111nnnn00001101 fsts fpul, FRn", "s 1111nnnn01011101 fabs FRn",
+    "s 1111nnnnmmmm0000 fadd FRm, FRn", "s 1111nnnnmmmm0100 fcmp/eq FRm, FRn",
+    "s 1111nnnnmmmm0101 fcmp/gt FRm, FRn", "s 1111nnnnmmmm0011 fdiv FRm, FRn",
+    "s 1111nnnn00101101 float fpul, FRn", "s 1111nnnnmmmm1110 fmac fr0, FRm, FRn",
+    "s 1111nnnnmmmm0010 fmul FRm, FRn", "s 1111nnnn01001101 fneg FRn",
+    "s 1111nnnn01101101 fsqrt FRn", "s 1111nnnnmmmm0001 fsub FRm, FRn",
+    "s 1111mmmm00111101 ftrc FRm, fpul", "d 1111nnn001011101 fabs DRn",
+    "d 1111nnn0mmm00000 fadd DRm, DRn", "d 1111nnn0mmm00100 fcmp/eq DRm, DRn",
+    "d 1111nnn0mmm00101 fcmp/gt DRm, DRn", "d 1111nnn0mmm00011 fdiv DRm, DRn",
+    "d 1111mmm010111101 fcnvds DRm, fpul", "d 1111nnn010101101 fcnvsd fpul, DRn",
+    "d 1111nnn000101101 float fpul, DRn", "d 1111nnn0mmm00010 fmul DRm, DRn",
+    "d 1111nnn001001101 fneg DRn", "d 1111nnn001101101 fsqrt DRn",
+    "d 1111nnn0mmm00001 fsub DRm, DRn", "d 1111mmm000111101 ftrc DRm, fpul",
+    "s 1111101111111101 frchg", "s 1111001111111101 fschg",
+    "* 1111nnmm11101101 fipr FVm, FVn", "* 1111nn0111111101 ftrv xmtrx, FVn",
+    "* 1111nnn011111101 fsca fpul, DRn", "* 1111nnnn01111101 fsrra FRn",
+]
+
+@derive(Copy)
+struct Encoding { mask: u16, bits: u16, at: u64 }
+
+// Collects the bits of `raw` that the pattern marks with `letter`.
+@overflow(wrap)
+fn field(pattern: str, letter: u8, raw: u16) -> u32 {
+    let value = 0u32
+    for i in 0u64..16u64 {
+        if pattern.byte(i + 2u64) == letter {
+            value = (value << 1u32) | ((raw >> (15u64 - i).to_u16()) & 1u16).to_u32()
+        }
+    }
+    value
+}
+
+@overflow(wrap)
+fn encodings() -> Vec<Encoding> {
+    let out: Vec<Encoding> = []
+    for at in 0u64..ENCODINGS.len() {
+        let mask = 0u16
+        let bits = 0u16
+        for i in 2u64..18u64 {
+            let c = ENCODINGS[at].byte(i)
+            mask = (mask << 1u16) | (if c == '0' || c == '1' { 1u16 } else { 0u16 })
+            bits = (bits << 1u16) | (if c == '1' { 1u16 } else { 0u16 })
+        }
+        out.push(Encoding { mask, bits, at })
+    }
+    out
+}
+
+fn mode_matches(mode: u8, fpscr: u32) -> bool {
+    match mode {
+        's' => (fpscr & FP_PR) == 0u32
+        'd' => (fpscr & FP_PR) != 0u32
+        '4' => (fpscr & FP_SZ) == 0u32
+        '8' => (fpscr & FP_SZ) != 0u32
+        _ => true
+    }
+}
+
+@overflow(wrap)
+fn expected_text(row: str, raw: u16, pc: u32) -> str {
+    let n = field(row, 'n', raw)
+    let m = field(row, 'm', raw)
+    let i = field(row, 'i', raw)
+    let d = field(row, 'd', raw)
+    let signed = if i >= 128u32 { i.to_i32() - 256i32 } else { i.to_i32() }
+    let near = if d >= 128u32 { d - 256u32 } else { d }
+    let far = if d >= 2048u32 { d - 4096u32 } else { d }
+    let text = std.text.splitn(row, " ", 3u64)[2].clone()
+    for pair in [("DRn", "dr${n * 2u32}"), ("DRm", "dr${m * 2u32}"), ("XDn", "xd${n * 2u32}"), ("XDm", "xd${m * 2u32}"),
+        ("FVn", "fv${n * 4u32}"), ("FVm", "fv${m * 4u32}"), ("FRn", "fr$n"), ("FRm", "fr$m"), ("Rn", "r$n"), ("Rm", "r$m"),
+        ("#s", "#$signed"), ("#u", "#${hex(i)}"), ("(d1,", "(${hex(d)},"), ("(d2,", "(${hex(d * 2u32)},"),
+        ("(d4,", "(${hex(d * 4u32)},"), ("T8", "0x${std.text.fmt_hex_u64((pc + 4u32 + near * 2u32).to_u64(), 8u64)}"),
+        ("T12", "0x${std.text.fmt_hex_u64((pc + 4u32 + far * 2u32).to_u64(), 8u64)}")] {
+        if text.contains(pair.0) { text = std.text.replace(text, pair.0, pair.1) }
+    }
+    text
+}
+
+test "audit_every_opcode_matches_the_manual_table" {
+    let rows = encodings()
+    let pc = 0xFFFF_FF00u32
+    for (mode, count) in [(0u32, 59017u64), (FP_PR, 2308u64), (FP_SZ, 3774u64), (FP_PR | FP_SZ, 2308u64)] {
+        let known = 0u64
+        let first = if mode == 0u32 { 0u32 } else { 0xF000u32 }
+        for i in first..65536u32 {
+            let raw = i.to_u16()
+            let hits = 0u64
+            let want = ".word 0x${std.text.fmt_hex_u64(i.to_u64(), 4u64)}"
+            for e in rows {
+                if (raw & e.mask) == e.bits && mode_matches(ENCODINGS[e.at].byte(0u64), mode) {
+                    hits = hits + 1u64
+                    want = expected_text(ENCODINGS[e.at], raw, pc)
+                }
+            }
+            let got = format_inst(pc, decode(raw, mode))
+            assert hits <= 1u64 && got == want
+            known = known + hits
+        }
+        assert known == count
+    }
+}
+
+// Runs one step and reports the trap, if any.
+fn attempt(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> Option<bc_core.GuestTrap>
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+{
+    try {
+        let _ = step(mut cpu, mut ram)?
+        Option.None
+    } catch { e => Option.Some(e) }
+}
+
+// Everything but FPSCR, whose cause and flag fields survive an FPU trap.
+fn same_but_fpscr(a: bc_core.CpuState, b: bc_core.CpuState) -> bool {
+    let x = a.clone()
+    x.fpscr = b.fpscr
+    x == b
+}
+
+// BF/S needs T clear and BT/S needs T set. The register forms go through R1.
+const DELAYED: [u16; 10] = [0xA010u16, 0xB010u16, 0x0123u16, 0x0103u16, 0x412Bu16, 0x410Bu16, 0x000Bu16, 0x002Bu16,
+    0x8F10u16, 0x8D10u16]
+
+test "audit_slot_branch_sources_are_latched_before_the_slot" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let there = BASE + 0x400u32
+        // Branch, slot, expected target. The slot overwrites the branch source.
+        for (branch, slot, target) in [
+            (0x402Bu16, 0xE000u16, there), // JMP @R0 / MOV #0,R0
+            (0x400Bu16, 0xE000u16, there), // JSR @R0 / MOV #0,R0
+            (0x0023u16, 0xE000u16, there.wrapping_add(BASE + 4u32)), // BRAF R0
+            (0x0003u16, 0xE000u16, there.wrapping_add(BASE + 4u32)), // BSRF R0
+            (0x000Bu16, 0x452Au16, BASE + 0x802u32), // RTS / LDS R5,PR
+            (0x002Bu16, 0x454Eu16, BASE + 0xC02u32), // RTE / LDC R5,SPC
+            (0x8D10u16, 0x0008u16, BASE + 0x24u32), // BT/S / CLRT
+        ] {
+            let cpu = bc_core.CpuState.new(BASE)
+            cpu.r[0] = there
+            cpu.r[5] = 0x1234_5678u32
+            cpu.pr = BASE + 0x802u32
+            cpu.spc = BASE + 0xC02u32
+            cpu.ssr = SR_KERNEL
+            cpu.set_t(true)
+            program(mut ram, [branch, slot])?
+            let _ = step(mut cpu, mut ram)?
+            assert cpu.pc == target && cpu.cycles == 2u64
+        }
+    }
+}
+
+test "audit_slot_sees_the_new_pr" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        for branch in [0xB010u16, 0x0103u16, 0x410Bu16] {
+            let cpu = bc_core.CpuState.new(BASE)
+            cpu.r[1] = 0x40u32
+            program(mut ram, [branch, 0x022Au16])? // STS PR,R2
+            let _ = step(mut cpu, mut ram)?
+            assert cpu.r[2] == BASE + 4u32 && cpu.pr == BASE + 4u32
+            // LDS R3,PR in the slot replaces the return address afterwards.
+            let late = bc_core.CpuState.new(BASE)
+            late.r[1] = 0x40u32
+            late.r[3] = 0x8C00_1234u32
+            program(mut ram, [branch, 0x432Au16])?
+            let exit = step(mut late, mut ram)?
+            let returned = match exit {
+                .Call { ret_pc, .. } | .IndirectCall { ret_pc, .. } => ret_pc
+                _ => 0u32
+            }
+            assert returned == BASE + 4u32
+            assert late.pr == 0x8C00_1234u32
+        }
+    }
+}
+
+test "audit_untaken_conditional_leaves_the_next_word_out_of_the_slot" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        for (branch, t) in [(0x8D10u16, false), (0x8F10u16, true)] {
+            for next in [0xA003u16, 0x000Bu16, 0x8903u16, 0x8D03u16, 0x9103u16, 0xD103u16, 0xC703u16, 0xC301u16, 0x402Eu16] {
+                let cpu = bc_core.CpuState.new(BASE)
+                cpu.r[0] = SR_KERNEL
+                cpu.set_t(t)
+                program(mut ram, [branch, next, 0x0009u16])?
+                assert step(mut cpu, mut ram)? == bc_core.StepExit.Continue
+                assert cpu.pc == BASE + 2u32 && cpu.cycles == 1u64
+                assert attempt(mut cpu, mut ram) is .None
+            }
+        }
+    }
+}
+
+// Slot illegal instructions, SH-4 programming manual 5.6.2 (10).
+fn manual_slot_illegal(text: str, user: bool) -> bool {
+    let op = std.text.splitn(text, " ", 2u64)[0].clone()
+    for branch in ["jmp", "jsr", "bra", "braf", "bsr", "bsrf", "rts", "rte", "bt", "bf", "bt/s", "bf/s", "trapa", "mova", ".word"] {
+        if op == branch { return true }
+    }
+    if text.contains(",pc)") || (op.starts_with("ldc") && text.ends_with(", sr")) { return true }
+    if !user { return false }
+    op == "sleep" || op == "ldtlb" || ((op.starts_with("ldc") || op.starts_with("stc")) && !text.contains("gbr"))
+}
+
+test "audit_slot_legality_for_every_opcode_in_both_modes" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        for sr in [SR_KERNEL, SR_USER] {
+            let start = bc_core.CpuState.new(BASE)
+            start.sr = sr
+            for i in 0u64..16u64 { start.r[i] = BASE + 0x1000u32 }
+            for i in 0u64..8u64 { start.r_bank[i] = BASE + 0x1000u32 }
+            start.gbr = BASE - 0x1000u32
+            for i in 0u32..65536u32 {
+                let raw = i.to_u16()
+                let cpu = start.clone()
+                program(mut ram, [0xB010u16, raw])?
+                let trap = attempt(mut cpu, mut ram)
+                let illegal = trap == Option.Some(bc_core.GuestTrap.DelaySlotIllegal { pc: BASE + 2u32, raw })
+                assert illegal == manual_slot_illegal(format_inst(0u32, decode(raw, start.fpscr)), sr == SR_USER)
+                if trap is .Some(_) { assert same_but_fpscr(cpu, start) } else { assert cpu.pc != BASE }
+            }
+        }
+    }
+}
+
+// SPC of a slot fault is the branch, and its PR write is inhibited (manual 5.6.3
+// and 5.6.2 (10)). A handler that repairs the fault can then rerun the pair.
+test "audit_slot_fault_restarts_at_the_branch" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        ram.write_ram_u32(BASE + 0x100u32, 77u32)?
+        for branch in DELAYED {
+            let cpu = bc_core.CpuState.new(BASE)
+            cpu.pr = BASE + 0x800u32
+            cpu.spc = BASE + 0xC00u32
+            // RTE returns to user mode in the other register bank.
+            cpu.ssr = 0u32
+            cpu.set_sr(SR_KERNEL | bc_core.SR_RB)
+            cpu.set_t(branch == 0x8D10u16)
+            cpu.r[1] = 0x40u32
+            cpu.r[2] = BASE + 0x102u32
+            cpu.r_bank[2] = BASE + 0x102u32
+            program(mut ram, [branch, 0x6322u16])? // MOV.L @R2,R3
+            let before = cpu.clone()
+            assert attempt(mut cpu, mut ram) == Option.Some(bc_core.GuestTrap.AlignmentFault { addr: BASE + 0x102u32, size: 4u8 })
+            assert cpu == before
+            cpu.r[2] = BASE + 0x100u32
+            cpu.r_bank[2] = BASE + 0x100u32
+            let _ = step(mut cpu, mut ram)?
+            assert cpu.pc != BASE + 4u32 && cpu.pc != BASE && cpu.cycles == 2u64
+            assert cpu.r[3] == 77u32
+        }
+    }
+}
+
+test "audit_sleep_in_a_slot_wakes_at_the_branch_target" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let cpu = bc_core.CpuState.new(BASE)
+        program(mut ram, [0xA010u16, 0x001Bu16])?
+        assert run_steps(mut cpu, mut ram, 9u64)? == bc_core.StepExit.Halt
+        assert cpu.pc == BASE + 0x24u32 && cpu.cycles == 2u64 && !cpu.in_delay_slot
+    }
+}
+
+test "audit_rte_slot_runs_under_the_restored_sr" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let cpu = bc_core.CpuState.new(BASE)
+        cpu.ssr = SR_KERNEL | bc_core.SR_RB | bc_core.SR_S | bc_core.SR_T
+        cpu.spc = BASE + 0x40u32
+        cpu.r[1] = 1u32
+        cpu.r_bank[1] = 2u32
+        program(mut ram, [0x002Bu16, 0x0102u16])? // RTE / STC SR,R1
+        assert step(mut cpu, mut ram)? == bc_core.StepExit.Return { target: BASE + 0x40u32 }
+        assert cpu.r[1] == cpu.ssr && cpu.r_bank[1] == 1u32 && cpu.sr == cpu.ssr
+    }
+}
+
+test "audit_privilege_and_fpu_disable_for_every_opcode" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        for sr in [SR_KERNEL | bc_core.SR_FD, SR_USER | bc_core.SR_FD, SR_USER] {
+            let start = bc_core.CpuState.new(BASE)
+            start.sr = sr
+            for i in 0u64..16u64 { start.r[i] = BASE + 0x1000u32 }
+            start.gbr = BASE - 0x1000u32
+            for i in 0u32..65536u32 {
+                let raw = i.to_u16()
+                let cpu = start.clone()
+                program(mut ram, [raw, 0x0009u16])?
+                let trap = attempt(mut cpu, mut ram)
+                let text = format_inst(0u32, decode(raw, start.fpscr))
+                // H'FFFD is the undefined instruction, not an FPU one, even with SR.FD set.
+                let fpu = (raw >= 0xF000u16 && raw != 0xFFFDu16) || text.contains("fpul") || text.contains("fpscr")
+                let op = std.text.splitn(text, " ", 2u64)[0].clone()
+                let kernel = op == "rte" || op == "sleep" || op == "ldtlb"
+                    || ((op.starts_with("ldc") || op.starts_with("stc")) && !text.contains("gbr"))
+                let want: Option<bc_core.GuestTrap> = if fpu && (sr & bc_core.SR_FD) != 0u32 {
+                    Option.Some(bc_core.GuestTrap.FpuException { pc: BASE })
+                } else if op == ".word" || (kernel && (sr & bc_core.SR_MD) == 0u32) {
+                    Option.Some(bc_core.GuestTrap.IllegalInstruction { pc: BASE, raw })
+                } else {
+                    Option.None
+                }
+                // Some legal words address unmapped memory here. That is not under test.
+                let memory = trap is .Some(.UnmappedRead { .. }) || trap is .Some(.UnmappedWrite { .. })
+                assert trap == want || (want is .None && memory)
+            }
+        }
+    }
+}
+
+const EDGES: [u32; 16] = [0u32, 1u32, 2u32, 31u32, 32u32, 33u32, 0x7Fu32, 0x80u32, 0xFFu32, 0x7FFFu32, 0x8000u32,
+    0x7FFF_FFFFu32, 0x8000_0000u32, 0xFFFF_FFE0u32, 0xFFFF_FFE1u32, 0xFFFF_FFFFu32]
+
+fn edgy(mut t: std.Tape) -> u32 {
+    if t.pick(3u64) == 0u64 { EDGES[t.pick(16u64)] } else { t.draw<u32>() }
+}
+
+@derive(Copy, Eq)
+struct Sum { value: u32, carry: bool, overflow: bool }
+
+// A 32-stage ripple adder. Subtraction is a + ~b + 1 with an inverted carry.
+@overflow(wrap)
+fn ripple(a: u32, b: u32, carry_in: bool) -> Sum {
+    let carry = if carry_in { 1u32 } else { 0u32 }
+    let into_sign = 0u32
+    let value = 0u32
+    for i in 0u32..32u32 {
+        let x = (a >> i) & 1u32
+        let y = (b >> i) & 1u32
+        value = value | ((x ^ y ^ carry) << i)
+        into_sign = carry
+        carry = (x & y) | (carry & (x | y))
+    }
+    Sum { value, carry: carry == 1u32, overflow: carry != into_sign }
+}
+
+// 32-bit shift and add multiplier with sign fix-up for signed operands.
+@overflow(wrap)
+fn long_multiply(a: u32, b: u32, signed: bool) -> u64 {
+    let total = 0u64
+    for i in 0u64..32u64 {
+        if ((b.to_u64() >> i) & 1u64) == 1u64 { total = total + (a.to_u64() << i) }
+    }
+    if signed && a >= SIGN { total = total - (b.to_u64() << 32u64) }
+    if signed && b >= SIGN { total = total - (a.to_u64() << 32u64) }
+    total
+}
+
+@overflow(wrap)
+fn sign_extend(x: u32, bits: u32) -> u32 {
+    let low = x & ((1u32 << bits) - 1u32)
+    if (low >> (bits - 1u32)) == 1u32 { low | (0xFFFF_FFFFu32 << bits) } else { low }
+}
+
+// One place at a time, for |count| places.
+@overflow(wrap)
+fn shift_slowly(value: u32, count: u32, arithmetic: bool) -> u32 {
+    let x = value
+    if count < SIGN {
+        for _ in 0u32..(count % 32u32) { x = x * 2u32 }
+        return x
+    }
+    let places = 32u32 - count % 32u32
+    for _ in 0u32..places { x = (x / 2u32) | (if arithmetic { x & SIGN } else { 0u32 }) }
+    x
+}
+
+// The nested switch of the manual's DIV1 listing.
+@overflow(wrap)
+fn manual_div1(mut cpu: bc_core.CpuState, m: u64, n: u64) {
+    let old_q = cpu.q_flag()
+    let q = cpu.r[n] >= SIGN
+    let tmp2 = cpu.r[m]
+    let tmp0 = cpu.r[n] * 2u32 + (if cpu.t_flag() { 1u32 } else { 0u32 })
+    if old_q == cpu.m_flag() {
+        cpu.r[n] = tmp0 - tmp2
+        let tmp1 = cpu.r[n] > tmp0
+        cpu.set_q(if cpu.m_flag() { q == tmp1 } else { q != tmp1 })
+    } else {
+        cpu.r[n] = tmp0 + tmp2
+        let tmp1 = cpu.r[n] < tmp0
+        cpu.set_q(if cpu.m_flag() { q == tmp1 } else { q != tmp1 })
+    }
+    let t = cpu.q_flag() == cpu.m_flag()
+    cpu.set_t(t)
+}
+
+const ALU_WORDS: [u16; 36] = [0x6003u16, 0x6008u16, 0x6009u16, 0x200Du16, 0x600Eu16, 0x600Fu16, 0x600Cu16, 0x600Du16,
+    0x300Cu16, 0x300Eu16, 0x300Fu16, 0x3008u16, 0x300Au16, 0x300Bu16, 0x600Bu16, 0x600Au16, 0x3000u16, 0x3002u16,
+    0x3003u16, 0x3006u16, 0x3007u16, 0x200Cu16, 0x2007u16, 0x3004u16, 0x300Du16, 0x3005u16, 0x0007u16, 0x200Fu16,
+    0x200Eu16, 0x2009u16, 0x200Bu16, 0x200Au16, 0x6007u16, 0x2008u16, 0x400Cu16, 0x400Du16]
+
+@overflow(wrap)
+fn manual_alu(mut cpu: bc_core.CpuState, op: u16, m: u64, n: u64) {
+    let a = cpu.r[n]
+    let b = cpu.r[m]
+    let t = cpu.t_flag()
+    let less = ripple(a, b ^ 0xFFFF_FFFFu32, true)
+    let signed_less = (less.value >= SIGN) != less.overflow
+    match op {
+        0x6003u16 => cpu.r[n] = b
+        0x6008u16 => cpu.r[n] = b / 65536u32 * 65536u32 + b % 256u32 * 256u32 + b / 256u32 % 256u32
+        0x6009u16 => cpu.r[n] = b.rotate_left(16u32)
+        0x200Du16 => cpu.r[n] = ((b.to_u64() * 0x1_0000_0000u64 + a.to_u64()) / 65536u64 % 0x1_0000_0000u64).to_u32()
+        0x600Eu16 => cpu.r[n] = sign_extend(b, 8u32)
+        0x600Fu16 => cpu.r[n] = sign_extend(b, 16u32)
+        0x600Cu16 => cpu.r[n] = b % 256u32
+        0x600Du16 => cpu.r[n] = b % 65536u32
+        0x300Cu16 => cpu.r[n] = ripple(a, b, false).value
+        0x300Eu16 => { let s = ripple(a, b, t); cpu.r[n] = s.value; cpu.set_t(s.carry) }
+        0x300Fu16 => { let s = ripple(a, b, false); cpu.r[n] = s.value; cpu.set_t(s.overflow) }
+        0x3008u16 => cpu.r[n] = less.value
+        0x300Au16 => { let s = ripple(a, b ^ 0xFFFF_FFFFu32, !t); cpu.r[n] = s.value; cpu.set_t(!s.carry) }
+        0x300Bu16 => { cpu.r[n] = less.value; cpu.set_t(less.overflow) }
+        0x600Bu16 => cpu.r[n] = ripple(0u32, b ^ 0xFFFF_FFFFu32, true).value
+        0x600Au16 => { let s = ripple(0u32, b ^ 0xFFFF_FFFFu32, !t); cpu.r[n] = s.value; cpu.set_t(!s.carry) }
+        0x3000u16 => cpu.set_t(less.value == 0u32)
+        0x3002u16 => cpu.set_t(less.carry)
+        0x3003u16 => cpu.set_t(!signed_less)
+        0x3006u16 => cpu.set_t(less.carry && less.value != 0u32)
+        0x3007u16 => cpu.set_t(!signed_less && less.value != 0u32)
+        0x200Cu16 => {
+            let any = false
+            for i in 0u32..4u32 { if ((a >> (i * 8u32)) & 255u32) == ((b >> (i * 8u32)) & 255u32) { any = true } }
+            cpu.set_t(any)
+        }
+        0x2007u16 => {
+            cpu.set_q((a >> 31u32) == 1u32)
+            cpu.set_m((b >> 31u32) == 1u32)
+            cpu.set_t((a >> 31u32) != (b >> 31u32))
+        }
+        0x3004u16 => manual_div1(mut cpu, m, n)
+        0x300Du16 | 0x3005u16 => {
+            let wide = long_multiply(a, b, op == 0x300Du16)
+            cpu.mach = (wide / 0x1_0000_0000u64).to_u32()
+            cpu.macl = (wide % 0x1_0000_0000u64).to_u32()
+        }
+        0x0007u16 => cpu.macl = (long_multiply(a, b, false) % 0x1_0000_0000u64).to_u32()
+        0x200Fu16 => cpu.macl = (long_multiply(sign_extend(a, 16u32), sign_extend(b, 16u32), true) % 0x1_0000_0000u64).to_u32()
+        0x200Eu16 => cpu.macl = (long_multiply(a % 65536u32, b % 65536u32, false) % 0x1_0000_0000u64).to_u32()
+        0x2009u16 => cpu.r[n] = a & b
+        0x200Bu16 => cpu.r[n] = a | b
+        0x200Au16 => cpu.r[n] = a ^ b
+        0x6007u16 => cpu.r[n] = b ^ 0xFFFF_FFFFu32
+        0x2008u16 => cpu.set_t((a & b) == 0u32)
+        _ => cpu.r[n] = shift_slowly(a, b, op == 0x400Cu16)
+    }
+}
+
+@overflow(wrap)
+fn commit(mut cpu: bc_core.CpuState) {
+    cpu.pc = cpu.pc + 2u32
+    cpu.cycles = cpu.cycles + 1u64
+}
+
+test "audit_alu_property_against_manual" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        verify.property(verify.TrialOptions { seed: 0xA1Bu64, trials: 20000u64 }, { mut t =>
+            let cpu = bc_core.CpuState.new(BASE)
+            let op = ALU_WORDS[t.pick(36u64)]
+            // Rm == Rn one time in eight.
+            let m = t.pick(16u64)
+            let n = if t.pick(8u64) == 0u64 { m } else { t.pick(16u64) }
+            cpu.r[n] = edgy(mut t)
+            cpu.r[m] = edgy(mut t)
+            cpu.mach = 0xDEAD_BEEFu32
+            cpu.macl = 0xFEED_FACEu32
+            cpu.sr = SR_KERNEL | (t.draw<u32>() & 0x303u32)
+            let raw = op | (n.to_u16() << 8u16) | (m.to_u16() << 4u16)
+            ram.write_ram_u16(BASE, raw) ?? { return false }
+            let want = cpu.clone()
+            manual_alu(mut want, op, m, n)
+            commit(mut want)
+            attempt(mut cpu, mut ram) is .None && cpu == want
+        })
+    }
+}
+
+test "audit_unary_property_against_manual" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        verify.property(verify.TrialOptions { seed: 0x51Fu64, trials: 12000u64 }, { mut t =>
+            let cpu = bc_core.CpuState.new(BASE)
+            let words = [0x0029u16, 0x4010u16, 0x4011u16, 0x4015u16, 0x4020u16, 0x4021u16, 0x4000u16, 0x4001u16, 0x4008u16,
+                0x4018u16, 0x4028u16, 0x4009u16, 0x4019u16, 0x4029u16, 0x4004u16, 0x4005u16, 0x4024u16, 0x4025u16]
+            let op = words[t.pick(18u64)]
+            let n = t.pick(16u64)
+            let a = edgy(mut t)
+            let carry = t.bool()
+            cpu.r[n] = a
+            cpu.set_t(carry)
+            ram.write_ram_u16(BASE, op | (n.to_u16() << 8u16)) ?? { return false }
+            let want = cpu.clone()
+            let high = a >= SIGN
+            let low = a % 2u32 == 1u32
+            let bit = if carry { 1u32 } else { 0u32 }
+            let doubled = a.wrapping_mul(2u32)
+            let (value, flag) = match op {
+                0x0029u16 => (bit, carry)
+                0x4010u16 => (a.wrapping_sub(1u32), a == 1u32)
+                0x4011u16 => (a, !high)
+                0x4015u16 => (a, !high && a != 0u32)
+                0x4020u16 | 0x4000u16 => (doubled, high)
+                0x4021u16 => (a / 2u32 + (if high { SIGN } else { 0u32 }), low)
+                0x4001u16 => (a / 2u32, low)
+                0x4008u16 => (a.wrapping_mul(4u32), carry)
+                0x4018u16 => (a.wrapping_mul(256u32), carry)
+                0x4028u16 => (a.wrapping_mul(65536u32), carry)
+                0x4009u16 => (a / 4u32, carry)
+                0x4019u16 => (a / 256u32, carry)
+                0x4029u16 => (a / 65536u32, carry)
+                0x4004u16 => (doubled + (if high { 1u32 } else { 0u32 }), high)
+                0x4005u16 => (a / 2u32 + (if low { SIGN } else { 0u32 }), low)
+                0x4024u16 => (doubled + bit, high)
+                _ => (a / 2u32 + (if carry { SIGN } else { 0u32 }), low)
+            }
+            want.r[n] = value
+            want.set_t(flag)
+            commit(mut want)
+            attempt(mut cpu, mut ram) is .None && cpu == want
+        })
+    }
+}
+
+test "audit_carry_chains_match_64_bit_arithmetic" {
+    verify.property(verify.TrialOptions { seed: 0xCC4u64, trials: 4000u64 }, { mut t =>
+        let cpu = bc_core.CpuState.new(BASE)
+        for i in 0u64..4u64 { cpu.r[i] = edgy(mut t) }
+        let a = (cpu.r[1].to_u64() << 32u64) | cpu.r[0].to_u64()
+        let b = (cpu.r[3].to_u64() << 32u64) | cpu.r[2].to_u64()
+        let kind = t.pick(3u64)
+        let want = match kind {
+            0u64 => a.wrapping_add(b)
+            1u64 => a.wrapping_sub(b)
+            _ => 0u64.wrapping_sub(b)
+        }
+        let op: Alu = match kind {
+            0u64 => .Addc
+            1u64 => .Subc
+            _ => .Negc
+        }
+        cpu.set_t(false)
+        alu(mut cpu, op, 2u8, 0u8)
+        alu(mut cpu, op, 3u8, 1u8)
+        ((cpu.r[1].to_u64() << 32u64) | cpu.r[0].to_u64()) == want
+    })
+}
+
+test "audit_shift_by_minus_32" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        for (count, value, shad, shld) in [
+            (0xFFFF_FFE0u32, 0x8000_0001u32, 0xFFFF_FFFFu32, 0u32),
+            (0xFFFF_FFE0u32, 0x7FFF_FFFFu32, 0u32, 0u32),
+            (0x8000_0000u32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0u32),
+            (0xFFFF_FFE1u32, 0x8000_0000u32, 0xFFFF_FFFFu32, 1u32),
+            (0xFFFF_FFFFu32, 0x8000_0000u32, 0xC000_0000u32, 0x4000_0000u32),
+            (0u32, 0x8000_0001u32, 0x8000_0001u32, 0x8000_0001u32),
+            (0x7FFF_FFE0u32, 0x8000_0001u32, 0x8000_0001u32, 0x8000_0001u32),
+            (31u32, 3u32, SIGN, SIGN),
+        ] {
+            let cpu = bc_core.CpuState.new(BASE)
+            cpu.r[1] = count
+            cpu.r[2] = value
+            cpu.r[3] = value
+            program(mut ram, [0x421Cu16, 0x431Du16])?
+            let _ = run_steps(mut cpu, mut ram, 2u64)?
+            assert cpu.r[2] == shad && cpu.r[3] == shld
+        }
+    }
+}
+
+// The manual's 32 by 32 signed program and its 64 by 32 unsigned program.
+test "audit_div1_programs_against_native_division" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let signed = BASE + 0x100u32
+        let unsigned = BASE + 0x200u32
+        for (i, w) in [(0u32, 0x6323u16), (1u32, 0x4324u16), (2u32, 0x311Au16), (3u32, 0x233Au16), (4u32, 0x323Au16), (5u32, 0x2107u16)] {
+            ram.write_ram_u16(signed + i * 2u32, w)?
+        }
+        ram.write_ram_u16(unsigned, 0x0019u16)?
+        for i in 0u32..32u32 {
+            for start in [signed + 12u32, unsigned + 2u32] {
+                ram.write_ram_u16(start + i * 4u32, 0x4224u16)?
+                ram.write_ram_u16(start + i * 4u32 + 2u32, 0x3104u16)?
+            }
+        }
+        ram.write_ram_u16(signed + 140u32, 0x4224u16)?
+        ram.write_ram_u16(signed + 142u32, 0x323Eu16)?
+        ram.write_ram_u16(unsigned + 130u32, 0x4224u16)?
+        verify.property(verify.TrialOptions { seed: 0xD1Fu64, trials: 3000u64 }, { mut t =>
+            let cpu = bc_core.CpuState.new(signed)
+            let a = edgy(mut t)
+            let b = edgy(mut t)
+            if b == 0u32 { return true }
+            cpu.sr = SR_KERNEL | (t.draw<u32>() & 0x301u32)
+            cpu.r[0] = b
+            cpu.r[2] = a
+            let _ = run_steps(mut cpu, mut ram, 72u64) ?? { return false }
+            // INT_MIN / -1 wraps, as the 32-bit quotient register does.
+            let quotient = (a.to_i32().to_i64() / b.to_i32().to_i64()).to_u64() & 0xFFFF_FFFFu64
+            if cpu.r[2].to_u64() != quotient { return false }
+
+            let high = edgy(mut t) % b
+            let dividend = (high.to_u64() << 32u64) | a.to_u64()
+            cpu.pc = unsigned
+            cpu.r[1] = high
+            cpu.r[2] = a
+            let _ = run_steps(mut cpu, mut ram, 66u64) ?? { return false }
+            // The remainder is off by one divisor when the last quotient bit is 0.
+            let rest = if cpu.t_flag() || (cpu.r[2] & 1u32) == 1u32 { cpu.r[1] } else { cpu.r[1].wrapping_add(b) }
+            cpu.r[2].to_u64() == dividend / b.to_u64() && rest.to_u64() == dividend % b.to_u64()
+        })
+    }
+}
+
+test "audit_memory_widths_extension_and_aliasing" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let at = BASE + 0x100u32
+        for (k, size, raw_value, loaded) in [(0u16, 1u32, 0x8Fu32, 0xFFFF_FF8Fu32), (1u16, 2u32, 0x8F01u32, 0xFFFF_8F01u32),
+            (2u16, 4u32, 0x8F01_0203u32, 0x8F01_0203u32)] {
+            let cpu = bc_core.CpuState.new(BASE)
+            // MOV.x R1,@-R1 stores the undecremented value.
+            cpu.r[1] = at + size
+            program(mut ram, [0x2114u16 + k])?
+            let _ = step(mut cpu, mut ram)?
+            assert cpu.r[1] == at
+            let stored = bc_core.mem_read_u32(ram, at)?
+            assert (stored ^ (at + size)) & (0xFFFF_FFFFu32 >> (32u32 - size * 8u32)) == 0u32
+
+            // MOV.x @R1+,R1: the loaded value beats the increment.
+            bc_core.mem_write_u32(mut ram, at, 0x7777_7777u32)?
+            bc_core.mem_write_u32(mut ram, at, raw_value)?
+            program(mut ram, [0x6114u16 + k, 0x6324u16 + k, 0x6420u16 + k, 0x052Cu16 + k])?
+            cpu.pc = BASE
+            let _ = step(mut cpu, mut ram)?
+            assert cpu.r[1] == loaded
+            // @Rm+, @Rm and @(R0,Rm) extend alike.
+            cpu.r[2] = at
+            let _ = step(mut cpu, mut ram)?
+            assert cpu.r[3] == loaded && cpu.r[2] == at + size
+            cpu.r[2] = at
+            cpu.r[0] = 0u32
+            let _ = run_steps(mut cpu, mut ram, 2u64)?
+            assert cpu.r[4] == loaded && cpu.r[5] == loaded
+        }
+    }
+}
+
+test "audit_pc_relative_loads_at_both_alignments" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        for i in 0u32..64u32 { ram.write_ram_u16(BASE + i * 2u32, (0x8000u32 + i).to_u16())? }
+        for pc in [BASE, BASE + 2u32, BASE + 4u32, BASE + 6u32] {
+            let cpu = bc_core.CpuState.new(pc)
+            program(mut ram, [])?
+            for (i, w) in [(0u32, 0x9105u16)] { ram.write_ram_u16(pc + i, w)? }
+            let _ = step(mut cpu, mut ram)?
+            assert cpu.r[1] == 0xFFFF_8000u32 + (pc - BASE) / 2u32 + 7u32
+            let base = (pc / 4u32) * 4u32 + 4u32 + 5u32 * 4u32
+            ram.write_ram_u16(pc, 0xD205u16)?
+            cpu.pc = pc
+            let _ = step(mut cpu, mut ram)?
+            assert cpu.r[2] == ram.read_ram_u32(base)?
+            ram.write_ram_u16(pc, 0xC705u16)?
+            cpu.pc = pc
+            let _ = step(mut cpu, mut ram)?
+            assert cpu.r[0] == base
+            ram.write_ram_u16(pc, (0x8000u32 + (pc - BASE) / 2u32).to_u16())?
+        }
+    }
+}
+
+test "audit_tas_and_bank_transfers" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        for (old, t) in [(0u8, true), (0x80u8, false), (1u8, false)] {
+            let cpu = bc_core.CpuState.new(BASE)
+            cpu.r[1] = BASE + 0x101u32
+            ram.write_ram_u8(BASE + 0x101u32, old)
+            program(mut ram, [0x411Bu16])?
+            let _ = step(mut cpu, mut ram)?
+            assert cpu.t_flag() == t && ram.read_ram_u8(BASE + 0x101u32) == (old | 0x80u8)
+        }
+        // Rn_BANK always names the inactive bank.
+        for sr in [SR_KERNEL, SR_KERNEL | bc_core.SR_RB] {
+            for i in 0u16..8u16 {
+                let cpu = bc_core.CpuState.new(BASE)
+                cpu.sr = sr
+                cpu.r[9] = 0xABCD_0000u32 + i.to_u32()
+                cpu.r[10] = BASE + 0x108u32
+                // LDC R9,Ri_BANK / STC.L Ri_BANK,@-R10 / LDC.L @R10+,Ri_BANK / STC Ri_BANK,R11
+                program(mut ram, [0x498Eu16 | (i << 4u16), 0x4A83u16 | (i << 4u16), 0x4A87u16 | (i << 4u16), 0x0B82u16 | (i << 4u16)])?
+                let _ = run_steps(mut cpu, mut ram, 2u64)?
+                assert cpu.r_bank[i.to_u64()] == cpu.r[9] && cpu.r[i.to_u64()] == 0u32 && cpu.r[10] == BASE + 0x104u32
+                assert ram.read_ram_u32(BASE + 0x104u32)? == cpu.r[9]
+                ram.write_ram_u32(BASE + 0x104u32, 5u32)?
+                let _ = run_steps(mut cpu, mut ram, 2u64)?
+                assert cpu.r[11] == 5u32 && cpu.r[10] == BASE + 0x108u32
+            }
+        }
+        // LDC.L @R3+,SR updates the pointer in the old bank. LDS.L to FPSCR swaps FR and XF.
+        let cpu = bc_core.CpuState.new(BASE)
+        cpu.r[3] = BASE + 0x100u32
+        cpu.r[12] = BASE + 0x104u32
+        cpu.fr[7] = 1u32
+        cpu.xf[7] = 2u32
+        ram.write_ram_u32(BASE + 0x100u32, 0xFFFF_FFFFu32)?
+        ram.write_ram_u32(BASE + 0x104u32, 0xFFFF_FFFFu32)?
+        program(mut ram, [0x4C66u16, 0x046Au16, 0x4307u16])?
+        let _ = run_steps(mut cpu, mut ram, 3u64)?
+        assert cpu.r_bank[3] == BASE + 0x104u32 && cpu.r[3] == 0u32 && cpu.sr == 0x7000_83F3u32
+        assert cpu.r_bank[4] == 0x003F_FFFFu32 && cpu.fr[7] == 2u32 && cpu.xf[7] == 1u32
+    }
+}
+
+// The manual's MACL/MACW listings on 32-bit halves.
+@overflow(wrap)
+fn manual_mac(mut cpu: bc_core.CpuState, a: u32, b: u32, long: bool) {
+    let product = long_multiply(a, b, true)
+    let lo = product.to_u32()
+    let hi = (product / 0x1_0000_0000u64).to_u32()
+    let sum = cpu.macl + lo
+    let carry = if sum < lo { 1u32 } else { 0u32 }
+    if !cpu.s_flag() {
+        cpu.mach = cpu.mach + hi + carry
+        cpu.macl = sum
+    } else if long {
+        let top = hi + carry + sign_extend(cpu.mach, 16u32)
+        if top >= SIGN && top < 0xFFFF_8000u32 { top = 0xFFFF_8000u32; sum = 0u32 }
+        if top < SIGN && top > 0x7FFFu32 { top = 0x7FFFu32; sum = 0xFFFF_FFFFu32 }
+        cpu.mach = (cpu.mach & 0xFFFF_0000u32) | (top & 0xFFFFu32)
+        cpu.macl = sum
+    } else {
+        let overflow = (cpu.macl >= SIGN) == (lo >= SIGN) && (sum >= SIGN) != (lo >= SIGN)
+        // "If overflow occurs, the LSB of the MACH register is set to 1."
+        if overflow { cpu.mach = cpu.mach | 1u32 }
+        cpu.macl = if overflow { if lo >= SIGN { SIGN } else { 0x7FFF_FFFFu32 } } else { sum }
+    }
+}
+
+test "audit_mac_property_against_manual" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        verify.property(verify.TrialOptions { seed: 0x3ACu64, trials: 12000u64 }, { mut t =>
+            let long = t.bool()
+            let size = if long { 4u32 } else { 2u32 }
+            let same = t.pick(4u64) == 0u64
+            let cpu = bc_core.CpuState.new(BASE)
+            let at = BASE + 0x100u32
+            let first = edgy(mut t)
+            let second = edgy(mut t)
+            cpu.mach = edgy(mut t)
+            cpu.macl = edgy(mut t)
+            cpu.set_s(t.bool())
+            cpu.r[1] = at
+            cpu.r[2] = at + size
+            let m = if same { 1u16 } else { 2u16 }
+            ram.write_ram_u16(BASE, (if long { 0x010Fu16 } else { 0x410Fu16 }) | (m << 4u16)) ?? { return false }
+            if long {
+                ram.write_ram_u32(at, first) ?? { return false }
+                ram.write_ram_u32(at + 4u32, second) ?? { return false }
+            } else {
+                ram.write_ram_u16(at, first.to_u16()) ?? { return false }
+                ram.write_ram_u16(at + 2u32, second.to_u16()) ?? { return false }
+                first = sign_extend(first, 16u32)
+                second = sign_extend(second, 16u32)
+            }
+            let want = cpu.clone()
+            manual_mac(mut want, first, second, long)
+            // @R1+,@R1+ reads consecutive operands and moves the pointer twice.
+            want.r[1] = at + (if same { size * 2u32 } else { size })
+            if !same { want.r[2] = at + size * 2u32 }
+            commit(mut want)
+            attempt(mut cpu, mut ram) is .None && cpu == want
+        })
+    }
+}
+
+// "The SH-4 does not support endian conversion for the 64-bit data format", so
+// the high word (even register) sits at the lower address (manual 2.5).
+test "audit_fmov_pairs_keep_the_even_register_at_the_lower_address" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let at = BASE + 0x100u32
+        // Loads into DR4 and XD4: @R1, @R1+, @(R0,R1).
+        for (raw, bump) in [(0xF418u16, 0u32), (0xF419u16, 8u32), (0xF416u16, 0u32), (0xF518u16, 0u32), (0xF519u16, 8u32), (0xF516u16, 0u32)] {
+            let cpu = bc_core.CpuState.new(BASE)
+            cpu.set_fpscr(FP_SZ)
+            cpu.r[1] = at
+            ram.write_ram_u32(at, 0x1111_1111u32)?
+            ram.write_ram_u32(at + 4u32, 0x2222_2222u32)?
+            program(mut ram, [raw])?
+            let _ = step(mut cpu, mut ram)?
+            let want = bc_core.CpuState.new(BASE + 2u32)
+            want.set_fpscr(FP_SZ)
+            want.cycles = 1u64
+            want.r[1] = at + bump
+            if raw < 0xF500u16 {
+                want.fr[4] = 0x1111_1111u32
+                want.fr[5] = 0x2222_2222u32
+            } else {
+                want.xf[4] = 0x1111_1111u32
+                want.xf[5] = 0x2222_2222u32
+            }
+            assert cpu == want
+        }
+        // Stores of DR6 and XD6: @R1, @-R1, @(R0,R1).
+        for (raw, drop, first) in [(0xF16Au16, 0u32, 0xA0u32), (0xF16Bu16, 8u32, 0xA0u32), (0xF167u16, 0u32, 0xA0u32),
+            (0xF17Au16, 0u32, 0xB0u32), (0xF17Bu16, 8u32, 0xB0u32), (0xF177u16, 0u32, 0xB0u32)] {
+            let cpu = bc_core.CpuState.new(BASE)
+            cpu.set_fpscr(FP_SZ)
+            cpu.r[1] = at + drop
+            for i in 0u64..16u64 {
+                cpu.fr[i] = 0x9Au32 + i.to_u32()
+                cpu.xf[i] = 0xAAu32 + i.to_u32()
+            }
+            program(mut ram, [raw])?
+            let _ = step(mut cpu, mut ram)?
+            assert cpu.r[1] == at
+            assert ram.read_ram_u32(at)? == first && ram.read_ram_u32(at + 4u32)? == first + 1u32
+        }
+    }
+}
+
+// Every KallistiOS and Katana matrix load relies on this: float[4][4] in memory
+// order, pair loads into XMTRX, then FTRV.
+test "audit_matrix_loaded_with_pair_moves_transforms_correctly" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let cpu = bc_core.CpuState.new(BASE)
+        let words: Vec<u16> = [0xF3FDu16] // FSCHG
+        for k in 0u16..8u16 { words.push(0xF119u16 | (k << 9u16)) } // FMOV @R1+,XD(2k)
+        words.push(0xF3FDu16)
+        for k in 0u16..4u16 { words.push(0xF029u16 | (k << 8u16)) } // FMOV.S @R2+,FRk
+        words.push(0xF1FDu16) // FTRV XMTRX,FV0
+        program(mut ram, words)?
+        cpu.r[1] = BASE + 0x100u32
+        cpu.r[2] = BASE + 0x180u32
+        for i in 0u32..16u32 { ram.write_ram_u32(BASE + 0x100u32 + i * 4u32, std.f32.to_bits((i * i + 1u32).to_f32()))? }
+        for i in 0u32..4u32 { ram.write_ram_u32(BASE + 0x180u32 + i * 4u32, std.f32.to_bits((i + 1u32).to_f32()))? }
+        let _ = run_steps(mut cpu, mut ram, words.len())?
+        for row in 0u32..4u32 {
+            let want = 0u32
+            for column in 0u32..4u32 {
+                let i = column * 4u32 + row
+                want = want + (i * i + 1u32) * (column + 1u32)
+            }
+            assert cpu.get_f32(row.to_u8()) == want.to_f32()
+        }
+    }
+}
+
+test "audit_fmov_pair_requires_quadword_alignment" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        for raw in [0xF418u16, 0xF419u16, 0xF516u16, 0xF14Au16, 0xF14Bu16, 0xF157u16] {
+            for off in [1u32, 2u32, 4u32, 6u32] {
+                let cpu = bc_core.CpuState.new(BASE)
+                cpu.set_fpscr(FP_SZ)
+                cpu.r[1] = BASE + 0x100u32 + off
+                cpu.fr[4] = 0xAAAA_AAAAu32
+                program(mut ram, [raw])?
+                let before = cpu.clone()
+                let addr = if raw == 0xF14Bu16 { cpu.r[1] - 8u32 } else { cpu.r[1] }
+                assert attempt(mut cpu, mut ram) == Option.Some(bc_core.GuestTrap.AlignmentFault { addr, size: 8u8 })
+                assert cpu == before && ram.read_ram_u32(BASE + 0x100u32)? == 0u32 && ram.read_ram_u32(BASE + 0x104u32)? == 0u32
+            }
+        }
+    }
+}
+
+// An independent FPU model for the property tests: operand classes from the
+// manual's tables and integer-only arithmetic for everything that rounds.
+@derive(Copy, Eq)
+enum Kind { Norm, Zero, Inf, Denorm, Quiet, Signal }
+
+@derive(Copy)
+struct Mode { double: bool, dn: bool, truncate: bool }
+
+// Magnitude is sig * 2^e with bit 62 of sig set. Bit 0 is sticky.
+@derive(Copy)
+struct Operand { kind: Kind, neg: bool, sig: u64, e: i64 }
+
+@derive(Copy, Eq)
+struct Want { bits: u64, cause: u32, possible: u32 }
+
+fn Mode.fraction(mode: Mode) -> u64 { if mode.double { 52u64 } else { 23u64 } }
+fn Mode.top(mode: Mode) -> u64 { if mode.double { 0x7FFu64 } else { 0xFFu64 } }
+fn Mode.bias(mode: Mode) -> i64 { if mode.double { 1023i64 } else { 127i64 } }
+
+@overflow(wrap)
+fn Mode.signed(mode: Mode, neg: bool, bits: u64) -> u64 {
+    if neg { bits | (1u64 << (if mode.double { 63u64 } else { 31u64 })) } else { bits }
+}
+
+@overflow(wrap)
+fn Mode.inf(mode: Mode, neg: bool) -> u64 { mode.signed(neg, mode.top() << mode.fraction()) }
+
+fn Mode.nan(mode: Mode) -> u64 { if mode.double { 0x7FF7_FFFF_FFFF_FFFFu64 } else { 0x7FBF_FFFFu64 } }
+
+fn plain(bits: u64) -> Want { Want { bits, cause: 0u32, possible: 0u32 } }
+fn Mode.fault(mode: Mode, cause: u32) -> Want { Want { bits: mode.nan(), cause, possible: 0u32 } }
+
+// data_type_of() from the manual. The top fraction bit marks a signaling NaN.
+@overflow(wrap)
+fn unpack(bits: u64, mode: Mode) -> Operand {
+    let fraction = mode.fraction()
+    let exponent = (bits >> fraction) & mode.top()
+    let rest = bits & ((1u64 << fraction) - 1u64)
+    let neg = mode.signed(true, bits) == bits
+    let kind: Kind = if exponent == mode.top() {
+        if rest == 0u64 { .Inf } else if (rest >> (fraction - 1u64)) == 1u64 { .Signal } else { .Quiet }
+    } else if exponent == 0u64 {
+        if rest == 0u64 || mode.dn { .Zero } else { .Denorm }
+    } else {
+        .Norm
+    }
+    Operand { kind, neg, sig: (rest | (1u64 << fraction)) << (62u64 - fraction), e: exponent.to_i64() - mode.bias() - 62i64 }
+}
+
+@overflow(wrap)
+fn soft_mul(a: Operand, b: Operand) -> Operand {
+    let (x, y) = (a.sig >> 10u64, b.sig >> 10u64)
+    let low = 0xFFFF_FFFFu64
+    let bottom = (x & low) * (y & low)
+    let middle = (x >> 32u64) * (y & low) + (x & low) * (y >> 32u64) + (bottom >> 32u64)
+    let sig = (((x >> 32u64) * (y >> 32u64)) << 22u64) + (middle >> 10u64)
+    let e = a.e + b.e + 62i64
+    let lost = (middle & 0x3FFu64) != 0u64 || (bottom & low) != 0u64
+    if sig >= 0x8000_0000_0000_0000u64 {
+        lost = lost || (sig & 1u64) != 0u64
+        sig = sig >> 1u64
+        e = e + 1i64
+    }
+    Operand { kind: .Norm, neg: a.neg != b.neg, sig: if lost { sig | 1u64 } else { sig }, e }
+}
+
+@overflow(wrap)
+fn soft_div(a: Operand, b: Operand) -> Operand {
+    let rem = a.sig
+    let sig = 0u64
+    let e = a.e - b.e - 62i64
+    if rem < b.sig {
+        rem = rem << 1u64
+        e = e - 1i64
+    }
+    for _ in 0u64..63u64 {
+        sig = sig << 1u64
+        if rem >= b.sig {
+            rem = rem - b.sig
+            sig = sig | 1u64
+        }
+        rem = rem << 1u64
+    }
+    Operand { kind: .Norm, neg: a.neg != b.neg, sig: if rem == 0u64 { sig } else { sig | 1u64 }, e }
+}
+
+@overflow(wrap)
+fn soft_add(a: Operand, b: Operand) -> Operand {
+    let swap = b.e > a.e || (b.e == a.e && b.sig > a.sig)
+    let (x, y) = if swap { (b, a) } else { (a, b) }
+    let distance = (x.e - y.e).to_u64()
+    let small = if distance > 62u64 { 1u64 } else {
+        let kept = y.sig >> distance
+        if (kept << distance) == y.sig { kept } else { kept | 1u64 }
+    }
+    let sig = if x.neg == y.neg { x.sig + small } else { x.sig - small }
+    let e = x.e
+    if sig == 0u64 { return Operand { kind: .Zero, neg: false, sig, e } }
+    if sig >= 0x8000_0000_0000_0000u64 {
+        sig = (sig >> 1u64) | (sig & 1u64)
+        e = e + 1i64
+    }
+    while sig < 0x4000_0000_0000_0000u64 {
+        sig = sig << 1u64
+        e = e - 1i64
+    }
+    Operand { kind: .Norm, neg: x.neg, sig, e }
+}
+
+// One root bit per pair of radicand bits.
+@overflow(wrap)
+fn soft_sqrt(a: Operand) -> Operand {
+    let odd = (a.e & 1i64) != 0i64
+    let radicand = if odd { a.sig << 1u64 } else { a.sig }
+    let rem = 0u64
+    let root = 0u64
+    for i in 0u64..60u64 {
+        let pair = if i < 32u64 { (radicand >> (62u64 - 2u64 * i)) & 3u64 } else { 0u64 }
+        rem = (rem << 2u64) | pair
+        root = root << 1u64
+        if rem > root * 2u64 {
+            rem = rem - root * 2u64 - 1u64
+            root = root + 1u64
+        }
+    }
+    // The root has 60 bits, 28 of them below the binary point.
+    let e = (if odd { a.e - 1i64 } else { a.e }) / 2i64 - 31i64
+    Operand { kind: .Norm, neg: false, sig: (root << 3u64) | (if rem == 0u64 { 0u64 } else { 1u64 }), e }
+}
+
+// Round once, then apply check_single_exception() / check_double_exception().
+@overflow(wrap)
+fn soft_round(a: Operand, mode: Mode, possible: u32) -> Want {
+    if a.kind == Kind.Zero { return Want { bits: mode.signed(a.neg, 0u64), cause: 0u32, possible } }
+    let biased = a.e + 62i64 + mode.bias()
+    let drop = 62u64 - mode.fraction()
+    let sig = a.sig
+    if biased < 1i64 {
+        drop = drop + (1i64 - biased).to_u64()
+        biased = 1i64
+        // Less than half of the smallest denormal.
+        if drop > 63u64 {
+            drop = 63u64
+            sig = 1u64
+        }
+    }
+    let kept = sig >> drop
+    let rest = sig - (kept << drop)
+    let half = 1u64 << (drop - 1u64)
+    if !mode.truncate && (rest > half || (rest == half && (kept & 1u64) == 1u64)) { kept = kept + 1u64 }
+    let bits = ((biased.to_u64() - 1u64) << mode.fraction()) + kept
+    let normal = 1u64 << mode.fraction()
+    let cause = if rest == 0u64 { 0u32 } else { INEXACT }
+    if bits >= mode.inf(false) {
+        bits = if mode.truncate { mode.inf(false) - 1u64 } else { mode.inf(false) }
+        cause = OVERFLOW | INEXACT
+    }
+    if bits < normal && bits != 0u64 && mode.dn {
+        bits = 0u64
+        cause = INEXACT
+    }
+    if bits < normal && cause != 0u32 { cause = cause | UNDERFLOW }
+    Want { bits: mode.signed(a.neg, bits), cause, possible }
+}
+
+// Tables of 9.26 FADD, 9.30 FDIV, 9.39 FMUL and 9.47 FSUB. `n` op `m`.
+fn manual_binary(op: FloatOp, n: Operand, m0: Operand, mode: Mode) -> Want {
+    let m = m0
+    if n.kind == Kind.Signal || m.kind == Kind.Signal { return mode.fault(INVALID) }
+    if n.kind == Kind.Quiet || m.kind == Kind.Quiet { return plain(mode.nan()) }
+    if op == FloatOp.Fsub { m.neg = !m.neg }
+    let sign = n.neg != m.neg
+    if op == FloatOp.Fdiv && m.kind == Kind.Zero && (n.kind == Kind.Norm || n.kind == Kind.Denorm) {
+        return Want { bits: mode.inf(sign), cause: ZERO_DIVIDE, possible: 0u32 }
+    }
+    if n.kind == Kind.Denorm || m.kind == Kind.Denorm { return mode.fault(FPU_ERROR) }
+    if n.kind == Kind.Norm && m.kind == Kind.Norm {
+        let exact = match op {
+            .Fmul => soft_mul(n, m)
+            .Fdiv => soft_div(n, m)
+            _ => soft_add(n, m)
+        }
+        return soft_round(exact, mode, 7u32)
+    }
+    match op {
+        .Fmul => {
+            if n.kind == Kind.Inf || m.kind == Kind.Inf {
+                if n.kind == Kind.Zero || m.kind == Kind.Zero { mode.fault(INVALID) } else { plain(mode.inf(sign)) }
+            } else {
+                plain(mode.signed(sign, 0u64))
+            }
+        }
+        .Fdiv => {
+            if n.kind == m.kind { mode.fault(INVALID) }
+            else if n.kind == Kind.Inf { plain(mode.inf(sign)) }
+            else { plain(mode.signed(sign, 0u64)) }
+        }
+        _ => {
+            if n.kind == Kind.Inf && m.kind == Kind.Inf && sign { mode.fault(INVALID) }
+            else if n.kind == Kind.Inf { plain(mode.inf(n.neg)) }
+            else if m.kind == Kind.Inf { plain(mode.inf(m.neg)) }
+            else if n.kind == Kind.Norm { soft_round(n, mode, 0u32) }
+            else if m.kind == Kind.Norm { soft_round(m, mode, 0u32) }
+            else { plain(mode.signed(n.neg && m.neg, 0u64)) }
+        }
+    }
+}
+
+// 9.36 FMAC. The product is exact and the sum rounds once.
+fn manual_fmac(a: Operand, b: Operand, c: Operand, mode: Mode) -> Want {
+    if a.kind == Kind.Signal || b.kind == Kind.Signal || c.kind == Kind.Signal { return mode.fault(INVALID) }
+    let product = manual_binary(.Fmul, a, b, mode)
+    // The class of the product, ignoring rounding.
+    if a.kind != Kind.Norm || b.kind != Kind.Norm {
+        if product.bits == mode.nan() { return product }
+    }
+    if c.kind == Kind.Quiet { return plain(mode.nan()) }
+    if c.kind == Kind.Denorm { return mode.fault(FPU_ERROR) }
+    let sign = a.neg != b.neg
+    if a.kind == Kind.Inf || b.kind == Kind.Inf {
+        return if c.kind == Kind.Inf && c.neg != sign { mode.fault(INVALID) } else { plain(mode.inf(sign)) }
+    }
+    if c.kind == Kind.Inf { return plain(mode.inf(c.neg)) }
+    if a.kind == Kind.Zero || b.kind == Kind.Zero {
+        return if c.kind == Kind.Zero { plain(mode.signed(sign && c.neg, 0u64)) } else { soft_round(c, mode, 0u32) }
+    }
+    soft_round(if c.kind == Kind.Zero { soft_mul(a, b) } else { soft_add(soft_mul(a, b), c) }, mode, 7u32)
+}
+
+const FLOATS: [u32; 20] = [0u32, 0x8000_0000u32, 1u32, 0x8000_0001u32, 0x007F_FFFFu32, 0x0080_0000u32, 0x8080_0000u32,
+    0x3F80_0000u32, 0xBF80_0000u32, 0x3F80_0001u32, 0x7F7F_FFFFu32, 0xFF7F_FFFFu32, 0x7F80_0000u32, 0xFF80_0000u32,
+    0x7F80_0001u32, 0xFFBF_FFFFu32, 0x7FC0_0000u32, 0xFFFF_FFFFu32, 0x4B80_0000u32, 0x3380_0000u32]
+
+fn float_bits(mut t: std.Tape) -> u32 {
+    match t.pick(4u64) {
+        0u64 => FLOATS[t.pick(20u64)]
+        // Near 1.0, so sums overlap and cancel.
+        1u64 => (t.draw<u32>() & 0x807F_FFFFu32) | ((115u32 + t.pick(24u64).to_u32()) * 0x80_0000u32)
+        // Near the bottom of the normal range, so products underflow.
+        2u64 => (t.draw<u32>() & 0x807F_FFFFu32) | ((50u32 + t.pick(28u64).to_u32()) * 0x80_0000u32)
+        _ => t.draw<u32>()
+    }
+}
+
+fn double_bits(mut t: std.Tape) -> u64 {
+    match t.pick(5u64) {
+        0u64 => {
+            let x = FLOATS[t.pick(20u64)]
+            let low = [0u64, 1u64, 0xFFFF_FFFFu64][t.pick(3u64)]
+            let sign = (x & SIGN).to_u64() * 0x1_0000_0000u64
+            let mag = x & 0x7FFF_FFFFu32
+            // The same class, widened to binary64.
+            if mag >= 0x7F80_0000u32 {
+                sign | 0x7FF0_0000_0000_0000u64 | (mag - 0x7F80_0000u32).to_u64() * 0x2000_0000u64
+            } else if mag < 0x80_0000u32 {
+                if mag == 0u32 { sign | low } else { sign | mag.to_u64() * 0x2000_0000u64 | low }
+            } else {
+                sign | std.f64.to_bits(std.f32.from_bits(mag).to_f64()) | low
+            }
+        }
+        1u64 => (t.draw<u64>() & 0x800F_FFFF_FFFF_FFFFu64) | (1010u64 + t.pick(28u64)) * 0x10_0000_0000_0000u64
+        2u64 => (t.draw<u64>() & 0x800F_FFFF_FFFF_FFFFu64) | (480u64 + t.pick(64u64)) * 0x10_0000_0000_0000u64
+        // The smallest normal numbers, whose rounding errors are subnormal.
+        3u64 => (t.draw<u64>() & 0x800F_FFFF_FFFF_FFFFu64) | (1u64 + t.pick(3u64)) * 0x10_0000_0000_0000u64
+        _ => t.draw<u64>()
+    }
+}
+
+fn set_float(mut cpu: bc_core.CpuState, reg: u64, bits: u64, double: bool) {
+    if double {
+        cpu.fr[reg] = (bits / 0x1_0000_0000u64).to_u32()
+        cpu.fr[reg + 1u64] = (bits % 0x1_0000_0000u64).to_u32()
+    } else {
+        cpu.fr[reg] = bits.to_u32()
+    }
+}
+
+fn get_float(cpu: bc_core.CpuState, reg: u64, double: bool) -> u64 {
+    if double { cpu.fr[reg].to_u64() * 0x1_0000_0000u64 + cpu.fr[reg + 1u64].to_u64() } else { cpu.fr[reg].to_u64() }
+}
+
+fn status(fpscr: u32, cause: u32) -> u32 {
+    (fpscr & 0xFFFC_0FFFu32) | (cause * 4096u32) | ((cause & 31u32) * 4u32)
+}
+
+fn drawn(mut t: std.Tape, double: bool) -> u64 {
+    if double { double_bits(mut t) } else { float_bits(mut t).to_u64() }
+}
+
+// Runs `raw` and checks the destination, FPSCR and trap against `want`.
+// With `to` = 16 the result goes to FPUL.
+fn agrees(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, raw: u16, to: u64, double: bool, want: Want) -> bool
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+{
+    ram.write_ram_u16(BASE, raw) ?? { return false }
+    let before = cpu.clone()
+    let enabled = (cpu.fpscr >> 7u32) & 31u32
+    let traps = want.cause == FPU_ERROR || (enabled & (want.cause | want.possible)) != 0u32
+    let trap = attempt(mut cpu, mut ram)
+    before.fpscr = status(before.fpscr, want.cause)
+    if traps { return trap == Option.Some(bc_core.GuestTrap.FpuException { pc: BASE }) && cpu == before }
+    if to == 16u64 { before.fpul = want.bits.to_u32() } else { set_float(mut before, to, want.bits, double) }
+    commit(mut before)
+    trap is .None && cpu == before
+}
+
+fn random_mode(mut cpu: bc_core.CpuState, mut t: std.Tape, double: bool) -> Mode {
+    let mode = Mode { double, dn: t.bool(), truncate: t.bool() }
+    let enables = if t.pick(4u64) == 0u64 { t.pick(32u64).to_u32() * 128u32 } else { 0u32 }
+    cpu.set_fpscr(enables | (if double { FP_PR } else { 0u32 }) | (if mode.dn { FP_DN } else { 0u32 })
+        | (if mode.truncate { 1u32 } else { 0u32 }) | (t.pick(64u64).to_u32() * 4096u32) | (t.pick(32u64).to_u32() * 4u32))
+    mode
+}
+
+test "audit_fpu_arithmetic_property_against_integer_softfloat" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        verify.property(verify.TrialOptions { seed: 0xF64u64, trials: 120000u64 }, { mut t =>
+            let cpu = bc_core.CpuState.new(BASE)
+            let double = t.bool()
+            let mode = random_mode(mut cpu, mut t, double)
+            let which = t.pick(4u64)
+            let op: FloatOp = [FloatOp.Fadd, FloatOp.Fsub, FloatOp.Fmul, FloatOp.Fdiv][which]
+            let a = drawn(mut t, double)
+            // Neighbours of the first operand cancel, and give quotients near 1.
+            let b = if t.pick(6u64) == 0u64 { a ^ t.pick(8u64) } else { drawn(mut t, double) }
+            set_float(mut cpu, 4u64, a, double)
+            set_float(mut cpu, 2u64, b, double)
+            let want = manual_binary(op, unpack(a, mode), unpack(b, mode), mode)
+            agrees(mut cpu, mut ram, 0xF420u16 + which.to_u16(), 4u64, double, want)
+        })
+        // Results near both ends of the binary64 range. Values between the
+        // largest number and 2^1024 truncate without overflowing.
+        let edges = [0x7FEF_FFFF_FFFF_FFFFu64, 0xFFEF_FFFF_FFFF_FFFFu64, 0x7C90_0000_0000_0000u64, 0x7CA0_0000_0000_0000u64,
+            0x7C9F_FFFF_FFFF_FFFFu64, 0x3FF0_0000_0000_0001u64, 0x3FEF_FFFF_FFFF_FFFFu64, 0x7FE0_0000_0000_0000u64, 0x0010_0000_0000_0000u64,
+            0x8010_0000_0000_0001u64, 0x3CA0_0000_0000_0000u64, 0x4000_0000_0000_0000u64, 0xC330_0000_0000_0001u64, 0x7FEF_FFFF_FFFF_FFFEu64]
+        for truncate in [false, true] {
+            for dn in [false, true] {
+                let mode = Mode { double: true, dn, truncate }
+                for a in edges {
+                    for b in edges {
+                        for which in 0u64..4u64 {
+                            let op: FloatOp = [FloatOp.Fadd, FloatOp.Fsub, FloatOp.Fmul, FloatOp.Fdiv][which]
+                            let cpu = bc_core.CpuState.new(BASE)
+                            cpu.set_fpscr(FP_PR | (if dn { FP_DN } else { 0u32 }) | (if truncate { 1u32 } else { 0u32 }))
+                            set_float(mut cpu, 4u64, a, true)
+                            set_float(mut cpu, 2u64, b, true)
+                            let want = manual_binary(op, unpack(a, mode), unpack(b, mode), mode)
+                            assert agrees(mut cpu, mut ram, 0xF420u16 + which.to_u16(), 4u64, true, want)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "audit_fmac_property_rounds_once" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        verify.property(verify.TrialOptions { seed: 0xFACu64, trials: 80000u64 }, { mut t =>
+            let cpu = bc_core.CpuState.new(BASE)
+            let mode = random_mode(mut cpu, mut t, false)
+            let x = float_bits(mut t)
+            let y = float_bits(mut t)
+            let z = float_bits(mut t)
+            if t.bool() {
+                // An addend about 24 or 48 bits away from the product lands on ties.
+                let product = manual_binary(.Fmul, unpack(x.to_u64(), mode), unpack(y.to_u64(), mode), mode).bits.to_u32()
+                let shift = (t.pick(56u64).to_u32() + 1u32) * 0x80_0000u32
+                let mag = product & 0x7F80_0000u32
+                if mag > shift { z = (z & SIGN) | (mag - shift) | t.pick(3u64).to_u32() }
+            }
+            cpu.fr[0] = x
+            cpu.fr[5] = y
+            cpu.fr[6] = z
+            let want = manual_fmac(unpack(x.to_u64(), mode), unpack(y.to_u64(), mode), unpack(z.to_u64(), mode), mode)
+            agrees(mut cpu, mut ram, 0xF65Eu16, 6u64, false, want)
+        })
+        // (1 + 2^-12)^2 = 1 + 2^-11 + 2^-24 is a tie that a tiny addend breaks.
+        // Rounding the sum to binary64 first loses the addend.
+        for (tail, want) in [(0x1000_0000u32, 0x3F80_1001u32), (0x9000_0000u32, 0x3F80_1000u32), (0u32, 0x3F80_1000u32)] {
+            let cpu = bc_core.CpuState.new(BASE)
+            cpu.set_fpscr(0u32)
+            cpu.fr[0] = 0x3F80_0800u32
+            cpu.fr[5] = 0x3F80_0800u32
+            cpu.fr[6] = tail
+            program(mut ram, [0xF65Eu16])?
+            let _ = step(mut cpu, mut ram)?
+            assert cpu.fr[6] == want
+        }
+    }
+}
+
+test "audit_fpu_conversion_property_against_integer_softfloat" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        verify.property(verify.TrialOptions { seed: 0xC0Cu64, trials: 80000u64 }, { mut t =>
+            let cpu = bc_core.CpuState.new(BASE)
+            let which = t.pick(4u64)
+            let double = which == 1u64 || which == 2u64 || t.bool()
+            let mode = random_mode(mut cpu, mut t, double)
+            let single = Mode { double: false, dn: mode.dn, truncate: mode.truncate }
+            match which {
+                0u64 => { // FSQRT
+                    let x = drawn(mut t, double)
+                    set_float(mut cpu, 4u64, x, double)
+                    let a = unpack(x, mode)
+                    let want = match a.kind {
+                        .Signal => mode.fault(INVALID)
+                        .Quiet => plain(mode.nan())
+                        .Zero => plain(mode.signed(a.neg, 0u64))
+                        _ => {
+                            if a.neg { mode.fault(INVALID) }
+                            else if a.kind == Kind.Denorm { mode.fault(FPU_ERROR) }
+                            else if a.kind == Kind.Inf { plain(x) }
+                            else { soft_round(soft_sqrt(a), mode, INEXACT) }
+                        }
+                    }
+                    agrees(mut cpu, mut ram, 0xF46Du16, 4u64, double, want)
+                }
+                1u64 => { // FCNVDS DR4,FPUL. Exponents around the binary32 range.
+                    let x = double_bits(mut t)
+                    if t.bool() { x = (x & 0x800F_FFFF_FFFF_FFFFu64) | ((870u64 + t.pick(290u64)) * 0x10_0000_0000_0000u64) }
+                    if t.bool() { x = x & 0xFFFF_FFFF_F000_0000u64 }
+                    set_float(mut cpu, 4u64, x, true)
+                    let a = unpack(x, mode)
+                    let want = match a.kind {
+                        .Signal => single.fault(INVALID)
+                        .Quiet => plain(single.nan())
+                        .Denorm => single.fault(FPU_ERROR)
+                        .Inf => plain(single.inf(a.neg))
+                        _ => soft_round(a, single, 7u32)
+                    }
+                    agrees(mut cpu, mut ram, 0xF4BDu16, 16u64, false, want)
+                }
+                2u64 => { // FCNVSD FPUL,DR4
+                    cpu.fpul = float_bits(mut t)
+                    let a = unpack(cpu.fpul.to_u64(), single)
+                    let want = match a.kind {
+                        .Signal => mode.fault(INVALID)
+                        .Quiet => plain(mode.nan())
+                        .Denorm => mode.fault(FPU_ERROR)
+                        .Inf => plain(mode.inf(a.neg))
+                        _ => soft_round(a, mode, 0u32)
+                    }
+                    agrees(mut cpu, mut ram, 0xF4ADu16, 4u64, true, want)
+                }
+                _ => { // FLOAT FPUL,FR4 or DR4
+                    cpu.fpul = edgy(mut t)
+                    let neg = cpu.fpul >= SIGN
+                    let sig = (if neg { 0u32.wrapping_sub(cpu.fpul) } else { cpu.fpul }).to_u64()
+                    let e = 0i64
+                    let kind: Kind = if sig == 0u64 { .Zero } else { .Norm }
+                    while sig != 0u64 && sig < 0x4000_0000_0000_0000u64 {
+                        sig = sig * 2u64
+                        e = e - 1i64
+                    }
+                    let want = soft_round(Operand { kind, neg, sig, e }, mode, if double { 0u32 } else { INEXACT })
+                    agrees(mut cpu, mut ram, 0xF42Du16, 4u64, double, want)
+                }
+            }
+        })
+    }
+}
+
+// Truncation by shifting the integer significand (manual 9.49 FTRC).
+@overflow(wrap)
+fn manual_ftrc(a: Operand) -> Want {
+    let high = 0x7FFF_FFFFu64
+    let low = 0x8000_0000u64
+    match a.kind {
+        .Quiet | .Signal => Want { bits: low, cause: INVALID, possible: 0u32 }
+        .Inf => Want { bits: if a.neg { low } else { high }, cause: INVALID, possible: 0u32 }
+        .Zero | .Denorm => plain(0u64)
+        .Norm => {
+            if a.e < -62i64 { return plain(0u64) }
+            let whole = if a.e > -30i64 { 0xFFFF_FFFFu64 } else { a.sig >> (0i64 - a.e).to_u64() }
+            if a.neg {
+                if whole > low { Want { bits: low, cause: INVALID, possible: 0u32 } } else { plain((0u64 - whole) & 0xFFFF_FFFFu64) }
+            } else if whole > high {
+                Want { bits: high, cause: INVALID, possible: 0u32 }
+            } else {
+                plain(whole)
+            }
+        }
+    }
+}
+
+test "audit_ftrc_saturates_and_flags_every_boundary" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        for (x, want, invalid) in [
+            (0x4EFF_FFFFu32, 0x7FFF_FF80u32, false), (0x4F00_0000u32, 0x7FFF_FFFFu32, true), (0x7F80_0000u32, 0x7FFF_FFFFu32, true),
+            (0xCF00_0000u32, 0x8000_0000u32, false), (0xCF00_0001u32, 0x8000_0000u32, true), (0xFF80_0000u32, 0x8000_0000u32, true),
+            (0x7FBF_FFFFu32, 0x8000_0000u32, true), (0xFFFF_FFFFu32, 0x8000_0000u32, true), (0x7F80_0001u32, 0x8000_0000u32, true),
+            (0xBF7F_FFFFu32, 0u32, false), (0xBFC0_0000u32, 0xFFFF_FFFFu32, false), (0x0000_0001u32, 0u32, false), (0x8000_0000u32, 0u32, false),
+        ] {
+            let cpu = bc_core.CpuState.new(BASE)
+            cpu.set_fpscr(0u32)
+            cpu.fr[4] = x
+            assert agrees(mut cpu, mut ram, 0xF43Du16, 16u64, false, Want { bits: want.to_u64(), cause: if invalid { INVALID } else { 0u32 }, possible: 0u32 })
+        }
+        for (hi, lo, want, invalid) in [
+            (0x41DF_FFFFu32, 0xFFFF_FFFFu32, 0x7FFF_FFFFu32, false), (0x41E0_0000u32, 0u32, 0x7FFF_FFFFu32, true),
+            (0xC1E0_0000u32, 0x001F_FFFFu32, 0x8000_0000u32, false), (0xC1E0_0000u32, 0x0020_0000u32, 0x8000_0000u32, true),
+            (0x7FF0_0000u32, 1u32, 0x8000_0000u32, true), (0xFFF8_0000u32, 0u32, 0x8000_0000u32, true),
+        ] {
+            let cpu = bc_core.CpuState.new(BASE)
+            cpu.set_fpscr(FP_PR)
+            cpu.fr[4] = hi
+            cpu.fr[5] = lo
+            assert agrees(mut cpu, mut ram, 0xF43Du16, 16u64, false, Want { bits: want.to_u64(), cause: if invalid { INVALID } else { 0u32 }, possible: 0u32 })
+        }
+        verify.property(verify.TrialOptions { seed: 0xF7Cu64, trials: 40000u64 }, { mut t =>
+            let cpu = bc_core.CpuState.new(BASE)
+            let double = t.bool()
+            let mode = random_mode(mut cpu, mut t, double)
+            let x = drawn(mut t, double)
+            // Mostly exponents from 2^-2 to 2^34.
+            if t.pick(4u64) != 0u64 {
+                let exponent = mode.bias().to_u64() - 2u64 + t.pick(37u64)
+                let unit = if double { 0x10_0000_0000_0000u64 } else { 0x80_0000u64 }
+                x = (x & mode.signed(true, unit - 1u64)) | exponent * unit
+            }
+            set_float(mut cpu, 4u64, x, double)
+            agrees(mut cpu, mut ram, 0xF43Du16, 16u64, false, manual_ftrc(unpack(x, mode)))
+        })
+    }
+}
+
+test "audit_fcmp_property_with_nan_zero_and_denormals" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        verify.property(verify.TrialOptions { seed: 0xFC4u64, trials: 40000u64 }, { mut t =>
+            let cpu = bc_core.CpuState.new(BASE)
+            let double = t.bool()
+            let mode = random_mode(mut cpu, mut t, double)
+            let greater = t.bool()
+            let x = drawn(mut t, double)
+            let y = if t.pick(3u64) == 0u64 { x ^ t.pick(3u64) } else { drawn(mut t, double) }
+            set_float(mut cpu, 4u64, x, double)
+            set_float(mut cpu, 2u64, y, double)
+            cpu.set_t(t.bool())
+            let (a, b) = (unpack(x, mode), unpack(y, mode))
+            let signal = a.kind == Kind.Signal || b.kind == Kind.Signal
+            let nan = signal || a.kind == Kind.Quiet || b.kind == Kind.Quiet
+            let invalid = signal || (nan && greater)
+            // Signed magnitudes order like the values once zeros are merged.
+            let unit = mode.signed(true, 0u64)
+            let p = if a.kind == Kind.Zero { 0i64 } else if a.neg { -((x % unit).to_i64()) } else { x.to_i64() }
+            let q = if b.kind == Kind.Zero { 0i64 } else if b.neg { -((y % unit).to_i64()) } else { y.to_i64() }
+            let want = cpu.clone()
+            want.fpscr = status(cpu.fpscr, if invalid { INVALID } else { 0u32 })
+            let traps = invalid && (cpu.fpscr & 0x800u32) != 0u32
+            ram.write_ram_u16(BASE, if greater { 0xF425u16 } else { 0xF424u16 }) ?? { return false }
+            let trap = attempt(mut cpu, mut ram)
+            if !traps {
+                want.set_t(!nan && (if greater { p > q } else { p == q }))
+                commit(mut want)
+            }
+            (trap is .Some(_)) == traps && cpu == want
+        })
+    }
+}
+
+// FTRV and FIPR on small integers, where the hardware multiplier is exact.
+test "audit_ftrv_and_fipr_property_against_integer_matrix_math" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        verify.property(verify.TrialOptions { seed: 0x47Fu64, trials: 20000u64 }, { mut t =>
+            let cpu = bc_core.CpuState.new(BASE)
+            let xf = [0i64; 16]
+            let fr = [0i64; 16]
+            for i in 0u64..16u64 {
+                xf[i] = t.pick(2001u64).to_i64() - 1000i64
+                fr[i] = t.pick(2001u64).to_i64() - 1000i64
+                cpu.xf[i] = std.f32.to_bits(xf[i].to_f32())
+                cpu.fr[i] = std.f32.to_bits(fr[i].to_f32())
+            }
+            let n = t.pick(4u64) * 4u64
+            let m = t.pick(4u64) * 4u64
+            let matrix = t.bool()
+            let want = cpu.clone()
+            if matrix {
+                // XMTRX is column major: XF0-XF3 is the first column.
+                for row in 0u64..4u64 {
+                    let sum = 0i64
+                    for column in 0u64..4u64 { sum = sum + xf[column * 4u64 + row] * fr[n + column] }
+                    want.fr[n + row] = std.f32.to_bits(sum.to_f32())
+                }
+            } else {
+                let sum = 0i64
+                for i in 0u64..4u64 { sum = sum + fr[m + i] * fr[n + i] }
+                want.fr[n + 3u64] = std.f32.to_bits(sum.to_f32())
+            }
+            let raw = if matrix { 0xF1FDu64 + n * 256u64 } else { 0xF0EDu64 + n * 256u64 + m * 64u64 }
+            ram.write_ram_u16(BASE, raw.to_u16()) ?? { return false }
+            let trap = attempt(mut cpu, mut ram)
+            commit(mut want)
+            trap is .None && same_but_fpscr(cpu, want)
+        })
+    }
+}
+
+@overflow(wrap)
+fn xorshift(mut s: u64) -> u64 {
+    s = s ^ (s << 13u64)
+    s = s ^ (s >> 7u64)
+    s = s ^ (s << 17u64)
+    s
+}
+
+@overflow(wrap)
+fn graphics_operand(mut s: u64) -> u32 {
+    let r = xorshift(mut s)
+    let kind = (r >> 32u64) % 32u64
+    let x = r.to_u32()
+    let pick = r >> 40u64
+    if kind == 0u64 { FLOATS[pick % 20u64] }
+    else if kind < 20u64 { (x & 0x807F_FFFFu32) | ((115u64 + pick % 24u64).to_u32() << 23u32) }
+    else if kind < 28u64 { (x & 0x807F_FFFFu32) | ((50u64 + pick % 28u64).to_u32() << 23u32) }
+    else { x }
+}
+
+// FIPR, FTRV, FSCA and FSRRA against the published C model of measured SH7091
+// behavior: https://gist.github.com/skmp/4bd7b38149fc455978b5104201573236
+// The checksum came from that model with this generator. It covers results,
+// FPSCR and traps for random RM, DN, PR, enables, register aliases and
+// special operands.
+@overflow(wrap)
+fn graphics_checksum(rounds: u64) -> u64 needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input } {
+    let ram = bc_core.GuestRam.new()
+    let s = 0x9E37_79B9_7F4A_7C15u64
+    let hash = 0xCBF2_9CE4_8422_2325u64
+    for _ in 0u64..rounds {
+        let r = xorshift(mut s)
+        let fpscr = (r & 0x3_F07Cu64).to_u32() | ((r >> 20u64) & 1u64).to_u32() | (((r >> 21u64) & 1u64).to_u32() << 18u32)
+        if ((r >> 22u64) & 7u64) == 0u64 { fpscr = fpscr | (((r >> 25u64) & 31u64).to_u32() << 7u32) }
+        if ((r >> 30u64) & 31u64) == 0u64 { fpscr = fpscr | FP_PR }
+        let cpu = bc_core.CpuState.new(BASE)
+        cpu.set_fpscr(fpscr)
+        for i in 0u64..16u64 { cpu.xf[i] = graphics_operand(mut s) }
+        for i in 0u64..16u64 { cpu.fr[i] = graphics_operand(mut s) }
+        cpu.fpul = graphics_operand(mut s)
+        let raw = match (r >> 40u64) & 7u64 {
+            0u64 | 1u64 => 0xF0EDu64 | (((r >> 46u64) & 3u64) << 10u64) | (((r >> 44u64) & 3u64) << 8u64)
+            2u64 | 3u64 => 0xF1FDu64 | (((r >> 46u64) & 3u64) << 10u64)
+            4u64 | 5u64 => 0xF0FDu64 | (((r >> 45u64) & 7u64) << 9u64)
+            _ => 0xF07Du64 | (((r >> 44u64) & 15u64) << 8u64)
+        }
+        ram.write_ram_u16(BASE, raw.to_u16()) ?? { return 0u64 }
+        let trap = attempt(mut cpu, mut ram)
+        hash = (hash ^ (if trap is .Some(_) { 1u64 } else { 0u64 })) * 0x100_0000_01B3u64
+        hash = (hash ^ cpu.fpscr.to_u64()) * 0x100_0000_01B3u64
+        for x in cpu.fr { hash = (hash ^ x.to_u64()) * 0x100_0000_01B3u64 }
+    }
+    hash
+}
+
+test "audit_graphics_ops_match_the_measured_hardware_model" {
+    provide { bc_core.StubHw } {
+        // The multiplier drops products whose biased exponents total 75 or less,
+        // which decides the sign of an underflowed result.
+        let ram = bc_core.GuestRam.new()
+        for (exponent, want) in [(25u32, 0u32), (26u32, SIGN)] {
+            let cpu = bc_core.CpuState.new(BASE)
+            cpu.fr[4] = SIGN | (exponent * 0x80_0000u32)
+            cpu.fr[8] = 50u32 * 0x80_0000u32
+            program(mut ram, [0xF9EDu16])?
+            let _ = step(mut cpu, mut ram)?
+            assert cpu.fr[11] == want
+        }
+        assert graphics_checksum(200000u64) == 0x7FE6_6F3D_C9E4_4D48u64
+    }
+}
+
+const HOSTILE: [u32; 24] = [0u32, 1u32, 2u32, 3u32, 4u32, 7u32, 8u32, 0x7FFF_FFFFu32, 0x8000_0000u32, 0x8000_0001u32, 0xFFFF_FFFFu32,
+    0xFFFF_FFFCu32, 0xFFFF_FFF8u32, 0x8C00_0000u32, 0x8CFF_FFFFu32, 0x8CFF_FFFCu32, 0x8CFF_FFF8u32, 0x7C00_0000u32, 0xE000_0000u32,
+    0xE3FF_FFFCu32, 0xFF00_0000u32, 0xA05F_8000u32, 0x1000_0000u32, 0x0C00_0100u32]
+
+@overflow(wrap)
+fn hostile_state(mut s: u64, pc: u32) -> bc_core.CpuState {
+    let cpu = bc_core.CpuState.new(pc)
+    for i in 0u64..16u64 {
+        let r = xorshift(mut s)
+        cpu.r[i] = if (r >> 60u64) < 12u64 { HOSTILE[(r >> 32u64) % 24u64] } else { r.to_u32() }
+        cpu.fr[i] = graphics_operand(mut s)
+        cpu.xf[i] = graphics_operand(mut s)
+    }
+    for i in 0u64..8u64 { cpu.r_bank[i] = HOSTILE[xorshift(mut s) % 24u64] }
+    for special in [0u32, 1u32, 2u32, 3u32, 4u32, 5u32] {
+        let x = HOSTILE[xorshift(mut s) % 24u64]
+        match special {
+            0u32 => cpu.gbr = x
+            1u32 => cpu.pr = x
+            2u32 => cpu.mach = x
+            3u32 => cpu.macl = x
+            4u32 => cpu.vbr = x
+            _ => cpu.spc = x
+        }
+    }
+    let r = xorshift(mut s)
+    cpu.fpul = graphics_operand(mut s)
+    cpu.ssr = r.to_u32() & 0x7000_83F3u32
+    cpu.set_sr((r >> 8u64).to_u32() & 0x7000_03F3u32)
+    cpu.set_fpscr((r >> 40u64).to_u32() & 0x003F_FFFFu32)
+    cpu
+}
+
+// Every word, alone and in a delay slot, from hostile register states and at
+// the end of memory. Blood itself traps on overflow and bad indices, so
+// finishing is part of the test. A guest trap must leave the state restartable.
+@overflow(wrap)
+fn sweep_step(rounds: u32) needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input } fails { bc_core.GuestTrap } {
+    let s = 0xD1B5_4A32_D192_ED03u64
+    let ram = bc_core.GuestRam.new()
+    for round in 0u32..rounds {
+        let pc = [BASE, 0x8CFF_FFFEu32, 0x0C00_0000u32, 0xACFF_FFFCu32][(round % 4u32).to_u64()]
+        for i in 0u32..65536u32 {
+            let start = hostile_state(mut s, pc)
+            let slot = (i + round) % 2u32 == 1u32
+            let raw = i.to_u16()
+            ram.write_ram_u16(pc, if slot { 0xA010u16 } else { raw })?
+            ram.write_ram_u16(pc + 2u32, if slot { raw } else { 0x0009u16 })?
+            let cpu = start.clone()
+            match attempt(mut cpu, mut ram) {
+                .Some(_) => assert same_but_fpscr(cpu, start)
+                .None => assert !cpu.in_delay_slot && cpu.delay_target == 0u32 && cpu.cycles != 0u64 && cpu.cycles <= 2u64
+            }
+        }
+    }
+}
+
+test "audit_every_opcode_steps_without_a_host_trap" {
+    provide { bc_core.StubHw } { sweep_step(24u32)? }
+}
+
+// Random programs, stepping through traps the way a handler that skips the
+// faulting instruction would.
+test "audit_random_programs_never_trap_the_host" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        verify.property(verify.TrialOptions { seed: 0xFA22u64, trials: 3000u64 }, { mut t =>
+            let s = t.draw<u64>() | 1u64
+            let cpu = hostile_state(mut s, BASE)
+            for i in 0u32..64u32 { ram.write_ram_u16(BASE + i * 2u32, xorshift(mut s).to_u16()) ?? { return false } }
+            for _ in 0u64..200u64 {
+                let before = cpu.clone()
+                if attempt(mut cpu, mut ram) is .Some(_) {
+                    if !same_but_fpscr(cpu, before) { return false }
+                    cpu.pc = BASE + (cpu.pc.wrapping_add(2u32) & 0x7Eu32)
+                } else if cpu.in_delay_slot || cpu.cycles <= before.cycles {
+                    return false
+                }
+            }
+            true
+        })
+    }
+}

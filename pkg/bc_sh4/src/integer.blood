@@ -160,7 +160,9 @@ fn mac(mut cpu: bc_core.CpuState, ram: bc_core.GuestRam, width: Width, m: u8, n:
         set_mac(mut cpu, acc + (a * b).to_u64())
     } else if width == Width.Word {
         let sum = cpu.macl.to_i32().to_i64() + a * b
-        cpu.macl = std.num.clamp(sum, -2147483648i64, 2147483647i64).to_u32()
+        let sat = std.num.clamp(sum, -2147483648i64, 2147483647i64)
+        if sat != sum { cpu.mach = cpu.mach | 1u32 }
+        cpu.macl = sat.to_u32()
     } else {
         let sum = ((acc << 16u64).to_i64() >> 16i64) + a * b
         let sat = std.num.clamp(sum, -140737488355328i64, 140737488355327i64).to_u64()

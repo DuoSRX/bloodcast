@@ -11,7 +11,8 @@ fn privileged(inst: Inst) -> bool {
 fn uses_fpu(inst: Inst, raw: u16) -> bool {
     match inst {
         .Lds { reg, .. } | .Sts { reg, .. } => reg == Special.Fpul || reg == Special.Fpscr
-        _ => raw >= 0xF000u16
+        // 0xFFFD is the architecturally undefined instruction, not an FPU one.
+        _ => raw >= 0xF000u16 && raw != 0xFFFDu16
     }
 }
 
@@ -157,7 +158,7 @@ fn run_slot(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, target: u32) -
     }
     let raw = bc_core.mem_read_u16(ram, cpu.pc)?
     let inst = decode(raw, cpu.fpscr)
-    if inst.is_illegal_in_delay_slot() {
+    if inst.is_illegal_in_delay_slot() || (!cpu.md_flag() && privileged(inst)) {
         fail bc_core.GuestTrap.DelaySlotIllegal { pc: cpu.pc, raw }
     }
     let outcome = execute(mut cpu, mut ram, inst, raw)?
@@ -166,13 +167,22 @@ fn run_slot(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, target: u32) -
 }
 
 /// One step includes a taken delayed transfer's slot. Cycles count retired
-/// instructions, including the slot, without pipeline or cache timing.
+/// instructions, including the slot, without pipeline or cache timing. After a
+/// trap, PC names the instruction to restart, which is the branch for a slot
+/// fault, and only the FPSCR exception fields have changed.
 @overflow(wrap)
 pub fn step(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_core.StepExit
     needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
     fails { bc_core.GuestTrap }
 {
-    let raw = bc_core.mem_read_u16(ram, cpu.pc)?
+    let (pc, pr, sr, cycles) = (cpu.pc, cpu.pr, cpu.sr, cpu.cycles)
+    errdefer {
+        cpu.set_sr(sr)
+        cpu.pc = pc
+        cpu.pr = pr
+        cpu.cycles = cycles
+    }
+    let raw = bc_core.mem_read_u16(ram, pc)?
     let inst = decode(raw, cpu.fpscr)
     let outcome = execute(mut cpu, mut ram, inst, raw)?
     cpu.cycles = cpu.cycles + 1u64
@@ -181,7 +191,7 @@ pub fn step(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_core.Ste
         .IndirectJump { target } | .Return { target } => {
             if inst.has_delay_slot() {
                 let slot = run_slot(mut cpu, mut ram, target)?
-                if slot == bc_core.StepExit.Halt { return slot }
+                if slot == bc_core.StepExit.Halt { outcome = slot }
             }
             cpu.pc = target
         }
