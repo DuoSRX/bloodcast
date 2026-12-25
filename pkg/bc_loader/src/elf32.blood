@@ -55,6 +55,9 @@ fn read_symbols(bytes: [u8], sections: HeaderTable, header: u64, mut symbols: Ve
     let strings = string_table(bytes, sections, link)?
     let stride = std.bytes.load_u32_le(bytes, header + 36u64).to_u64()
     if stride < 16u64 || table.len() % stride != 0u64 { fail .MalformedHeader }
+    // Symbols may share one string, so a small file could otherwise expand to
+    // gigabytes of owned names. Real tables average far below 256 bytes each.
+    let name_budget = bytes.len() * 16u64
     for i in 0u64..(table.len() / stride) {
         let pos = i * stride
         let offset = std.bytes.load_u32_le(table, pos)
@@ -68,8 +71,11 @@ fn read_symbols(bytes: [u8], sections: HeaderTable, header: u64, mut symbols: Ve
             2u8 => .Function
             _ => .Unknown
         }
+        let name = elf_string(strings, offset)?
+        if name.len() > name_budget { fail .MalformedHeader }
+        name_budget = name_budget - name.len()
         let symbol = bc_core.Symbol {
-            name: elf_string(strings, offset)?,
+            name,
             addr: std.bytes.load_u32_le(table, pos + 4u64),
             size: std.bytes.load_u32_le(table, pos + 8u64),
             kind
@@ -78,24 +84,28 @@ fn read_symbols(bytes: [u8], sections: HeaderTable, header: u64, mut symbols: Ve
     }
 }
 
+/// Expects `image.segments` sorted by address without overlaps.
 fn read_sections(bytes: [u8], sections: HeaderTable, mut image: bc_core.BinaryImage) fails { LoadError } {
     let index = std.bytes.load_u16_le(bytes, 50u64).to_u64()
     let names = if index == 0u64 { bytes[..0] } else { string_table(bytes, sections, index)? }
+    let has_symbols = false
     for i in 0u64..sections.count {
         let header = sections.start + i * sections.stride
         if std.bytes.load_u32_le(bytes, header + 4u64) == 2u32 {
+            // The ELF specification allows only one SHT_SYMTAB.
+            if has_symbols { fail .MalformedHeader }
+            has_symbols = true
             read_symbols(bytes, sections, header, mut image.symbols)?
         }
         // PT_LOAD has no name. Use the allocated section at its base, if present.
+        // Empty sections can share that address without owning the contents.
         let flags = std.bytes.load_u32_le(bytes, header + 8u64)
         let offset = std.bytes.load_u32_le(bytes, header)
-        if index == 0u64 || offset == 0u32 || (flags & 2u32) == 0u32 { continue }
+        let size = std.bytes.load_u32_le(bytes, header + 20u64)
+        if index == 0u64 || offset == 0u32 || (flags & 2u32) == 0u32 || size == 0u32 { continue }
         let addr = std.bytes.load_u32_le(bytes, header + 12u64)
-        for segment in mut image.segments {
-            if segment.vaddr == addr {
-                segment.name = elf_string(names, offset)?
-            }
-        }
+        let found = std.slice.binary_search_by(image.segments, { s => s.vaddr.cmp(addr) }) ?? { continue }
+        image.segments[found].name = elf_string(names, offset)?
     }
 }
 
@@ -112,6 +122,7 @@ pub fn load_elf32(name: str, bytes: [u8]) -> bc_core.BinaryImage fails { LoadErr
     let image = bc_core.BinaryImage {
         name: name.clone(), format: .Elf32Sh4, entry_pc: std.bytes.load_u32_le(bytes, 24u64)
     }
+    let file_total = 0u64
     for i in 0u64..programs.count {
         let pos = programs.start + i * programs.stride
         if std.bytes.load_u32_le(bytes, pos) != 1u32 { continue }
@@ -120,7 +131,13 @@ pub fn load_elf32(name: str, bytes: [u8]) -> bc_core.BinaryImage fails { LoadErr
         let size = std.bytes.load_u32_le(bytes, pos + 16u64).to_u64()
         let mem_size = std.bytes.load_u32_le(bytes, pos + 20u64)
         let flags = std.bytes.load_u32_le(bytes, pos + 24u64)
-        if start + size > bytes.len() || size > mem_size.to_u64()
+        if size == 0u64 && mem_size == 0u32 { continue }
+        // p_offset has no meaning without file contents. Linkers may leave it
+        // past the end of the file for a segment that holds only BSS.
+        if size == 0u64 { start = 0u64 }
+        // Segments that reuse the same file bytes would multiply its size.
+        file_total = file_total + size
+        if start + size > bytes.len() || file_total > bytes.len() || size > mem_size.to_u64()
             || vaddr.to_u64() + mem_size.to_u64() > 0x1_0000_0000u64 {
             fail .InvalidSegment
         }
@@ -133,6 +150,12 @@ pub fn load_elf32(name: str, bytes: [u8]) -> bc_core.BinaryImage fails { LoadErr
         image.segments.push(move segment)
     }
     if image.segments.len() == 0u64 { fail .InvalidSegment }
+    // Overlaps would make the lifted bytes depend on segment load order.
+    image.segments.sort_by_key({ s => s.vaddr })
+    for i in 1u64..image.segments.len() {
+        let previous = image.segments[i - 1u64].vaddr.to_u64() + image.segments[i - 1u64].mem_size.to_u64()
+        if image.segments[i].vaddr.to_u64() < previous { fail .InvalidSegment }
+    }
     read_sections(bytes, sections, mut image)?
     image
 }

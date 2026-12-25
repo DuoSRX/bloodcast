@@ -150,12 +150,21 @@ struct Extent {
 }
 
 fn iso_extent(record: [u8], origin: u64) -> Extent fails { LoadError } {
+    let length = std.bytes.load_u32_le(record, 10u64).to_u64()
+    // Empty files have no extent. Mastering tools often record LBA 0.
+    if length == 0u64 { return Extent { first: 0u64, length } }
     let lba = std.bytes.load_u32_le(record, 2u64).to_u64()
     if lba < origin { fail .MalformedHeader }
     Extent {
         first: lba - origin + record[1].to_u64(),
-        length: std.bytes.load_u32_le(record, 10u64).to_u64()
+        length
     }
+}
+
+// Drop the `;1` version and the dot that ISO9660 keeps after an empty extension.
+fn iso_name_end(name: [u8], start: u64, end: u64) -> u64 {
+    let version = std.bytes.find_byte(name, start, end, ';')
+    if version > start && name[version - 1u64] == '.' { version - 1u64 } else { version }
 }
 
 fn root_file(track: [u8], stride: u64, root: Extent, origin: u64, filename: str)
@@ -178,9 +187,10 @@ fn root_file(track: [u8], stride: u64, root: Extent, origin: u64, filename: str)
         let end = 33u64 + record[32].to_u64()
         if end > length { fail .MalformedHeader }
         if (record[25] & 2u8) == 0u8 {
-            let version = std.bytes.find_byte(record, 33u64, end, ';')
-            if std.bytes.eq_ignore_ascii_case(record, 33u64, version, filename) {
-                if (record[25] & 0x80u8) != 0u8 || record[26] != 0u8 { fail .MalformedHeader }
+            let name_end = iso_name_end(record, 33u64, end)
+            if std.bytes.eq_ignore_ascii_case(record, 33u64, name_end, filename) {
+                // Multi-extent and interleaved files are not contiguous.
+                if (record[25] & 0x80u8) != 0u8 || record[26] != 0u8 || record[27] != 0u8 { fail .MalformedHeader }
                 return iso_extent(record, origin)?
             }
         }
@@ -199,12 +209,15 @@ pub fn extract_iso9660_file(track_bytes: [u8], sector_size: u32, track_start_lba
     }
     let stride = sector_size.to_u64()
     let pvd = primary_volume(track_bytes, stride)?
-    if pvd[156] < 34u8 { fail .MalformedHeader }
+    // Extents count logical blocks, which must match the sector size.
+    if pvd[156] < 34u8 || std.bytes.load_u16_le(pvd, 128u64) != 2048u16 { fail .MalformedHeader }
     let root_record = pvd[156..190]
     let root_lba = std.bytes.load_u32_le(root_record, 2u64)
     let origin = if root_lba >= track_start_lba { track_start_lba.to_u64() } else { 0u64 }
     let root = iso_extent(root_record, origin)?
-    let file = root_file(track_bytes, stride, root, origin, filename)?
+    let wanted = std.text.from_utf8_lossy(filename[..iso_name_end(filename, 0u64, filename.len())])
+    if wanted.len() == 0u64 { fail .MissingBootBinary }
+    let file = root_file(track_bytes, stride, root, origin, wanted)?
     let blocks = (file.length + BLOCK_SIZE - 1u64) / BLOCK_SIZE
     if file.first + blocks > track_bytes.len() / stride { fail .TooShort }
     let data = std.Vec.with_capacity_u8(file.length)
