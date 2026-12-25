@@ -1,0 +1,88 @@
+namespace bc_studio
+
+// Small building blocks shared by every pane.
+
+pub fn fixed(pt: f32) -> ui.Sizing { ui.Sizing.Fixed { pt } }
+
+pub fn write(mut v: ui.View<Msg>, key: str, text: str, rgb: u32, font: ui.Font) {
+    v.text_box(key, text, .Hug, .Hug, v.style(text_style(rgb, font)))
+}
+
+pub fn gap(mut v: ui.View<Msg>, key: str) { v.spacer(key, .Fill, fixed(1.0f32)) }
+
+/// Paints one unwrapped text run on the open group.
+pub fn paint(mut v: ui.View<Msg>, text: str, x: f32, y: f32, w: f32, h: f32, rgb: u32, font: ui.Font) {
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x, y, w, h }, color: ink(rgb), font })
+}
+
+pub fn paint_fill(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, fill: ui.Color, radius: f32 = 0.0f32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill, radius })
+}
+
+/// A solid key: icon, label, and a one-pixel lit top edge that reads as depth.
+pub fn action_button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, w: f32, tone: ButtonTone, move msg: Msg) {
+    let icon = 14.0f32
+    let base = button_style(tone)
+    let labelled = label.len() > 0u64
+    let style = v.style(ui.Style {
+        pad: control_pad(CONTROL_H, PT_BODY, if labelled { icon + 6.0f32 } else { 0.0f32 }), ..base
+    })
+    let rgb = button_ink(tone)
+    let text_w = if labelled { v.measure_text(label, base.font) } else { 0.0f32 }
+    let content = if labelled { icon + 6.0f32 + text_w } else { icon }
+    v.stack(key, ui.Box { w: fixed(w), h: fixed(CONTROL_H) }) { mut v =>
+        v.button_box("action", label, .Fill, .Fill, style, move msg)
+        v.row("overlay", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            paint_fill(mut v, 6.0f32, 1.0f32, w - 12.0f32, 1.0f32, tint(0xFF_FFFFu32, if tone == ButtonTone.Quiet { 0.05f32 } else { 0.22f32 }))
+            v.spacer("inset", fixed((w - content) / 2.0f32), fixed(1.0f32))
+            v.system_symbol("icon", symbol, icon, 12.0f32, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: ink(rgb) })
+        }
+    }
+}
+
+/// A recessed track holding mutually exclusive keys.
+pub fn segmented(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
+    let track = v.style(well_style(7.0f32))
+    v.row(key, ui.Box { style: track, h: fixed(SEGMENT_H + 4.0f32), gap: 2.0f32, pad: ui.Insets.all(2.0f32) }) { mut v => body(mut v) }
+}
+
+pub fn segment(mut v: ui.View<Msg>, label: str, active: bool, move msg: Msg) {
+    v.button_box(label, label, .Fill, .Fill, v.style(segment_style(active)), move msg)
+    v.describe_switch(active)
+}
+
+/// A small outlined tag. Its colour repeats what its text already says.
+pub fn chip(mut v: ui.View<Msg>, key: str, text: str, rgb: u32) {
+    let style = v.style(ui.Style {
+        bg: .Some(tint(rgb, 0.12f32)), border: .Some(tint(rgb, 0.45f32)), border_w: 1.0f32, radius: 5.0f32
+    })
+    v.row(key, ui.Box { style, w: .Hug, h: fixed(20.0f32), align: .Center, pad: ui.Insets.xy(7.0f32, 0.0f32) }) { mut v =>
+        write(mut v, "text", text, 0xE6_E6EEu32, sans(PT_SMALL, ui.FACE_MEDIUM))
+    }
+}
+
+pub fn vertical_rule(mut v: ui.View<Msg>, key: str, h: f32) {
+    let style = v.style(ui.Style { bg: .Some(ink(HAIRLINE)) })
+    v.rect(key, ui.Box { style, w: fixed(1.0f32), h: fixed(h) })
+}
+
+pub fn horizontal_rule(mut v: ui.View<Msg>, key: str) {
+    let style = v.style(ui.Style { bg: .Some(ink(HAIRLINE)) })
+    v.rect(key, ui.Box { style, w: .Fill, h: fixed(1.0f32) })
+}
+
+/// `1234567` as `1,234,567`.
+pub fn grouped(value: u64) -> str {
+    let digits = "$value"
+    let out = std.text.Builder.new()
+    for i in 0u64..digits.len() {
+        if i > 0u64 && (digits.len() - i) % 3u64 == 0u64 { out.push_str(",") }
+        out.push_str(digits[i..i + 1u64])
+    }
+    out.finish()
+}
+
+pub fn plural(count: u64, one: str, many: str) -> str {
+    if count == 1u64 { "1 $one" } else { "${grouped(count)} $many" }
+}

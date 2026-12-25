@@ -1,0 +1,723 @@
+namespace bc_studio
+
+// The bundled guest: a homebrew-style Dreamcast program that polls Maple,
+// animates a camera, streams polygon strips to the Tile Accelerator through
+// the Store Queues and logs to the SCIF port. Everything the Studio shows on
+// first launch comes from lifting and running these bytes.
+
+pub const DEMO_NAME: str = "bloodcast_demo.elf"
+priv const TEXT_BASE: u32 = 0x8C01_0000u32
+priv const RODATA: u32 = 0x8C02_0000u32
+priv const DATA: u32 = 0x8C03_0000u32
+priv const DESC_BYTES: u32 = 32u32
+priv const BSS_BYTES: u32 = 768u32
+// .bss: Maple receive buffer first (32-byte aligned), then the camera block.
+priv const RECV: u32 = DATA + DESC_BYTES
+priv const CAM: u32 = RECV + 128u32
+priv const CAM_FRAME: u16 = 0u16
+priv const CAM_PHASE: u16 = 4u16
+priv const CAM_FRONT: u16 = 8u16
+priv const CAM_TILT: u16 = 16u16
+priv const CAM_PAD: u16 = 20u16
+priv const FLAG_VERTEX: u32 = 0xE000_0000u32
+priv const FLAG_LAST: u32 = 0xF000_0000u32
+priv const TSP_ALPHA: u32 = 0x9410_0000u32
+priv const TSP_ADDITIVE: u32 = 0x8410_0000u32
+priv const SWIRL_STEPS: i32 = 64i32
+
+priv struct Rodata {
+    bytes: Vec<u8> = []
+    symbols: Vec<bc_core.Symbol> = []
+}
+
+priv fn Rodata.here(r: Rodata) -> u32 { RODATA + r.bytes.len().to_u32() }
+
+priv fn Rodata.text(mut r: Rodata, name: str, value: str) {
+    r.symbols.push(bc_core.Symbol { name: name.clone(), addr: r.here(), size: value.len().to_u32() + 1u32, kind: .Object })
+    r.bytes.push_str(value)
+    r.bytes.push_byte(0u8)
+    while r.bytes.len() % 4u64 != 0u64 { r.bytes.push_byte(0u8) }
+}
+
+priv fn channel(rgb: u32, shift: u32) -> f32 { ((rgb >> shift) & 255u32).to_f32() }
+
+priv fn mix_channel(a: u32, b: u32, shift: u32, t: f32, gain: f32) -> u32 {
+    let value = (channel(a, shift) * (1.0f32 - t) + channel(b, shift) * t) * gain
+    std.f32.clamp(value, 0.0f32, 255.0f32).to_u32() << shift
+}
+
+/// 64 ARGB8888 entries along five colour stops, at a fixed brightness.
+priv fn Rodata.ramp(mut r: Rodata, stops: [u32; 5], gain: f32) {
+    for i in 0u64..64u64 {
+        let pos = i.to_f32() * 4.0f32 / 63.0f32
+        let cell = std.num.min(pos.to_u64(), 3u64)
+        let t = pos - cell.to_f32()
+        let a = stops[cell]
+        let b = stops[cell + 1u64]
+        r.bytes.push_u32_le(0xFF00_0000u32 | mix_channel(a, b, 16u32, t, gain) | mix_channel(a, b, 8u32, t, gain)
+            | mix_channel(a, b, 0u32, t, gain))
+    }
+}
+
+/// Front, side and underside ramps, 256 bytes each.
+priv fn Rodata.palette(mut r: Rodata, name: str, stops: [u32; 5]) {
+    r.symbols.push(bc_core.Symbol { name: name.clone(), addr: r.here(), size: 768u32, kind: .Object })
+    r.ramp(stops, 1.0f32)
+    r.ramp(stops, 0.52f32)
+    r.ramp(stops, 0.2f32)
+}
+
+priv fn Rodata.vertex(mut r: Rodata, last: bool, x: f32, y: f32, color: u32) {
+    r.bytes.push_u32_le(if last { FLAG_LAST } else { FLAG_VERTEX })
+    r.bytes.push_u32_le(std.f32.to_bits(x))
+    r.bytes.push_u32_le(std.f32.to_bits(y))
+    r.bytes.push_u32_le(std.f32.to_bits(0.001f32))
+    r.bytes.push_u32_le(color)
+}
+
+/// A full-width horizontal gradient band as a four-vertex strip. It extends
+/// past the 640-pixel frame, so widescreen reveals more of it.
+priv fn Rodata.band(mut r: Rodata, y0: f32, y1: f32, top: u32, bottom: u32) {
+    r.vertex(false, -120.0f32, y0, top)
+    r.vertex(false, 760.0f32, y0, top)
+    r.vertex(false, -120.0f32, y1, bottom)
+    r.vertex(true, 760.0f32, y1, bottom)
+}
+
+priv fn demo_rodata() -> Rodata {
+    let r = Rodata {}
+    r.symbols.push(bc_core.Symbol { name: "backdrop_mesh", addr: r.here(), size: 320u32, kind: .Object })
+    r.band(-2.0f32, 210.0f32, 0xFF08_080Eu32, 0xFF24_0A1Cu32)
+    r.band(210.0f32, 306.0f32, 0xFF24_0A1Cu32, 0xFFA0_1838u32)
+    r.band(306.0f32, 312.0f32, 0xFFF4_7A4Au32, 0xFF3A_0C1Cu32)
+    r.band(312.0f32, 484.0f32, 0xFF2A_0A18u32, 0xFF07_070Bu32)
+    r.palette("pal_ember", [0xFF_F3D6u32, 0xF5_9E0Bu32, 0xF4_3F5Eu32, 0xDC_1E3Cu32, 0x9A_1030u32])
+    r.palette("pal_frost", [0xF4_F4F6u32, 0x7D_D3FCu32, 0x3B_82F6u32, 0x4F_46E5u32, 0x3B_1D8Fu32])
+    r.palette("pal_jade", [0xF7_FEE7u32, 0xA3_E635u32, 0x22_C55Eu32, 0x0D_9488u32, 0x11_4E6Bu32])
+    r.palette("pal_orchid", [0xFD_F2F8u32, 0xF9_A8D4u32, 0xE8_79F9u32, 0xA8_55F7u32, 0x58_1C87u32])
+    r.text("hex_digits", "0123456789ABCDEF")
+    r.text("str_banner", "bloodcast demo guest\nSH-4 @ 200 MHz, 16 MB main RAM\n")
+    r.text("str_pvr", "pvr: chip id ")
+    r.text("str_ta", "ta: store queues -> TA FIFO, 6 strip lists\n")
+    r.text("str_frame", "frame ")
+    r.text("str_pad", " pad ")
+    r
+}
+
+priv fn Rodata.addr(r: Rodata, name: str) -> u32 {
+    for symbol in r.symbols {
+        if symbol.name == name { return symbol.addr }
+    }
+    assert false
+    0u32
+}
+
+priv fn code_startup(mut a: Assembler) {
+    a.func("_start")
+    a.lit(bc_core.DC_DEFAULT_STACK_PTR, 15u16)
+    a.call("crt_init")
+    a.call("scif_banner")
+    a.label("main_loop")
+    a.call("poll_maple")
+    a.call("update_camera")
+    a.call("begin_scene")
+    a.call("draw_backdrop")
+    // Compilers reach other sections through a literal and jsr.
+    a.lit_label("render_swirl", 1u16)
+    a.r1(0x400Bu16, 1u16)
+    a.mov(0i32, 4u16)
+    a.lit_label("render_swirl", 1u16)
+    a.r1(0x400Bu16, 1u16)
+    a.mov(1i32, 4u16)
+    a.call("render_shards")
+    a.call("end_list")
+    a.call("render_grid")
+    a.call("render_halo")
+    a.call("end_scene")
+    a.call("scif_status")
+    a.bra("main_loop")
+
+    a.func("crt_init")
+    a.mov(16i32, 0u16)
+    a.lit(0xFF00_0038u32, 1u16)
+    a.store(0u16, 1u16, 0u16) // QACR0 -> TA FIFO
+    a.store(0u16, 1u16, 4u16) // QACR1
+    a.lit(RECV, 1u16)
+    a.lit(BSS_BYTES / 4u32, 2u16)
+    a.mov(0i32, 0u16)
+    a.label("bss_loop")
+    a.store(0u16, 1u16, 0u16)
+    a.r1(0x4010u16, 2u16) // dt r2
+    a.branch(0x8F00u16, "bss_loop") // bf/s
+    a.add(4i32, 1u16)
+    a.lit(CAM, 13u16)
+    a.lit(0xA05F_8040u32, 1u16)
+    a.lit(0x0008_080Cu32, 0u16)
+    a.store(0u16, 1u16, 0u16) // background plane colour
+    a.lit(0xE000_0000u32, 14u16)
+    a.ret()
+}
+
+priv fn code_serial(mut a: Assembler, r: Rodata) {
+    a.func("scif_putc")
+    a.lit(0xFFE8_0010u32, 1u16)
+    a.label("putc_wait")
+    a.rr(0x6001u16, 1u16, 0u16) // mov.w @r1,r0
+    a.op(0xC820u16) // tst #0x20,r0
+    a.branch(0x8900u16, "putc_wait") // bt
+    a.lit(bc_runtime.SCFTDR2, 1u16)
+    a.op(0x000Bu16)
+    a.rr(0x2000u16, 4u16, 1u16) // mov.b r4,@r1
+
+    a.func("scif_puts")
+    a.push_pr()
+    a.push(8u16)
+    a.copy_reg(4u16, 8u16)
+    a.label("puts_loop")
+    a.rr(0x6004u16, 8u16, 4u16) // mov.b @r8+,r4
+    a.rr(0x2008u16, 4u16, 4u16) // tst r4,r4
+    a.branch(0x8900u16, "puts_done")
+    a.call("scif_putc")
+    a.bra("puts_loop")
+    a.label("puts_done")
+    a.pop(8u16)
+    a.pop_pr()
+    a.ret()
+
+    a.func("scif_hex")
+    a.push_pr()
+    a.push(8u16)
+    a.push(9u16)
+    a.copy_reg(4u16, 8u16)
+    a.mov(8i32, 9u16)
+    a.label("hex_loop")
+    for _ in 0u64..4u64 { a.r1(0x4004u16, 8u16) } // rotl r8
+    a.copy_reg(8u16, 0u16)
+    a.op(0xC90Fu16) // and #15,r0
+    a.lit(r.addr("hex_digits"), 1u16)
+    a.rr(0x000Cu16, 1u16, 4u16) // mov.b @(r0,r1),r4
+    a.call("scif_putc")
+    a.r1(0x4010u16, 9u16)
+    a.branch(0x8B00u16, "hex_loop") // bf
+    a.pop(9u16)
+    a.pop(8u16)
+    a.pop_pr()
+    a.ret()
+
+    a.func("scif_banner")
+    a.push_pr()
+    a.lit(r.addr("str_banner"), 4u16)
+    a.call("scif_puts")
+    a.lit(r.addr("str_pvr"), 4u16)
+    a.call("scif_puts")
+    a.lit(0xA05F_8000u32, 1u16)
+    a.rr(0x6002u16, 1u16, 4u16)
+    a.call("scif_hex")
+    a.call_with("scif_putc", 10i32)
+    a.lit(r.addr("str_ta"), 4u16)
+    a.call("scif_puts")
+    a.pop_pr()
+    a.ret()
+
+    // One line every 64 frames.
+    a.func("scif_status")
+    a.push_pr()
+    a.load(13u16, CAM_FRAME, 0u16)
+    a.op(0xC93Fu16) // and #63,r0
+    a.op(0x8801u16) // cmp/eq #1,r0
+    a.branch(0x8B00u16, "status_skip")
+    a.lit(r.addr("str_frame"), 4u16)
+    a.call("scif_puts")
+    a.load(13u16, CAM_FRAME, 4u16)
+    a.call("scif_hex")
+    a.lit(r.addr("str_pad"), 4u16)
+    a.call("scif_puts")
+    a.load(13u16, CAM_PAD, 4u16)
+    a.call("scif_hex")
+    a.call_with("scif_putc", 10i32)
+    a.label("status_skip")
+    a.pop_pr()
+    a.ret()
+}
+
+priv fn code_input(mut a: Assembler, r: Rodata) {
+    a.func("poll_maple")
+    a.lit(DATA & 0x1FFF_FFFFu32, 0u16)
+    a.lit(0xA000_0000u32 | bc_core.HOLLY_SB_MDSTAR, 1u16)
+    a.store(0u16, 1u16, 0u16)
+    a.mov(1i32, 0u16)
+    a.lit(0xA000_0000u32 | bc_core.HOLLY_SB_MDST, 1u16)
+    a.store(0u16, 1u16, 0u16)
+    a.label("maple_busy")
+    a.rr(0x6002u16, 1u16, 0u16)
+    a.op(0xC801u16) // tst #1,r0
+    a.branch(0x8B00u16, "maple_busy")
+    a.lit(RECV | 0x2000_0000u32, 1u16)
+    a.load(1u16, 8u16, 0u16)
+    a.rr(0x600Du16, 0u16, 0u16) // extu.w r0,r0
+    a.op(0x000Bu16)
+    a.store(0u16, 13u16, CAM_PAD)
+
+    a.func("update_camera")
+    a.push_pr()
+    a.load(13u16, CAM_FRAME, 0u16)
+    a.add(1i32, 0u16)
+    a.store(0u16, 13u16, CAM_FRAME)
+    a.lit(0x0140u32, 2u16)
+    a.load(13u16, CAM_PAD, 0u16)
+    a.op(0xC804u16) // tst #4,r0: A held spins faster
+    a.branch(0x8B00u16, "no_boost")
+    a.r1(0x4008u16, 2u16) // shll2 r2
+    a.label("no_boost")
+    a.op(0xC840u16) // tst #0x40,r0: left reverses
+    a.branch(0x8B00u16, "no_reverse")
+    a.rr(0x600Bu16, 2u16, 2u16) // neg r2,r2
+    a.label("no_reverse")
+    a.load(13u16, CAM_PHASE, 1u16)
+    a.rr(0x300Cu16, 2u16, 1u16)
+    a.store(1u16, 13u16, CAM_PHASE)
+    // tilt = 0.84 + 0.12 * sin(frame * 2^8)
+    a.load(13u16, CAM_FRAME, 0u16)
+    a.r1(0x4018u16, 0u16) // shll8 r0
+    a.r1(0x405Au16, 0u16)
+    a.op(0xF0FDu16) // fsca fpul,dr0
+    a.fconst(0.12f32, 2u16)
+    a.fmul(2u16, 0u16)
+    a.fconst(0.84f32, 3u16)
+    a.fadd(3u16, 0u16)
+    a.copy_reg(13u16, 1u16)
+    a.add(CAM_TILT.to_i32() + 4i32, 1u16)
+    a.rr(0xF00Bu16, 0u16, 1u16) // fmov.s fr0,@-r1
+    a.load(13u16, CAM_FRAME, 4u16)
+    a.r1(0x4019u16, 4u16) // shlr8 r4
+    a.copy_reg(4u16, 0u16)
+    a.op(0xC903u16) // and #3,r0
+    a.branch(0xB000u16, "select_palette")
+    a.copy_reg(0u16, 4u16)
+    a.pop_pr()
+    a.ret()
+
+    a.func("select_palette")
+    a.mov(3i32, 1u16)
+    a.rr(0x3006u16, 1u16, 4u16) // cmp/hi r1,r4
+    a.branch(0x8900u16, "case_ember")
+    a.copy_reg(4u16, 1u16)
+    a.r1(0x4000u16, 1u16) // shll r1
+    a.mova("palette_table")
+    a.rr(0x000Du16, 1u16, 1u16) // mov.w @(r0,r1),r1
+    a.r1(0x0023u16, 1u16) // braf r1
+    a.nop()
+    let anchor = a.code.len()
+    a.table("palette_table", anchor, ["case_ember", "case_frost", "case_jade", "case_orchid"])
+    for pair in [("case_ember", "pal_ember"), ("case_frost", "pal_frost"), ("case_jade", "pal_jade")] {
+        a.label(pair.0)
+        a.lit(r.addr(pair.1), 1u16)
+        a.bra("palette_done")
+    }
+    a.label("case_orchid")
+    a.lit(r.addr("pal_orchid"), 1u16)
+    a.label("palette_done")
+    a.op(0x000Bu16)
+    a.store(1u16, 13u16, CAM_FRONT)
+}
+
+priv fn code_ta(mut a: Assembler, r: Rodata) {
+    a.func("begin_scene")
+    a.lit(0x8000_0000u32, 0u16)
+    a.lit(0xA05F_8144u32, 1u16)
+    a.store(0u16, 1u16, 0u16)
+    a.lit(0x8000_0002u32, 4u16) // opaque, Gouraud, packed colour
+    a.mov(0i32, 5u16)
+    // Fall through into the header writer.
+    a.symbol("ta_header", .Function)
+    a.lit(0xC000_0000u32, 1u16)
+    a.store(4u16, 14u16, 0u16)
+    a.store(1u16, 14u16, 4u16)
+    a.store(5u16, 14u16, 8u16)
+    a.mov(0i32, 1u16)
+    a.store(1u16, 14u16, 12u16)
+    a.r1(0x0083u16, 14u16) // pref @r14
+    a.mov(32i32, 1u16)
+    a.op(0x000Bu16)
+    a.rr(0x200Au16, 1u16, 14u16) // xor r1,r14 swaps SQ0/SQ1
+
+    // fr4,fr5,fr6 = x,y,1/w  r4 = colour  r5 = control word
+    a.func("ta_vertex")
+    a.copy_reg(14u16, 1u16)
+    a.add(16i32, 1u16)
+    a.store(5u16, 14u16, 0u16)
+    a.rr(0xF00Bu16, 6u16, 1u16)
+    a.rr(0xF00Bu16, 5u16, 1u16)
+    a.rr(0xF00Bu16, 4u16, 1u16)
+    a.store(4u16, 14u16, 24u16)
+    a.r1(0x0083u16, 14u16)
+    a.mov(32i32, 1u16)
+    a.op(0x000Bu16)
+    a.rr(0x200Au16, 1u16, 14u16)
+
+    a.func("end_list")
+    a.mov(0i32, 0u16)
+    a.store(0u16, 14u16, 0u16)
+    a.r1(0x0083u16, 14u16)
+    a.mov(32i32, 1u16)
+    a.op(0x000Bu16)
+    a.rr(0x200Au16, 1u16, 14u16)
+
+    a.func("end_scene")
+    a.push_pr()
+    a.call("end_list")
+    a.mov(-1i32, 0u16)
+    a.lit(0xA05F_8014u32, 1u16)
+    a.store(0u16, 1u16, 0u16) // STARTRENDER
+    a.pop_pr()
+    a.ret()
+
+    a.func("draw_backdrop")
+    a.push_pr()
+    a.push(8u16)
+    a.push(9u16)
+    a.lit(r.addr("backdrop_mesh"), 8u16)
+    a.mov(16i32, 9u16)
+    a.label("mesh_loop")
+    a.rr(0x6006u16, 8u16, 5u16) // mov.l @r8+,r5
+    a.rr(0xF009u16, 8u16, 4u16) // fmov.s @r8+,fr4
+    a.rr(0xF009u16, 8u16, 5u16)
+    a.rr(0xF009u16, 8u16, 6u16)
+    a.branch(0xB000u16, "ta_vertex")
+    a.rr(0x6006u16, 8u16, 4u16)
+    a.r1(0x4010u16, 9u16)
+    a.branch(0x8B00u16, "mesh_loop")
+    a.pop(9u16)
+    a.pop(8u16)
+    a.pop_pr()
+    a.ret()
+}
+
+/// fr4,fr5 = centre + (cos,sin) * radius, with the camera tilt on y.
+/// Expects dr0 from fsca, tilt in fr8 and the centre in fr9,fr10.
+priv fn polar(mut a: Assembler, radius: u16) {
+    a.fmov(1u16, 4u16)
+    a.fmul(radius, 4u16)
+    a.fadd(9u16, 4u16)
+    a.fmov(0u16, 5u16)
+    a.fmul(radius, 5u16)
+    a.fmul(8u16, 5u16)
+    a.fadd(10u16, 5u16)
+}
+
+priv const SAVED: [u16; 5] = [8u16, 9u16, 10u16, 11u16, 12u16]
+
+priv fn enter(mut a: Assembler) {
+    a.push_pr()
+    for reg in SAVED { a.push(reg) }
+}
+
+priv fn leave(mut a: Assembler) {
+    for i in 0u64..SAVED.len() { a.pop(SAVED[SAVED.len() - 1u64 - i]) }
+    a.pop_pr()
+    a.ret()
+}
+
+priv fn code_swirl(mut a: Assembler) {
+    // r4 = 0 draws the extruded underside, 1 the lit front face.
+    a.func("render_swirl")
+    enter(mut a)
+    a.load(13u16, CAM_FRONT, 10u16)
+    a.copy_reg(10u16, 11u16)
+    a.fconst(320.0f32, 9u16)
+    a.rr(0x2008u16, 4u16, 4u16) // tst r4,r4
+    a.branch(0x8B00u16, "swirl_front")
+    a.lit(512u32, 0u16)
+    a.rr(0x300Cu16, 0u16, 10u16)
+    a.rr(0x300Cu16, 0u16, 11u16)
+    a.fconst(230.0f32, 10u16)
+    a.fconst(0.9f32, 6u16)
+    a.bra("swirl_setup")
+    a.pool()
+    a.label("swirl_front")
+    a.lit(256u32, 0u16)
+    a.rr(0x300Cu16, 0u16, 11u16)
+    a.fconst(214.0f32, 10u16)
+    a.fconst(1.0f32, 6u16)
+    a.label("swirl_setup")
+    a.copy_reg(13u16, 1u16)
+    a.add(CAM_TILT.to_i32(), 1u16)
+    a.rr(0xF008u16, 1u16, 8u16) // fmov.s @r1,fr8
+    a.load(13u16, CAM_PHASE, 9u16)
+    a.mov(SWIRL_STEPS, 8u16)
+    a.lit(FLAG_VERTEX, 12u16)
+    a.fconst(16.0f32, 2u16) // outer radius
+    a.fconst(8.0f32, 7u16) // band width
+    a.label("swirl_loop")
+    a.r1(0x405Au16, 9u16) // lds r9,fpul
+    a.op(0xF0FDu16) // fsca fpul,dr0
+    polar(mut a, 2u16)
+    a.copy_reg(12u16, 5u16)
+    a.branch(0xB000u16, "ta_vertex")
+    a.rr(0x6006u16, 10u16, 4u16) // mov.l @r10+,r4
+    a.fsub(7u16, 2u16)
+    polar(mut a, 2u16)
+    a.fadd(7u16, 2u16)
+    a.copy_reg(8u16, 0u16)
+    a.op(0x8801u16) // cmp/eq #1,r0
+    a.branch(0x8F00u16, "swirl_inner") // bf/s
+    a.copy_reg(12u16, 5u16)
+    a.lit(FLAG_LAST, 5u16)
+    a.label("swirl_inner")
+    a.branch(0xB000u16, "ta_vertex")
+    a.rr(0x6006u16, 11u16, 4u16)
+    a.fconst(2.6f32, 3u16)
+    a.fadd(3u16, 2u16)
+    a.fconst(0.52f32, 3u16)
+    a.fadd(3u16, 7u16)
+    a.lit(0x0800u32, 0u16)
+    a.r1(0x4010u16, 8u16)
+    a.branch(0x8F00u16, "swirl_loop")
+    a.rr(0x300Cu16, 0u16, 9u16)
+    leave(mut a)
+}
+
+priv fn code_shards(mut a: Assembler) {
+    // Ten two-tone crystals orbit the swirl, passing behind and in front.
+    a.func("render_shards")
+    enter(mut a)
+    a.load(13u16, CAM_FRONT, 10u16)
+    a.load(13u16, CAM_PHASE, 9u16)
+    a.rr(0x600Bu16, 9u16, 9u16) // neg r9,r9
+    a.mov(10i32, 8u16)
+    a.lit(FLAG_VERTEX, 12u16)
+    a.label("shard_loop")
+    a.r1(0x405Au16, 9u16)
+    a.op(0xF0FDu16)
+    a.fconst(274.0f32, 9u16)
+    a.fmul(1u16, 9u16)
+    a.fconst(320.0f32, 2u16)
+    a.fadd(2u16, 9u16) // fr9 = x
+    a.fconst(64.0f32, 10u16)
+    a.fmul(0u16, 10u16)
+    a.fconst(222.0f32, 2u16)
+    a.fadd(2u16, 10u16) // fr10 = y
+    a.fconst(0.5f32, 6u16)
+    a.fmul(0u16, 6u16)
+    a.fconst(1.0f32, 2u16)
+    a.fadd(2u16, 6u16) // 1/w
+    a.fconst(9.0f32, 7u16)
+    a.fmul(6u16, 7u16) // half width scales with depth
+    a.fconst(1.9f32, 8u16)
+    a.fmul(7u16, 8u16) // half height
+    for side in 0u16..2u16 {
+        a.fmov(9u16, 4u16)
+        a.fmov(10u16, 5u16)
+        a.fsub(8u16, 5u16)
+        a.copy_reg(12u16, 5u16)
+        a.branch(0xB000u16, "ta_vertex")
+        a.load(10u16, 4u16 + side * 40u16, 4u16)
+        a.fmov(9u16, 4u16)
+        if side == 0u16 { a.fsub(7u16, 4u16) } else { a.fadd(7u16, 4u16) }
+        a.fmov(10u16, 5u16)
+        a.copy_reg(12u16, 5u16)
+        a.branch(0xB000u16, "ta_vertex")
+        a.load(10u16, 12u16 + side * 40u16, 4u16)
+        a.fmov(9u16, 4u16)
+        a.fmov(10u16, 5u16)
+        a.fadd(8u16, 5u16)
+        a.lit(FLAG_LAST, 5u16)
+        a.branch(0xB000u16, "ta_vertex")
+        a.load(10u16, 20u16 + side * 40u16, 4u16)
+    }
+    a.add(16i32, 10u16)
+    a.lit(0x1999u32, 0u16)
+    a.rr(0x300Cu16, 0u16, 9u16)
+    a.r1(0x4010u16, 8u16)
+    a.branch(0x8900u16, "shard_exit")
+    a.bra("shard_loop")
+    a.pool()
+    a.label("shard_exit")
+    leave(mut a)
+}
+
+/// Emits the vertex at (x,y) with the colour in r10 and a given control word.
+priv fn grid_vertex(mut a: Assembler, color: u16, last: bool) {
+    if last { a.lit(FLAG_LAST, 5u16) } else { a.copy_reg(12u16, 5u16) }
+    a.branch(0xB000u16, "ta_vertex")
+    a.copy_reg(color, 4u16)
+}
+
+priv fn code_grid(mut a: Assembler) {
+    a.func("render_grid")
+    enter(mut a)
+    a.lit(0x8200_0002u32, 4u16)
+    a.lit(TSP_ALPHA, 5u16)
+    a.call("ta_header")
+    a.lit(FLAG_VERTEX, 12u16)
+    a.lit(0x10F4_3F5Eu32, 10u16)
+    a.lit(0x78DC_1E3Cu32, 11u16)
+    a.fconst(0.01f32, 6u16)
+    a.mov(-9i32, 8u16)
+    a.label("ray_loop")
+    a.to_float(8u16, 7u16)
+    a.fconst(18.0f32, 4u16)
+    a.fmul(7u16, 4u16)
+    a.fconst(320.0f32, 2u16)
+    a.fadd(2u16, 4u16)
+    a.fconst(312.0f32, 5u16)
+    grid_vertex(mut a, 10u16, false)
+    a.fconst(0.8f32, 2u16)
+    a.fadd(2u16, 4u16)
+    grid_vertex(mut a, 10u16, false)
+    a.fconst(120.0f32, 4u16)
+    a.fmul(7u16, 4u16)
+    a.fconst(319.0f32, 2u16)
+    a.fadd(2u16, 4u16)
+    a.fconst(484.0f32, 5u16)
+    grid_vertex(mut a, 11u16, false)
+    a.fconst(3.0f32, 2u16)
+    a.fadd(2u16, 4u16)
+    grid_vertex(mut a, 11u16, true)
+    a.add(1i32, 8u16)
+    a.copy_reg(8u16, 0u16)
+    a.op(0x880Au16) // cmp/eq #10,r0
+    a.branch(0x8900u16, "rungs")
+    a.bra("ray_loop")
+    a.pool()
+    // Rungs accelerate toward the viewer: y = 312 + 172 * t^2.
+    a.label("rungs")
+    a.mov(0i32, 8u16)
+    a.label("rung_loop")
+    a.load(13u16, CAM_FRAME, 0u16)
+    a.op(0xC91Fu16) // and #31,r0
+    a.copy_reg(8u16, 1u16)
+    for _ in 0u64..5u64 { a.r1(0x4000u16, 1u16) } // shll r1
+    a.rr(0x300Cu16, 1u16, 0u16)
+    a.to_float(0u16, 7u16)
+    a.fconst(0.004_464f32, 2u16) // 1 / (7 * 32)
+    a.fmul(2u16, 7u16)
+    a.fmov(7u16, 5u16)
+    a.fmul(7u16, 5u16)
+    a.fconst(172.0f32, 2u16)
+    a.fmul(2u16, 5u16)
+    a.fconst(312.0f32, 2u16)
+    a.fadd(2u16, 5u16)
+    a.fconst(-120.0f32, 9u16)
+    a.fconst(760.0f32, 10u16)
+    a.fmov(9u16, 4u16)
+    grid_vertex(mut a, 11u16, false)
+    a.fmov(10u16, 4u16)
+    grid_vertex(mut a, 11u16, false)
+    a.fconst(2.6f32, 2u16)
+    a.fmul(7u16, 2u16)
+    a.fconst(0.5f32, 3u16)
+    a.fadd(3u16, 2u16)
+    a.fadd(2u16, 5u16)
+    a.fmov(9u16, 4u16)
+    grid_vertex(mut a, 11u16, false)
+    a.fmov(10u16, 4u16)
+    grid_vertex(mut a, 11u16, true)
+    a.add(1i32, 8u16)
+    a.copy_reg(8u16, 0u16)
+    a.op(0x8807u16) // cmp/eq #7,r0
+    a.branch(0x8900u16, "grid_exit")
+    a.bra("rung_loop")
+    a.pool()
+    a.label("grid_exit")
+    leave(mut a)
+
+    // Additive glow, drawn as centre/rim pairs around the circle.
+    a.func("render_halo")
+    enter(mut a)
+    a.lit(0x8200_0002u32, 4u16)
+    a.lit(TSP_ADDITIVE, 5u16)
+    a.call("ta_header")
+    a.fconst(1.0f32, 8u16)
+    a.fconst(320.0f32, 9u16)
+    a.fconst(214.0f32, 10u16)
+    a.fconst(0.02f32, 6u16)
+    a.fconst(250.0f32, 2u16)
+    a.load(13u16, CAM_FRONT, 1u16)
+    a.add(100i32, 1u16)
+    a.load(1u16, 60u16, 10u16) // palette entry 40
+    a.lit(0x00FF_FFFFu32, 0u16)
+    a.rr(0x2009u16, 0u16, 10u16) // and r0,r10
+    a.copy_reg(10u16, 11u16)
+    a.lit(0x9000_0000u32, 0u16)
+    a.rr(0x300Cu16, 0u16, 11u16)
+    a.mov(0i32, 9u16)
+    a.mov(33i32, 8u16)
+    a.label("halo_loop")
+    a.r1(0x405Au16, 9u16)
+    a.op(0xF0FDu16)
+    polar(mut a, 2u16)
+    a.lit(FLAG_VERTEX, 5u16)
+    a.branch(0xB000u16, "ta_vertex")
+    a.copy_reg(10u16, 4u16)
+    a.fmov(9u16, 4u16)
+    a.fmov(10u16, 5u16)
+    a.lit(FLAG_VERTEX, 5u16)
+    a.branch(0xB000u16, "ta_vertex")
+    a.copy_reg(11u16, 4u16)
+    a.lit(0x0800u32, 0u16)
+    a.r1(0x4010u16, 8u16)
+    a.branch(0x8F00u16, "halo_loop")
+    a.rr(0x300Cu16, 0u16, 9u16)
+    leave(mut a)
+
+    // Never called: shows up as unreached code, as assert handlers do in
+    // real binaries.
+    a.close()
+    a.symbol("panic_screen", .Label)
+    a.lit(0xA05F_8040u32, 1u16)
+    a.lit(0x00FF_0000u32, 0u16)
+    a.store(0u16, 1u16, 0u16)
+    a.push_pr()
+    a.call("scif_puts")
+    a.pop_pr()
+    a.label("panic_halt")
+    a.op(0x001Bu16) // sleep
+    a.bra("panic_halt")
+}
+
+/// Adds .rodata and .data/.bss PT_LOAD entries to a single-segment ELF.
+priv fn with_data_segments(move elf: Vec<u8>, rodata: [u8], data: [u8]) -> Vec<u8> {
+    while elf.len() % 32u64 != 0u64 { elf.push_byte(0u8) }
+    let ro_at = elf.len().to_u32()
+    elf.push_bytes(rodata)
+    while elf.len() % 32u64 != 0u64 { elf.push_byte(0u8) }
+    let data_at = elf.len().to_u32()
+    elf.push_bytes(data)
+    let headers = elf.len()
+    let text = std.slice.to_vec(elf[52..84])
+    elf.push_bytes(text)
+    for word in [1u32, ro_at, RODATA, RODATA, rodata.len().to_u32(), rodata.len().to_u32(), 4u32, 32u32,
+        1u32, data_at, DATA, DATA, data.len().to_u32(), data.len().to_u32() + BSS_BYTES, 6u32, 32u32] {
+        elf.push_u32_le(word)
+    }
+    elf.put_u32_le(28u64, headers.to_u32())
+    elf.put_u16_le(44u64, 3u16)
+    elf
+}
+
+/// Assembles the demo into a standalone SH-4 ELF32 executable.
+pub fn demo_elf() -> Vec<u8> {
+    let r = demo_rodata()
+    let a = Assembler.new(TEXT_BASE)
+    code_startup(mut a)
+    code_serial(mut a, r)
+    code_input(mut a, r)
+    code_ta(mut a, r)
+    code_swirl(mut a)
+    code_shards(mut a)
+    code_grid(mut a)
+    let code = a.finish()
+    let symbols = std.mem.take(mut a.symbols)
+    for symbol in r.symbols {
+        symbols.push(bc_core.Symbol { name: symbol.name.clone(), addr: symbol.addr, size: symbol.size, kind: symbol.kind })
+    }
+    symbols.push(bc_core.Symbol { name: "maple_desc", addr: DATA, size: DESC_BYTES, kind: .Object })
+    symbols.push(bc_core.Symbol { name: "maple_recv", addr: RECV, size: 128u32, kind: .Object })
+    symbols.push(bc_core.Symbol { name: "camera", addr: CAM, size: 24u32, kind: .Object })
+    // GetCondition for the controller in port A, last descriptor in the chain.
+    let data: Vec<u8> = []
+    for word in [0x8000_0001u32, RECV & 0x1FFF_FFFFu32, 0x0100_2009u32, bc_runtime.FT0_CONTROLLER,
+        0u32, 0u32, 0u32, 0u32] { data.push_u32_le(word) }
+    with_data_segments(bc_loader.build_test_elf32(TEXT_BASE, TEXT_BASE, code, symbols), r.bytes, data)
+}

@@ -1,0 +1,15 @@
+Package {
+    name: "bc_studio"
+    entry: "bc_studio.main"
+    deps: [
+        Dep { name: "bc_core", source: .Path { path: "../bc_core" } },
+        Dep { name: "bc_sh4", source: .Path { path: "../bc_sh4" } },
+        Dep { name: "bc_loader", source: .Path { path: "../bc_loader" } },
+        Dep { name: "bc_lift", source: .Path { path: "../bc_lift" } },
+        Dep { name: "bc_runtime", source: .Path { path: "../bc_runtime" }, caps: [.Fs] },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true },
+        Dep { name: "image", source: .Blood }
+    ]
+}

@@ -1,0 +1,134 @@
+namespace bc_studio
+
+// Lays the program's coverage spans out along one horizontal strip. Address
+// gaps collapse into thin seams. A large BSS would flatten everything else,
+// so its share is capped and the legend says so.
+
+priv const COLUMN: f32 = 2.0f32
+priv const SEAM: f32 = 4.0f32
+priv const BSS_SHARE: f32 = 0.12f32
+
+@derive(Copy)
+pub struct StripCell {
+    pub kind: bc_core.CoverageKind
+    pub x: f32
+    pub w: f32
+}
+
+@derive(Copy)
+pub struct StripRegion {
+    pub start: u32
+    pub end: u32
+    pub x: f32
+    pub w: f32
+    bss: bool
+    first: u64
+    last: u64
+}
+
+pub struct Strip {
+    pub cells: Vec<StripCell> = []
+    pub regions: Vec<StripRegion> = []
+    pub bss_capped: bool = false
+}
+
+priv fn bytes_of(start: u32, end: u32) -> f32 { (end - start).to_f32() }
+
+priv fn regions(spans: Vec<bc_core.CoverageSpan>) -> Vec<StripRegion> {
+    let out: Vec<StripRegion> = []
+    for i in 0u64..spans.len() {
+        let span = spans[i]
+        let bss = span.kind == bc_core.CoverageKind.Bss
+        let count = out.len()
+        if count > 0u64 && out[count - 1u64].end == span.start_addr && out[count - 1u64].bss == bss {
+            out[count - 1u64].end = span.end_addr
+            out[count - 1u64].last = i + 1u64
+        } else {
+            out.push(StripRegion { start: span.start_addr, end: span.end_addr, x: 0.0f32, w: 0.0f32, bss, first: i, last: i + 1u64 })
+        }
+    }
+    out
+}
+
+// Each 2 pt column takes the kind that covers most of it. A jump table wins
+// any column it touches: tables are tiny but explain indirect control flow.
+priv fn fill_region(mut strip: Strip, spans: Vec<bc_core.CoverageSpan>, area: StripRegion) {
+    let columns = std.num.max(1u64, (area.w / COLUMN).to_u64())
+    let step = (area.end - area.start).to_f64() / columns.to_f64()
+    let width = area.w / columns.to_f32()
+    let at = area.first
+    let first_cell = strip.cells.len()
+    for column in 0u64..columns {
+        let from = area.start.to_f64() + column.to_f64() * step
+        let to = from + step
+        while at + 1u64 < area.last && spans[at].end_addr.to_f64() <= from { at = at + 1u64 }
+        let best = spans[at].kind
+        let most = 0.0f64
+        for i in at..area.last {
+            if spans[i].start_addr.to_f64() >= to { break }
+            let share = std.f64.min(spans[i].end_addr.to_f64(), to) - std.f64.max(spans[i].start_addr.to_f64(), from)
+            if spans[i].kind == bc_core.CoverageKind.JumpTableData && share > 0.0f64 {
+                best = spans[i].kind
+                break
+            }
+            if share > most {
+                most = share
+                best = spans[i].kind
+            }
+        }
+        let x = area.x + column.to_f32() * width
+        let count = strip.cells.len()
+        if count > first_cell && strip.cells[count - 1u64].kind == best {
+            strip.cells[count - 1u64].w = x + width - strip.cells[count - 1u64].x
+        } else {
+            strip.cells.push(StripCell { kind: best, x, w: width })
+        }
+    }
+}
+
+pub fn layout_strip(spans: Vec<bc_core.CoverageSpan>, width: f32) -> Strip {
+    let strip = Strip { regions: regions(spans) }
+    let count = strip.regions.len()
+    if count == 0u64 || width <= SEAM * count.to_f32() { return strip }
+    let bss = 0.0f32
+    let rest = 0.0f32
+    for area in strip.regions {
+        if area.bss { bss = bss + bytes_of(area.start, area.end) } else { rest = rest + bytes_of(area.start, area.end) }
+    }
+    let usable = width - SEAM * (count - 1u64).to_f32()
+    let bss_share = bss / (bss + rest)
+    if rest > 0.0f32 && bss_share > BSS_SHARE {
+        bss_share = BSS_SHARE
+        strip.bss_capped = true
+    }
+    let x = 0.0f32
+    for i in 0u64..count {
+        let area = strip.regions[i]
+        let size = bytes_of(area.start, area.end)
+        area.x = x
+        area.w = if area.bss { usable * bss_share * size / bss } else { usable * (1.0f32 - bss_share) * size / rest }
+        strip.regions[i] = area
+        x = x + area.w + SEAM
+        fill_region(mut strip, spans, area)
+    }
+    strip
+}
+
+pub fn Strip.address_at(strip: Strip, x: f32) -> Option<u32> {
+    for area in strip.regions {
+        if x >= area.x && x < area.x + area.w {
+            let offset = bytes_of(area.start, area.end) * (x - area.x) / area.w
+            return .Some(std.num.min(area.start + offset.to_u32(), area.end - 1u32))
+        }
+    }
+    .None
+}
+
+pub fn Strip.position(strip: Strip, addr: u32) -> Option<f32> {
+    for area in strip.regions {
+        if addr >= area.start && addr <= area.end {
+            return .Some(area.x + area.w * bytes_of(area.start, addr) / bytes_of(area.start, area.end))
+        }
+    }
+    .None
+}

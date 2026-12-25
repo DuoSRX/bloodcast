@@ -1,0 +1,124 @@
+namespace bc_studio
+
+pub const USAGE: str = "Usage: bc_studio [binary] [options]
+
+Opens an .elf, .bin or .gdi file, or the built-in demo guest when none is given.
+
+  --binary <path>           guest binary, same as the positional argument
+  --headless-render <png>   render one studio frame to a PNG and exit
+  --width <points>          frame width, 1240 or more, default 1440
+  --height <points>         frame height, 760 or more, default 900
+  --dpr <1|2>               pixels per point in the PNG, default 2
+  --frames <count>          guest frames to run before rendering, default 60
+  --function <name>         function to open in the split view
+  --full                    show replay guards and bookkeeping in the split view
+  --widescreen              start in 16:9
+  --wireframe               start with wireframe geometry
+  --scale <1|2|4>           guest render scale, default 1, or 2 when headless
+  --fps <60|120>            guest frame rate cap
+  --export <native|wasm>    write the lifted project and exit
+  --export-dir <path>       folder for exported projects, default exports
+  --help                    show this text
+"
+
+pub struct Options {
+    pub binary: Option<str> = .None
+    pub out: Option<str> = .None
+    pub width: f32 = 1440.0f32
+    pub height: f32 = 900.0f32
+    pub retina: bool = true
+    pub frames: u64 = 60u64
+    pub function: Option<str> = .None
+    pub full: bool = false
+    pub scale: Option<u8> = .None
+    pub widescreen: bool = false
+    pub wireframe: bool = false
+    pub fps: u16 = 60u16
+    pub export: Option<ExportTarget> = .None
+    pub export_dir: str = "exports"
+    pub help: bool = false
+}
+
+pub enum UsageError {
+    MissingValue { flag: str }
+    BadValue { flag: str, value: str }
+    UnknownFlag { flag: str }
+}
+
+pub fn UsageError.text(err: UsageError) -> str {
+    match err {
+        .MissingValue { flag } => "$flag needs a value"
+        .BadValue { flag, value } => "$value is not a valid value for $flag"
+        .UnknownFlag { flag } => "Unknown option $flag"
+    }
+}
+
+// A number for `flag` within `low..=high`.
+priv fn number(flag: str, value: str, low: u32, high: u32) -> u32 fails { UsageError } {
+    let parsed = std.num.parse_u32(value) ?? fail .BadValue { flag: flag.clone(), value: value.clone() }
+    if parsed < low || parsed > high { fail .BadValue { flag: flag.clone(), value: value.clone() } }
+    parsed
+}
+
+priv fn one_of(flag: str, value: str, allowed: [u32]) -> u32 fails { UsageError } {
+    let parsed = number(flag, value, 0u32, 65535u32)?
+    for choice in allowed {
+        if choice == parsed { return parsed }
+    }
+    fail .BadValue { flag: flag.clone(), value: value.clone() }
+}
+
+pub fn parse_options(args: Vec<str>) -> Options fails { UsageError } {
+    let o = Options {}
+    let at = 0u64
+    while at < args.len() {
+        let flag = args[at].clone()
+        at = at + 1u64
+        match flag {
+            "--help" | "-h" => o.help = true
+            "--full" => o.full = true
+            "--widescreen" => o.widescreen = true
+            "--wireframe" => o.wireframe = true
+            _ => {
+                if !flag.starts_with("-") {
+                    o.binary = .Some(move flag)
+                    continue
+                }
+                if !takes_value(flag) { fail .UnknownFlag { flag: move flag } }
+                if at == args.len() { fail .MissingValue { flag: move flag } }
+                o.set(flag, args[at])?
+                at = at + 1u64
+            }
+        }
+    }
+    o
+}
+
+priv fn takes_value(flag: str) -> bool {
+    match flag {
+        "--binary" | "--headless-render" | "--width" | "--height" | "--dpr" | "--frames" | "--function" | "--scale" | "--fps"
+            | "--export" | "--export-dir" => true
+        _ => false
+    }
+}
+
+priv fn Options.set(mut o: Options, flag: str, value: str) fails { UsageError } {
+    match flag {
+        "--binary" => o.binary = .Some(value.clone())
+        "--headless-render" => o.out = .Some(value.clone())
+        "--width" => o.width = number(flag, value, 1240u32, 4096u32)?.to_f32()
+        "--height" => o.height = number(flag, value, 760u32, 4096u32)?.to_f32()
+        "--dpr" => o.retina = one_of(flag, value, [1u32, 2u32])? == 2u32
+        "--frames" => o.frames = number(flag, value, 0u32, 100000u32)?.to_u64()
+        "--function" => o.function = .Some(value.clone())
+        "--scale" => o.scale = .Some(one_of(flag, value, [1u32, 2u32, 4u32])?.to_u8())
+        "--fps" => o.fps = one_of(flag, value, [60u32, 120u32])?.to_u16()
+        "--export-dir" => o.export_dir = value.clone()
+        "--export" => match value {
+            "native" => o.export = .Some(.Native)
+            "wasm" => o.export = .Some(.Wasm)
+            _ => fail .BadValue { flag: flag.clone(), value: value.clone() }
+        }
+        _ => fail .UnknownFlag { flag: flag.clone() }
+    }
+}

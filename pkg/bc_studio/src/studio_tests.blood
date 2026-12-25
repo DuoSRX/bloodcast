@@ -1,0 +1,578 @@
+namespace bc_studio
+
+// Studio behaviour through its real reducer, view tree and offscreen window.
+
+priv fn session(mut m: bc_runtime.DreamcastMachine) -> StudioState fails { OpenError } {
+    StudioState.demo(mut m)?
+}
+
+priv fn index_of(s: StudioState, name: str) -> u64 { s.program.index_of(name) ?? std.u64.MAX }
+
+// A GDI data track: IP.BIN in sector 0, a volume descriptor, a root folder
+// and `file` as 1ST_READ.BIN.
+priv fn data_track(file: [u8], origin: u32) -> Vec<u8> {
+    let sectors = 21u64 + (file.len() + 2047u64) / 2048u64
+    let track = std.Vec.filled<u8>(sectors * 2048u64, 0u8)
+    track.copy_from_str(0u64, "SEGA SEGAKATANA ", 0u64, 16u64)
+    track.copy_from_str(96u64, "1ST_READ.BIN    ", 0u64, 16u64)
+    track.copy_from_str(128u64, "TEST DISC", 0u64, 9u64)
+    let pvd = 16u64 * 2048u64
+    track[pvd] = 1u8
+    track.copy_from_str(pvd + 1u64, "CD001", 0u64, 5u64)
+    track[pvd + 6u64] = 1u8
+    track[pvd + 129u64] = 8u8
+    let root = pvd + 156u64
+    track[root] = 34u8
+    track.put_u32_le(root + 2u64, origin + 18u32)
+    track.put_u32_le(root + 10u64, 2048u32)
+    track[root + 25u64] = 2u8
+    track[root + 32u64] = 1u8
+    let record = 18u64 * 2048u64
+    let name = "1ST_READ.BIN;1"
+    track[record] = (34u64 + name.len()).to_u8()
+    track.put_u32_le(record + 2u64, origin + 19u32)
+    track.put_u32_le(record + 10u64, file.len().to_u32())
+    track[record + 32u64] = name.len().to_u8()
+    track.copy_from_str(record + 33u64, name, 0u64, name.len())
+    track.copy_from_slice(19u64 * 2048u64, file, 0u64, file.len())
+    track
+}
+
+test "the demo opens lifted, rendered and logging" {
+    let m = bc_runtime.DreamcastMachine.new()
+    defer m.release()
+    let s = session(mut m)?
+    assert s.program.graph.functions.len() == 20u64
+    assert s.program.lifted_tenths() > 700u64
+    for name in ["_start", "render_swirl", "update_camera", "poll_maple", "scif_banner"] {
+        assert s.program.index_of(name) is .Some(_)
+    }
+    s.advance(mut m, 8u64)
+    assert s.frame == 8u64 && s.fault is .None
+    assert s.viewport.w == 640u32 && s.viewport.h == 480u32
+    assert s.viewport.rgba.len() == 640u64 * 480u64 * 4u64
+    let colours = std.Set.new<u32>()
+    for i in 0u64..s.viewport.rgba.len() / 4u64 { let _ = colours.insert(std.bytes.load_u32_le(s.viewport.rgba, i * 4u64)) }
+    assert colours.len() > 500u64
+    assert s.console[0] == "bloodcast demo guest"
+    assert s.cpu.cycles > 0u64 && s.cpu.pc == m.cpu.pc
+}
+
+test "every lifted instruction stays paired with its disassembly" {
+    let m = bc_runtime.DreamcastMachine.new()
+    defer m.release()
+    let s = session(mut m)?
+    for index in 0u64..s.program.graph.functions.len() {
+        s.select(index, m)
+        let func: view bc_core.FunctionIr = s.program.graph.functions[index]
+        let source = bc_lift.emit_function(func, m.ram, 0u32)
+        assert s.listing.source_lines == source.lines().len()
+        let blocks = 0u64
+        let instructions = 0u64
+        let lines = 0u64
+        for row in s.listing.rows {
+            lines = lines + row.lines.len()
+            if row.kind == RowKind.Block { blocks = blocks + 1u64 }
+            if row.kind == RowKind.Instruction {
+                instructions = instructions + 1u64
+                lines = lines + 1u64
+                assert row.lines.len() > 0u64
+                assert row.asm_text == bc_sh4.format_inst(row.pc, bc_sh4.decode(m.ram.read_ram_u16(row.pc)?, 0u32))
+            }
+        }
+        assert blocks == func.blocks.len()
+        assert instructions >= s.listing.instructions
+        // Anchor comments are the only emitted lines a row does not repeat.
+        assert lines == s.listing.source_lines
+    }
+}
+
+test "tokens cover a line in order without overlaps" {
+    for text in ["bc_core.mem_write_u32(mut ram, cpu.r[15] - 4u32)?", "    _ => return .IndirectJump { target }", "@overflow(wrap)", "", "x // note"] {
+        let at = 0u64
+        for token in tokenize_blood(text) {
+            assert token.start >= at && token.end > token.start && token.end <= text.len()
+            assert text[at..token.start].trim().len() == 0u64
+            at = token.end
+        }
+        assert text[at..].trim().len() == 0u64
+    }
+    let asm = tokenize_asm("mov.l @(0x8,r13), r10", false)
+    assert asm[0].end == 5u64 && asm[0].kind == TokenKind.Plain
+    assert asm[3].kind == TokenKind.Number
+}
+
+test "the coverage strip accounts for every byte and keeps small tables visible" {
+    let m = bc_runtime.DreamcastMachine.new()
+    defer m.release()
+    let s = session(mut m)?
+    let strip: view Strip = s.program.strip
+    assert strip.regions.len() == 4u64 && strip.bss_capped
+    let edge = 0.0f32
+    let kinds = std.Set.new<str>()
+    for cell in strip.cells {
+        assert cell.x >= edge - 0.01f32 && cell.w > 0.0f32
+        edge = cell.x + cell.w
+        let _ = kinds.insert(coverage_label(cell.kind))
+    }
+    assert std.f32.abs(edge - STRIP_UNITS) < 0.1f32
+    assert kinds.len() == 6u64
+    for func in s.program.graph.functions {
+        let x = strip.position(func.entry_pc) ?? -1.0f32
+        assert x >= 0.0f32
+        let back = strip.address_at(x + 0.01f32) ?? 0u32
+        assert back >= func.entry_pc && back - func.entry_pc < 8u32
+    }
+    assert strip.address_at(-1.0f32) is .None && strip.position(0u32) is .None
+}
+
+priv fn span(start_addr: u32, end_addr: u32, kind: bc_core.CoverageKind) -> bc_core.CoverageSpan {
+    bc_core.CoverageSpan { start_addr, end_addr, kind }
+}
+
+test "a huge or empty image still lays out" {
+    assert layout_strip([], 1000.0f32).cells.len() == 0u64
+    let only_bss = layout_strip([span(0x8C01_0000u32, 0x8CFF_0000u32, .Bss)], 1000.0f32)
+    assert !only_bss.bss_capped && only_bss.cells.len() == 1u64
+    let wide = layout_strip([span(0x8C01_0000u32, 0x8C01_0002u32, .LiftedCode), span(0x8C01_0002u32, 0x8CFF_FFFEu32, .UnreachedCode)], 1000.0f32)
+    let last = wide.cells[wide.cells.len() - 1u64]
+    assert last.kind == bc_core.CoverageKind.UnreachedCode && std.f32.abs(last.x + last.w - 1000.0f32) < 0.1f32
+    assert wide.address_at(999.99f32) is .Some(_) && wide.position(0x8CFF_FFFEu32) is .Some(_)
+}
+
+test "virtual rows window, clamp and reveal" {
+    let rows = RowTops {}
+    assert rows.window(0.0f32, 100.0f32).count == 0u64
+    for _ in 0u64..100u64 { rows.push(20.0f32) }
+    let shown = rows.window(50.0f32, 100.0f32)
+    assert shown.first == 2u64 && shown.end == 8u64 && shown.top == -10.0f32
+    assert rows.clamp(9999.0f32, 100.0f32) == 1900.0f32 && rows.clamp(-5.0f32, 100.0f32) == 0.0f32
+    assert rows.reveal(3u64, 50.0f32, 100.0f32) == 50.0f32
+    let far = rows.reveal(80u64, 0.0f32, 100.0f32)
+    assert far <= 1600.0f32 && far + 100.0f32 >= 1620.0f32
+}
+
+test "enhancements change the picture at once" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        s.advance(mut m, 4u64)
+        let plain = s.viewport.rgba.clone()
+        update(mut s, mut m, Msg.SetWireframe(true))
+        assert m.enhancements.wireframe && s.viewport.rgba != plain
+        update(mut s, mut m, Msg.SetWireframe(false))
+        assert s.viewport.rgba == plain
+        update(mut s, mut m, Msg.SetWidescreen(true))
+        assert s.viewport.w == 854u32 && s.viewport.h == 480u32
+        update(mut s, mut m, Msg.SetScale(2u8))
+        assert s.viewport.w == 1708u32 && s.viewport.h == 960u32
+        assert s.viewport.rgba.len() == 1708u64 * 960u64 * 4u64
+        update(mut s, mut m, Msg.SetFps(120u16))
+        assert m.frame_hz() == 120u64
+        // Repeating a setting does not render again.
+        let rev = s.viewport.rev
+        update(mut s, mut m, Msg.SetFps(120u16))
+        assert s.viewport.rev == rev && s.frame == 4u64
+    }
+}
+
+test "transport plays, steps and resets deterministically" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        update(mut s, mut m, Msg.Tick)
+        assert s.frame == 0u64
+        update(mut s, mut m, Msg.TogglePlay)
+        for _ in 0u64..3u64 { update(mut s, mut m, Msg.Tick) }
+        assert s.playing && s.frame == 3u64
+        let third = s.viewport.rgba.clone()
+        update(mut s, mut m, Msg.StepFrame)
+        assert !s.playing && s.frame == 4u64 && s.viewport.rgba != third
+        update(mut s, mut m, Msg.Reset)
+        assert s.frame == 0u64
+        for _ in 0u64..3u64 { update(mut s, mut m, Msg.StepFrame) }
+        assert s.viewport.rgba == third
+    }
+}
+
+test "pad input reaches the guest" {
+    provide { std.sys.MemFs } {
+        let steered = bc_runtime.DreamcastMachine.new()
+        defer steered.release()
+        let idle = bc_runtime.DreamcastMachine.new()
+        defer idle.release()
+        let a = session(mut steered)?
+        let b = session(mut idle)?
+        update(mut a, mut steered, Msg.PadDown(6u8))
+        assert a.buttons == 0xFFBFu16
+        a.advance(mut steered, 30u64)
+        b.advance(mut idle, 30u64)
+        assert a.viewport.rgba != b.viewport.rgba
+        update(mut a, mut steered, Msg.PadUp(6u8))
+        assert a.buttons == 0xFFFFu16
+        assert pad_bit(.Left) == .Some(6u8) && pad_bit(.Tab) is .None
+    }
+}
+
+test "a trap stops playback and play restarts the guest" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        // 0xFFFD is not an SH-4 instruction.
+        let image = bc_loader.load_raw_bin("broken.bin", [0x09u8, 0u8, 0xFDu8, 0xFFu8])?
+        let s = StudioState.new(move image, mut m)?
+        update(mut s, mut m, Msg.TogglePlay)
+        update(mut s, mut m, Msg.Tick)
+        assert !s.playing && s.fault is .Some(_)
+        let Option.Some(notice) = s.notice else { assert false; return }
+        assert notice.tone == NoticeTone.Failure && notice.text.contains("8C010002")
+        update(mut s, mut m, Msg.TogglePlay)
+        assert s.playing && s.fault is .None && s.frame == 0u64
+    }
+}
+
+test "opens elf, raw and gdi files, and survives bad ones" {
+    provide { std.sys.MemFs } {
+        let elf = demo_elf()
+        std.sys.Fs.write_atomic("/guest.elf", elf)?
+        // rts; nop
+        let raw: [u8; 4] = [0x0Bu8, 0u8, 0x09u8, 0u8]
+        std.sys.Fs.write_atomic("/1ST_READ.BIN", raw)?
+        std.sys.Fs.write_atomic("/track03.bin", data_track(raw, 45000u32))?
+        std.sys.Fs.write_atomic("/disc.gdi", "3\n1 0 4 2048 track01.bin 0\n2 600 0 2352 track02.raw 0\n3 45000 4 2048 track03.bin 0\n")?
+        std.sys.Fs.write_atomic("/short.elf", elf[..80])?
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+
+        update(mut s, mut m, Msg.PathChanged("/1ST_READ.BIN"))
+        update(mut s, mut m, Msg.OpenPath)
+        assert s.program.image.format == bc_core.BinaryFormat.RawBin
+        assert s.program.graph.functions.len() == 1u64 && s.selected == 0u64
+
+        update(mut s, mut m, Msg.PathChanged("/disc.gdi"))
+        update(mut s, mut m, Msg.OpenPath)
+        assert s.program.image.format == bc_core.BinaryFormat.GdiDisc
+        assert s.program.image.name == "TEST DISC" && s.program.graph.functions.len() == 1u64
+
+        for bad in ["/missing.elf", "/short.elf", ""] {
+            update(mut s, mut m, Msg.PathChanged(bad.clone()))
+            update(mut s, mut m, Msg.OpenPath)
+            assert s.notice is .Some(_) && s.program.image.name == "TEST DISC"
+        }
+
+        update(mut s, mut m, Msg.PathChanged("/guest.elf"))
+        update(mut s, mut m, Msg.OpenPath)
+        assert s.program.graph.functions.len() == 20u64 && s.program.image.name == "guest.elf"
+        assert s.program.graph.functions[s.selected].name == "_start"
+    }
+}
+
+test "filter narrows the list and selection follows links" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        update(mut s, mut m, Msg.FilterChanged("SCIF"))
+        assert s.functions.visible.len() == 5u64
+        update(mut s, mut m, Msg.FilterChanged("8c0102b8"))
+        assert s.functions.visible.len() == 1u64 && s.functions.visible[0] == index_of(s, "render_swirl")
+        update(mut s, mut m, Msg.FilterChanged(""))
+        assert s.functions.visible.len() == 20u64
+
+        update(mut s, mut m, Msg.Select(0u64))
+        assert s.functions.scroll == 0.0f32
+        update(mut s, mut m, Msg.SelectBy(-1i64))
+        assert s.selected == 0u64
+        update(mut s, mut m, Msg.SelectBy(1i64))
+        assert s.selected == 1u64
+        update(mut s, mut m, Msg.Select(19u64))
+        update(mut s, mut m, Msg.SelectBy(1i64))
+        assert s.selected == 19u64 && s.functions.scroll > 0.0f32
+
+        // A branch note jumps to the function that holds its target.
+        update(mut s, mut m, Msg.Select(index_of(s, "update_camera")))
+        let target: Option<u32> = .None
+        for row in s.listing.rows {
+            if row.note == "select_palette" { target = row.link }
+        }
+        let Option.Some(addr) = target else { assert false; return }
+        update(mut s, mut m, Msg.GoTo(addr))
+        assert s.selected == index_of(s, "select_palette")
+        assert s.listing.callers == ["update_camera"]
+
+        let compact = s.code_tops.total()
+        update(mut s, mut m, Msg.ToggleGuards)
+        assert s.show_guards && s.code_tops.total() > compact
+    }
+}
+
+test "export writes a complete project for each target" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        for name in TOOLKIT {
+            std.sys.Fs.make_dir_all("/kit/pkg/$name/src")?
+            std.sys.Fs.write_atomic("/kit/pkg/$name/package.blood", "Package { name: \"$name\" }")?
+            std.sys.Fs.write_atomic("/kit/pkg/$name/src/a.blood", "namespace $name")?
+            std.sys.Fs.write_atomic("/kit/pkg/$name/src/a_tests.blood", "namespace $name")?
+        }
+        std.sys.Fs.make_dir_all("/kit/deep/er")?
+        assert find_toolkit("/kit/deep/er") == .Some("/kit/pkg")
+        assert find_toolkit("/") is .None
+
+        let lifted = bc_lift.emit_program(s.program.graph, m.ram, "bloodcast_demo.lifted")
+        for target in [ExportTarget.Native, ExportTarget.Wasm] {
+            let done = export_project(s.program, m.ram, target, "/out", "/kit/pkg")?
+            let source = std.sys.Fs.read_text("${done.dir}/src/lifted.blood")?
+            assert source == lifted && source.contains("pub fn dispatch(")
+            for func in s.program.graph.functions {
+                assert source.contains("pub fn fn_${std.text.ascii_lower_str(hex(func.entry_pc))}(")
+            }
+            for file in ["package.blood", "workspace.blood", "build.sh", "README.md", "src/main.blood", "src/guest.blood"] {
+                let text = std.sys.Fs.read_text("${done.dir}/$file")?
+                assert text.len() > 0u64 && !text.contains("@NS@") && !text.contains("@TITLE@") && !text.contains("@FRAME@")
+            }
+            for name in TOOLKIT {
+                assert std.sys.Fs.exists("${done.dir}/vendor/$name/src/a.blood")?
+                assert !std.sys.Fs.exists("${done.dir}/vendor/$name/src/a_tests.blood")?
+            }
+        }
+        let packed = std.sys.Fs.read("/out/bloodcast_demo-native/guest.bin")?
+        let size = 0u64
+        for seg in s.program.image.segments { size = size + seg.data.len() }
+        assert packed.len() == size
+        assert std.sys.Fs.read("/out/bloodcast_demo-wasm/web/guest.bin")? == packed
+        assert std.sys.Fs.read_text("/out/bloodcast_demo-wasm/web/index.html")?.contains("bloodcast_demo.wasm")
+    }
+}
+
+test "export names are valid and quoting is safe" {
+    assert namespace_for("Sonic Adventure 2.elf") == "sonic_adventure_2"
+    assert namespace_for("1ST_READ.BIN") == "guest_1st_read"
+    assert namespace_for("***") == "guest"
+    assert plain_title(r#"a"b$c\d<e>"#) == "a_b_c_d_e_"
+}
+
+test "command line options" {
+    let o = parse_options(["game.elf", "--headless-render", "out.png", "--width", "1600", "--scale", "4", "--widescreen", "--wireframe", "--dpr", "1"])?
+    assert o.binary == .Some("game.elf") && o.out == .Some("out.png")
+    assert o.width == 1600.0f32 && o.height == 900.0f32 && o.scale == .Some(4u8)
+    assert o.widescreen && o.wireframe && !o.retina
+    let bad_lines: Vec<Vec<str>> = [["--scale", "3"], ["--width", "10"], ["--nope", "1"], ["--export", "exe"]]
+    for bad in bad_lines {
+        let refused = try {
+            let _ = parse_options(bad)?
+            false
+        } catch {
+            UsageError.BadValue { .. } | UsageError.UnknownFlag { .. } => true
+            _ => ?
+        }
+        assert refused
+    }
+    let missing = try {
+        let _ = parse_options(["--height"])?
+        false
+    } catch {
+        UsageError.MissingValue { flag } => flag == "--height"
+        _ => ?
+    }
+    assert missing
+}
+
+test "the native picker opens what it returns" {
+    provide { std.sys.MemFs, ui.desktop.Host.Memory } {
+        std.sys.Fs.write_atomic("/picked.elf", demo_elf())?
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        browse(mut s, mut m)
+        assert s.program.image.name == DEMO_NAME
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/picked.elf"]))
+        browse(mut s, mut m)
+        assert s.program.image.name == "picked.elf" && s.path == "/picked.elf"
+        assert ui.desktop.MemoryDesktopCtrl.open_calls().len() == 2u64
+    }
+}
+
+test "guest pacing follows the clock and never spirals" {
+    let p = Pace {}
+    assert p.due(1000u64, 60u64) == 1u64
+    let frames = 0u64
+    let now = 1000u64
+    for _ in 0u64..60u64 {
+        now = now + 16_666_667u64
+        frames = frames + p.due(now, 60u64)
+    }
+    assert frames >= 59u64 && frames <= 61u64
+    assert p.due(now + 10_000_000_000u64, 60u64) == MAX_CATCH_UP
+    assert p.due(now + 10_000_000_001u64, 60u64) == 0u64
+}
+
+priv fn node(path: [str]) -> ui.Id {
+    let id = ui.Id.root()
+    for part in path { id = id.child(part) }
+    id
+}
+
+// The studio as the window loop runs it: messages leave the scene first and
+// reach the reducer, which also holds the machine, afterwards.
+struct Rig {
+    state: StudioState
+    inbox: Vec<Msg> = []
+}
+
+priv fn send(mut scene: ui.Scene<Msg>, mut w: ui.Window, mut rig: Rig, mut m: bc_runtime.DreamcastMachine, input: ui.Input)
+    needs { ui.WindowHost, std.sys.Fs }
+{
+    scene.input_with(mut rig, input, { rig, mut v => studio_view(mut v, rig.state) }, { mut rig, move msg, move cmds =>
+        rig.inbox.push(move msg)
+        move cmds
+    })
+    let inbox = std.mem.replace(mut rig.inbox, [])
+    for msg in move inbox { update(mut rig.state, mut m, move msg) }
+    scene.invalidate()
+    let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) })
+}
+
+// Clicks the middle of `id`, or fails the test when it is not on screen.
+priv fn click(mut scene: ui.Scene<Msg>, mut w: ui.Window, mut rig: Rig, mut m: bc_runtime.DreamcastMachine, id: ui.Id)
+    needs { ui.WindowHost, std.sys.Fs, std.test.Asserts }
+{
+    let Option.Some(at) = scene.rect_of(id) else {
+        std.test.fail_msg("node is not on screen")
+        return
+    }
+    assert at.w > 0.0f32 && at.h > 0.0f32
+    let x = at.x + at.w / 2.0f32
+    let y = at.y + at.h / 2.0f32
+    send(mut scene, mut w, mut rig, mut m, .Move { x, y })
+    send(mut scene, mut w, mut rig, mut m, .Down { x, y })
+    send(mut scene, mut w, mut rig, mut m, .Up { x, y })
+}
+
+test "clicks, wheel, keys and typing drive the real view" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let rig = Rig { state: session(mut m)? }
+        let w = ui.Window.open(1440.0f32, 900.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+        defer w.close()
+        assert w.is_open()
+        let scene = ui.Scene.open<Msg>(4096u64, 1440.0f32, 900.0f32)
+        defer scene.close()
+        scene.prefer(.Instant)
+        for _ in 0u64..2u64 { let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) }) }
+
+        let columns = node(["root", "page", "body", "columns"])
+        let runtime = columns.child("runtime")
+        let row_a = runtime.child("enhancements").child("a")
+        click(mut scene, mut w, mut rig, mut m, row_a.child("aspect").child("track").child("16:9"))
+        assert rig.state.enhancements.widescreen_16_9 && rig.state.viewport.w == 854u32
+        click(mut scene, mut w, mut rig, mut m, row_a.child("scale").child("track").child("2x"))
+        assert rig.state.enhancements.res_scale == 2u8
+        click(mut scene, mut w, mut rig, mut m, runtime.child("viewport").child("transport").child("play").child("action"))
+        assert rig.state.playing
+        click(mut scene, mut w, mut rig, mut m, runtime.child("viewport").child("transport").child("step").child("action"))
+        assert !rig.state.playing && rig.state.frame == 1u64
+
+        // One texture follows every resize.
+        rig.state.sync_viewport(mut w)
+        assert !rig.state.viewport.image.is_none() && rig.state.viewport.uploaded == rig.state.viewport.rev
+        update(mut rig.state, mut m, Msg.SetScale(1u8))
+        rig.state.sync_viewport(mut w)
+        assert !rig.state.viewport.image.is_none() && rig.state.viewport.uploaded == rig.state.viewport.rev
+
+        // A click hands the keyboard to the guest until focus moves on.
+        click(mut scene, mut w, mut rig, mut m, runtime.child("viewport").child("bezel"))
+        send(mut scene, mut w, mut rig, mut m, .Key { key: .Left })
+        assert rig.state.buttons == 0xFFBFu16
+
+        // The coverage strip selects whatever owns the byte under the pointer.
+        let map = node(["root", "page", "body", "coverage", "map", "strip"])
+        let Option.Some(strip) = scene.rect_of(map) else { assert false; return }
+        let y = strip.y + 10.0f32
+        send(mut scene, mut w, mut rig, mut m, .Move { x: strip.x + 2.0f32, y })
+        assert rig.state.hover is .Some(_)
+        send(mut scene, mut w, mut rig, mut m, .Down { x: strip.x + 2.0f32, y })
+        send(mut scene, mut w, mut rig, mut m, .Up { x: strip.x + 2.0f32, y })
+        assert rig.state.selected == index_of(rig.state, "_start")
+
+        // The wheel moves the pane under the pointer and stops at its ends.
+        let Option.Some(listing) = scene.rect_of(columns.child("code").child("listing")) else { assert false; return }
+        let x = listing.x + 200.0f32
+        send(mut scene, mut w, mut rig, mut m, .Wheel { x, y: listing.y + 100.0f32, dy: 120.0f32 })
+        assert rig.state.code_scroll == 120.0f32 && rig.state.functions.scroll == 0.0f32
+        send(mut scene, mut w, mut rig, mut m, .Wheel { x, y: listing.y + 100.0f32, dy: -500.0f32 })
+        assert rig.state.code_scroll == 0.0f32
+
+        // Selecting the entry scrolled the list to its top, so row 2 is crt_init.
+        let Option.Some(list) = scene.rect_of(columns.child("rail").child("functions").child("list")) else { assert false; return }
+        let row = ui.Input.Down { x: list.x + 60.0f32, y: list.y + LIST_PAD + FUNCTION_ROW_H * 1.5f32 }
+        send(mut scene, mut w, mut rig, mut m, .Move { x: list.x + 60.0f32, y: list.y + LIST_PAD + FUNCTION_ROW_H * 1.5f32 })
+        send(mut scene, mut w, mut rig, mut m, row)
+        send(mut scene, mut w, mut rig, mut m, .Up { x: list.x + 60.0f32, y: list.y + LIST_PAD + FUNCTION_ROW_H * 1.5f32 })
+        assert rig.state.selected == index_of(rig.state, "crt_init")
+
+        let command = ui.Mods { cmd: true }
+        send(mut scene, mut w, mut rig, mut m, .Key { key: .Down, mods: command })
+        assert rig.state.selected == index_of(rig.state, "scif_putc")
+        send(mut scene, mut w, mut rig, mut m, .Key { key: .Enter, mods: command })
+        assert rig.state.playing
+
+        click(mut scene, mut w, mut rig, mut m, columns.child("rail").child("functions").child("head").child("filter"))
+        send(mut scene, mut w, mut rig, mut m, .Commit { text: "render" })
+        assert rig.state.filter == "render" && rig.state.functions.visible.len() == 4u64
+
+        std.sys.Fs.write_atomic("/typed.elf", demo_elf())?
+        click(mut scene, mut w, mut rig, mut m, node(["root", "page", "header", "path"]))
+        send(mut scene, mut w, mut rig, mut m, .Commit { text: "/typed.elf" })
+        send(mut scene, mut w, mut rig, mut m, .Key { key: .Enter })
+        assert rig.state.program.image.name == "typed.elf"
+
+        // The toast must not block what is under it.
+        assert rig.state.notice is .Some(_)
+        click(mut scene, mut w, mut rig, mut m, runtime.child("viewport").child("transport").child("reset").child("action"))
+        assert rig.state.frame == 0u64
+    }
+}
+
+test "headless studio frame is a full, live PNG" {
+    provide { ui.WindowHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        s.advance(mut m, 12u64)
+        let png = render_studio_png(mut s, 1440.0f32, 900.0f32, false)?
+        let shot = image.decode(png, image.Caps {})?
+        assert shot.w == 1440u32 && shot.h == 900u32
+        let crimson = 0u64
+        let colours = std.Set.new<u32>()
+        for i in 0u64..shot.pixels.len() / 4u64 {
+            let r = shot.pixels[i * 4u64]
+            let g = shot.pixels[i * 4u64 + 1u64]
+            let b = shot.pixels[i * 4u64 + 2u64]
+            // Exact token bytes prove the channel order as well.
+            if r == 0xDCu8 && g == 0x1Eu8 && b == 0x3Cu8 { crimson = crimson + 1u64 }
+            let _ = colours.insert(std.bytes.load_u32_le(shot.pixels, i * 4u64))
+        }
+        assert crimson > 10000u64
+        assert colours.len() > 2000u64
+
+        // Wireframe changes the viewport and nothing around the code.
+        m.enhancements.wireframe = true
+        s.enhancements = m.enhancements
+        s.refresh(m)
+        let wire = render_studio(mut s, 1440.0f32, 900.0f32, false)?
+        let inside = 0u64
+        let outside = 0u64
+        for i in 0u64..shot.pixels.len() / 4u64 {
+            if std.bytes.load_u32_le(shot.pixels, i * 4u64) == std.bytes.load_u32_le(wire.pixels, i * 4u64) { continue }
+            if i % 1440u64 > 1036u64 { inside = inside + 1u64 } else { outside = outside + 1u64 }
+        }
+        assert inside > 2000u64 && outside == 0u64
+    }
+}

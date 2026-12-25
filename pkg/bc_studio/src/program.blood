@@ -1,0 +1,106 @@
+namespace bc_studio
+
+/// Reference strip width. Views scale the laid-out cells to the real one.
+pub const STRIP_UNITS: f32 = 1400.0f32
+
+@derive(Copy)
+struct BlockSpan {
+    start: u32
+    end: u32
+    func: u64
+}
+
+/// A loaded binary with its recovered control flow and address lookups.
+pub struct Program {
+    pub image: bc_core.BinaryImage
+    pub graph: bc_core.ProgramGraph
+    /// Function and symbol names by address.
+    pub names: std.Map<u32, str>
+    pub strip: Strip
+    /// Every byte the image maps, including BSS.
+    pub mapped_bytes: u64
+    blocks: Vec<BlockSpan>
+}
+
+/// Boots `image` on the machine and recovers its functions from guest RAM.
+pub fn Program.load(move image: bc_core.BinaryImage, mut m: bc_runtime.DreamcastMachine) -> Program
+    fails { bc_core.GuestTrap }
+{
+    m.load_binary(image)?
+    let graph = bc_lift.recover_program(image, m.ram)?
+    let names = std.Map.new<u32, str>()
+    for sym in image.symbols {
+        if sym.name.len() > 0u64 { names.insert(sym.addr, sym.name.clone()) }
+    }
+    let blocks: Vec<BlockSpan> = []
+    for i in 0u64..graph.functions.len() {
+        let func: view bc_core.FunctionIr = graph.functions[i]
+        names.insert(func.entry_pc, func.name.clone())
+        for block in func.blocks { blocks.push(BlockSpan { start: block.start_pc, end: block.end_pc, func: i }) }
+    }
+    blocks.sort_by_key({ block => block.start })
+    let mapped_bytes = 0u64
+    for seg in image.segments { mapped_bytes = mapped_bytes + std.num.max(seg.mem_size.to_u64(), seg.data.len()) }
+    let strip = layout_strip(graph.coverage.spans, STRIP_UNITS)
+    Program { image: move image, graph: move graph, names: move names, strip: move strip, mapped_bytes, blocks: move blocks }
+}
+
+/// Index of the function whose recovered blocks contain `addr`.
+pub fn Program.function_at(program: Program, addr: u32) -> Option<u64> {
+    let low = 0u64
+    let high = program.blocks.len()
+    while low < high {
+        let mid = (low + high) / 2u64
+        if program.blocks[mid].start <= addr { low = mid + 1u64 } else { high = mid }
+    }
+    // Blocks can overlap where two functions share a delay slot.
+    for back in 1u64..=std.num.min(low, 4u64) {
+        if addr < program.blocks[low - back].end { return .Some(program.blocks[low - back].func) }
+    }
+    .None
+}
+
+/// Percentage of code bytes with a recovered lift, in tenths.
+pub fn Program.lifted_tenths(program: Program) -> u64 {
+    let total = program.graph.coverage.total_code_bytes
+    if total == 0u64 { return 0u64 }
+    program.graph.coverage.lifted_code_bytes * 1000u64 / total
+}
+
+pub fn Program.format_label(program: Program) -> str {
+    match program.image.format {
+        .Elf32Sh4 => "ELF32 SH-4"
+        .RawBin => "Raw binary"
+        .GdiDisc => "GDI disc"
+    }
+}
+
+pub fn trap_text(trap: bc_core.GuestTrap) -> str {
+    match trap {
+        .AlignmentFault { addr, size } => "Unaligned ${size}-byte access at ${address(addr)}"
+        .UnmappedRead { addr, .. } => "Read from unmapped address ${address(addr)}"
+        .UnmappedWrite { addr, .. } => "Write to unmapped address ${address(addr)}"
+        .IllegalInstruction { pc, raw } => "Illegal instruction ${hex(raw.to_u32(), 4u64)} at ${address(pc)}"
+        .DelaySlotIllegal { pc, .. } => "Branch inside a delay slot at ${address(pc)}"
+        .FpuException { pc } => "FPU exception at ${address(pc)}"
+        .DivisionByZero { pc } => "Division by zero at ${address(pc)}"
+        .UnimplementedOpcode { pc, raw } => "Unsupported opcode ${hex(raw.to_u32(), 4u64)} at ${address(pc)}"
+        .StepBudgetExceeded { pc } => "Step budget exceeded at ${address(pc)}"
+        .HostFault { addr, .. } => "Device fault at ${address(addr)}"
+    }
+}
+
+pub fn load_error_text(err: bc_loader.LoadError) -> str {
+    match err {
+        .TooShort => "The file is too short"
+        .BadMagic => "The disc has no Dreamcast boot header"
+        .NotElf32 => "This is not a 32-bit ELF"
+        .NotLittleEndian => "This ELF is big-endian, Dreamcast code is little-endian"
+        .NotSh4 { machine } => "This ELF targets machine ${machine}, not SH-4"
+        .MalformedHeader => "The header is malformed"
+        .InvalidSegment => "A segment does not fit the address space"
+        .MalformedGdi => "The GDI track list is malformed"
+        .MissingBootBinary => "The boot binary named by the disc is missing"
+        .UnsupportedSectorSize { size } => "Sector size ${size} is not supported"
+    }
+}

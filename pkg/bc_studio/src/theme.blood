@@ -1,0 +1,158 @@
+namespace bc_studio
+
+// Obsidian surfaces, blood-crimson accents. Tokens are sRGB hex so they read
+// like the design spec. Colour conversion happens at the point of use.
+
+pub const CANVAS: u32 = 0x08_080Cu32
+pub const PANEL: u32 = 0x10_1016u32
+pub const RAISED: u32 = 0x16_161Fu32
+pub const WELL: u32 = 0x0B_0B10u32
+pub const HAIRLINE: u32 = 0x26_2430u32
+pub const EDGE_WARM: u32 = 0x38_1924u32
+pub const CRIMSON: u32 = 0xDC_1E3Cu32
+pub const RUBY: u32 = 0xF4_3F5Eu32
+pub const ARTERIAL: u32 = 0x5C_0D1Cu32
+pub const AMBER: u32 = 0xF5_9E0Bu32
+pub const STEEL: u32 = 0x64_748Bu32
+pub const STEEL_LIGHT: u32 = 0xA9_BBD6u32
+pub const CHARCOAL: u32 = 0x2C_2A35u32
+pub const TEXT: u32 = 0xF4_F4F6u32
+pub const MUTED: u32 = 0x98_98A8u32
+pub const FAINT: u32 = 0x78_788Au32
+
+pub const PT_TITLE: f32 = 13.0f32
+pub const PT_BODY: f32 = 12.0f32
+pub const PT_SMALL: f32 = 11.0f32
+pub const PT_CODE: f32 = 11.0f32
+pub const CODE_LINE: f32 = 17.0f32
+pub const CONTROL_H: f32 = 32.0f32
+pub const SEGMENT_H: f32 = 26.0f32
+pub const FIELD_H: f32 = 32.0f32
+pub const GUTTER: f32 = 10.0f32
+
+pub fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0f32) }
+pub fn tint(rgb: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(rgb, alpha) }
+
+pub fn sans(size: f32, face: u8 = ui.FACE_REGULAR) -> ui.Font { ui.Font.sized(size, face) }
+pub fn mono(size: f32) -> ui.Font { ui.Font.sized(size, ui.FACE_MONO) }
+
+/// Padding that centres one line of `size` text in a control `height` tall.
+pub fn control_pad(height: f32, size: f32, left: f32 = 0.0f32, right: f32 = 0.0f32) -> ui.Insets {
+    let y = std.f32.max((height - size * 1.2f32) / 2.0f32, 0.0f32)
+    ui.Insets { left, top: y, right, bottom: y }
+}
+
+pub fn text_style(rgb: u32, font: ui.Font) -> ui.Style { ui.Style { color: .Some(ink(rgb)), font } }
+
+/// The standard elevated card: obsidian fill inside a machined hairline.
+pub fn panel_style() -> ui.Style {
+    ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(HAIRLINE)), border_w: 1.0f32, radius: 10.0f32, clip_children: true }
+}
+
+/// A recessed surface for fields, code and the display bezel.
+pub fn well_style(radius: f32) -> ui.Style {
+    ui.Style { bg: .Some(ink(WELL)), border: .Some(ink(HAIRLINE)), border_w: 1.0f32, radius }
+}
+
+/// A single-line text field inside a well. An empty one shows its hint muted.
+pub fn field_style(font: ui.Font, size: f32, empty: bool) -> ui.Style {
+    ui.Style { font, color: .Some(ink(if empty { MUTED } else { TEXT })), caret_ink: .Some(ink(RUBY)), pad: control_pad(FIELD_H, size, 10.0f32, 10.0f32), ..well_style(7.0f32) }
+}
+
+@derive(Copy, Eq)
+pub enum ButtonTone {
+    Primary
+    Tinted
+    Quiet
+}
+
+pub fn button_ink(tone: ButtonTone) -> u32 {
+    if tone == ButtonTone.Quiet { 0xD8_D8E0u32 } else { 0xFF_FFFFu32 }
+}
+
+pub fn button_style(tone: ButtonTone) -> ui.Style {
+    let base = ui.Style {
+        color: .Some(ink(button_ink(tone))), font: ui.Font.aligned(PT_BODY, ui.FACE_SEMIBOLD, .Center),
+        border_w: 1.0f32, radius: 7.0f32, pad: control_pad(CONTROL_H, PT_BODY)
+    }
+    match tone {
+        .Primary => ui.Style {
+            bg: .Some(ink(CRIMSON)), hover_bg: .Some(ink(0xE8_2A49u32)), pressed_bg: .Some(ink(0xB0_152Eu32)),
+            border: .Some(ink(0xEE_4460u32)), hover_border: .Some(ink(0xFF_6F88u32)), ..base
+        }
+        .Tinted => ui.Style {
+            bg: .Some(ink(0x3A_0C16u32)), hover_bg: .Some(ink(ARTERIAL)), pressed_bg: .Some(ink(0x2C_0810u32)),
+            border: .Some(ink(0x8C_1A30u32)), hover_border: .Some(ink(RUBY)), ..base
+        }
+        .Quiet => ui.Style {
+            bg: .Some(ink(0x1B_1B25u32)), hover_bg: .Some(ink(0x25_2431u32)), pressed_bg: .Some(ink(0x12_1219u32)),
+            border: .Some(ink(0x30_2E3Cu32)), hover_border: .Some(ink(0x4A_4658u32)), ..base
+        }
+    }
+}
+
+/// One cell of a segmented control. The active cell is a raised crimson key.
+pub fn segment_style(active: bool) -> ui.Style {
+    let base = ui.Style {
+        font: ui.Font.aligned(PT_SMALL, ui.FACE_SEMIBOLD, .Center), radius: 5.0f32, border_w: 1.0f32,
+        pad: control_pad(SEGMENT_H, PT_SMALL)
+    }
+    if active {
+        return ui.Style {
+            bg: .Some(ink(CRIMSON)), hover_bg: .Some(ink(0xE8_2A49u32)), pressed_bg: .Some(ink(0xB0_152Eu32)),
+            border: .Some(ink(0xEE_4460u32)), color: .Some(ink(0xFF_FFFFu32)), ..base
+        }
+    }
+    ui.Style {
+        bg: .Some(ink(WELL)), hover_bg: .Some(ink(0x1E_1D28u32)), pressed_bg: .Some(ink(0x12_1219u32)),
+        border: .Some(ink(WELL)), hover_border: .Some(ink(HAIRLINE)), color: .Some(ink(MUTED)),
+        hover_color: .Some(ink(TEXT)), ..base
+    }
+}
+
+pub fn coverage_color(kind: bc_core.CoverageKind) -> u32 {
+    match kind {
+        .LiftedCode => CRIMSON
+        .JumpTableData => AMBER
+        .ReadOnlyData => STEEL
+        .WritableData => 0x44_5066u32
+        .Bss => 0x2A_3240u32
+        .UnreachedCode | .Unmapped => CHARCOAL
+    }
+}
+
+pub fn coverage_label(kind: bc_core.CoverageKind) -> str {
+    match kind {
+        .LiftedCode => "Lifted code"
+        .JumpTableData => "Jump tables"
+        .ReadOnlyData => "Read-only data"
+        .WritableData => "Writable data"
+        .Bss => "BSS"
+        .UnreachedCode => "Unreached code"
+        .Unmapped => "Unmapped"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum TokenKind {
+    Plain
+    Keyword
+    Name
+    Variant
+    Number
+    Punct
+    Comment
+    Flow
+}
+
+pub fn token_color(kind: TokenKind) -> u32 {
+    match kind {
+        .Plain => 0xE2_E2EAu32
+        .Keyword | .Flow => 0xFB_6F87u32
+        .Name => STEEL_LIGHT
+        .Variant => 0xF2_B8C2u32
+        .Number => 0xF7_BC57u32
+        .Punct => 0x8E_8E9Fu32
+        .Comment => FAINT
+    }
+}

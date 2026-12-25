@@ -1,0 +1,365 @@
+namespace bc_studio
+
+// Studio state and its reducer. The machine is linear, so it travels beside
+// the state instead of inside it.
+
+@derive(Copy, Eq)
+pub enum ExportTarget {
+    Native
+    Wasm
+}
+
+@derive(Copy, Eq)
+pub enum NoticeTone {
+    Info
+    Success
+    Failure
+}
+
+pub struct Notice {
+    pub tone: NoticeTone
+    pub text: str
+}
+
+pub enum Msg {
+    Tick
+    TogglePlay
+    StepFrame
+    Reset
+    Select(u64)
+    GoTo(u32)
+    SelectBy(i64)
+    SetWidescreen(bool)
+    SetScale(u8)
+    SetFps(u16)
+    SetWireframe(bool)
+    ToggleGuards
+    PathChanged(str)
+    FilterChanged(str)
+    OpenPath
+    Browse
+    Export(ExportTarget)
+    Hover(Option<u32>)
+    PadDown(u8)
+    PadUp(u8)
+    PadRelease
+    DismissNotice
+    ScrollFunctions(f32)
+    ScrollCode(f32)
+    Resized(f32, f32)
+}
+
+pub struct CpuSnapshot {
+    pub r: [u32; 16] = [0u32; 16]
+    pub pc: u32 = 0u32
+    pub pr: u32 = 0u32
+    pub sr: u32 = 0u32
+    pub fpscr: u32 = 0u32
+    pub cycles: u64 = 0u64
+}
+
+/// The guest framebuffer, waiting for upload whenever `rev` moves on.
+pub struct Viewport {
+    pub rgba: Vec<u8> = []
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    pub image: ui.ImageId = ui.ImageId.none()
+    pub rev: u64 = 0u64
+    pub uploaded: u64 = 0u64
+}
+
+/// The functions that pass the filter, and where their list is scrolled.
+pub struct FunctionList {
+    pub visible: Vec<u64> = []
+    /// One spacer row, then one row per visible function.
+    pub tops: RowTops = RowTops {}
+    pub scroll: f32 = 0.0f32
+}
+
+pub struct StudioState {
+    pub program: Program
+    pub listing: Listing = Listing {}
+    pub selected: u64 = 0u64
+    pub filter: str = ""
+    pub path: str = ""
+    pub show_guards: bool = false
+    pub playing: bool = false
+    /// Guest frames presented since reset.
+    pub frame: u64 = 0u64
+    /// Frames drawn per second while playing, or zero when unknown.
+    pub measured_fps: u64 = 0u64
+    pub enhancements: bc_core.Enhancements = bc_core.Enhancements {}
+    pub viewport: Viewport = Viewport {}
+    pub cpu: CpuSnapshot = CpuSnapshot {}
+    pub console: Vec<str> = []
+    pub fault: Option<str> = .None
+    pub notice: Option<Notice> = .None
+    /// Counts notices, so each one gets its own time on screen.
+    pub notices: u64 = 0u64
+    pub hover: Option<u32> = .None
+    /// Active-low controller buttons for port A.
+    pub buttons: u16 = 0xFFFFu16
+    pub export_root: str = "exports"
+    pub functions: FunctionList = FunctionList {}
+    pub code_tops: RowTops = RowTops {}
+    pub code_scroll: f32 = 0.0f32
+    pub width: f32 = 1440.0f32
+    pub height: f32 = 900.0f32
+}
+
+pub fn StudioState.new(move image: bc_core.BinaryImage, mut m: bc_runtime.DreamcastMachine,
+    width: f32 = 1440.0f32, height: f32 = 900.0f32) -> StudioState
+    fails { bc_core.GuestTrap }
+{
+    let program = Program.load(move image, mut m)?
+    let state = StudioState { program: move program, enhancements: m.enhancements, width, height }
+    state.filter_functions()
+    state.start_at_entry(m)
+    state.refresh(m)
+    state
+}
+
+/// A studio session on the built-in demo guest.
+pub fn StudioState.demo(mut m: bc_runtime.DreamcastMachine, width: f32 = 1440.0f32, height: f32 = 900.0f32) -> StudioState
+    fails { OpenError }
+{
+    let image = bc_loader.load_elf32(DEMO_NAME, demo_elf()) catch { reason => fail .Load { reason } }
+    let state = StudioState.new(move image, mut m, width, height) catch { trap => fail .Boot { trap } }
+    // Open on the most telling function instead of the boot stub.
+    if state.program.index_of("render_swirl") is .Some(index) { state.select(index, m) }
+    state
+}
+
+pub fn Program.index_of(program: Program, name: str) -> Option<u64> {
+    for i in 0u64..program.graph.functions.len() {
+        if program.graph.functions[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn StudioState.start_at_entry(mut s: StudioState, m: bc_runtime.DreamcastMachine) {
+    s.select(s.program.function_at(s.program.image.entry_pc) ?? 0u64, m)
+}
+
+pub fn StudioState.select(mut s: StudioState, index: u64, m: bc_runtime.DreamcastMachine) {
+    if index >= s.program.graph.functions.len() { return }
+    s.selected = index
+    s.listing = build_listing(s.program, index, m.ram)
+    s.code_scroll = 0.0f32
+    s.measure_code()
+    s.reveal_selection()
+}
+
+fn StudioState.measure_code(mut s: StudioState) {
+    let tops = RowTops {}
+    for row in s.listing.rows { tops.push(row.points(s.show_guards)) }
+    s.code_tops = move tops
+}
+
+fn StudioState.filter_functions(mut s: StudioState) {
+    let wanted = std.text.ascii_lower_str(s.filter.trim())
+    let list = FunctionList {}
+    list.tops.push(LIST_PAD)
+    for i in 0u64..s.program.graph.functions.len() {
+        let func: view bc_core.FunctionIr = s.program.graph.functions[i]
+        if std.text.ascii_lower_str(func.name).contains(wanted) || std.text.ascii_lower_str(address(func.entry_pc)).contains(wanted) {
+            list.visible.push(i)
+            list.tops.push(FUNCTION_ROW_H)
+        }
+    }
+    s.functions = move list
+}
+
+fn StudioState.reveal_selection(mut s: StudioState) {
+    let view_h = Layout.of(s.width, s.height).function_list_h
+    for row in 0u64..s.functions.visible.len() {
+        if s.functions.visible[row] == s.selected {
+            s.functions.scroll = s.functions.tops.reveal(row + 1u64, s.functions.scroll, view_h)
+            return
+        }
+    }
+}
+
+pub fn StudioState.notify(mut s: StudioState, tone: NoticeTone, move text: str) {
+    s.notice = .Some(Notice { tone, text: move text })
+    s.notices = s.notices + 1u64
+}
+
+// Pulls registers, console and pixels out of the machine for display.
+fn StudioState.refresh(mut s: StudioState, m: bc_runtime.DreamcastMachine) {
+    s.cpu = CpuSnapshot {
+        r: m.cpu.r, pc: m.cpu.pc, pr: m.cpu.pr, sr: m.cpu.sr, fpscr: m.cpu.fpscr, cycles: m.cpu.cycles
+    }
+    s.console = m.scif_output().lines()
+    m.render_into(mut s.viewport.rgba)
+    let size = bc_runtime.frame_size(m.enhancements)
+    s.viewport.w = size.width
+    s.viewport.h = size.height
+    s.viewport.rev = s.viewport.rev + 1u64
+}
+
+/// Runs up to `count` guest frames and shows the last one. A fast host asks
+/// for one. A slow renderer asks for more so the guest keeps real time.
+pub fn StudioState.advance(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, count: u64) {
+    m.set_pad(0u8, bc_core.PadState { buttons: s.buttons })
+    for _ in 0u64..count {
+        if !s.run_frame(mut m) { break }
+    }
+    s.refresh(m)
+}
+
+// False once the guest cannot go on.
+fn StudioState.run_frame(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) -> bool {
+    let exit = m.step_frame() catch {
+        trap => {
+            s.stop_with(trap_text(trap))
+            return false
+        }
+    }
+    match exit {
+        .Halt => s.stop_with("Guest halted at ${address(m.cpu.pc)}")
+        .Trap { code } => s.stop_with("Guest trap ${code} at ${address(m.cpu.pc)}")
+        _ => {
+            s.frame = s.frame + 1u64
+            return true
+        }
+    }
+    false
+}
+
+fn StudioState.stop_with(mut s: StudioState, move reason: str) {
+    s.playing = false
+    s.notify(.Failure, reason.clone())
+    s.fault = .Some(move reason)
+}
+
+fn StudioState.set_enhancements(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, next: bc_core.Enhancements) {
+    if next == s.enhancements { return }
+    m.enhancements = next
+    s.enhancements = next
+    s.refresh(m)
+}
+
+fn StudioState.reboot(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) {
+    s.frame = 0u64
+    s.fault = .None
+    m.load_binary(s.program.image) catch {
+        trap => {
+            s.stop_with(trap_text(trap))
+            return
+        }
+    }
+    s.refresh(m)
+}
+
+/// Replaces the open binary. On failure the current one stays loaded.
+pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, path: str) needs { std.sys.Fs } {
+    let wanted = path.trim()
+    if wanted.len() == 0u64 {
+        s.notify(.Info, "Type a path to an .elf, .bin or .gdi file, or browse for one")
+        return
+    }
+    let image = open_binary(wanted) catch {
+        err => {
+            s.notify(.Failure, err.text())
+            return
+        }
+    }
+    let program = Program.load(move image, mut m) catch {
+        trap => {
+            s.reboot(mut m)
+            s.notify(.Failure, trap_text(trap))
+            return
+        }
+    }
+    s.program = move program
+    s.frame = 0u64
+    s.fault = .None
+    s.hover = .None
+    s.filter = ""
+    s.path = wanted.clone()
+    s.listing = Listing {}
+    s.code_tops = RowTops {}
+    s.filter_functions()
+    s.start_at_entry(m)
+    s.refresh(m)
+    let count = s.program.graph.functions.len()
+    s.notify(.Success, "Opened ${s.program.image.name}, ${count} functions recovered")
+}
+
+fn neighbor(selected: u64, by: i64, count: u64) -> u64 {
+    if by < 0i64 { return if selected == 0u64 { 0u64 } else { selected - 1u64 } }
+    std.num.min(selected + 1u64, count - 1u64)
+}
+
+/// Applies one message. `Browse` needs a native dialog and is the shell's job.
+pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: Msg) needs { std.sys.Fs } {
+    match msg {
+        .Tick => if s.playing { s.advance(mut m, 1u64) }
+        .TogglePlay => {
+            if s.fault is .Some(_) { s.reboot(mut m) }
+            s.playing = !s.playing
+            s.measured_fps = 0u64
+        }
+        .StepFrame => {
+            s.playing = false
+            if s.fault is .None { s.advance(mut m, 1u64) }
+        }
+        .Reset => {
+            s.reboot(mut m)
+            s.notify(.Info, "Guest reset")
+        }
+        .Select(index) => s.select(index, m)
+        .GoTo(addr) => if s.program.function_at(addr) is .Some(index) { s.select(index, m) }
+        .SelectBy(by) => {
+            let count = s.program.graph.functions.len()
+            if count > 0u64 { s.select(neighbor(s.selected, by, count), m) }
+        }
+        .SetWidescreen(on) => s.set_enhancements(mut m, bc_core.Enhancements { widescreen_16_9: on, ..s.enhancements })
+        .SetScale(scale) => s.set_enhancements(mut m, bc_core.Enhancements { res_scale: scale, ..s.enhancements })
+        .SetFps(fps) => s.set_enhancements(mut m, bc_core.Enhancements { fps_cap: fps, ..s.enhancements })
+        .SetWireframe(on) => s.set_enhancements(mut m, bc_core.Enhancements { wireframe: on, ..s.enhancements })
+        .ToggleGuards => {
+            s.show_guards = !s.show_guards
+            s.measure_code()
+        }
+        .PathChanged(text) => s.path = move text
+        .FilterChanged(text) => {
+            s.filter = move text
+            s.filter_functions()
+            s.reveal_selection()
+        }
+        .OpenPath => {
+            let path = s.path.clone()
+            s.open(mut m, path)
+        }
+        .Browse => {}
+        .Export(target) => s.export(m, target)
+        .Hover(addr) => s.hover = addr
+        .PadDown(bit) => s.buttons = s.buttons & (0xFFFFu16 ^ (1u16 << bit.to_u16()))
+        .PadUp(bit) => s.buttons = s.buttons | (1u16 << bit.to_u16())
+        .PadRelease => s.buttons = 0xFFFFu16
+        .DismissNotice => s.notice = .None
+        .ScrollFunctions(offset) => s.functions.scroll = offset
+        .ScrollCode(offset) => s.code_scroll = offset
+        .Resized(width, height) => {
+            s.width = width
+            s.height = height
+        }
+    }
+}
+
+fn StudioState.export(mut s: StudioState, m: bc_runtime.DreamcastMachine, target: ExportTarget) needs { std.sys.Fs } {
+    let here = std.sys.Fs.resolve(".") ?? "."
+    let Option.Some(toolkit) = find_toolkit(here) else {
+        s.notify(.Failure, ExportError.NoToolkit.text())
+        return
+    }
+    let done = export_project(s.program, m.ram, target, s.export_root, toolkit) catch {
+        err => {
+            s.notify(.Failure, err.text())
+            return
+        }
+    }
+    s.notify(.Success, "Exported ${plural(done.files, "file", "files")} to ${done.dir}. Run build.sh there to compile.")
+}

@@ -1,0 +1,244 @@
+namespace bc_studio
+
+// Pairs each SH-4 instruction with the Blood it was lifted to. The emitter
+// writes a `// PC: mnemonic` comment before every instruction, which is the
+// only anchor needed to keep both columns aligned.
+
+priv const BODY_INDENT: u64 = 16u64
+/// Extra space above and below a block divider's line.
+pub const BLOCK_PAD: f32 = 4.0f32
+
+@derive(Copy)
+pub struct Token {
+    pub start: u64
+    pub end: u64
+    pub kind: TokenKind
+}
+
+pub struct CodeLine {
+    pub number: u64
+    pub text: str
+    pub tokens: Vec<Token> = []
+    /// Replay guards and PC/cycle bookkeeping, hidden in the compact view.
+    pub bookkeeping: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum RowKind {
+    Frame
+    Block
+    Instruction
+}
+
+pub struct CodeRow {
+    pub kind: RowKind
+    pub pc: u32 = 0u32
+    pub raw: u16 = 0u16
+    pub delay_slot: bool = false
+    pub asm_text: str = ""
+    pub asm_tokens: Vec<Token> = []
+    pub note: str = ""
+    pub link: Option<u32> = .None
+    pub lines: Vec<CodeLine> = []
+}
+
+pub struct Listing {
+    pub rows: Vec<CodeRow> = []
+    pub instructions: u64 = 0u64
+    pub source_lines: u64 = 0u64
+    pub callers: Vec<str> = []
+    pub callees: Vec<str> = []
+}
+
+pub fn hex(value: u32, digits: u64 = 8u64) -> str { std.text.fmt_hex_u64_upper(value.to_u64(), digits) }
+pub fn address(value: u32) -> str { "0x${hex(value)}" }
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_word(b: u8) -> bool { is_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
+
+/// Value of eight hex digits, as the emitter writes instruction addresses.
+priv fn parse_hex8(digits: str) -> Option<u32> {
+    let value = 0u32
+    for i in 0u64..8u64 {
+        let b = digits.byte(i)
+        let nibble = if is_digit(b) { b - '0' }
+            else if b >= 'A' && b <= 'F' { b - 'A' + 10u8 }
+            else if b >= 'a' && b <= 'f' { b - 'a' + 10u8 }
+            else { return .None }
+        value = (value << 4u32) | nibble.to_u32()
+    }
+    .Some(value)
+}
+
+priv const KEYWORDS: [str; 15] = ["pub", "fn", "let", "if", "else", "return", "match", "loop", "continue", "defer",
+    "needs", "fails", "mut", "true", "false"]
+
+priv fn is_keyword(word: str) -> bool {
+    for keyword in KEYWORDS {
+        if keyword == word { return true }
+    }
+    false
+}
+
+/// Splits one line of emitted Blood into coloured runs.
+pub fn tokenize_blood(text: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let size = text.len()
+    let at = 0u64
+    while at < size {
+        let start = at
+        let b = text.byte(at)
+        if b == ' ' {
+            at = at + 1u64
+            continue
+        }
+        if b == '/' && at + 1u64 < size && text.byte(at + 1u64) == '/' {
+            out.push(Token { start, end: size, kind: .Comment })
+            break
+        }
+        if is_word(b) || b == '@' {
+            at = at + 1u64
+            while at < size && is_word(text.byte(at)) { at = at + 1u64 }
+            let word = text[start..at]
+            let kind: TokenKind = if is_digit(b) { .Number }
+                else if b == '@' || is_keyword(word) { .Keyword }
+                else if start > 0u64 && text.byte(start - 1u64) == '.' && (start == 1u64 || !is_word(text.byte(start - 2u64))) { .Variant }
+                else if at < size && text.byte(at) == '(' { .Name }
+                else { .Plain }
+            out.push(Token { start, end: at, kind })
+            continue
+        }
+        while at < size && text.byte(at) != ' ' && !is_word(text.byte(at)) && text.byte(at) != '@' { at = at + 1u64 }
+        out.push(Token { start, end: at, kind: .Punct })
+    }
+    out
+}
+
+/// Splits SH-4 disassembly into mnemonic, registers, immediates and syntax.
+pub fn tokenize_asm(text: str, flow: bool) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let size = text.len()
+    let at = std.bytes.find_byte(text, 0u64, size, ' ')
+    out.push(Token { start: 0u64, end: at, kind: if flow { .Flow } else { .Plain } })
+    while at < size {
+        let start = at
+        let b = text.byte(at)
+        if b == ' ' {
+            at = at + 1u64
+        } else if is_word(b) {
+            while at < size && is_word(text.byte(at)) { at = at + 1u64 }
+            out.push(Token { start, end: at, kind: if is_digit(b) { .Number } else { .Name } })
+        } else {
+            at = at + 1u64
+            out.push(Token { start, end: at, kind: .Punct })
+        }
+    }
+    out
+}
+
+priv fn is_bookkeeping(text: str) -> bool {
+    text.starts_with("if ram.read_ram_u16(") || text.starts_with("cpu.cycles = ") || text.starts_with("cpu.pc = 0x")
+        || text.starts_with("cpu.in_delay_slot = ") || text.starts_with("cpu.delay_target = ")
+        || text.starts_with("    cpu.in_delay_slot = ") || text.starts_with("    cpu.delay_target = ")
+        || text == "defer {" || text == "}"
+}
+
+/// `// 8C010000: mnemonic` marks an instruction. Returns its address.
+priv fn anchor(line: str) -> Option<u32> {
+    if line.len() < BODY_INDENT + 12u64 || line.byte(BODY_INDENT) != '/' || line.byte(BODY_INDENT + 11u64) != ':' {
+        return .None
+    }
+    parse_hex8(line[BODY_INDENT + 3u64..BODY_INDENT + 11u64])
+}
+
+@overflow(wrap)
+priv fn annotate(mut row: CodeRow, inst: bc_sh4.Inst, program: Program, ram: bc_core.GuestRam) {
+    match inst {
+        .Bsr { disp } | .Bra { disp } | .Bt { disp } | .Bf { disp } | .BtS { disp } | .BfS { disp } => {
+            let target = bc_sh4.branch_target(row.pc, disp)
+            if program.names.lookup(target) is .Some(name) {
+                row.note = name
+                row.link = .Some(target)
+            }
+        }
+        .Load { width: .Long, addr: .Pc(disp), .. } => {
+            let at = ((row.pc + 4u32) & 0xFFFF_FFFCu32) + disp
+            if !(bc_core.classify_addr(at) is .MainRam { .. }) { return }
+            let value = ram.read_ram_u32(at) ?? { return }
+            if program.names.lookup(value) is .Some(name) {
+                row.note = name
+                if program.function_at(value) is .Some(_) { row.link = .Some(value) }
+            } else { row.note = "= ${hex(value)}" }
+        }
+        .Mova { disp } => {
+            row.note = program.names.lookup(((row.pc + 4u32) & 0xFFFF_FFFCu32) + disp) ?? ""
+        }
+        _ => {}
+    }
+}
+
+pub fn build_listing(program: Program, index: u64, ram: bc_core.GuestRam) -> Listing {
+    let listing = Listing {}
+    if index >= program.graph.functions.len() { return listing }
+    let func: view bc_core.FunctionIr = program.graph.functions[index]
+    let slots = std.Map.new<u32, bc_core.InsnSlot>()
+    for block in func.blocks {
+        for slot in block.insns { slots.insert(slot.pc, slot) }
+    }
+    listing.instructions = slots.len()
+    listing.rows.push(CodeRow { kind: .Frame, pc: func.entry_pc })
+    for i in 0u64..program.graph.functions.len() {
+        let other: view bc_core.FunctionIr = program.graph.functions[i]
+        if i != index && other.calls.contains(func.entry_pc) { listing.callers.push(other.name.clone()) }
+    }
+    for target in func.calls { listing.callees.push(program.names.lookup(target) ?? hex(target)) }
+    let source = bc_lift.emit_function(func, ram, 0u32)
+    let number = 0u64
+    let block = 0u64
+    for line in source.lines() {
+        number = number + 1u64
+        listing.source_lines = number
+        if anchor(line) is .Some(pc) {
+            let row = CodeRow { kind: .Instruction, pc }
+            if slots.lookup(pc) is .Some(slot) {
+                let inst = bc_sh4.decode(slot.raw, 0u32)
+                row.raw = slot.raw
+                row.delay_slot = slot.is_delay_slot
+                row.asm_text = bc_sh4.format_inst(pc, inst)
+                row.asm_tokens = tokenize_asm(row.asm_text, inst.is_branch_or_jump())
+                annotate(mut row, inst, program, ram)
+            }
+            listing.rows.push(move row)
+            continue
+        }
+        let indent = 0u64
+        while indent < line.len() && line.byte(indent) == ' ' { indent = indent + 1u64 }
+        if indent == 12u64 && line.ends_with("u32 => {") {
+            block = block + 1u64
+            listing.rows.push(CodeRow { kind: .Block, note: "Block $block of ${func.blocks.len()}" })
+        } else if indent == 12u64 && line.byte(indent) == '_' {
+            listing.rows.push(CodeRow { kind: .Frame, pc: func.entry_pc })
+        }
+        let last = listing.rows.len() - 1u64
+        let strip = if listing.rows[last].kind == RowKind.Frame { 0u64 } else { std.num.min(indent, BODY_INDENT) }
+        let text = line[strip..].clone()
+        let tokens = tokenize_blood(text)
+        let bookkeeping = listing.rows[last].kind == RowKind.Instruction && is_bookkeeping(text)
+        listing.rows[last].lines.push(CodeLine { number, text, tokens, bookkeeping })
+    }
+    // A block starts where its first instruction does.
+    for i in 1u64..listing.rows.len() {
+        if listing.rows[i - 1u64].kind == RowKind.Block { listing.rows[i - 1u64].pc = listing.rows[i].pc }
+    }
+    listing
+}
+
+/// Height of a row, never less than the one line the SH-4 column needs.
+pub fn CodeRow.points(row: CodeRow, bookkeeping: bool) -> f32 {
+    let count = 0u64
+    for line in row.lines {
+        if bookkeeping || !line.bookkeeping { count = count + 1u64 }
+    }
+    let lines = std.num.max(count, 1u64).to_f32() * CODE_LINE
+    if row.kind == RowKind.Block { lines + BLOCK_PAD * 2.0f32 } else { lines }
+}

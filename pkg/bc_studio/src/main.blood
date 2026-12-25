@@ -1,0 +1,192 @@
+namespace bc_studio
+
+// Renders and window ticks may take longer than one guest frame. Catching up
+// beyond this many frames would only make the next one later still.
+priv const MAX_CATCH_UP: u64 = 12u64
+
+priv fn arguments() -> Vec<str> needs { std.sys.Env } {
+    let args: Vec<str> = []
+    while std.sys.Env.arg(args.len()) is .Some(arg) { args.push(arg.clone()) }
+    args
+}
+
+priv fn complain(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bc_studio: $text") }
+
+// A closed pipe on the other end of stdout is not our failure.
+priv fn say(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch { err => complain("could not write to standard output: $err") }
+}
+
+// Loads the requested guest, or the demo, and applies the command line.
+priv fn start(o: Options, mut m: bc_runtime.DreamcastMachine) -> Option<StudioState>
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    m.enhancements = bc_core.Enhancements {
+        widescreen_16_9: o.widescreen, wireframe: o.wireframe, fps_cap: o.fps,
+        res_scale: o.scale ?? if o.out is .Some(_) { 2u8 } else { 1u8 }
+    }
+    let state = StudioState.demo(mut m, o.width, o.height) catch { err => {
+        complain("the built-in demo guest failed to load: ${err.text()}")
+        return .None
+    } }
+    if o.binary is .Some(path) {
+        state.open(mut m, path)
+        if state.notice is .Some(notice) && notice.tone == NoticeTone.Failure {
+            complain(notice.text)
+            if o.out is .Some(_) { return .None }
+        }
+    }
+    if o.full { update(mut state, mut m, Msg.ToggleGuards) }
+    if o.function is .Some(name) {
+        let Option.Some(index) = state.program.index_of(name) else {
+            complain("no function named $name")
+            return .None
+        }
+        state.select(index, m)
+    }
+    .Some(move state)
+}
+
+priv fn render_still(o: Options, out: str, mut s: StudioState, mut m: bc_runtime.DreamcastMachine) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost }
+{
+    s.playing = true
+    s.notice = .None
+    s.advance(mut m, o.frames)
+    let png = render_studio_png(mut s, o.width, o.height, o.retina) catch { err => {
+        complain(err.text())
+        return 1u8
+    } }
+    std.sys.Fs.write_atomic(out, png) catch { err => {
+        complain("could not write $out: $err")
+        return 1u8
+    } }
+    say("Wrote $out, ${grouped(png.len())} bytes\n")
+    0u8
+}
+
+priv fn export_and_exit(target: ExportTarget, mut s: StudioState, mut m: bc_runtime.DreamcastMachine) -> u8
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    update(mut s, mut m, Msg.Export(target))
+    let Option.Some(notice) = s.notice else { return 1u8 }
+    if notice.tone == NoticeTone.Failure {
+        complain(notice.text)
+        return 1u8
+    }
+    say("${notice.text}\n")
+    0u8
+}
+
+priv fn browse(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) needs { std.sys.Fs, ui.desktop.Host } {
+    let picked = ui.desktop.Host.open_files(ui.desktop.OpenFileOptions {
+        title: .Some("Open a Dreamcast binary"), prompt: .Some("Open"), allowed_extensions: ["elf", "bin", "gdi"]
+    }) catch { err => {
+        s.notify(.Failure, "The file picker failed ($err). Type a path instead.")
+        return
+    } }
+    let Option.Some(paths) = picked else { return }
+    if paths.len() > 0u64 { s.open(mut m, paths[0]) }
+}
+
+// Guest time follows the wall clock, whatever rate the window redraws at.
+@derive(Copy)
+struct Pace {
+    last_ns: u64 = 0u64
+    owed_ns: u64 = 0u64
+    window_start: u64 = 0u64
+    drawn: u64 = 0u64
+}
+
+fn Pace.due(mut p: Pace, now: u64, hz: u64) -> u64 {
+    let period = 1000000000u64 / hz
+    if p.last_ns == 0u64 || now < p.last_ns {
+        p = Pace { last_ns: now, window_start: now }
+        return 1u64
+    }
+    p.owed_ns = p.owed_ns + (now - p.last_ns)
+    p.last_ns = now
+    // Timers fire a hair early. Round to the nearest frame.
+    let frames = (p.owed_ns + period / 4u64) / period
+    p.owed_ns = p.owed_ns.saturating_sub(frames * period)
+    if frames > MAX_CATCH_UP {
+        p.owed_ns = 0u64
+        return MAX_CATCH_UP
+    }
+    frames
+}
+
+// Frames drawn over the last half second, once there is enough to count.
+priv fn Pace.measure(mut p: Pace, now: u64) -> Option<u64> {
+    p.drawn = p.drawn + 1u64
+    let span = now - p.window_start
+    if span < 500000000u64 { return .None }
+    let rate = (p.drawn * 1000000000u64 + span / 2u64) / span
+    p.drawn = 0u64
+    p.window_start = now
+    .Some(rate)
+}
+
+priv fn tick(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, mut pace: Pace) {
+    if !s.playing { return }
+    let now = std.perf.now_ns()
+    let count = pace.due(now, m.frame_hz())
+    if count == 0u64 { return }
+    s.advance(mut m, count)
+    if pace.measure(now) is .Some(rate) { s.measured_fps = rate }
+}
+
+priv fn run_window(o: Options, mut s: StudioState, mut m: bc_runtime.DreamcastMachine)
+    needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host }
+{
+    let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer runner.close()
+    let pace = Pace {}
+    s.playing = true
+    while runner.next(mut s,
+        { state, mut shell =>
+            shell.window(ui.app.MAIN, "Bloodcast Recompiler Studio", o.width, o.height)
+            let hz = if state.enhancements.fps_cap == 120u16 { 120u64 } else { 60u64 }
+            if state.playing { shell.every("frame", std.time.nanos(1000000000u64 / hz), Msg.Tick) }
+            shell.on_change({ info => Msg.Resized(info.w, info.h) })
+            if state.notice is .Some(_) { shell.every("notice ${state.notices}", std.time.seconds(5i64), Msg.DismissNotice) }
+        },
+        { _id, state, mut v => studio_view(mut v, state) },
+        { mut state, move msg, mut _cmds =>
+            match msg {
+                .Tick => tick(mut state, mut m, mut pace)
+                .Browse => browse(mut state, mut m)
+                other => {
+                    if other is .TogglePlay | .Reset { pace = Pace {} }
+                    update(mut state, mut m, move other)
+                }
+            }
+        })
+    {
+        if s.viewport.rev != s.viewport.uploaded {
+            runner.with_window(ui.app.MAIN, { mut w => s.sync_viewport(mut w) })
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Live } {
+        let options = parse_options(arguments()) catch { err => {
+            complain(err.text())
+            std.sys.Stdio.eprintln(USAGE)
+            return 2u8
+        } }
+        if options.help {
+            say(USAGE)
+            return 0u8
+        }
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let Option.Some(state) = start(options, mut m) else { return 1u8 }
+        state.export_root = options.export_dir.clone()
+        if options.export is .Some(target) { return export_and_exit(target, mut state, mut m) }
+        if options.out is .Some(out) { return render_still(options, out, mut state, mut m) }
+        run_window(options, mut state, mut m)
+    }
+    0u8
+}
