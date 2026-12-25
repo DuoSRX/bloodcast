@@ -1,0 +1,110 @@
+namespace bc_runtime
+
+// Blood 0.0.19 bundles are static. The four constructors in step_frame_with
+// capture a view of the same linear handle, leaving RAM exclusively borrowed.
+pub bundle LiveHw = { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+
+pub linear struct DreamcastMachine {
+    pub cpu: bc_core.CpuState
+    pub ram: bc_core.GuestRam
+    pub rt: Runtime
+    pub enhancements: bc_core.Enhancements
+}
+
+pub fn DreamcastMachine.new(enhancements: bc_core.Enhancements = bc_core.Enhancements {}) -> DreamcastMachine {
+    DreamcastMachine {
+        cpu: bc_core.CpuState.new(bc_core.DC_DEFAULT_ENTRY_PC),
+        ram: bc_core.GuestRam.new(), rt: Runtime.new(), enhancements
+    }
+}
+
+pub fn DreamcastMachine.release(move m: DreamcastMachine) {
+    let DreamcastMachine { rt, .. } = move m
+    rt.release()
+}
+
+pub fn DreamcastMachine.load_binary(mut m: DreamcastMachine, binary: bc_core.BinaryImage) fails { bc_core.GuestTrap } {
+    let ram = bc_core.GuestRam.new()
+    bc_core.load_image_into_ram(binary, mut ram)?
+    m.ram = move ram
+    m.cpu = bc_core.CpuState.new(binary.entry_pc)
+    m.rt.access({ mut s =>
+        let pads = s.pads
+        s = RuntimeState.new()
+        s.pads = pads
+    })
+}
+
+pub fn DreamcastMachine.load_bytes(mut m: DreamcastMachine, name: str, bytes: [u8])
+    fails { bc_loader.LoadError, bc_core.GuestTrap }
+{
+    let binary = bc_loader.load_auto(name, bytes)?
+    m.load_binary(binary)?
+}
+
+pub fn DreamcastMachine.set_pad(m: DreamcastMachine, port: u8, pad: bc_core.PadState) {
+    m.rt.set_pad(port, pad)
+}
+
+pub fn DreamcastMachine.scif_output(m: DreamcastMachine) -> str { m.rt.scif_output() }
+
+pub fn DreamcastMachine.mix_audio_frames(m: DreamcastMachine, frames: u64) -> audio.Buffer {
+    let buf = audio.Buffer.silent(audio.SR, 0u64)
+    m.rt.access({ mut s => buf = s.aica.mix_audio_frames(frames) })
+    buf
+}
+
+pub fn DreamcastMachine.render_into(m: DreamcastMachine, mut pixels: Vec<u8>) {
+    m.rt.access({ mut s => render_scene(s.pvr, m.enhancements, mut pixels) })
+}
+
+pub fn DreamcastMachine.framebuffer_rgba(m: DreamcastMachine) -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    m.render_into(mut pixels)
+    pixels
+}
+
+pub fn DreamcastMachine.framebuffer_png(m: DreamcastMachine) -> Vec<u8> fails { image.Error } {
+    encode_png(m.framebuffer_rgba(), m.enhancements)?
+}
+
+pub fn DreamcastMachine.frame_hz(m: DreamcastMachine) -> u64 {
+    if m.enhancements.fps_cap == 120u16 { 120u64 } else { 60u64 }
+}
+
+// Lifted code owns PC updates and normally charges cpu.cycles itself. A
+// FallbackInterp exit asks for an interpreter step at the supplied PC.
+@overflow(wrap)
+pub fn DreamcastMachine.step_frame_with(mut m: DreamcastMachine, budget: u64,
+    dispatch: |mut bc_core.CpuState, mut bc_core.GuestRam, Runtime| -> bc_core.StepExit fails E)
+    -> bc_core.StepExit fails { bc_core.GuestTrap, E }
+{
+    let hz = m.frame_hz()
+    m.rt.access({ mut s => s.fps = hz })
+    let start = m.cpu.cycles
+    let outcome = bc_core.StepExit.Continue
+    provide { Bus.Live(m.rt), Pvr.Live(m.rt), Audio.Live(m.rt), Input.Live(m.rt) } {
+        while m.cpu.cycles - start < budget {
+            let before = m.cpu.cycles
+            outcome = dispatch(mut m.cpu, mut m.ram, m.rt)?
+            if outcome is .FallbackInterp { pc } {
+                m.cpu.pc = pc
+                outcome = bc_sh4.step(mut m.cpu, mut m.ram)?
+            }
+            if m.cpu.cycles == before { m.cpu.cycles = before + 1u64 }
+            let cycles = (m.cpu.cycles - before).to_u32()
+            if m.rt.retire(m.ram, cycles, mut m.cpu) { break }
+            match outcome {
+                .Halt | .Trap { .. } => break
+                _ => {}
+            }
+        }
+    }
+    outcome
+}
+
+pub fn DreamcastMachine.step_frame(mut m: DreamcastMachine, budget: u64 = 3333334u64)
+    -> bc_core.StepExit fails { bc_core.GuestTrap }
+{
+    m.step_frame_with(budget, { mut cpu, mut _ram, _rt => bc_core.StepExit.FallbackInterp { pc: cpu.pc } })?
+}

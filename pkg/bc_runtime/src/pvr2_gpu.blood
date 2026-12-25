@@ -1,0 +1,323 @@
+namespace bc_runtime
+
+// WebGPU host layout: float32x3 (guest x,y,1/w), float32x2 UV,
+// float32x4 linear color. Bind a white 1x1 texture for untextured strips.
+// Uniform x is the logical width (640 or 854), y is a depth normalization
+// factor common to the scene, z is the punch-through cutoff, w is reserved.
+pub const PVR2_WGSL_SOURCE: str = "
+struct Interpolants {
+    @builtin(position) pos: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) color: vec4f,
+}
+@group(0) @binding(0) var<uniform> screen: vec4f;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var smp: sampler;
+
+@vertex fn vs_main(@location(0) xyz: vec3f, @location(1) uv: vec2f,
+                   @location(2) color: vec4f) -> Interpolants {
+    let xy = (xyz.xy - vec2f(320.0, 240.0)) * vec2f(2.0 / screen.x, -1.0 / 240.0);
+    let w = 1.0 / max(xyz.z, 1e-20);
+    return Interpolants(vec4f(xy * w, screen.y, w), uv, color);
+}
+@fragment fn fs_main(input: Interpolants) -> @location(0) vec4f {
+    let rgba = textureSample(tex, smp, input.uv) * input.color;
+    if (rgba.a < screen.z) { discard; }
+    return rgba;
+}
+"
+
+pub fn pvr_pipeline(translucent: bool = false) -> gpu.RenderPipelineDesc {
+    gpu.RenderPipelineDesc {
+        color_format: .Rgba8Unorm, depth_format: .Some(.Depth32Float),
+        vertex_stride: 36u32, depth_write: !translucent, depth_compare: .GreaterEqual, alpha_blend: translucent
+    }
+}
+
+/// The caller owns the returned pipeline and destroys it on the same GPU.
+pub fn create_pvr_pipeline(translucent: bool = false) -> gpu.Pipeline needs { gpu.Gpu } fails { gpu.Error } {
+    let module = gpu.Gpu.compile_shader(.Wgsl, PVR2_WGSL_SOURCE)?
+    defer gpu.Gpu.destroy_shader(move module)
+    gpu.Gpu.create_render_pipeline(module, "vs_main", "fs_main", pvr_pipeline(translucent))?
+}
+
+@derive(Copy)
+pub struct FrameSize {
+    pub width: u32
+    pub height: u32
+    pub scale: u32
+    pub inset: u32
+}
+
+pub fn frame_size(enh: bc_core.Enhancements) -> FrameSize {
+    let scale = match enh.res_scale { 2u8 => 2u32, 4u8 => 4u32, _ => 1u32 }
+    let inset = if enh.widescreen_16_9 { 107u32 } else { 0u32 }
+    FrameSize { width: (640u32 + 2u32 * inset) * scale, height: 480u32 * scale, scale, inset }
+}
+
+pub fn encode_png(move pixels: Vec<u8>, enh: bc_core.Enhancements) -> Vec<u8> fails { image.Error } {
+    let size = frame_size(enh)
+    image.png_encode(image.Image { w: size.width, h: size.height, pixels })?
+}
+
+fn rgba(c: Color) -> u32 {
+    shader.q8(c.r).to_u32() | (shader.q8(c.g).to_u32() << 8u32) |
+        (shader.q8(c.b).to_u32() << 16u32) | (shader.q8(c.a).to_u32() << 24u32)
+}
+
+priv fn background(p: PvrState) -> u32 {
+    let tag = p.reg(0x8Cu32)
+    let rgb = p.reg(PVR_BKG_COLOR)
+    if p.rendered && tag != 0u32 {
+        // ISP_BACKGND_T points at a three-word ISP/TSP/TCW header, then
+        // screen vertices. KOS uses an untextured constant-color plane.
+        let base = p.reg(0x20u32) & bc_core.VRAM_MASK
+        let at = (base + ((tag & 0x00FF_FFF8u32) >> 1u32) + 24u32) & 0x7F_FFFCu32
+        rgb = std.bytes.load_u32_le(p.vram, at.to_u64())
+    }
+    rgba(argb(rgb | 0xFF00_0000u32))
+}
+
+fn display_pixel(vram: [u8], at: u32, format: u32) -> u32 {
+    if format <= 1u32 {
+        return rgba(decode16(tex16(vram, at), format)) | 0xFF00_0000u32
+    }
+    let b = vram[(at & bc_core.VRAM_MASK).to_u64()].to_u32()
+    let g = vram[((at + 1u32) & bc_core.VRAM_MASK).to_u64()].to_u32()
+    let r = vram[((at + 2u32) & bc_core.VRAM_MASK).to_u64()].to_u32()
+    let a = if format == 3u32 { vram[((at + 3u32) & bc_core.VRAM_MASK).to_u64()].to_u32() } else { 255u32 }
+    (a << 24u32) | (b << 16u32) | (g << 8u32) | r
+}
+
+priv fn scanout(p: PvrState, size: FrameSize, mut pixels: Vec<u8>) {
+    let ctrl = p.reg(PVR_FB_R_CTRL)
+    if (ctrl & 1u32) == 0u32 { return }
+    let format = (ctrl >> 2u32) & 3u32
+    let bpp = match format { 2u32 => 3u32, 3u32 => 4u32, _ => 2u32 }
+    let base = p.reg(PVR_FB_R_SOF1) & bc_core.VRAM_MASK
+    let cfg = p.reg(PVR_FB_R_SIZE)
+    let row = if cfg == 0u32 { 640u32 * bpp } else { ((cfg & 1023u32) + 1u32) * 4u32 }
+    let width = row / bpp
+    let height = if cfg == 0u32 { 480u32 } else { ((cfg >> 10u32) & 1023u32) + 1u32 }
+    let modulo = (cfg >> 20u32) & 1023u32
+    let interlace = (p.reg(0xD0u32) & 16u32) != 0u32
+    let pitch = if modulo > 0u32 { row + 4u32 * (modulo - 1u32) } else { row }
+    let other = p.reg(0x54u32) & bc_core.VRAM_MASK
+    if interlace { height = height * 2u32 }
+    let stride = size.width.to_u64() * 4u64
+    let left = size.inset * size.scale
+    for y in 0u32..size.height {
+        let sy = (y * height) / size.height
+        let dst = y.to_u64() * stride
+        if y > 0u32 && sy == ((y - 1u32) * height) / size.height {
+            pixels.copy_within(dst, dst - stride, stride)
+            continue
+        }
+        let start = if interlace {
+            let field = if (sy & 1u32) != 0u32 { other } else { base }
+            field + (sy / 2u32) * pitch
+        } else { base + sy * pitch }
+        for x in 0u32..(640u32 * size.scale) {
+            let sx = (x * width) / (640u32 * size.scale)
+            let color = display_pixel(p.vram, start + sx * bpp, format)
+            std.bytes.store_u32_le_slice(mut pixels, dst + (x + left).to_u64() * 4u64, color)
+        }
+    }
+}
+
+priv fn mix3(a: Color, b: Color, c: Color, u: f32, v: f32, w: f32) -> Color {
+    Color {
+        r: a.r * u + b.r * v + c.r * w, g: a.g * u + b.g * v + c.g * w,
+        b: a.b * u + b.b * v + c.b * w, a: a.a * u + b.a * v + c.a * w
+    }
+}
+
+priv fn shade(t: Triangle, vram: [u8], u: f32, v: f32, w: f32) -> Color {
+    let base = t.c.color
+    let offset = t.c.offset
+    let mat = t.mat
+    if (mat.pcw & 2u32) != 0u32 {
+        base = mix3(t.a.color, t.b.color, t.c.color, u, v, w)
+        offset = mix3(t.a.offset, t.b.offset, t.c.offset, u, v, w)
+    }
+    if (mat.tsp & 0x100000u32) == 0u32 { base.a = 1.0f32 }
+    if (mat.pcw & 8u32) != 0u32 {
+        let tex = sample_texture(vram, mat, t.a.u * u + t.b.u * v + t.c.u * w, t.a.v * u + t.b.v * v + t.c.v * w)
+        if (mat.tsp & 0x80000u32) != 0u32 { tex.a = 1.0f32 }
+        match (mat.tsp >> 6u32) & 3u32 {
+            0u32 => base = tex
+            2u32 => {
+                let alpha = base.a
+                base = mix3(tex, base, Color {}, tex.a, 1.0f32 - tex.a, 0.0f32)
+                base.a = alpha
+            }
+            mode => {
+                base.r = base.r * tex.r
+                base.g = base.g * tex.g
+                base.b = base.b * tex.b
+                base.a = if mode == 1u32 { tex.a } else { base.a * tex.a }
+            }
+        }
+    }
+    base.r = base.r + offset.r
+    base.g = base.g + offset.g
+    base.b = base.b + offset.b
+    base
+}
+
+priv fn factor(code: u32, other: f32, src_a: f32, dst_a: f32) -> f32 {
+    match code {
+        0u32 => 0.0f32, 1u32 => 1.0f32, 2u32 => other, 3u32 => 1.0f32 - other,
+        4u32 => src_a, 5u32 => 1.0f32 - src_a, 6u32 => dst_a, _ => 1.0f32 - dst_a
+    }
+}
+
+priv fn blend(src: Color, dst: u32, tsp: u32) -> Color {
+    let sa = tsp >> 29u32
+    let da = (tsp >> 26u32) & 7u32
+    let a = byte_unit(dst >> 24u32)
+    let r = byte_unit(dst)
+    let g = byte_unit(dst >> 8u32)
+    let b = byte_unit(dst >> 16u32)
+    Color {
+        r: src.r * factor(sa, r, src.a, a) + r * factor(da, src.r, src.a, a),
+        g: src.g * factor(sa, g, src.a, a) + g * factor(da, src.g, src.a, a),
+        b: src.b * factor(sa, b, src.a, a) + b * factor(da, src.b, src.a, a),
+        a: src.a + a * (1.0f32 - src.a)
+    }
+}
+
+priv fn depth_pass(mode: u32, z: f32, prev: f32) -> bool {
+    match mode {
+        0u32 => false, 1u32 => z < prev, 2u32 => z == prev, 3u32 => z <= prev,
+        4u32 => z > prev, 5u32 => z != prev, 6u32 => z >= prev, _ => true
+    }
+}
+
+priv fn clipped(m: Material, x: f32, y: f32) -> bool {
+    let mode = (m.pcw >> 16u32) & 3u32
+    if mode < 2u32 { return false }
+    let inside = x >= m.clip[0].to_f32() * 32.0f32 && y >= m.clip[1].to_f32() * 32.0f32 &&
+        x < (m.clip[2] + 1u32).to_f32() * 32.0f32 && y < (m.clip[3] + 1u32).to_f32() * 32.0f32
+    if mode == 2u32 { !inside } else { inside }
+}
+
+// Guest-space edge equations. Sample pixel centers and include only top
+// and left boundaries so adjacent translucent primitives never blend twice.
+@derive(Copy)
+priv struct Edge {
+    x: f32
+    y: f32
+    dx: f32
+    dy: f32
+    inclusive: bool
+    thickness: f32
+}
+
+priv fn edge(a: Vertex, b: Vertex, sign: f32) -> Edge {
+    let dx = (b.x - a.x) * sign
+    let dy = (b.y - a.y) * sign
+    Edge { x: a.x, y: a.y, dx, dy, inclusive: dy < 0.0f32 || (dy == 0.0f32 && dx > 0.0f32),
+        thickness: std.f32.sqrt(dx * dx + dy * dy) }
+}
+
+priv fn Edge.eval(e: Edge, x: f32, y: f32) -> f32 { (y - e.y) * e.dx - (x - e.x) * e.dy }
+priv fn Edge.outside(e: Edge, d: f32) -> bool { d < 0.0f32 || (d == 0.0f32 && !e.inclusive) }
+priv fn min3(a: f32, b: f32, c: f32) -> f32 { std.f32.min(a, std.f32.min(b, c)) }
+priv fn max3(a: f32, b: f32, c: f32) -> f32 { std.f32.max(a, std.f32.max(b, c)) }
+
+priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
+    mut depth: [f32], mut pixels: [u8], mut shadows: [u8])
+{
+    let a = t.a
+    let b = t.b
+    let c = t.c
+    let area = edge(a, b, 1.0f32).eval(c.x, c.y)
+    if !std.f32.is_finite(area) || area == 0.0f32 { return }
+    let cull = (t.mat.isp >> 27u32) & 3u32
+    if (cull == 2u32 && area < 0.0f32) || (cull == 3u32 && area > 0.0f32) { return }
+    if cull == 1u32 && std.f32.abs(area) < real(p.reg(0x78u32)) { return }
+    let sign = if area < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let ea = edge(b, c, sign)
+    let eb = edge(c, a, sign)
+    let ec = edge(a, b, sign)
+    let scale = size.scale.to_f32()
+    let pad = size.inset.to_f32()
+    let x0 = std.f32.clamp((min3(a.x, b.x, c.x) + pad) * scale, 0.0f32, size.width.to_f32()).to_u32()
+    let y0 = std.f32.clamp(min3(a.y, b.y, c.y) * scale, 0.0f32, size.height.to_f32()).to_u32()
+    let x1 = std.f32.clamp((max3(a.x, b.x, c.x) + pad) * scale + 1.0f32, 0.0f32, size.width.to_f32()).to_u32()
+    let y1 = std.f32.clamp(max3(a.y, b.y, c.y) * scale + 1.0f32, 0.0f32, size.height.to_f32()).to_u32()
+    let reference = byte_unit(p.reg(0x11Cu32))
+    let inv_area = sign / area
+    for row in y0..y1 {
+        let y = (row.to_f32() + 0.5f32) / scale
+        for col in x0..x1 {
+            let x = (col.to_f32() + 0.5f32) / scale - pad
+            let da = ea.eval(x, y)
+            let db = eb.eval(x, y)
+            let dc = ec.eval(x, y)
+            if ea.outside(da) || eb.outside(db) || ec.outside(dc) || clipped(t.mat, x, y) { continue }
+            let index = (row * size.width + col).to_u64()
+            let u = da * inv_area * a.z
+            let v = db * inv_area * b.z
+            let w = dc * inv_area * c.z
+            let z = u + v + w
+            if !std.f32.is_finite(z) || z <= 0.0f32 { continue }
+            if (t.mat.list & 1u32) != 0u32 {
+                // A volume crossing in front of a shadow receiver changes
+                // parity. Back faces behind the receiver leave it alone.
+                if z >= depth[index] && shadows[index] != 0u8 { shadows[index] = shadows[index] ^ 2u8 }
+                continue
+            }
+            if !depth_pass(t.mat.isp >> 29u32, z, depth[index]) { continue }
+            let color = shade(t, p.vram, u / z, v / z, w / z)
+            if t.mat.list == 4u32 && color.a < reference { continue }
+            if shadows.len() > 0u64 { shadows[index] = ((t.mat.pcw >> 7u32) & 1u32).to_u8() }
+            let at = index * 4u64
+            if t.mat.list == 2u32 {
+                color = blend(color, std.bytes.load_u32_le(pixels, at), t.mat.tsp)
+            }
+            if (t.mat.isp & 0x0400_0000u32) == 0u32 { depth[index] = z }
+            let pixel = rgba(color)
+            if wireframe && (da <= ea.thickness || db <= eb.thickness || dc <= ec.thickness) {
+                pixel = if area > 0.0f32 { 0xFF3C_14DCu32 } else { 0xFFFF_FF00u32 }
+            }
+            std.bytes.store_u32_le_slice(mut pixels, at, pixel)
+        }
+    }
+}
+
+pub fn render_scene(pvr: PvrState, enh: bc_core.Enhancements, mut rgba_out: Vec<u8>) {
+    let size = frame_size(enh)
+    let count = size.width.to_u64() * size.height.to_u64()
+    rgba_out.resize_u8(count * 4u64, 0u8)
+    let clear = background(pvr)
+    for i in 0u64..count { std.bytes.store_u32_le_slice(mut rgba_out, i * 4u64, clear) }
+    if !pvr.rendered {
+        scanout(pvr, size, mut rgba_out)
+        return
+    }
+    let depth = std.Vec.filled(count, 0.0f32)
+    let shadows: Vec<u8> = []
+    // In single-volume mode FPU_SHAD_SCALE controls the attenuation.
+    if (pvr.reg(0x74u32) & 256u32) != 0u32 { shadows.resize_u8(count, 0u8) }
+    for list in [0u32, 4u32, 1u32, 2u32, 3u32] {
+        let modifier = (list & 1u32) != 0u32
+        if modifier && shadows.len() == 0u64 { continue }
+        for t in pvr.scene {
+            if t.mat.list == list { rasterize(t, pvr, size, enh.wireframe, mut depth, mut rgba_out, mut shadows) }
+        }
+        if modifier {
+            let scale = pvr.reg(0x74u32) & 255u32
+            for i in 0u64..count {
+                if shadows[i] == 3u8 {
+                    for j in 0u64..3u64 {
+                        let at = i * 4u64 + j
+                        rgba_out[at] = ((rgba_out[at].to_u32() * scale) >> 8u32).to_u8()
+                    }
+                }
+                shadows[i] = 0u8
+            }
+        }
+    }
+}

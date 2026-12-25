@@ -1,0 +1,145 @@
+namespace bc_runtime
+
+@derive(Copy)
+priv struct Decoder {
+    sample: i32 = 0i32
+    step: i32 = 127i32
+}
+
+@derive(Copy)
+priv struct Voice {
+    playing: bool = false
+    index: u32 = 0u32
+    phase: f32 = 0.0f32
+    decoder: Decoder = Decoder {}
+    restart: Decoder = Decoder {}
+    decoded: bool = false
+}
+
+pub struct Aica {
+    pub ram: Vec<u8>
+    regs: Vec<u32>
+    voices: Vec<Voice>
+}
+
+pub fn Aica.new() -> Aica {
+    Aica {
+        ram: std.Vec.filled(2097152u64, 0u8),
+        regs: std.Vec.filled(16384u64, 0u32),
+        voices: std.Vec.filled(64u64, Voice {})
+    }
+}
+
+fn Aica.write(mut a: Aica, offset: u32, val: u32) {
+    let word = ((offset & 65535u32) >> 2u32).to_u64()
+    let shift = (offset & 3u32) * 8u32
+    let low = (1u32 << shift) - 1u32
+    a.regs[word] = (a.regs[word] & low) | (val << shift)
+    // KYONEX latches KYONB on *all* 64 slots in one write.
+    if word >= 2048u64 || word % 32u64 != 0u64 || (a.regs[word] & 0x8000u32) == 0u32 { return }
+    a.regs[word] = a.regs[word] & 0xFFFF_7FFFu32
+    for i in 0u64..64u64 {
+        let on = (a.regs[i * 32u64] & 0x4000u32) != 0u32
+        if a.voices[i].playing != on { a.voices[i] = Voice { playing: on } }
+    }
+}
+
+priv const ADPCM_SCALE: [i32; 8] = [230i32, 230i32, 230i32, 230i32, 307i32, 409i32, 512i32, 614i32]
+
+priv fn Decoder.decode(mut d: Decoder, nibble: u32) {
+    let magnitude = nibble & 7u32
+    let delta = ((2i32 * magnitude.to_i32() + 1i32) * d.step) / 8i32
+    d.sample = d.sample + if (nibble & 8u32) != 0u32 { -delta } else { delta }
+    if d.sample > 32767i32 { d.sample = 32767i32 }
+    if d.sample < -32768i32 { d.sample = -32768i32 }
+    d.step = (d.step * ADPCM_SCALE[magnitude.to_u64()]) / 256i32
+    if d.step < 127i32 { d.step = 127i32 }
+    if d.step > 24576i32 { d.step = 24576i32 }
+}
+
+priv fn Voice.sample(mut v: Voice, ram: [u8], base: u32, format: u32) -> f32 {
+    if format == 0u32 {
+        let pos = base + v.index * 2u32
+        let lo = ram[(pos & bc_core.AICA_RAM_MASK).to_u64()].to_i32()
+        let hi = ram[((pos + 1u32) & bc_core.AICA_RAM_MASK).to_u64()].to_i32()
+        return (lo + (hi ^ 128i32) * 256i32 - 32768i32).to_f32() / 32768.0f32
+    }
+    if format == 1u32 {
+        let b = ram[((base + v.index) & bc_core.AICA_RAM_MASK).to_u64()]
+        return ((b ^ 128u8).to_i32() - 128i32).to_f32() / 128.0f32
+    }
+    if !v.decoded {
+        let b = ram[((base + v.index / 2u32) & bc_core.AICA_RAM_MASK).to_u64()]
+        v.decoder.decode(b.to_u32() >> ((v.index & 1u32) * 4u32))
+        v.decoded = true
+    }
+    v.decoder.sample.to_f32() / 32768.0f32
+}
+
+priv fn mix_voice(mut v: Voice, regs: [u32], ram: [u8], mut out: [f32]) {
+    let base = ((regs[0] & 31u32) << 16u32) | (regs[1] & 65535u32)
+    let format = (regs[0] >> 7u32) & 3u32
+    let start = regs[2] & 65535u32
+    let end = regs[3] & 65535u32
+    let looping = (regs[0] & 512u32) != 0u32 && start < end
+    let oct = (((regs[6] >> 11u32) & 15u32) ^ 8u32).to_f32() - 8.0f32
+    let rate = 0.91875f32 * std.f32.exp2(oct) * (1.0f32 + (regs[6] & 1023u32).to_f32() / 1024.0f32)
+    let level = ((regs[9] >> 8u32) & 15u32).to_f32()
+    let tl = ((regs[10] >> 8u32) & 255u32).to_f32()
+    let gain = if level == 0.0f32 { 0.0f32 } else { std.f32.exp2((level - 15.0f32) * 0.5f32 - tl / 16.0f32) }
+    let pan = regs[9] & 15u32
+    let atten = if pan == 15u32 { 0.0f32 } else { std.f32.exp2(-0.5f32 * pan.to_f32()) }
+    let left = if (regs[9] & 16u32) == 0u32 { gain * atten } else { gain }
+    let right = if (regs[9] & 16u32) != 0u32 { gain * atten } else { gain }
+    for frame in 0u64..(out.len() / 2u64) {
+        if v.index >= end {
+            v.playing = false
+            break
+        }
+        let sample = v.sample(ram, base, format)
+        out[frame * 2u64] = out[frame * 2u64] + sample * left
+        out[frame * 2u64 + 1u64] = out[frame * 2u64 + 1u64] + sample * right
+        v.phase = v.phase + rate
+        while v.phase >= 1.0f32 {
+            v.phase = v.phase - 1.0f32
+            v.index = v.index + 1u32
+            v.decoded = false
+            if v.index == start { v.restart = v.decoder }
+            if v.index >= end {
+                if !looping {
+                    v.playing = false
+                    return
+                }
+                v.index = start
+                if format == 2u32 { v.decoder = v.restart }
+            }
+            // Decode skipped nibbles when the pitch advances multiple samples.
+            if format >= 2u32 && v.phase >= 1.0f32 { let _ = v.sample(ram, base, format) }
+        }
+    }
+}
+
+pub fn Aica.mix_audio_frames(mut a: Aica, frames: u64) -> audio.Buffer {
+    let buf = audio.Buffer.silent(audio.SR, frames)
+    for i in 0u64..64u64 {
+        if !a.voices[i].playing { continue }
+        let base = i * 32u64
+        mix_voice(mut a.voices[i], a.regs[base..base + 32u64], a.ram, mut buf.samples)
+        if !a.voices[i].playing { a.regs[base] = a.regs[base] & 0xFFFF_BFFFu32 }
+    }
+    for x in mut buf.samples { x = std.f32.clamp(x, -1.0f32, 1.0f32) }
+    buf
+}
+
+pub layer Audio.Live(rt: view Runtime): bc_core.Audio {
+    fn reg_read(offset: u32) -> u32 {
+        rt.access({ mut s => s.aica.regs[((offset & 65535u32) >> 2u32).to_u64()] })
+    }
+    fn reg_write(offset: u32, val: u32) { rt.access({ mut s => s.aica.write(offset, val) }) }
+    fn ram_read32(offset: u32) -> u32 {
+        rt.access({ mut s => std.bytes.load_u32_le(s.aica.ram, (offset & 0x1F_FFFCu32).to_u64()) })
+    }
+    fn ram_write32(offset: u32, val: u32) {
+        rt.access({ mut s => std.bytes.store_u32_le_slice(mut s.aica.ram, (offset & 0x1F_FFFCu32).to_u64(), val) })
+    }
+}
