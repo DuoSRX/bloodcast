@@ -1,0 +1,269 @@
+namespace bc_sh4
+
+// SH7091 graphics FPU. Multiplier behavior, coefficient fields and exception
+// rules from Stefanos Kornilios Mitsis Poiitidis's hardware measurements:
+// https://skmp.dev/blog/sh4-fpu/
+// https://gist.github.com/skmp/4bd7b38149fc455978b5104201573236
+// See ../LICENSE-sh4-fpu.
+
+// The low nine radix-4 digits have truncated partial products. Work in
+// units of 2^16, with the 2^19 rounding bias already included.
+@overflow(wrap)
+fn product(recoded: i64, factor: i64) -> i64 {
+    let high = (recoded + 131072i64) >> 18i64
+    let total = high * factor * 4i64 + 8i64
+    let carry = 0i64
+    let parity = 0i64
+    let window = recoded << 1i64
+    for i in 0i64..9i64 {
+        let digit = (window & 1i64) + ((window >> 1i64) & 1i64) - ((window >> 1i64) & 2i64)
+        let partial = digit * factor
+        if digit < 0i64 { partial = partial - 1i64 }
+        let row = partial << (2i64 * i)
+        total = total + (row >> 16i64)
+        if i < 3i64 { carry = carry + ((row >> 15i64) & 1i64) }
+        if i >= 6i64 { parity = parity ^ ((row >> 16i64) & 1i64) }
+        window = window >> 2i64
+    }
+    (total + carry / 2i64 - parity) << 16i64
+}
+
+@overflow(wrap)
+fn aligned(value: i64, shift: i64) -> i64 {
+    if value < 0i64 { -((-1i64 - value) >> shift) } else { value >> shift }
+}
+
+// The fixed-point values here have at most 31 significant bits. Scaling by
+// an exact power of two keeps all bits until the final binary32 rounding.
+@overflow(wrap)
+fn scaled(value: i64, power: i64) -> f64 {
+    value.to_f64() * std.f64.from_bits((power + 1023i64).to_u64() << 52u64)
+}
+
+// Quarter-wave nodes. Each row encodes the constant, slope, exponent and cubic coefficient.
+const SINE: [[i64; 4]; 17] = [
+    [0i64, 0i64, 0i64, 0i64],
+    [6577819i64, 5166207i64, 3i64, 259i64],
+    [13092290i64, 5141330i64, 2i64, 516i64],
+    [19480674i64, 7650043i64, 2i64, 768i64],
+    [25681450i64, 5042541i64, 1i64, 1013i64],
+    [31634899i64, 6211498i64, 1i64, 1247i64],
+    [37283686i64, 7320635i64, 1i64, 1470i64],
+    [42573411i64, 8359270i64, 1i64, 1679i64],
+    [47453131i64, 4658700i64, 0i64, 1871i64],
+    [51875851i64, 5092900i64, 0i64, 2045i64],
+    [55798982i64, 5478052i64, 0i64, 2200i64],
+    [59184735i64, 5810448i64, 0i64, 2333i64],
+    [62000504i64, 6086885i64, 0i64, 2444i64],
+    [64219180i64, 6304703i64, 0i64, 2532i64],
+    [65819382i64, 6461803i64, 0i64, 2595i64],
+    [66785715i64, 6556672i64, 0i64, 2633i64],
+    [67108863i64, 6588397i64, 0i64, 2646i64]
+]
+
+@overflow(wrap)
+fn sine(cpu: bc_core.CpuState, angle: u32) -> f32 {
+    let node = (angle + 512u32) >> 10u32
+    let offset = angle.to_i64() - node.to_i64() * 1024i64
+    let x = offset * 8192i64
+    let reflected = (node & 16u32) != 0u32
+    let i = (node & 15u32).to_u64()
+    if reflected { i = 16u64 - i }
+    let own = SINE[i]
+    let other = SINE[16u64 - i]
+    let square = 8i64 * offset * offset
+    let cube = product(square, x) >> 23i64
+    let odd = aligned(product(other[1], x), 23i64 + other[2])
+        - aligned(product(other[3] * 32i64, cube), 26i64)
+    let intermediate = product(0x648340i64, x) >> 23i64
+    let feedback = product(x, intermediate) >> 23i64
+    let even = own[0] - aligned(product(own[1], feedback), 27i64 + own[2])
+    let sum = if reflected { even - odd } else { even + odd }
+    if (node & 32u32) != 0u32 { sum = -sum }
+    narrow(cpu, scaled(sum, -26i64))
+}
+
+fn fsca(mut cpu: bc_core.CpuState, n: u8) fails { bc_core.GuestTrap } {
+    let phase = cpu.fpul & 65535u32
+    fp_status(mut cpu, INEXACT, INEXACT)?
+    let s = sine(cpu, phase)
+    let c = sine(cpu, phase + 16384u32)
+    cpu.set_f32(n, s)
+    cpu.set_f32(n + 1u8, c)
+}
+
+// Two sets of 17 nodes, selected by exponent parity. Each row gives the
+// constant, linear coefficient and exponent, then quadratic and cubic terms.
+const RSQRT: [[i64; 5]; 34] = [
+    [67108864i64, 4194304i64, 2i64, 12296i64, 320i64],
+    [65105160i64, 7659430i64, 1i64, 10566i64, 260i64],
+    [63270842i64, 7030093i64, 1i64, 9159i64, 212i64],
+    [61583317i64, 6482454i64, 1i64, 8000i64, 176i64],
+    [60023991i64, 6002399i64, 1i64, 7037i64, 148i64],
+    [58577421i64, 5578802i64, 1i64, 6228i64, 124i64],
+    [57230630i64, 5202784i64, 1i64, 5545i64, 106i64],
+    [55972662i64, 4867188i64, 1i64, 4962i64, 90i64],
+    [54794160i64, 4566180i64, 1i64, 4460i64, 78i64],
+    [53687088i64, 4294967i64, 1i64, 4029i64, 68i64],
+    [52644524i64, 8099157i64, 0i64, 3651i64, 58i64],
+    [51660427i64, 7653396i64, 0i64, 3323i64, 52i64],
+    [50729532i64, 7247076i64, 0i64, 3035i64, 46i64],
+    [49847212i64, 6875477i64, 0i64, 2779i64, 40i64],
+    [49009384i64, 6534584i64, 0i64, 2553i64, 36i64],
+    [48212432i64, 6220959i64, 0i64, 2352i64, 32i64],
+    [47453132i64, 5931641i64, 0i64, 2174i64, 28i64],
+    [47453132i64, 5931641i64, 1i64, 8695i64, 226i64],
+    [46036301i64, 5416035i64, 1i64, 7471i64, 183i64],
+    [44739243i64, 4971027i64, 1i64, 6476i64, 151i64],
+    [43545981i64, 4583787i64, 1i64, 5658i64, 124i64],
+    [42443371i64, 4244337i64, 1i64, 4976i64, 104i64],
+    [41420491i64, 7889617i64, 0i64, 4404i64, 87i64],
+    [40468166i64, 7357848i64, 0i64, 3921i64, 74i64],
+    [39578650i64, 6883243i64, 0i64, 3508i64, 63i64],
+    [38745321i64, 6457553i64, 0i64, 3154i64, 55i64],
+    [37962507i64, 6074001i64, 0i64, 2847i64, 47i64],
+    [37225301i64, 5726969i64, 0i64, 2581i64, 41i64],
+    [36529438i64, 5411768i64, 0i64, 2350i64, 36i64],
+    [35871196i64, 5124456i64, 0i64, 2146i64, 32i64],
+    [35247303i64, 4861697i64, 0i64, 1965i64, 28i64],
+    [34654868i64, 4620649i64, 0i64, 1805i64, 25i64],
+    [34091336i64, 4398882i64, 0i64, 1664i64, 22i64],
+    [33554432i64, 4194304i64, 0i64, 1537i64, 20i64]
+]
+
+@overflow(wrap)
+fn reciprocal_root(cpu: bc_core.CpuState, bits: u32) -> u32 {
+    let exponent = (bits >> 23u32).to_i64() - 127i64
+    let fraction = (bits & 0x7F_FFFFu32).to_i64()
+    let node = (fraction + 262144i64) >> 19i64
+    let row = RSQRT[(node + 17i64 * (exponent & 1i64)).to_u64()]
+    let x = (fraction - node * 524288i64) * 16i64
+    let square = product(x, x) >> 23i64
+    let linear = aligned(product(row[1], x), 26i64 - row[2])
+    let quadratic = aligned(product(row[3] * 512i64, square), 29i64)
+    let feedback = product(row[4] * 256i64, square) >> 23i64
+    let cubic = aligned(product(x, feedback), 27i64)
+    let sum = row[0] - linear + quadratic - cubic
+    std.f32.to_bits(narrow(cpu, scaled(sum, -26i64 - (exponent >> 1i64))))
+}
+
+fn fsrra(mut cpu: bc_core.CpuState, n: u8) fails { bc_core.GuestTrap } {
+    let bits = cpu.fr[n.to_u64()]
+    let mag = bits & 0x7FFF_FFFFu32
+    let result = QNAN
+    let cause = INVALID
+    if mag > INF {
+        if (mag & 0x40_0000u32) == 0u32 { cause = 0u32 }
+    } else if mag == 0u32 || (mag < 0x80_0000u32 && cpu.fpscr_dn()) {
+        result = INF | (bits & SIGN)
+        cause = ZERO_DIVIDE
+    } else if bits < SIGN {
+        if mag == INF {
+            result = 0u32
+            cause = 0u32
+        } else if mag < 0x80_0000u32 {
+            cause = FPU_ERROR
+        } else {
+            result = reciprocal_root(cpu, bits)
+            cause = INEXACT
+        }
+    }
+    fp_status(mut cpu, cause, INEXACT)?
+    cpu.fr[n.to_u64()] = result
+}
+
+fn significand(mag: u32) -> i64 {
+    if mag < 0x80_0000u32 { return mag.to_i64() }
+    ((mag & 0x7F_FFFFu32) | 0x80_0000u32).to_i64()
+}
+
+@derive(Copy)
+struct DotResult {
+    bits: u32
+    cause: u32
+}
+
+// FIPR recodes FVn, FTRV recodes the matrix row. Products are aligned
+// before addition. Cancellation cannot recover bits discarded here.
+@overflow(wrap)
+fn dot(cpu: bc_core.CpuState, m: u64, n: u64, matrix: bool) -> DotResult {
+    let products = [0i64; 4]
+    let powers = [0i64; 4]
+    let largest = 0i64
+    let nan = false
+    let invalid = false
+    let infinities = 0u32
+    let inf_sign = 0u32
+    let first_sign = 0u32
+    for k in 0u64..4u64 {
+        let lhs = cpu.fr[m + k]
+        let rhs = if matrix { cpu.xf[n + k * 4u64] } else { cpu.fr[n + k] }
+        let sign = (lhs ^ rhs) & SIGN
+        if k == 0u64 { first_sign = sign }
+        let a = lhs & 0x7FFF_FFFFu32
+        let b = rhs & 0x7FFF_FFFFu32
+        if cpu.fpscr_dn() {
+            if a < 0x80_0000u32 { a = 0u32 }
+            if b < 0x80_0000u32 { b = 0u32 }
+        }
+        if a > INF || b > INF {
+            nan = true
+            if a >= 0x7FC0_0000u32 || b >= 0x7FC0_0000u32 { invalid = true }
+        } else if a == INF || b == INF {
+            if a == 0u32 || b == 0u32 || (infinities != 0u32 && sign != inf_sign) { invalid = true }
+            infinities = infinities + 1u32
+            inf_sign = sign
+        } else if a != 0u32 && b != 0u32 {
+            let power = std.num.max(1i64, (a >> 23u32).to_i64()) + std.num.max(1i64, (b >> 23u32).to_i64())
+            let value = product(significand(b), significand(a)) >> 20i64
+            if power > 75i64 && value != 0i64 {
+                powers[k] = power
+                products[k] = if sign == 0u32 { value } else { -value }
+                largest = std.num.max(power, largest)
+            }
+        }
+    }
+    if nan || invalid { return DotResult { bits: QNAN, cause: if invalid { INVALID } else { 0u32 } } }
+    if infinities > 0u32 {
+        let sign = if infinities > 1u32 { first_sign } else { inf_sign }
+        return DotResult { bits: INF | sign, cause: 0u32 }
+    }
+    let sum = 0i64
+    for k in 0u64..4u64 {
+        let distance = largest - powers[k]
+        if distance < 32i64 {
+            let p = products[k]
+            if p < 0i64 { sum = sum - ((-p) >> distance) } else { sum = sum + (p >> distance) }
+        }
+    }
+    let value = scaled(sum, largest - 280i64)
+    let bits = std.f32.to_bits(narrow(cpu, value))
+    let cause = INEXACT
+    if (bits & INF) == 0u32 || (!cpu.fpscr_dn() && std.f64.abs(value) < scaled(1i64, -126i64)) {
+        cause = cause | UNDERFLOW
+    }
+    if (bits & INF) == INF || std.f64.abs(value) >= scaled(1i64, 128i64) {
+        cause = cause | OVERFLOW
+    }
+    DotResult { bits, cause }
+}
+
+fn fipr(mut cpu: bc_core.CpuState, m: u8, n: u8) fails { bc_core.GuestTrap } {
+    let result = dot(cpu, m.to_u64(), n.to_u64(), false)
+    fp_status(mut cpu, result.cause, INEXACT | UNDERFLOW | OVERFLOW)?
+    cpu.fr[n.to_u64() + 3u64] = result.bits
+}
+
+fn transform(mut cpu: bc_core.CpuState, n: u8) fails { bc_core.GuestTrap } {
+    let out = [0u32; 4]
+    let cause = 0u32
+    for row in 0u64..4u64 {
+        let result = dot(cpu, n.to_u64(), row, true)
+        out[row] = result.bits
+        cause = cause | result.cause
+    }
+    fp_status(mut cpu, cause, INEXACT | UNDERFLOW | OVERFLOW | INVALID)?
+    for row in 0u64..4u64 {
+        cpu.fr[n.to_u64() + row] = out[row]
+    }
+}

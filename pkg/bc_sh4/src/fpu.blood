@@ -1,0 +1,263 @@
+namespace bc_sh4
+
+const INEXACT: u32 = 1u32
+const UNDERFLOW: u32 = 2u32
+const OVERFLOW: u32 = 4u32
+const ZERO_DIVIDE: u32 = 8u32
+const INVALID: u32 = 16u32
+const FPU_ERROR: u32 = 32u32
+const QNAN: u32 = 0x7FBF_FFFFu32
+const INF: u32 = 0x7F80_0000u32
+
+@overflow(wrap)
+fn fp_status(mut cpu: bc_core.CpuState, cause: u32, unconditional: u32) fails { bc_core.GuestTrap } {
+    let enabled = (cpu.fpscr >> 7u32) & 31u32
+    cpu.fpscr = (cpu.fpscr & 0xFFFC_0FFFu32) | (cause << 12u32) | ((cause & 31u32) << 2u32)
+    if (cause & FPU_ERROR) != 0u32 || (enabled & (cause | unconditional)) != 0u32 {
+        fail bc_core.GuestTrap.FpuException { pc: cpu.pc }
+    }
+}
+
+// Transfers preserve raw bits, including NaNs and denormals. CpuState already
+// tracks FPSCR.FR by exchanging the active and alternate arrays on a change.
+fn FloatReg.bytes(reg: FloatReg) -> u32 {
+    if reg is .Fr(_) { 4u32 } else { 8u32 }
+}
+
+@overflow(wrap)
+fn fp_bits(cpu: bc_core.CpuState, reg: FloatReg) -> u64 {
+    match reg {
+        .Fr(i) => cpu.fr[i.to_u64()].to_u64()
+        .Dr(i) => (cpu.fr[i.to_u64()].to_u64() << 32u64) | cpu.fr[i.to_u64() + 1u64].to_u64()
+        .Xd(i) => (cpu.xf[i.to_u64()].to_u64() << 32u64) | cpu.xf[i.to_u64() + 1u64].to_u64()
+    }
+}
+
+@overflow(wrap)
+fn put_bits(mut cpu: bc_core.CpuState, reg: FloatReg, bits: u64) {
+    let hi = (bits >> 32u64).to_u32()
+    let lo = bits.to_u32()
+    match reg {
+        .Fr(i) => cpu.fr[i.to_u64()] = lo
+        .Dr(i) => {
+            cpu.fr[i.to_u64()] = hi
+            cpu.fr[i.to_u64() + 1u64] = lo
+        }
+        .Xd(i) => {
+            cpu.xf[i.to_u64()] = hi
+            cpu.xf[i.to_u64() + 1u64] = lo
+        }
+    }
+}
+
+@overflow(wrap)
+fn float_load(mut cpu: bc_core.CpuState, ram: bc_core.GuestRam, addr: Address, dst: FloatReg)
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio }
+    fails { bc_core.GuestTrap }
+{
+    let ptr = address(cpu, addr, dst.bytes())
+    let bits = bc_core.mem_read_u32(ram, ptr)?.to_u64()
+    if dst.bytes() == 8u32 {
+        bits = bits | (bc_core.mem_read_u32(ram, ptr + 4u32)?.to_u64() << 32u64)
+    }
+    put_bits(mut cpu, dst, bits)
+    if addr is .PostInc(m) { cpu.r[m.to_u64()] = ptr + dst.bytes() }
+}
+
+@overflow(wrap)
+fn float_store(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, addr: Address, src: FloatReg)
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+    fails { bc_core.GuestTrap }
+{
+    let ptr = address(cpu, addr, src.bytes())
+    let bits = fp_bits(cpu, src)
+    bc_core.mem_write_u32(mut ram, ptr, bits.to_u32())?
+    if src.bytes() == 8u32 {
+        bc_core.mem_write_u32(mut ram, ptr + 4u32, (bits >> 32u64).to_u32())?
+    }
+    if addr is .PreDec(n) { cpu.r[n.to_u64()] = ptr }
+}
+
+fn flush32(cpu: bc_core.CpuState, x: f32) -> f32 {
+    let bits = std.f32.to_bits(x)
+    if cpu.fpscr_dn() && (bits & 0x7F80_0000u32) == 0u32 {
+        return std.f32.from_bits(bits & SIGN)
+    }
+    x
+}
+
+fn flush64(cpu: bc_core.CpuState, x: f64) -> f64 {
+    let bits = std.f64.to_bits(x)
+    if cpu.fpscr_dn() && (bits & 0x7FF0_0000_0000_0000u64) == 0u64 {
+        return std.f64.from_bits(bits & 0x8000_0000_0000_0000u64)
+    }
+    x
+}
+
+fn fp_value(cpu: bc_core.CpuState, i: u8, double: bool) -> f64 {
+    if double { flush64(cpu, cpu.get_f64(i)) } else { flush32(cpu, cpu.get_f32(i)).to_f64() }
+}
+
+// Binary32 arithmetic uses a wider intermediate so RM=1 can round toward zero.
+@overflow(wrap)
+fn narrow(cpu: bc_core.CpuState, x: f64) -> f32 {
+    let nearest = x.to_f32()
+    if cpu.fpscr_rm() == 1u32 && std.f64.abs(nearest.to_f64()) > std.f64.abs(x) {
+        nearest = std.f32.from_bits(std.f32.to_bits(nearest) - 1u32)
+    }
+    flush32(cpu, nearest)
+}
+
+// Recover the sign of the discarded part of a sum using TwoSum. Products,
+// quotients and roots use an FMA residual instead. In double precision this
+// tells us whether rounding to nearest moved away from zero.
+fn sum_error(a: f64, b: f64, sum: f64) -> f64 {
+    let high = sum - a
+    (a - (sum - high)) + (b - high)
+}
+
+@overflow(wrap)
+fn rounded(mut cpu: bc_core.CpuState, double: bool, x: f64, residual: f64, cause: u32) -> f64
+    fails { bc_core.GuestTrap }
+{
+    let flags = cause
+    let value = x
+    if std.f64.is_finite(x) {
+        if residual != 0.0f64 { flags = flags | INEXACT }
+        if cpu.fpscr_rm() == 1u32 && ((x > 0.0f64 && residual < 0.0f64) || (x < 0.0f64 && residual > 0.0f64)) {
+            value = std.f64.from_bits(std.f64.to_bits(x) - 1u64)
+        }
+        if double {
+            value = flush64(cpu, value)
+        } else {
+            value = narrow(cpu, value).to_f64()
+            if std.f64.abs(x) >= scaled(1i64, 128i64) || std.f64.is_infinite(value) {
+                flags = flags | OVERFLOW | INEXACT
+            }
+        }
+        if value != x { flags = flags | INEXACT }
+        if x != 0.0f64 && value == 0.0f64 { flags = flags | UNDERFLOW }
+    } else if (flags & OVERFLOW) != 0u32 && cpu.fpscr_rm() == 1u32 {
+        value = std.f64.copysign(std.f64.from_bits(0x7FEF_FFFF_FFFF_FFFFu64), x)
+    }
+    fp_status(mut cpu, flags, 0u32)?
+    value
+}
+
+fn fp_result(mut cpu: bc_core.CpuState, i: u8, double: bool, x: f64, residual: f64, cause: u32)
+    fails { bc_core.GuestTrap }
+{
+    let value = rounded(mut cpu, double, x, residual, cause)?
+    if std.f64.is_nan(value) {
+        if double {
+            put_bits(mut cpu, .Dr(i), 0x7FF7_FFFF_FFFF_FFFFu64)
+        } else {
+            cpu.fr[i.to_u64()] = QNAN
+        }
+    } else if double {
+        cpu.set_f64(i, value)
+    } else {
+        cpu.set_f32(i, value.to_f32())
+    }
+}
+
+fn signaling(cpu: bc_core.CpuState, reg: u8, double: bool) -> bool {
+    let bit = if double { 0x0008_0000u32 } else { 0x0040_0000u32 }
+    (cpu.fr[reg.to_u64()] & bit) != 0u32
+}
+
+fn fcnvds(mut cpu: bc_core.CpuState, m: u8) fails { bc_core.GuestTrap } {
+    let x = fp_value(cpu, m, true)
+    let cause = if std.f64.is_nan(x) && signaling(cpu, m, true) { INVALID } else { 0u32 }
+    let value = rounded(mut cpu, false, x, 0.0f64, cause)?
+    cpu.fpul = if std.f64.is_nan(value) { QNAN } else { std.f32.to_bits(value.to_f32()) }
+}
+
+fn fcnvsd(mut cpu: bc_core.CpuState, n: u8) fails { bc_core.GuestTrap } {
+    let x = flush32(cpu, std.f32.from_bits(cpu.fpul))
+    let cause = if (cpu.fpul & 0x7FFF_FFFFu32) >= 0x7FC0_0000u32 { INVALID } else { 0u32 }
+    fp_result(mut cpu, n, true, x.to_f64(), 0.0f64, cause)?
+}
+
+fn float_binary(mut cpu: bc_core.CpuState, op: FloatOp, m: u8, n: u8, double: bool)
+    fails { bc_core.GuestTrap }
+{
+    let a = fp_value(cpu, n, double)
+    let b = fp_value(cpu, m, double)
+    let nan = std.f64.is_nan(a) || std.f64.is_nan(b)
+    let invalid = (std.f64.is_nan(a) && signaling(cpu, n, double))
+        || (std.f64.is_nan(b) && signaling(cpu, m, double))
+    if op == FloatOp.FcmpEq || op == FloatOp.FcmpGt {
+        let unordered = invalid || (nan && op == FloatOp.FcmpGt)
+        fp_status(mut cpu, if unordered { INVALID } else { 0u32 }, 0u32)?
+        cpu.set_t(if op == FloatOp.FcmpEq { a == b } else { a > b })
+        return
+    }
+    let result = match op {
+        .Fadd => a + b
+        .Fsub => a - b
+        .Fmul => a * b
+        .Fdiv => a / b
+        _ => return
+    }
+    let error = 0.0f64
+    let cause = 0u32
+    if std.f64.is_nan(result) {
+        if invalid || !nan { cause = INVALID }
+    } else if std.f64.is_finite(a) && std.f64.is_finite(b) {
+        if op == FloatOp.Fdiv && b == 0.0f64 {
+            cause = ZERO_DIVIDE
+        } else if std.f64.is_infinite(result) {
+            cause = OVERFLOW | INEXACT
+        } else {
+            error = match op {
+                .Fadd => sum_error(a, b, result)
+                .Fsub => sum_error(a, -b, result)
+                .Fmul => std.f64.fma(a, b, -result)
+                .Fdiv => {
+                    let rem = std.f64.fma(-result, b, a)
+                    if b < 0.0f64 { -rem } else { rem }
+                }
+                _ => 0.0f64
+            }
+        }
+    }
+    fp_result(mut cpu, n, double, result, error, cause)?
+}
+
+fn float_unary(mut cpu: bc_core.CpuState, op: FloatUnary, n: u8, double: bool)
+    fails { bc_core.GuestTrap }
+{
+    let i = n.to_u64()
+    match op {
+        .Fneg => cpu.fr[i] = cpu.fr[i] ^ SIGN
+        .Fabs => cpu.fr[i] = cpu.fr[i] & 0x7FFF_FFFFu32
+        .Float => {
+            let value = cpu.fpul.to_i32().to_f64()
+            fp_result(mut cpu, n, double, value, 0.0f64, 0u32)?
+        }
+        .Ftrc => {
+            let x = fp_value(cpu, n, double)
+            let invalid = std.f64.is_nan(x) || x >= 2147483648.0f64 || x <= -2147483649.0f64
+            fp_status(mut cpu, if invalid { INVALID } else { 0u32 }, 0u32)?
+            cpu.fpul = if std.f64.is_nan(x) { SIGN } else { x.to_i32_sat().to_u32() }
+        }
+        .Fsqrt => {
+            let x = fp_value(cpu, n, double)
+            let invalid = x < 0.0f64 || (std.f64.is_nan(x) && signaling(cpu, n, double))
+            let root = std.f64.sqrt(x)
+            let rem = std.f64.fma(-root, root, x)
+            fp_result(mut cpu, n, double, root, rem, if invalid { INVALID } else { 0u32 })?
+        }
+    }
+}
+
+fn fmac(mut cpu: bc_core.CpuState, m: u8, n: u8) fails { bc_core.GuestTrap } {
+    let a = fp_value(cpu, 0u8, false)
+    let b = fp_value(cpu, m, false)
+    let c = fp_value(cpu, n, false)
+    let sum = a * b + c
+    let error = sum_error(a * b, c, sum)
+    let invalid = std.f64.is_nan(sum) && !std.f64.is_nan(a) && !std.f64.is_nan(b) && !std.f64.is_nan(c)
+    fp_result(mut cpu, n, false, sum, error, if invalid { INVALID } else { 0u32 })?
+}

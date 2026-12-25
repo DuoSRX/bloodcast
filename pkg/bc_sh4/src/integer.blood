@@ -1,0 +1,170 @@
+namespace bc_sh4
+
+const SIGN: u32 = 0x8000_0000u32
+
+@overflow(wrap)
+fn div1(mut cpu: bc_core.CpuState, dividend: u32, divisor: u32) -> u32 {
+    let shifted = (dividend << 1u32) | (cpu.sr & bc_core.SR_T)
+    let negative = cpu.m_flag()
+    let subtract = cpu.q_flag() == negative
+    let result = if subtract { shifted - divisor } else { shifted + divisor }
+    // The shifted-out sign and the carry/borrow determine the next quotient bit.
+    let carry = if subtract { result > shifted } else { result < shifted }
+    let quotient = ((dividend & SIGN) != 0u32) == carry
+    cpu.set_q(quotient == negative)
+    cpu.set_t(quotient)
+    result
+}
+
+@overflow(wrap)
+fn variable_shift(value: u32, count: u32, arithmetic: bool) -> u32 {
+    if count < SIGN { return value << (count & 31u32) }
+    // Negative multiples of 32 shift right by 32, not zero.
+    let right = 32u32 - (count & 31u32)
+    if arithmetic {
+        return (value.to_i32().to_i64() >> right.to_i64()).to_u32()
+    }
+    (value.to_u64() >> right.to_u64()).to_u32()
+}
+
+@overflow(wrap)
+fn set_mac(mut cpu: bc_core.CpuState, bits: u64) {
+    cpu.mach = (bits >> 32u64).to_u32()
+    cpu.macl = bits.to_u32()
+}
+
+@overflow(wrap)
+fn alu(mut cpu: bc_core.CpuState, op: Alu, m: u8, n: u8) {
+    let i = n.to_u64()
+    let a = cpu.r[i]
+    let b = cpu.r[m.to_u64()]
+    let carry = cpu.sr & bc_core.SR_T
+    match op {
+        .Mov => cpu.r[i] = b
+        .SwapB => cpu.r[i] = (b & 0xFFFF_0000u32) | (b.to_u8().to_u32() << 8u32) | ((b >> 8u32) & 255u32)
+        .SwapW => cpu.r[i] = (b << 16u32) | (b >> 16u32)
+        .Xtrct => cpu.r[i] = (b << 16u32) | (a >> 16u32)
+        .ExtsB => cpu.r[i] = b.to_i8().to_i32().to_u32()
+        .ExtsW => cpu.r[i] = b.to_i16().to_i32().to_u32()
+        .ExtuB => cpu.r[i] = b & 255u32
+        .ExtuW => cpu.r[i] = b & 65535u32
+        .Add => cpu.r[i] = a + b
+        .Sub => cpu.r[i] = a - b
+        .Addc => {
+            let sum = a.to_u64() + b.to_u64() + carry.to_u64()
+            cpu.r[i] = sum.to_u32()
+            cpu.set_t(sum > 0xFFFF_FFFFu64)
+        }
+        .Subc | .Negc => {
+            let lhs = if op == Alu.Negc { 0u32 } else { a }
+            cpu.r[i] = lhs - b - carry
+            cpu.set_t(lhs.to_u64() < b.to_u64() + carry.to_u64())
+        }
+        .Addv => {
+            let result = a + b
+            cpu.r[i] = result
+            cpu.set_t(((a ^ result) & (b ^ result) & SIGN) != 0u32)
+        }
+        .Subv => {
+            let result = a - b
+            cpu.r[i] = result
+            cpu.set_t(((a ^ result) & (a ^ b) & SIGN) != 0u32)
+        }
+        .Neg => cpu.r[i] = 0u32 - b
+        .CmpEq => cpu.set_t(a == b)
+        .CmpHs => cpu.set_t(a >= b)
+        .CmpHi => cpu.set_t(a > b)
+        .CmpGe => cpu.set_t(a.to_i32() >= b.to_i32())
+        .CmpGt => cpu.set_t(a.to_i32() > b.to_i32())
+        .CmpStr => {
+            let diff = a ^ b
+            cpu.set_t(((diff - 0x0101_0101u32) & (diff ^ 0xFFFF_FFFFu32) & 0x8080_8080u32) != 0u32)
+        }
+        .Div0s => {
+            cpu.set_q(a >= SIGN)
+            cpu.set_m(b >= SIGN)
+            cpu.set_t((a ^ b) >= SIGN)
+        }
+        .Div1 => {
+            let result = div1(mut cpu, a, b)
+            cpu.r[i] = result
+        }
+        .DmulsL => set_mac(mut cpu, (a.to_i32().to_i64() * b.to_i32().to_i64()).to_u64())
+        .DmuluL => set_mac(mut cpu, a.to_u64() * b.to_u64())
+        .MulL => cpu.macl = a * b
+        .MulsW => cpu.macl = (a.to_i16().to_i32() * b.to_i16().to_i32()).to_u32()
+        .MuluW => cpu.macl = (a & 65535u32) * (b & 65535u32)
+        .And => cpu.r[i] = a & b
+        .Or => cpu.r[i] = a | b
+        .Xor => cpu.r[i] = a ^ b
+        .Not => cpu.r[i] = b ^ 0xFFFF_FFFFu32
+        .Tst => cpu.set_t((a & b) == 0u32)
+        .Shad | .Shld => cpu.r[i] = variable_shift(a, b, op == Alu.Shad)
+    }
+}
+
+@overflow(wrap)
+fn unary(mut cpu: bc_core.CpuState, op: Unary, n: u8) {
+    let i = n.to_u64()
+    let a = cpu.r[i]
+    let t = cpu.sr & bc_core.SR_T
+    match op {
+        .Movt => cpu.r[i] = t
+        .Dt => {
+            cpu.r[i] = a - 1u32
+            cpu.set_t(a == 1u32)
+        }
+        .CmpPz => cpu.set_t(a.to_i32() >= 0i32)
+        .CmpPl => cpu.set_t(a.to_i32() > 0i32)
+        .Shal | .Shll | .Rotl | .Rotcl => {
+            let low = match op {
+                .Rotl => a >> 31u32
+                .Rotcl => t
+                _ => 0u32
+            }
+            cpu.r[i] = (a << 1u32) | low
+            cpu.set_t(a >= SIGN)
+        }
+        .Shar | .Shlr | .Rotr | .Rotcr => {
+            let high = match op {
+                .Shar => a & SIGN
+                .Rotr => a << 31u32
+                .Rotcr => t << 31u32
+                _ => 0u32
+            }
+            cpu.r[i] = (a >> 1u32) | high
+            cpu.set_t((a & 1u32) != 0u32)
+        }
+        .Shll2 => cpu.r[i] = a << 2u32
+        .Shll8 => cpu.r[i] = a << 8u32
+        .Shll16 => cpu.r[i] = a << 16u32
+        .Shlr2 => cpu.r[i] = a >> 2u32
+        .Shlr8 => cpu.r[i] = a >> 8u32
+        .Shlr16 => cpu.r[i] = a >> 16u32
+    }
+}
+
+@overflow(wrap)
+fn mac(mut cpu: bc_core.CpuState, ram: bc_core.GuestRam, width: Width, m: u8, n: u8)
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio }
+    fails { bc_core.GuestTrap }
+{
+    let first = cpu.r[n.to_u64()]
+    let second = if m == n { first + width.bytes() } else { cpu.r[m.to_u64()] }
+    let a = load_signed(ram, first, width)?.to_i32().to_i64()
+    let b = load_signed(ram, second, width)?.to_i32().to_i64()
+    cpu.r[n.to_u64()] = first + width.bytes()
+    cpu.r[m.to_u64()] = second + width.bytes()
+    let acc = (cpu.mach.to_u64() << 32u64) | cpu.macl.to_u64()
+    if !cpu.s_flag() {
+        set_mac(mut cpu, acc + (a * b).to_u64())
+    } else if width == Width.Word {
+        let sum = cpu.macl.to_i32().to_i64() + a * b
+        cpu.macl = std.num.clamp(sum, -2147483648i64, 2147483647i64).to_u32()
+    } else {
+        let sum = ((acc << 16u64).to_i64() >> 16i64) + a * b
+        let sat = std.num.clamp(sum, -140737488355328i64, 140737488355327i64).to_u64()
+        cpu.mach = (cpu.mach & 0xFFFF_0000u32) | ((sat >> 32u64).to_u32() & 65535u32)
+        cpu.macl = sat.to_u32()
+    }
+}

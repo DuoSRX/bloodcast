@@ -1,0 +1,296 @@
+namespace bc_sh4
+
+pub fn decode_default(raw: u16) -> Inst {
+    decode(raw, 0u32)
+}
+
+@overflow(wrap)
+pub fn decode(raw: u16, fpscr: u32) -> Inst {
+    let n = ((raw >> 8u16) & 15u16).to_u8()
+    let m = ((raw >> 4u16) & 15u16).to_u8()
+    let lo = (raw & 15u16).to_u8()
+    let imm = raw.to_u8()
+    let disp = lo.to_u32() * 4u32
+    match raw >> 12u16 {
+        1u16 => .Store { width: .Long, m, addr: .Disp { base: n, disp } }
+        5u16 => .Load { width: .Long, addr: .Disp { base: m, disp }, n }
+        7u16 => .AddImm { imm: imm.to_i8(), n }
+        8u16 => decode_short(raw, n, m, lo, imm)
+        9u16 => .Load { width: .Word, addr: .Pc(imm.to_u32() * 2u32), n }
+        10u16 => .Bra { disp: (raw << 4u16).to_i16().to_i32() >> 3i32 }
+        11u16 => .Bsr { disp: (raw << 4u16).to_i16().to_i32() >> 3i32 }
+        12u16 => decode_gbr(n, imm)
+        13u16 => .Load { width: .Long, addr: .Pc(imm.to_u32() * 4u32), n }
+        14u16 => .MovImm { imm: imm.to_i8(), n }
+        15u16 => decode_fpu(raw, fpscr, n, m, lo)
+        _ => decode_register(raw, n, m)
+    }
+}
+
+fn decode_short(raw: u16, kind: u8, m: u8, lo: u8, imm: u8) -> Inst {
+    let disp = imm.to_i8().to_i32() * 2i32
+    let addr = Address.Disp { base: m, disp: lo.to_u32() * (1u32 + (kind & 1u8).to_u32()) }
+    match kind {
+        0u8 => .Store { width: .Byte, m: 0u8, addr }
+        1u8 => .Store { width: .Word, m: 0u8, addr }
+        4u8 => .Load { width: .Byte, addr, n: 0u8 }
+        5u8 => .Load { width: .Word, addr, n: 0u8 }
+        8u8 => .CmpEqImm { imm: imm.to_i8() }
+        9u8 => .Bt { disp }
+        11u8 => .Bf { disp }
+        13u8 => .BtS { disp }
+        15u8 => .BfS { disp }
+        _ => .Unknown { raw }
+    }
+}
+
+fn decode_gbr(kind: u8, imm: u8) -> Inst {
+    let disp = imm.to_u32()
+    match kind {
+        0u8 => .Store { width: .Byte, m: 0u8, addr: .Gbr(disp) }
+        1u8 => .Store { width: .Word, m: 0u8, addr: .Gbr(disp * 2u32) }
+        2u8 => .Store { width: .Long, m: 0u8, addr: .Gbr(disp * 4u32) }
+        3u8 => .Trapa { imm }
+        4u8 => .Load { width: .Byte, addr: .Gbr(disp), n: 0u8 }
+        5u8 => .Load { width: .Word, addr: .Gbr(disp * 2u32), n: 0u8 }
+        6u8 => .Load { width: .Long, addr: .Gbr(disp * 4u32), n: 0u8 }
+        7u8 => .Mova { disp: disp * 4u32 }
+        _ => {
+            let op: Logic = match kind & 3u8 {
+                0u8 => .Tst
+                1u8 => .And
+                2u8 => .Xor
+                _ => .Or
+            }
+            Inst.LogicImm { op, imm, memory: kind >= 12u8 }
+        }
+    }
+}
+
+fn decode_register(raw: u16, n: u8, m: u8) -> Inst {
+    match raw & 0xF00Fu16 {
+        0x0004u16 => .Store { width: .Byte, m, addr: .Indexed(n) }
+        0x0005u16 => .Store { width: .Word, m, addr: .Indexed(n) }
+        0x0006u16 => .Store { width: .Long, m, addr: .Indexed(n) }
+        0x0007u16 => .Alu { op: .MulL, m, n }
+        0x000Cu16 => .Load { width: .Byte, addr: .Indexed(m), n }
+        0x000Du16 => .Load { width: .Word, addr: .Indexed(m), n }
+        0x000Eu16 => .Load { width: .Long, addr: .Indexed(m), n }
+        0x000Fu16 => .MacL { m, n }
+        0x2000u16 => .Store { width: .Byte, m, addr: .Indirect(n) }
+        0x2001u16 => .Store { width: .Word, m, addr: .Indirect(n) }
+        0x2002u16 => .Store { width: .Long, m, addr: .Indirect(n) }
+        0x2004u16 => .Store { width: .Byte, m, addr: .PreDec(n) }
+        0x2005u16 => .Store { width: .Word, m, addr: .PreDec(n) }
+        0x2006u16 => .Store { width: .Long, m, addr: .PreDec(n) }
+        0x2007u16 => .Alu { op: .Div0s, m, n }
+        0x2008u16 => .Alu { op: .Tst, m, n }
+        0x2009u16 => .Alu { op: .And, m, n }
+        0x200Au16 => .Alu { op: .Xor, m, n }
+        0x200Bu16 => .Alu { op: .Or, m, n }
+        0x200Cu16 => .Alu { op: .CmpStr, m, n }
+        0x200Du16 => .Alu { op: .Xtrct, m, n }
+        0x200Eu16 => .Alu { op: .MuluW, m, n }
+        0x200Fu16 => .Alu { op: .MulsW, m, n }
+        0x3000u16 => .Alu { op: .CmpEq, m, n }
+        0x3002u16 => .Alu { op: .CmpHs, m, n }
+        0x3003u16 => .Alu { op: .CmpGe, m, n }
+        0x3004u16 => .Alu { op: .Div1, m, n }
+        0x3005u16 => .Alu { op: .DmuluL, m, n }
+        0x3006u16 => .Alu { op: .CmpHi, m, n }
+        0x3007u16 => .Alu { op: .CmpGt, m, n }
+        0x3008u16 => .Alu { op: .Sub, m, n }
+        0x300Au16 => .Alu { op: .Subc, m, n }
+        0x300Bu16 => .Alu { op: .Subv, m, n }
+        0x300Cu16 => .Alu { op: .Add, m, n }
+        0x300Du16 => .Alu { op: .DmulsL, m, n }
+        0x300Eu16 => .Alu { op: .Addc, m, n }
+        0x300Fu16 => .Alu { op: .Addv, m, n }
+        0x400Cu16 => .Alu { op: .Shad, m, n }
+        0x400Du16 => .Alu { op: .Shld, m, n }
+        0x400Fu16 => .MacW { m, n }
+        0x6000u16 => .Load { width: .Byte, addr: .Indirect(m), n }
+        0x6001u16 => .Load { width: .Word, addr: .Indirect(m), n }
+        0x6002u16 => .Load { width: .Long, addr: .Indirect(m), n }
+        0x6003u16 => .Alu { op: .Mov, m, n }
+        0x6004u16 => .Load { width: .Byte, addr: .PostInc(m), n }
+        0x6005u16 => .Load { width: .Word, addr: .PostInc(m), n }
+        0x6006u16 => .Load { width: .Long, addr: .PostInc(m), n }
+        0x6007u16 => .Alu { op: .Not, m, n }
+        0x6008u16 => .Alu { op: .SwapB, m, n }
+        0x6009u16 => .Alu { op: .SwapW, m, n }
+        0x600Au16 => .Alu { op: .Negc, m, n }
+        0x600Bu16 => .Alu { op: .Neg, m, n }
+        0x600Cu16 => .Alu { op: .ExtuB, m, n }
+        0x600Du16 => .Alu { op: .ExtuW, m, n }
+        0x600Eu16 => .Alu { op: .ExtsB, m, n }
+        0x600Fu16 => .Alu { op: .ExtsW, m, n }
+        _ => decode_system(raw, n, m)
+    }
+}
+
+fn decode_system(raw: u16, n: u8, m: u8) -> Inst {
+    match raw & 0xF0FFu16 {
+        0x0002u16 => .Stc { n, reg: .Sr, memory: false }
+        0x0003u16 => .Bsrf { m: n }
+        0x000Au16 => .Sts { n, reg: .Mach, memory: false }
+        0x0012u16 => .Stc { n, reg: .Gbr, memory: false }
+        0x001Au16 => .Sts { n, reg: .Macl, memory: false }
+        0x0022u16 => .Stc { n, reg: .Vbr, memory: false }
+        0x0023u16 => .Braf { m: n }
+        0x0029u16 => .Unary { op: .Movt, n }
+        0x002Au16 => .Sts { n, reg: .Pr, memory: false }
+        0x0032u16 => .Stc { n, reg: .Ssr, memory: false }
+        0x003Au16 => .Stc { n, reg: .Sgr, memory: false }
+        0x0042u16 => .Stc { n, reg: .Spc, memory: false }
+        0x005Au16 => .Sts { n, reg: .Fpul, memory: false }
+        0x006Au16 => .Sts { n, reg: .Fpscr, memory: false }
+        0x0083u16 => .Pref { n }
+        0x0093u16 => .Ocbi { n }
+        0x00A3u16 => .Ocbp { n }
+        0x00B3u16 => .Ocbwb { n }
+        0x00C3u16 => .MovcaL { n }
+        0x00FAu16 => .Stc { n, reg: .Dbr, memory: false }
+        0x4000u16 => .Unary { op: .Shll, n }
+        0x4001u16 => .Unary { op: .Shlr, n }
+        0x4002u16 => .Sts { n, reg: .Mach, memory: true }
+        0x4003u16 => .Stc { n, reg: .Sr, memory: true }
+        0x4004u16 => .Unary { op: .Rotl, n }
+        0x4005u16 => .Unary { op: .Rotr, n }
+        0x4006u16 => .Lds { m: n, reg: .Mach, memory: true }
+        0x4007u16 => .Ldc { m: n, reg: .Sr, memory: true }
+        0x4008u16 => .Unary { op: .Shll2, n }
+        0x4009u16 => .Unary { op: .Shlr2, n }
+        0x400Au16 => .Lds { m: n, reg: .Mach, memory: false }
+        0x400Bu16 => .Jsr { m: n }
+        0x400Eu16 => .Ldc { m: n, reg: .Sr, memory: false }
+        0x4010u16 => .Unary { op: .Dt, n }
+        0x4011u16 => .Unary { op: .CmpPz, n }
+        0x4012u16 => .Sts { n, reg: .Macl, memory: true }
+        0x4013u16 => .Stc { n, reg: .Gbr, memory: true }
+        0x4015u16 => .Unary { op: .CmpPl, n }
+        0x4016u16 => .Lds { m: n, reg: .Macl, memory: true }
+        0x4017u16 => .Ldc { m: n, reg: .Gbr, memory: true }
+        0x4018u16 => .Unary { op: .Shll8, n }
+        0x4019u16 => .Unary { op: .Shlr8, n }
+        0x401Au16 => .Lds { m: n, reg: .Macl, memory: false }
+        0x401Bu16 => .Tas { n }
+        0x401Eu16 => .Ldc { m: n, reg: .Gbr, memory: false }
+        0x4020u16 => .Unary { op: .Shal, n }
+        0x4021u16 => .Unary { op: .Shar, n }
+        0x4022u16 => .Sts { n, reg: .Pr, memory: true }
+        0x4023u16 => .Stc { n, reg: .Vbr, memory: true }
+        0x4024u16 => .Unary { op: .Rotcl, n }
+        0x4025u16 => .Unary { op: .Rotcr, n }
+        0x4026u16 => .Lds { m: n, reg: .Pr, memory: true }
+        0x4027u16 => .Ldc { m: n, reg: .Vbr, memory: true }
+        0x4028u16 => .Unary { op: .Shll16, n }
+        0x4029u16 => .Unary { op: .Shlr16, n }
+        0x402Au16 => .Lds { m: n, reg: .Pr, memory: false }
+        0x402Bu16 => .Jmp { m: n }
+        0x402Eu16 => .Ldc { m: n, reg: .Vbr, memory: false }
+        0x4032u16 => .Stc { n, reg: .Sgr, memory: true }
+        0x4033u16 => .Stc { n, reg: .Ssr, memory: true }
+        0x4036u16 => .Ldc { m: n, reg: .Sgr, memory: true }
+        0x4037u16 => .Ldc { m: n, reg: .Ssr, memory: true }
+        0x403Au16 => .Ldc { m: n, reg: .Sgr, memory: false }
+        0x403Eu16 => .Ldc { m: n, reg: .Ssr, memory: false }
+        0x4043u16 => .Stc { n, reg: .Spc, memory: true }
+        0x4047u16 => .Ldc { m: n, reg: .Spc, memory: true }
+        0x404Eu16 => .Ldc { m: n, reg: .Spc, memory: false }
+        0x4052u16 => .Sts { n, reg: .Fpul, memory: true }
+        0x4056u16 => .Lds { m: n, reg: .Fpul, memory: true }
+        0x405Au16 => .Lds { m: n, reg: .Fpul, memory: false }
+        0x4062u16 => .Sts { n, reg: .Fpscr, memory: true }
+        0x4066u16 => .Lds { m: n, reg: .Fpscr, memory: true }
+        0x406Au16 => .Lds { m: n, reg: .Fpscr, memory: false }
+        0x40F2u16 => .Stc { n, reg: .Dbr, memory: true }
+        0x40F6u16 => .Ldc { m: n, reg: .Dbr, memory: true }
+        0x40FAu16 => .Ldc { m: n, reg: .Dbr, memory: false }
+        _ => match raw & 0xF08Fu16 {
+            0x0082u16 => .Stc { n, reg: .Bank(m & 7u8), memory: false }
+            0x4083u16 => .Stc { n, reg: .Bank(m & 7u8), memory: true }
+            0x4087u16 => .Ldc { m: n, reg: .Bank(m & 7u8), memory: true }
+            0x408Eu16 => .Ldc { m: n, reg: .Bank(m & 7u8), memory: false }
+            _ => match raw {
+                0x0008u16 => .Clrt
+                0x0009u16 => .Nop
+                0x000Bu16 => .Rts
+                0x0018u16 => .Sett
+                0x0019u16 => .Div0u
+                0x001Bu16 => .Sleep
+                0x0028u16 => .Clrmac
+                0x002Bu16 => .Rte
+                0x0038u16 => .Ldtlb
+                0x0048u16 => .Clrs
+                0x0058u16 => .Sets
+                _ => .Unknown { raw }
+            }
+        }
+    }
+}
+
+fn float_reg(index: u8, wide: bool) -> FloatReg {
+    if !wide { return .Fr(index) }
+    if (index & 1u8) == 0u8 { .Dr(index) } else { .Xd(index & 14u8) }
+}
+
+fn decode_fpu(raw: u16, fpscr: u32, n: u8, m: u8, lo: u8) -> Inst {
+    let double = (fpscr & bc_core.FPSCR_PR) != 0u32
+    let wide = (fpscr & bc_core.FPSCR_SZ) != 0u32
+    let src = float_reg(m, wide)
+    let dst = float_reg(n, wide)
+    if lo <= 5u8 {
+        if double && ((n | m) & 1u8) != 0u8 { return .Unknown { raw } }
+        let op: FloatOp = match lo {
+            0u8 => .Fadd
+            1u8 => .Fsub
+            2u8 => .Fmul
+            3u8 => .Fdiv
+            4u8 => .FcmpEq
+            _ => .FcmpGt
+        }
+        return .FloatBinary { op, m, n, double }
+    }
+    match lo {
+        6u8 => .Fload { addr: .Indexed(m), dst }
+        7u8 => .Fstore { src, addr: .Indexed(n) }
+        8u8 => .Fload { addr: .Indirect(m), dst }
+        9u8 => .Fload { addr: .PostInc(m), dst }
+        10u8 => .Fstore { src, addr: .Indirect(n) }
+        11u8 => .Fstore { src, addr: .PreDec(n) }
+        12u8 => .Fmov { src, dst }
+        13u8 => decode_float_misc(raw, double, n, m)
+        14u8 => if double { .Unknown { raw } } else { .Fmac { m, n } }
+        _ => .Unknown { raw }
+    }
+}
+
+fn decode_float_misc(raw: u16, double: bool, n: u8, kind: u8) -> Inst {
+    if kind == 0u8 { return .Fsts { n } }
+    if kind == 1u8 { return .Flds { m: n } }
+    // On SH7091 the vector/approximation instructions still decode with PR
+    // set. They check exception enables but leave registers and flags alone.
+    if kind == 7u8 { return .Fsrra { n } }
+    if kind == 14u8 { return .Fipr { m: (n & 3u8) * 4u8, n: n & 12u8 } }
+    if kind == 15u8 {
+        if (n & 1u8) == 0u8 { return .Fsca { n } }
+        if (n & 3u8) == 1u8 { return .Ftrv { n: n & 12u8 } }
+        if !double && n == 3u8 { return .Fschg }
+        if !double && n == 11u8 { return .Frchg }
+        return .Unknown { raw }
+    }
+    if double && (n & 1u8) != 0u8 { return .Unknown { raw } }
+    match kind {
+        2u8 => .FloatUnary { op: .Float, n, double }
+        3u8 => .FloatUnary { op: .Ftrc, n, double }
+        4u8 => .FloatUnary { op: .Fneg, n, double }
+        5u8 => .FloatUnary { op: .Fabs, n, double }
+        6u8 => .FloatUnary { op: .Fsqrt, n, double }
+        8u8 => if double { .Unknown { raw } } else { .Fldi0 { n } }
+        9u8 => if double { .Unknown { raw } } else { .Fldi1 { n } }
+        10u8 => if double { .Fcnvsd { n } } else { .Unknown { raw } }
+        11u8 => if double { .Fcnvds { m: n } } else { .Unknown { raw } }
+        _ => .Unknown { raw }
+    }
+}

@@ -1,6 +1,7 @@
 Workspace {
     members: [
         "pkg/bc_core",
+        "pkg/bc_sh4",
         "pkg/bc_loader"
     ]
 }
