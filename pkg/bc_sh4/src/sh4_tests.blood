@@ -1,0 +1,582 @@
+namespace bc_sh4
+
+const BASE: u32 = 0x8C01_0000u32
+
+test "disassembly and sign extension" {
+    assert format_inst(BASE, decode_default(0xD405u16)) == "mov.l @(0x14,pc), r4"
+    assert format_inst(BASE, decode_default(0xB01Eu16)) == "bsr 0x8c010040"
+    assert format_inst(BASE, decode_default(0xF42Eu16)) == "fmac fr0, fr2, fr4"
+    assert format_inst(BASE, decode_default(0xE4FFu16)) == "mov #-1, r4"
+    assert format_inst(BASE, decode_default(0x8D80u16)) == "bt/s 0x8c00ff04"
+    assert format_inst(BASE, decode_default(0xA800u16)) == "bra 0x8c00f004"
+    assert format_inst(BASE, decode_default(0x4B97u16)) == "ldc.l @r11+, r1_bank"
+    assert format_inst(BASE, decode_default(0xFFFFu16)) == ".word 0xffff"
+}
+
+test "FPU decode selects PR and SZ independently" {
+    assert decode(0xF420u16, bc_core.FPSCR_PR) == Inst.FloatBinary { op: .Fadd, m: 2u8, n: 4u8, double: true }
+    assert decode(0xF410u16, bc_core.FPSCR_PR) is .Unknown { .. }
+    assert decode(0xF4ADu16, 0u32) is .Unknown { .. }
+    assert decode(0xF4ADu16, bc_core.FPSCR_PR) == Inst.Fcnvsd { n: 4u8 }
+    assert format_inst(BASE, decode(0xF43Cu16, bc_core.FPSCR_SZ)) == "fmov xd2, dr4"
+    assert format_inst(BASE, decode_default(0xF43Cu16)) == "fmov fr3, fr4"
+}
+
+fn program(mut ram: bc_core.GuestRam, words: [u16]) fails { bc_core.GuestTrap } {
+    for i in 0u64..words.len() {
+        ram.write_ram_u16(BASE + i.to_u32() * 2u32, words[i])?
+    }
+}
+
+test "delay_slot latches jump target before register write" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let cpu = bc_core.CpuState.new(BASE)
+        cpu.r[2] = BASE + 0x100u32
+        program(mut ram, [0x422Bu16, 0xE2FFu16])?
+        let exit = step(mut cpu, mut ram)?
+        assert exit == bc_core.StepExit.IndirectJump { target: BASE + 0x100u32 }
+        assert cpu.pc == BASE + 0x100u32
+        assert cpu.r[2] == 0xFFFF_FFFFu32
+        assert cpu.cycles == 2u64 && !cpu.in_delay_slot
+    }
+}
+
+test "delay_slot observes new PR and RTS uses old PR" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let cpu = bc_core.CpuState.new(BASE)
+        program(mut ram, [0xB001u16, 0x042Au16, 0x001Bu16, 0x000Bu16, 0x452Au16])?
+        assert step(mut cpu, mut ram)? == bc_core.StepExit.Call { target: BASE + 6u32, ret_pc: BASE + 4u32 }
+        assert cpu.r[4] == BASE + 4u32
+        assert step(mut cpu, mut ram)? == bc_core.StepExit.Return { target: BASE + 4u32 }
+        assert cpu.pc == BASE + 4u32 && cpu.pr == 0u32
+        assert run_steps(mut cpu, mut ram, 10u64)? == bc_core.StepExit.Halt
+        assert cpu.cycles == 5u64
+    }
+}
+
+test "delay_slot untaken BT/S and BF/S fall through normally" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let cpu = bc_core.CpuState.new(BASE)
+        program(mut ram, [0x8D02u16, 0x0018u16, 0x8F02u16, 0x8D01u16, 0x0008u16])?
+        assert step(mut cpu, mut ram)? == bc_core.StepExit.Continue
+        assert cpu.pc == BASE + 2u32 && !cpu.t_flag()
+        let _ = run_steps(mut cpu, mut ram, 2u64)?
+        assert cpu.pc == BASE + 6u32 && cpu.t_flag()
+        assert step(mut cpu, mut ram)? == bc_core.StepExit.Branch { target: BASE + 12u32 }
+        assert !cpu.t_flag() && cpu.pc == BASE + 12u32
+    }
+}
+
+test "delay_slot rejects branches PC relative operands and traps" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        for raw in [0x000Bu16, 0x8900u16, 0xAFFEu16, 0xD12Fu16, 0x9900u16, 0xC710u16, 0xC301u16, 0xFFFFu16] {
+            let cpu = bc_core.CpuState.new(BASE)
+            program(mut ram, [0xA003u16, raw])?
+            let trapped = try {
+                let _ = step(mut cpu, mut ram)?
+                false
+            } catch {
+                bc_core.GuestTrap.DelaySlotIllegal { pc, raw: bad } => pc == BASE + 2u32 && bad == raw
+                _ => ?
+            }
+            assert trapped && !cpu.in_delay_slot && cpu.delay_target == 0u32
+        }
+    }
+}
+
+test "PC relative word long and MOVA account for alignment" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let cpu = bc_core.CpuState.new(BASE + 2u32)
+        program(mut ram, [0x0009u16, 0xD403u16, 0x0009u16, 0x9304u16, 0x0009u16, 0xC702u16])?
+        ram.write_ram_u32(BASE + 16u32, 0x8001_4321u32)?
+        let _ = run_steps(mut cpu, mut ram, 5u64)?
+        assert cpu.r[4] == 0x8001_4321u32
+        assert cpu.r[3] == 0xFFFF_8001u32
+        assert cpu.r[0] == BASE + 20u32
+    }
+}
+
+test "ADDC SUBC ADDV SUBV and DT boundaries" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let cpu = bc_core.CpuState.new(BASE)
+        program(mut ram, [0x312Eu16, 0x312Au16, 0x312Fu16, 0x312Bu16, 0x4210u16])?
+        cpu.r[1] = 0xFFFF_FFFFu32
+        cpu.set_t(true)
+        let _ = step(mut cpu, mut ram)?
+        assert cpu.r[1] == 0u32 && cpu.t_flag()
+        cpu.r[2] = 0xFFFF_FFFFu32
+        let _ = step(mut cpu, mut ram)?
+        assert cpu.r[1] == 0u32 && cpu.t_flag()
+        cpu.r[1] = 0x7FFF_FFFFu32
+        cpu.r[2] = 1u32
+        let _ = step(mut cpu, mut ram)?
+        assert cpu.r[1] == SIGN && cpu.t_flag()
+        let _ = step(mut cpu, mut ram)?
+        assert cpu.r[1] == 0x7FFF_FFFFu32 && cpu.t_flag()
+        let _ = step(mut cpu, mut ram)?
+        assert cpu.r[2] == 0u32 && cpu.t_flag()
+    }
+}
+
+test "SHAD and SHLD counts include negative multiples of 32" {
+    let cpu = bc_core.CpuState.new(BASE)
+    for count in [0xFFFF_FFE0u32, 0x8000_0000u32, 0xFFFF_FFC0u32] {
+        cpu.r[1] = count
+        cpu.r[2] = SIGN
+        alu(mut cpu, .Shad, 1u8, 2u8)
+        assert cpu.r[2] == 0xFFFF_FFFFu32
+        alu(mut cpu, .Shld, 1u8, 2u8)
+        assert cpu.r[2] == 0u32
+    }
+    cpu.r[1] = 0xFFFF_FFFFu32
+    cpu.r[2] = SIGN
+    alu(mut cpu, .Shad, 1u8, 2u8)
+    assert cpu.r[2] == 0xC000_0000u32
+    alu(mut cpu, .Shld, 1u8, 2u8)
+    assert cpu.r[2] == 0x6000_0000u32
+    cpu.r[1] = 33u32
+    alu(mut cpu, .Shld, 1u8, 2u8)
+    assert cpu.r[2] == 0xC000_0000u32
+}
+
+test "DIV1 signed and unsigned programs" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let cpu = bc_core.CpuState.new(BASE)
+        // MOV R2,R3 / ROTCL R3 / SUBC R1,R1 / MOV #0,R3 / SUBC R3,R2 / DIV0S R0,R1
+        program(mut ram, [0x6323u16, 0x4324u16, 0x311Au16, 0xE300u16, 0x323Au16, 0x2107u16])?
+        for i in 0u32..32u32 {
+            ram.write_ram_u16(BASE + 12u32 + i * 4u32, 0x4224u16)?
+            ram.write_ram_u16(BASE + 14u32 + i * 4u32, 0x3104u16)?
+        }
+        ram.write_ram_u16(BASE + 140u32, 0x4224u16)?
+        ram.write_ram_u16(BASE + 142u32, 0x323Eu16)?
+        for a in [-123456789i32, 123456789i32, 0i32, -1i32, 21i32, -21i32] {
+            for b in [7i32, -7i32, 1i32, -1i32] {
+                cpu.pc = BASE
+                cpu.r[0] = b.to_u32()
+                cpu.r[2] = a.to_u32()
+                let _ = run_steps(mut cpu, mut ram, 72u64)?
+                assert cpu.r[2].to_i32() == a / b
+            }
+        }
+        ram.write_ram_u16(BASE + 10u32, 0x0019u16)?
+        cpu.pc = BASE + 10u32
+        cpu.r[0] = 13u32
+        cpu.r[1] = 0u32
+        cpu.r[2] = 0xFFFF_FFFFu32
+        let _ = run_steps(mut cpu, mut ram, 66u64)?
+        assert cpu.r[2] == 0xFFFF_FFFFu32 / 13u32
+    }
+}
+
+test "FTRV uses XF columns and FIPR writes the fourth lane" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let cpu = bc_core.CpuState.new(BASE)
+        program(mut ram, [0xF5FDu16, 0xF6EDu16])?
+        for i in 0u64..16u64 {
+            cpu.xf[i] = std.f32.to_bits((i + 1u64).to_f32())
+        }
+        for i in 0u8..4u8 {
+            cpu.set_f32(i + 4u8, (i + 1u8).to_f32())
+            cpu.set_f32(i + 8u8, (4u8 - i).to_f32())
+        }
+        let _ = step(mut cpu, mut ram)?
+        assert cpu.get_f32(4u8) == 90.0f32
+        assert cpu.get_f32(5u8) == 100.0f32
+        assert cpu.get_f32(6u8) == 110.0f32
+        assert cpu.get_f32(7u8) == 120.0f32
+        let _ = step(mut cpu, mut ram)?
+        assert cpu.get_f32(7u8) == 1000.0f32
+        assert cpu.get_f32(4u8) == 90.0f32
+        assert cpu.get_f32(11u8) == 1.0f32
+    }
+}
+
+test "PR double arithmetic preserves low word and converts FPUL" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let cpu = bc_core.CpuState.new(BASE)
+        cpu.set_fpscr(bc_core.FPSCR_PR)
+        program(mut ram, [0xF420u16, 0xF4BDu16, 0xF6ADu16, 0xF663u16, 0xF64Du16, 0xF63Du16])?
+        cpu.set_f64(2u8, 0.000000000931322574615478515625f64)
+        cpu.set_f64(4u8, 1.0f64)
+        let _ = step(mut cpu, mut ram)?
+        assert cpu.fr[4] == 0x3FF0_0000u32 && cpu.fr[5] == 0x0040_0000u32
+        let _ = run_steps(mut cpu, mut ram, 2u64)?
+        assert cpu.fpul == 0x3F80_0000u32 && cpu.get_f64(6u8) == 1.0f64
+        let _ = run_steps(mut cpu, mut ram, 3u64)?
+        assert cpu.fpul == 0xFFFF_FFFFu32
+    }
+}
+
+test "FMOV SZ transfers preserve DR XD bits and bank swaps" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let cpu = bc_core.CpuState.new(BASE)
+        program(mut ram, [0xF3FDu16, 0xF319u16, 0xF43Cu16, 0xF24Bu16, 0xFBFDu16])?
+        cpu.r[1] = BASE + 32u32
+        cpu.r[2] = BASE + 56u32
+        ram.write_ram_u32(BASE + 32u32, 0x0000_0001u32)?
+        ram.write_ram_u32(BASE + 36u32, 0x7FF8_1234u32)?
+        let _ = run_steps(mut cpu, mut ram, 4u64)?
+        assert cpu.r[1] == BASE + 40u32 && cpu.r[2] == BASE + 48u32
+        assert cpu.xf[2] == 0x7FF8_1234u32 && cpu.xf[3] == 1u32
+        assert cpu.fr[4] == cpu.xf[2] && cpu.fr[5] == cpu.xf[3]
+        assert ram.read_ram_u32(BASE + 48u32)? == 1u32
+        assert ram.read_ram_u32(BASE + 52u32)? == 0x7FF8_1234u32
+        let _ = step(mut cpu, mut ram)?
+        assert cpu.fpscr_fr() && cpu.fr[2] == cpu.xf[4]
+    }
+}
+
+test "FPSCR DN flushes signed operands and results only for arithmetic" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let cpu = bc_core.CpuState.new(BASE)
+        program(mut ram, [0xF21Cu16, 0xF232u16, 0xF432u16, 0xF432u16])?
+        cpu.fr[1] = 0x8000_0001u32
+        cpu.set_f32(3u8, 0.5f32)
+        cpu.fr[4] = 0x0080_0000u32
+        let _ = step(mut cpu, mut ram)?
+        assert cpu.fr[2] == 0x8000_0001u32
+        let _ = run_steps(mut cpu, mut ram, 2u64)?
+        assert cpu.fr[2] == SIGN && cpu.fr[4] == 0u32
+        cpu.set_fpscr(0u32)
+        cpu.fr[4] = 0x0080_0000u32
+        let _ = step(mut cpu, mut ram)?
+        assert cpu.fr[4] == 0x0040_0000u32
+    }
+}
+
+test "FSCA phase wraps and FSRRA computes reciprocal square root" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let cpu = bc_core.CpuState.new(BASE)
+        program(mut ram, [0xF2FDu16, 0xF47Du16, 0xF6FDu16])?
+        cpu.fpul = 0x1234_4000u32
+        cpu.set_f32(4u8, 16.0f32)
+        let _ = run_steps(mut cpu, mut ram, 2u64)?
+        assert cpu.fr[2] == 0x3F7F_FFFFu32 && cpu.get_f32(3u8) == 0.0f32
+        assert cpu.get_f32(4u8) == 0.25f32
+        cpu.fpul = 0xA000u32
+        let _ = step(mut cpu, mut ram)?
+        assert std.f32.abs(cpu.get_f32(6u8) + 0.70710678f32) < 0.000001f32
+        assert std.f32.abs(cpu.get_f32(7u8) + 0.70710678f32) < 0.000001f32
+    }
+}
+
+test "PREF bursts all eight words from Store Queue 1" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let cpu = bc_core.CpuState.new(BASE)
+        program(mut ram, [0x0183u16])?
+        cpu.r[1] = 0xE002_003Cu32
+        bc_core.mem_write_u32(mut ram, 0xFF00_003Cu32, 0x0Cu32)?
+        for i in 0u32..8u32 {
+            bc_core.mem_write_u32(mut ram, 0xE002_0020u32 + i * 4u32, 0xABCD_0000u32 + i)?
+        }
+        let _ = step(mut cpu, mut ram)?
+        for i in 0u32..8u32 {
+            assert ram.read_ram_u32(0x8C02_0020u32 + i * 4u32)? == 0xABCD_0000u32 + i
+        }
+    }
+}
+
+test "MAC saturation and same-register postincrement" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let cpu = bc_core.CpuState.new(BASE)
+        program(mut ram, [0x411Fu16, 0x011Fu16, 0x011Fu16, 0x011Fu16])?
+        cpu.set_s(true)
+        cpu.r[1] = BASE + 16u32
+        cpu.mach = 0xCAFE_7FFFu32
+        cpu.macl = 0x8000_0001u32
+        ram.write_ram_u32(BASE + 16u32, 0xFFFE_0002u32)?
+        ram.write_ram_u32(BASE + 20u32, 0x7FFF_FFFFu32)?
+        ram.write_ram_u32(BASE + 24u32, 0x7FFF_FFFFu32)?
+        ram.write_ram_u32(BASE + 28u32, SIGN)?
+        ram.write_ram_u32(BASE + 32u32, 0x7FFF_FFFFu32)?
+        let _ = step(mut cpu, mut ram)?
+        assert cpu.macl == SIGN && cpu.mach == 0xCAFE_7FFFu32
+        let _ = step(mut cpu, mut ram)?
+        assert cpu.macl == 0xFFFF_FFFFu32 && cpu.mach == 0xCAFE_7FFFu32
+        let _ = step(mut cpu, mut ram)?
+        assert cpu.macl == 0u32 && cpu.mach == 0xCAFE_8000u32
+        assert cpu.r[1] == BASE + 36u32
+        cpu.set_s(false)
+        cpu.r[1] = BASE + 28u32
+        cpu.mach = 0u32
+        let _ = step(mut cpu, mut ram)?
+        assert cpu.mach == 0xC000_0000u32 && cpu.macl == SIGN
+    }
+}
+
+@overflow(wrap)
+fn divide_unsigned(packed: u64) -> u32 {
+    let cpu = bc_core.CpuState.new(BASE)
+    cpu.r[0] = (packed >> 32u64).to_u32() | 1u32
+    cpu.r[2] = packed.to_u32()
+    for _ in 0u32..32u32 {
+        unary(mut cpu, .Rotcl, 2u8)
+        alu(mut cpu, .Div1, 0u8, 1u8)
+    }
+    unary(mut cpu, .Rotcl, 2u8)
+    cpu.r[2]
+}
+
+test "verify unsigned DIV1 against native division" {
+    verify.compare(
+        verify.TrialOptions { seed: 39u64, trials: 2000u64 },
+        { mut t => t.draw<u64>() },
+        { x => divide_unsigned(x) },
+        { x => x.to_u32() / ((x >> 32u64).to_u32() | 1u32) },
+    )
+}
+
+@overflow(wrap)
+fn add_with_carry(packed: u64) -> u64 {
+    let cpu = bc_core.CpuState.new(BASE)
+    cpu.set_t(true)
+    cpu.r[0] = packed.to_u32()
+    cpu.r[1] = (packed >> 32u64).to_u32()
+    alu(mut cpu, .Addc, 1u8, 0u8)
+    ((cpu.sr & 1u32).to_u64() << 32u64) | cpu.r[0].to_u64()
+}
+
+test "verify ADDC against widened sum" {
+    verify.compare(
+        verify.TrialOptions { seed: 17u64, trials: 1000u64 },
+        { mut t => t.draw<u64>() },
+        { x => add_with_carry(x) },
+        { x => (x & 0xFFFF_FFFFu64) + (x >> 32u64) + 1u64 },
+    )
+}
+
+test "verify branch displacement sign and scale" {
+    verify.compare(
+        verify.TrialOptions { seed: 23u64, trials: 1000u64 },
+        { mut t => t.pick(4096u64).to_u16() },
+        { x => match decode_default(0xA000u16 | x) {
+            .Bra { disp } => disp
+            _ => 9999i32
+        } },
+        { x => if x >= 2048u16 { x.to_i32() * 2i32 - 8192i32 } else { x.to_i32() * 2i32 } },
+    )
+}
+
+test "all encodings disassemble and unknown words retain their bits" {
+    for mode in [0u32, bc_core.FPSCR_PR, bc_core.FPSCR_SZ, bc_core.FPSCR_PR | bc_core.FPSCR_SZ] {
+        let start = if mode == 0u32 { 0u32 } else { 0xF000u32 }
+        for i in start..65536u32 {
+            let inst = decode(i.to_u16(), mode)
+            let text = format_inst(BASE, inst)
+            if inst is .Unknown { raw } {
+                assert raw == i.to_u16() && text.starts_with(".word ")
+            } else {
+                assert !text.is_empty() && !text.starts_with(".word ")
+            }
+            if inst.has_delay_slot() {
+                assert inst.is_branch_or_jump() && inst.is_illegal_in_delay_slot()
+            }
+        }
+    }
+}
+
+test "indexed byte GBR and aliased address updates" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let cpu = bc_core.CpuState.new(BASE)
+        cpu.r[1] = BASE + 64u32
+        cpu.r[2] = 0x81u32
+        cpu.r[0] = 4u32
+        cpu.gbr = BASE + 64u32
+        // Indexed store and load, XOR.B, GBR load, MOV.L R1,@-R1 then MOV.L @R1+,R1.
+        program(mut ram, [0x0124u16, 0x031Cu16, 0xCE03u16, 0xC404u16, 0x2116u16, 0x6116u16])?
+        let _ = run_steps(mut cpu, mut ram, 5u64)?
+        assert cpu.r[3] == 0xFFFF_FF81u32 && cpu.r[0] == 0xFFFF_FF82u32
+        assert cpu.r[1] == BASE + 60u32
+        assert ram.read_ram_u32(BASE + 60u32)? == BASE + 64u32
+        let _ = step(mut cpu, mut ram)?
+        assert cpu.r[1] == BASE + 64u32
+    }
+}
+
+test "LDC.L swaps banks after postincrement and STC reads inactive register" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let cpu = bc_core.CpuState.new(BASE)
+        cpu.r[2] = BASE + 32u32
+        cpu.r_bank[2] = 42u32
+        ram.write_ram_u32(BASE + 32u32, 0xFFFF_FFFFu32)?
+        program(mut ram, [0x4207u16, 0x03A2u16])?
+        let _ = run_steps(mut cpu, mut ram, 2u64)?
+        assert cpu.sr == bc_core.SR_WRITE_MASK && cpu.r[2] == 42u32
+        assert cpu.r_bank[2] == BASE + 36u32 && cpu.r[3] == BASE + 36u32
+    }
+}
+
+test "TRAPA and RTE restore status before the return slot" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let cpu = bc_core.CpuState.new(BASE)
+        cpu.vbr = BASE
+        cpu.r[1] = 1u32
+        cpu.r_bank[1] = 2u32
+        cpu.set_sr(1u32)
+        ram.write_ram_u16(BASE, 0xC323u16)?
+        ram.write_ram_u16(BASE + 256u32, 0x002Bu16)?
+        ram.write_ram_u16(BASE + 258u32, 0x7103u16)?
+        assert run_steps(mut cpu, mut ram, 4u64)? == bc_core.StepExit.Trap { code: 0x23u8 }
+        assert cpu.ssr == 1u32 && cpu.spc == BASE + 2u32 && cpu.sgr == cpu.r[15]
+        assert cpu.md_flag() && cpu.rb_flag() && cpu.bl_flag() && cpu.r[1] == 2u32
+        assert step(mut cpu, mut ram)? == bc_core.StepExit.Return { target: BASE + 2u32 }
+        assert cpu.sr == 1u32 && cpu.r[1] == 4u32 && cpu.r_bank[1] == 2u32
+    }
+}
+
+test "faulting loads preserve destination and postincrement base" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let cpu = bc_core.CpuState.new(BASE)
+        program(mut ram, [0x6126u16])?
+        cpu.r[1] = 123u32
+        cpu.r[2] = BASE + 1u32
+        let fault = try {
+            let _ = step(mut cpu, mut ram)?
+            false
+        } catch {
+            bc_core.GuestTrap.AlignmentFault { addr, size } => addr == BASE + 1u32 && size == 4u8
+            _ => ?
+        }
+        assert fault && cpu.pc == BASE && cpu.cycles == 0u64
+        assert cpu.r[1] == 123u32 && cpu.r[2] == BASE + 1u32
+    }
+}
+
+test "graphics flags traps and rounding modes" {
+    let cpu = bc_core.CpuState.new(BASE)
+    cpu.set_fpscr(bc_core.FPSCR_DN)
+    fsca(mut cpu, 0u8)?
+    assert cpu.fr[0] == 0u32 && cpu.fr[1] == 0x3F80_0000u32
+    assert cpu.fpscr == (bc_core.FPSCR_DN | 0x1004u32)
+    cpu.fr[2] = SIGN
+    fsrra(mut cpu, 2u8)?
+    assert cpu.fr[2] == 0xFF80_0000u32
+    assert cpu.fpscr == (bc_core.FPSCR_DN | 0x8024u32)
+    cpu.fr[3] = 1u32
+    cpu.set_fpscr(0u32)
+    let fault = try {
+        fsrra(mut cpu, 3u8)?
+        false
+    } catch {
+        bc_core.GuestTrap.FpuException { pc } => pc == BASE
+        _ => ?
+    }
+    assert fault && cpu.fr[3] == 1u32 && cpu.fpscr == 0x0002_0000u32
+    cpu.fr[7] = 0x1234_5678u32
+    cpu.set_fpscr(0x80u32)
+    let trapped = try {
+        fipr(mut cpu, 8u8, 4u8)?
+        false
+    } catch {
+        bc_core.GuestTrap.FpuException { pc } => pc == BASE
+        _ => ?
+    }
+    assert trapped && cpu.fr[7] == 0x1234_5678u32 && cpu.fpscr == 0x308Cu32
+}
+
+// Rolling checksums for the 65,536 phases from a separate integer
+// evaluation of the published SH7091 coefficient model.
+@overflow(wrap)
+fn sine_checksum(mode: u32) -> u32 {
+    let cpu = bc_core.CpuState.new(BASE)
+    cpu.set_fpscr(mode)
+    let checksum = 0u32
+    for phase in 0u32..65536u32 {
+        checksum = checksum * 31u32 + std.f32.to_bits(sine(cpu, phase))
+    }
+    checksum
+}
+
+test "FSCA full phase sweep in both rounding modes" {
+    assert sine_checksum(0u32) == 353536974u32
+    assert sine_checksum(1u32) == 3972280402u32
+}
+
+test "PR graphics operations leave flags and registers untouched" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let cpu = bc_core.CpuState.new(BASE)
+        cpu.set_fpscr(bc_core.FPSCR_PR | 0x1004u32)
+        cpu.fr[0] = 0x1234_5678u32
+        cpu.fr[3] = 0x7654_3210u32
+        program(mut ram, [0xF0EDu16, 0xF1FDu16, 0xF0FDu16, 0xF07Du16])?
+        let _ = run_steps(mut cpu, mut ram, 4u64)?
+        assert cpu.fpscr == (bc_core.FPSCR_PR | 0x1004u32)
+        assert cpu.fr[0] == 0x1234_5678u32 && cpu.fr[3] == 0x7654_3210u32
+    }
+}
+
+test "PR double division respects RM and enabled divide by zero" {
+    provide { bc_core.StubHw } {
+        let ram = bc_core.GuestRam.new()
+        let cpu = bc_core.CpuState.new(BASE)
+        program(mut ram, [0xF023u16, 0xF023u16, 0xF043u16])?
+        cpu.set_f64(0u8, 1.0f64)
+        cpu.set_f64(2u8, 10.0f64)
+        cpu.set_fpscr(bc_core.FPSCR_PR)
+        let _ = step(mut cpu, mut ram)?
+        assert cpu.fr[1] == 0x9999_999Au32
+        cpu.set_f64(0u8, 1.0f64)
+        cpu.set_fpscr(bc_core.FPSCR_PR | 1u32)
+        let _ = step(mut cpu, mut ram)?
+        assert cpu.fr[1] == 0x9999_9999u32
+        cpu.set_fpscr(bc_core.FPSCR_PR | 0x0400u32)
+        let fault = try {
+            let _ = step(mut cpu, mut ram)?
+            false
+        } catch {
+            bc_core.GuestTrap.FpuException { pc } => pc == BASE + 4u32
+            _ => ?
+        }
+        assert fault && cpu.fr[1] == 0x9999_9999u32
+        assert cpu.fpscr == (bc_core.FPSCR_PR | 0x8420u32)
+    }
+}
+
+test "FSRRA error stays within two ulps across exponent and coefficient ranges" {
+    let cpu = bc_core.CpuState.new(BASE)
+    for rm in 0u32..2u32 {
+        cpu.set_fpscr(rm)
+        for exponent in 1u32..255u32 {
+            for i in 0u32..33u32 {
+                let bits = exponent * 0x80_0000u32 + i * 0x3_FFFFu32
+                cpu.fr[1] = bits
+                fsrra(mut cpu, 1u8)?
+                let x = std.f32.from_bits(bits).to_f64()
+                let ideal = (1.0f64 / std.f64.sqrt(x)).to_f32()
+                let reference = std.f32.to_bits(ideal)
+                assert cpu.fr[1] >= reference - 2u32 && cpu.fr[1] <= reference + 2u32
+            }
+        }
+    }
+}
+
+test "FIPR discards small products before large terms cancel" {
+    let cpu = bc_core.CpuState.new(BASE)
+    cpu.set_f32(0u8, 1.0f32)
+    cpu.set_f32(1u8, -1.0f32)
+    cpu.set_f32(2u8, 0.000000000931322574615478515625f32)
+    for i in 4u8..7u8 { cpu.set_f32(i, 1.0f32) }
+    fipr(mut cpu, 0u8, 4u8)?
+    assert cpu.fr[7] == 0u32
+    assert (cpu.fpscr & 0x3F000u32) == 0x3000u32
+}

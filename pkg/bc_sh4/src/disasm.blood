@@ -1,0 +1,243 @@
+namespace bc_sh4
+
+fn Alu.mnemonic(op: Alu) -> str {
+    match op {
+        .Mov => "mov"
+        .SwapB => "swap.b"
+        .SwapW => "swap.w"
+        .Xtrct => "xtrct"
+        .ExtsB => "exts.b"
+        .ExtsW => "exts.w"
+        .ExtuB => "extu.b"
+        .ExtuW => "extu.w"
+        .Add => "add"
+        .Addc => "addc"
+        .Addv => "addv"
+        .Sub => "sub"
+        .Subc => "subc"
+        .Subv => "subv"
+        .Neg => "neg"
+        .Negc => "negc"
+        .CmpEq => "cmp/eq"
+        .CmpHs => "cmp/hs"
+        .CmpGe => "cmp/ge"
+        .CmpHi => "cmp/hi"
+        .CmpGt => "cmp/gt"
+        .CmpStr => "cmp/str"
+        .Div0s => "div0s"
+        .Div1 => "div1"
+        .DmulsL => "dmuls.l"
+        .DmuluL => "dmulu.l"
+        .MulL => "mul.l"
+        .MulsW => "muls.w"
+        .MuluW => "mulu.w"
+        .And => "and"
+        .Or => "or"
+        .Xor => "xor"
+        .Not => "not"
+        .Tst => "tst"
+        .Shad => "shad"
+        .Shld => "shld"
+    }
+}
+
+fn Unary.mnemonic(op: Unary) -> str {
+    match op {
+        .Movt => "movt"
+        .Dt => "dt"
+        .CmpPz => "cmp/pz"
+        .CmpPl => "cmp/pl"
+        .Shal => "shal"
+        .Shar => "shar"
+        .Shll => "shll"
+        .Shlr => "shlr"
+        .Shll2 => "shll2"
+        .Shll8 => "shll8"
+        .Shll16 => "shll16"
+        .Shlr2 => "shlr2"
+        .Shlr8 => "shlr8"
+        .Shlr16 => "shlr16"
+        .Rotl => "rotl"
+        .Rotr => "rotr"
+        .Rotcl => "rotcl"
+        .Rotcr => "rotcr"
+    }
+}
+
+fn Logic.mnemonic(op: Logic) -> str {
+    match op {
+        .And => "and"
+        .Or => "or"
+        .Xor => "xor"
+        .Tst => "tst"
+    }
+}
+
+fn Special.mnemonic(op: Special) -> str {
+    match op {
+        .Sr => "sr"
+        .Gbr => "gbr"
+        .Vbr => "vbr"
+        .Ssr => "ssr"
+        .Spc => "spc"
+        .Sgr => "sgr"
+        .Dbr => "dbr"
+        .Bank(i) => "r${i}_bank"
+        .Mach => "mach"
+        .Macl => "macl"
+        .Pr => "pr"
+        .Fpscr => "fpscr"
+        .Fpul => "fpul"
+    }
+}
+
+fn FloatOp.mnemonic(op: FloatOp) -> str {
+    match op {
+        .Fadd => "fadd"
+        .Fsub => "fsub"
+        .Fmul => "fmul"
+        .Fdiv => "fdiv"
+        .FcmpEq => "fcmp/eq"
+        .FcmpGt => "fcmp/gt"
+    }
+}
+
+fn Width.suffix(width: Width) -> str {
+    match width {
+        .Byte => "b"
+        .Word => "w"
+        .Long => "l"
+    }
+}
+
+fn hex(value: u32) -> str {
+    "0x${std.text.fmt_hex_u64(value.to_u64(), 1u64)}"
+}
+
+fn target_text(pc: u32, disp: i32) -> str {
+    "0x${std.text.fmt_hex_u64(branch_target(pc, disp).to_u64(), 8u64)}"
+}
+
+fn Address.operand(addr: Address) -> str {
+    match addr {
+        .Indirect(r) => "@r$r"
+        .PreDec(r) => "@-r$r"
+        .PostInc(r) => "@r$r+"
+        .Indexed(r) => "@(r0,r$r)"
+        .Disp { base, disp } => "@(${hex(disp)},r$base)"
+        .Gbr(disp) => "@(${hex(disp)},gbr)"
+        .Pc(disp) => "@(${hex(disp)},pc)"
+    }
+}
+
+fn FloatReg.operand(reg: FloatReg) -> str {
+    match reg {
+        .Fr(i) => "fr$i"
+        .Dr(i) => "dr$i"
+        .Xd(i) => "xd$i"
+    }
+}
+
+fn FloatReg.transfer(reg: FloatReg) -> str {
+    if reg is .Fr(_) { "fmov.s" } else { "fmov" }
+}
+
+fn fp_name(n: u8, double: bool) -> str {
+    if double { "dr$n" } else { "fr$n" }
+}
+
+pub fn format_inst(pc: u32, inst: Inst) -> str {
+    match inst {
+        .MovImm { imm, n } => "mov #$imm, r$n"
+        .AddImm { imm, n } => "add #$imm, r$n"
+        .CmpEqImm { imm } => "cmp/eq #$imm, r0"
+        .Load { width, addr, n } => "mov.${width.suffix()} ${addr.operand()}, r$n"
+        .Store { width, m, addr } => "mov.${width.suffix()} r$m, ${addr.operand()}"
+        .Mova { disp } => "mova @(${hex(disp)},pc), r0"
+        .Tas { n } => "tas.b @r$n"
+        .Alu { op, m, n } => "${op.mnemonic()} r$m, r$n"
+        .Unary { op, n } => "${op.mnemonic()} r$n"
+        .LogicImm { op, imm, memory } => if memory {
+            "${op.mnemonic()}.b #${hex(imm.to_u32())}, @(r0,gbr)"
+        } else {
+            "${op.mnemonic()} #${hex(imm.to_u32())}, r0"
+        }
+        .MacL { m, n } => "mac.l @r$m+, @r$n+"
+        .MacW { m, n } => "mac.w @r$m+, @r$n+"
+        .Bf { disp } => "bf ${target_text(pc, disp)}"
+        .Bt { disp } => "bt ${target_text(pc, disp)}"
+        .BfS { disp } => "bf/s ${target_text(pc, disp)}"
+        .BtS { disp } => "bt/s ${target_text(pc, disp)}"
+        .Bra { disp } => "bra ${target_text(pc, disp)}"
+        .Bsr { disp } => "bsr ${target_text(pc, disp)}"
+        .Braf { m } => "braf r$m"
+        .Bsrf { m } => "bsrf r$m"
+        .Jmp { m } => "jmp @r$m"
+        .Jsr { m } => "jsr @r$m"
+        .Trapa { imm } => "trapa #${hex(imm.to_u32())}"
+        .Rts => "rts"
+        .Rte => "rte"
+        .Nop => "nop"
+        .Div0u => "div0u"
+        .Clrt => "clrt"
+        .Sett => "sett"
+        .Clrs => "clrs"
+        .Sets => "sets"
+        .Clrmac => "clrmac"
+        .Sleep => "sleep"
+        .Ldtlb => "ldtlb"
+        .Frchg => "frchg"
+        .Fschg => "fschg"
+        .Pref { n } => "pref @r$n"
+        .Ocbi { n } => "ocbi @r$n"
+        .Ocbp { n } => "ocbp @r$n"
+        .Ocbwb { n } => "ocbwb @r$n"
+        .MovcaL { n } => "movca.l r0, @r$n"
+        .Ldc { m, reg, memory } => if memory {
+            "ldc.l @r$m+, ${reg.mnemonic()}"
+        } else {
+            "ldc r$m, ${reg.mnemonic()}"
+        }
+        .Lds { m, reg, memory } => if memory {
+            "lds.l @r$m+, ${reg.mnemonic()}"
+        } else {
+            "lds r$m, ${reg.mnemonic()}"
+        }
+        .Stc { n, reg, memory } => if memory {
+            "stc.l ${reg.mnemonic()}, @-r$n"
+        } else {
+            "stc ${reg.mnemonic()}, r$n"
+        }
+        .Sts { n, reg, memory } => if memory {
+            "sts.l ${reg.mnemonic()}, @-r$n"
+        } else {
+            "sts ${reg.mnemonic()}, r$n"
+        }
+        .Fldi0 { n } => "fldi0 fr$n"
+        .Fldi1 { n } => "fldi1 fr$n"
+        .Fmov { src, dst } => "fmov ${src.operand()}, ${dst.operand()}"
+        .Fload { addr, dst } => "${dst.transfer()} ${addr.operand()}, ${dst.operand()}"
+        .Fstore { src, addr } => "${src.transfer()} ${src.operand()}, ${addr.operand()}"
+        .Flds { m } => "flds fr$m, fpul"
+        .Fsts { n } => "fsts fpul, fr$n"
+        .FloatBinary { op, m, n, double } => "${op.mnemonic()} ${fp_name(m, double)}, ${fp_name(n, double)}"
+        .FloatUnary { op, n, double } => {
+            let reg = fp_name(n, double)
+            match op {
+                .Float => "float fpul, $reg"
+                .Ftrc => "ftrc $reg, fpul"
+                .Fneg => "fneg $reg"
+                .Fabs => "fabs $reg"
+                .Fsqrt => "fsqrt $reg"
+            }
+        }
+        .Fmac { m, n } => "fmac fr0, fr$m, fr$n"
+        .Fcnvds { m } => "fcnvds dr$m, fpul"
+        .Fcnvsd { n } => "fcnvsd fpul, dr$n"
+        .Fipr { m, n } => "fipr fv$m, fv$n"
+        .Ftrv { n } => "ftrv xmtrx, fv$n"
+        .Fsca { n } => "fsca fpul, dr$n"
+        .Fsrra { n } => "fsrra fr$n"
+        .Unknown { raw } => ".word 0x${std.text.fmt_hex_u64(raw.to_u64(), 4u64)}"
+    }
+}

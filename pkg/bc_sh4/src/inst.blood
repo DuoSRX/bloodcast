@@ -1,0 +1,235 @@
+namespace bc_sh4
+
+@derive(Copy, Eq)
+pub enum Alu {
+    Mov
+    SwapB
+    SwapW
+    Xtrct
+    ExtsB
+    ExtsW
+    ExtuB
+    ExtuW
+    Add
+    Addc
+    Addv
+    Sub
+    Subc
+    Subv
+    Neg
+    Negc
+    CmpEq
+    CmpHs
+    CmpGe
+    CmpHi
+    CmpGt
+    CmpStr
+    Div0s
+    Div1
+    DmulsL
+    DmuluL
+    MulL
+    MulsW
+    MuluW
+    And
+    Or
+    Xor
+    Not
+    Tst
+    Shad
+    Shld
+}
+
+@derive(Copy, Eq)
+pub enum Unary {
+    Movt
+    Dt
+    CmpPz
+    CmpPl
+    Shal
+    Shar
+    Shll
+    Shlr
+    Shll2
+    Shll8
+    Shll16
+    Shlr2
+    Shlr8
+    Shlr16
+    Rotl
+    Rotr
+    Rotcl
+    Rotcr
+}
+
+@derive(Copy, Eq)
+pub enum Logic {
+    And
+    Or
+    Xor
+    Tst
+}
+
+@derive(Copy, Eq)
+pub enum Special {
+    Sr
+    Gbr
+    Vbr
+    Ssr
+    Spc
+    Sgr
+    Dbr
+    Bank(u8)
+    Mach
+    Macl
+    Pr
+    Fpscr
+    Fpul
+}
+
+@derive(Copy, Eq)
+pub enum Width {
+    Byte
+    Word
+    Long
+}
+
+@derive(Copy, Eq)
+pub enum Address {
+    Indirect(u8)
+    PreDec(u8)
+    PostInc(u8)
+    Indexed(u8)
+    Disp { base: u8, disp: u32 }
+    Gbr(u32)
+    Pc(u32)
+}
+
+@derive(Copy, Eq)
+pub enum FloatOp {
+    Fadd
+    Fsub
+    Fmul
+    Fdiv
+    FcmpEq
+    FcmpGt
+}
+
+@derive(Copy, Eq)
+pub enum FloatUnary {
+    Float
+    Ftrc
+    Fneg
+    Fabs
+    Fsqrt
+}
+
+@derive(Copy, Eq)
+pub enum FloatReg {
+    Fr(u8)
+    Dr(u8)
+    Xd(u8)
+}
+
+/// Displacements are scaled to bytes. Branches are relative to PC + 4.
+/// Floating register numbers are architectural indices, including even DR/XD pairs.
+@derive(Copy, Eq)
+pub enum Inst {
+    MovImm { imm: i8, n: u8 }
+    AddImm { imm: i8, n: u8 }
+    CmpEqImm { imm: i8 }
+    Load { width: Width, addr: Address, n: u8 }
+    Store { width: Width, m: u8, addr: Address }
+    Mova { disp: u32 }
+    Tas { n: u8 }
+    Alu { op: Alu, m: u8, n: u8 }
+    Unary { op: Unary, n: u8 }
+    LogicImm { op: Logic, imm: u8, memory: bool }
+    Div0u
+    MacL { m: u8, n: u8 }
+    MacW { m: u8, n: u8 }
+
+    Bf { disp: i32 }
+    Bt { disp: i32 }
+    BfS { disp: i32 }
+    BtS { disp: i32 }
+    Bra { disp: i32 }
+    Bsr { disp: i32 }
+    Braf { m: u8 }
+    Bsrf { m: u8 }
+    Jmp { m: u8 }
+    Jsr { m: u8 }
+    Rts
+    Rte
+    Trapa { imm: u8 }
+
+    Nop
+    Clrt
+    Sett
+    Clrs
+    Sets
+    Clrmac
+    Sleep
+    Ldtlb
+    Pref { n: u8 }
+    Ocbi { n: u8 }
+    Ocbp { n: u8 }
+    Ocbwb { n: u8 }
+    MovcaL { n: u8 }
+    Ldc { m: u8, reg: Special, memory: bool }
+    Lds { m: u8, reg: Special, memory: bool }
+    Stc { reg: Special, n: u8, memory: bool }
+    Sts { reg: Special, n: u8, memory: bool }
+
+    Fldi0 { n: u8 }
+    Fldi1 { n: u8 }
+    Fmov { src: FloatReg, dst: FloatReg }
+    Fload { addr: Address, dst: FloatReg }
+    Fstore { src: FloatReg, addr: Address }
+    Flds { m: u8 }
+    Fsts { n: u8 }
+    FloatBinary { op: FloatOp, m: u8, n: u8, double: bool }
+    FloatUnary { op: FloatUnary, n: u8, double: bool }
+    Fmac { m: u8, n: u8 }
+    Fcnvds { m: u8 }
+    Fcnvsd { n: u8 }
+    Fipr { m: u8, n: u8 }
+    Ftrv { n: u8 }
+    Fsca { n: u8 }
+    Fsrra { n: u8 }
+    Frchg
+    Fschg
+    Unknown { raw: u16 }
+}
+
+pub fn Inst.has_delay_slot(inst: Inst) -> bool {
+    match inst {
+        .BfS { .. } | .BtS { .. } | .Bra { .. } | .Bsr { .. } |
+        .Braf { .. } | .Bsrf { .. } | .Jmp { .. } | .Jsr { .. } | .Rts | .Rte => true
+        _ => false
+    }
+}
+
+pub fn Inst.is_branch_or_jump(inst: Inst) -> bool {
+    inst.has_delay_slot() || inst is .Bf { .. } || inst is .Bt { .. }
+}
+
+pub fn Inst.is_illegal_in_delay_slot(inst: Inst) -> bool {
+    match inst {
+        .Load { addr: .Pc(_), .. } | .Mova { .. } | .Trapa { .. } | .Unknown { .. } => true
+        _ => inst.is_branch_or_jump()
+    }
+}
+
+@overflow(wrap)
+pub fn branch_target(pc: u32, disp: i32) -> u32 {
+    pc + 4u32 + disp.to_u32()
+}
+
+fn Width.bytes(width: Width) -> u32 {
+    match width {
+        .Byte => 1u32
+        .Word => 2u32
+        .Long => 4u32
+    }
+}

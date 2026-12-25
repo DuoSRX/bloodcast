@@ -1,0 +1,145 @@
+namespace bc_sh4
+
+@overflow(wrap)
+fn address(cpu: bc_core.CpuState, addr: Address, size: u32) -> u32 {
+    match addr {
+        .Indirect(r) | .PostInc(r) => cpu.r[r.to_u64()]
+        .PreDec(r) => cpu.r[r.to_u64()] - size
+        .Indexed(r) => cpu.r[r.to_u64()] + cpu.r[0]
+        .Disp { base, disp } => cpu.r[base.to_u64()] + disp
+        .Gbr(disp) => cpu.gbr + disp
+        .Pc(disp) => {
+            let base = cpu.pc + 4u32
+            if size == 2u32 { base + disp } else { (base & 0xFFFF_FFFCu32) + disp }
+        }
+    }
+}
+
+fn load_signed(ram: bc_core.GuestRam, addr: u32, width: Width) -> u32
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio }
+    fails { bc_core.GuestTrap }
+{
+    match width {
+        .Byte => bc_core.mem_read_u8(ram, addr)?.to_i8().to_i32().to_u32()
+        .Word => bc_core.mem_read_u16(ram, addr)?.to_i16().to_i32().to_u32()
+        .Long => bc_core.mem_read_u32(ram, addr)?
+    }
+}
+
+@overflow(wrap)
+fn load_reg(mut cpu: bc_core.CpuState, ram: bc_core.GuestRam, width: Width, addr: Address, n: u8)
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio }
+    fails { bc_core.GuestTrap }
+{
+    let ptr = address(cpu, addr, width.bytes())
+    let value = load_signed(ram, ptr, width)?
+    if addr is .PostInc(m) {
+        if m != n { cpu.r[m.to_u64()] = ptr + width.bytes() }
+    }
+    cpu.r[n.to_u64()] = value
+}
+
+fn store_reg(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, width: Width, addr: Address, m: u8)
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+    fails { bc_core.GuestTrap }
+{
+    let ptr = address(cpu, addr, width.bytes())
+    let value = cpu.r[m.to_u64()]
+    match width {
+        .Byte => bc_core.mem_write_u8(mut ram, ptr, value.to_u8())?
+        .Word => bc_core.mem_write_u16(mut ram, ptr, value.to_u16())?
+        .Long => bc_core.mem_write_u32(mut ram, ptr, value)?
+    }
+    if addr is .PreDec(n) { cpu.r[n.to_u64()] = ptr }
+}
+
+@overflow(wrap)
+fn logic_imm(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, op: Logic, imm: u8, memory: bool)
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio }
+    fails { bc_core.GuestTrap }
+{
+    let addr = cpu.gbr + cpu.r[0]
+    let a = if memory { bc_core.mem_read_u8(ram, addr)?.to_u32() } else { cpu.r[0] }
+    let b = imm.to_u32()
+    let result = match op {
+        .And => a & b
+        .Or => a | b
+        .Xor => a ^ b
+        .Tst => {
+            cpu.set_t((a & b) == 0u32)
+            return
+        }
+    }
+    if memory {
+        bc_core.mem_write_u8(mut ram, addr, result.to_u8())?
+    } else {
+        cpu.r[0] = result
+    }
+}
+
+fn read_special(cpu: bc_core.CpuState, reg: Special) -> u32 {
+    match reg {
+        .Sr => cpu.sr
+        .Gbr => cpu.gbr
+        .Vbr => cpu.vbr
+        .Ssr => cpu.ssr
+        .Spc => cpu.spc
+        .Sgr => cpu.sgr
+        .Dbr => cpu.dbr
+        .Bank(i) => cpu.r_bank[i.to_u64()]
+        .Mach => cpu.mach
+        .Macl => cpu.macl
+        .Pr => cpu.pr
+        .Fpscr => cpu.fpscr
+        .Fpul => cpu.fpul
+    }
+}
+
+fn write_special(mut cpu: bc_core.CpuState, reg: Special, value: u32) {
+    match reg {
+        .Sr => cpu.set_sr(value)
+        .Gbr => cpu.gbr = value
+        .Vbr => cpu.vbr = value
+        .Ssr => cpu.ssr = value
+        .Spc => cpu.spc = value
+        .Sgr => cpu.sgr = value
+        .Dbr => cpu.dbr = value
+        .Bank(i) => cpu.r_bank[i.to_u64()] = value
+        .Mach => cpu.mach = value
+        .Macl => cpu.macl = value
+        .Pr => cpu.pr = value
+        .Fpscr => cpu.set_fpscr(value)
+        .Fpul => cpu.fpul = value
+    }
+}
+
+@overflow(wrap)
+fn load_special(mut cpu: bc_core.CpuState, ram: bc_core.GuestRam, m: u8, reg: Special, memory: bool)
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio }
+    fails { bc_core.GuestTrap }
+{
+    let src = cpu.r[m.to_u64()]
+    if memory {
+        let value = bc_core.mem_read_u32(ram, src)?
+        // Increment the old bank before a potential SR.RB switch.
+        cpu.r[m.to_u64()] = src + 4u32
+        write_special(mut cpu, reg, value)
+    } else {
+        write_special(mut cpu, reg, src)
+    }
+}
+
+@overflow(wrap)
+fn store_special(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, n: u8, reg: Special, memory: bool)
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+    fails { bc_core.GuestTrap }
+{
+    let value = read_special(cpu, reg)
+    if memory {
+        let ptr = cpu.r[n.to_u64()] - 4u32
+        bc_core.mem_write_u32(mut ram, ptr, value)?
+        cpu.r[n.to_u64()] = ptr
+    } else {
+        cpu.r[n.to_u64()] = value
+    }
+}
