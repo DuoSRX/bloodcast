@@ -144,6 +144,16 @@ pub fn step_fallback(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc
     bc_sh4.step(mut cpu, mut ram)?
 }
 
+/// Step one straight-line instruction that has no inline lowering. This is a
+/// plain statement at the call site: Blood nests the scope after every `let`,
+/// so a long run of `let _ = step_fallback(..)?` exceeds the compiler's
+/// nesting limit.
+pub fn step_linear(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam)
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input } fails { bc_core.GuestTrap }
+{
+    let _ = bc_sh4.step(mut cpu, mut ram)?
+}
+
 fn denormal_mode(bits: u32, flush: bool) -> u32 {
     if flush && (bits & 0x7F80_0000u32) == 0u32 { bits & 0x8000_0000u32 } else { bits }
 }

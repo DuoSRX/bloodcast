@@ -1,41 +1,76 @@
 namespace bc_lift
 
+// Larger tables do not occur in compiled code. The cap keeps a hostile
+// symbol size or range check from turning a whole segment into targets.
+const MAX_TARGETS: u32 = 4096u32
+
 @overflow(wrap)
 fn pc_address(pc: u32, disp: u32, width: bc_sh4.Width) -> u32 {
     let base = pc + 4u32
     if width == bc_sh4.Width.Word { base + disp } else { (base & 0xFFFF_FFFCu32) + disp }
 }
 
-fn mapped(image: bc_core.BinaryImage, addr: u32, size: u32) -> bool {
-    if (addr & (size - 1u32)) != 0u32 || !(bc_core.classify_addr(addr) is .MainRam { .. }) { return false }
-    for seg in image.segments {
-        if contains_bytes(seg, addr, size) { return true }
-    }
-    false
+fn mapped(image: bc_core.BinaryImage, ram: bc_core.GuestRam, addr: u32, size: u32) -> bool {
+    readable(image, ram, addr, size, false)
 }
 
 fn table_word(ram: bc_core.GuestRam, addr: u32, size: u32) -> u32 fails { bc_core.GuestTrap } {
-    if size == 2u32 { return ram.read_ram_u16(addr)?.to_i16().to_i32().to_u32() }
-    ram.read_ram_u32(addr)?
+    match size {
+        1u32 => ram.read_ram_u8(addr).to_i8().to_i32().to_u32()
+        2u32 => ram.read_ram_u16(addr)?.to_i16().to_i32().to_u32()
+        _ => ram.read_ram_u32(addr)?
+    }
+}
+
+// The entry at `addr` as the guest sees it: target = entry * factor + bias.
+@derive(Copy)
+struct Entry {
+    addr: u32
+    size: u32
+    index: u8
+    // Bytes per index step, or zero for a single literal.
+    stride: u32 = 0u32
+    live_in: bool = false
+    unsigned: bool = false
+    factor: u32 = 1u32
+    bias: u32 = 0u32
+}
+
+@overflow(wrap)
+fn Entry.target(entry: Entry, word: u32) -> u32 {
+    let value = if !entry.unsigned { word } else if entry.size == 1u32 { word & 255u32 } else { word & 65535u32 }
+    value * entry.factor + entry.bias
 }
 
 // Small symbolic domain for register definitions leading to BRAF/JMP.
 // An address can be a literal pool pointer plus one scaled variable.
+// `live_in` marks a register's value on block entry, which is what a range
+// check in the preceding block constrains, as opposed to a redefinition.
 @derive(Copy)
 enum Value {
     Unknown
     Constant(u32)
     Literal { ptr: u32, size: u32, value: u32 }
-    Index { reg: u8, scale: u32, base: u32 }
-    Loaded { addr: u32, size: u32, index: u8, indexed: bool, bias: u32 }
+    Index { reg: u8, scale: u32, base: u32, live_in: bool }
+    Loaded(Entry)
 }
 
 @overflow(wrap)
 fn add_constant(value: Value, offset: u32) -> Value {
     match value {
         .Constant(x) | .Literal { value: x, .. } => .Constant(x + offset)
-        .Index { reg, scale, base } => .Index { reg, scale, base: base + offset }
-        .Loaded { addr, size, index, indexed, bias } => .Loaded { addr, size, index, indexed, bias: bias + offset }
+        .Index { reg, scale, base, live_in } => .Index { reg, scale, base: base + offset, live_in }
+        .Loaded(entry) => .Loaded(Entry { bias: entry.bias + offset, ..entry })
+        .Unknown => .Unknown
+    }
+}
+
+@overflow(wrap)
+fn multiply(value: Value, factor: u32) -> Value {
+    match value {
+        .Constant(x) | .Literal { value: x, .. } => .Constant(x * factor)
+        .Index { reg, scale, base, live_in } => .Index { reg, scale: scale * factor, base: base * factor, live_in }
+        .Loaded(entry) => .Loaded(Entry { factor: entry.factor * factor, bias: entry.bias * factor, ..entry })
         .Unknown => .Unknown
     }
 }
@@ -50,119 +85,175 @@ fn combine(a: Value, b: Value) -> Value {
     }
 }
 
+fn clobber(mut regs: [Value; 16], n: u8) {
+    regs[n.to_u64()] = .Index { reg: n, scale: 1u32, base: 0u32, live_in: false }
+}
+
+// Apply one straight-line instruction to the symbolic register file.
 @overflow(wrap)
-fn trace_table(image: bc_core.BinaryImage, ram: bc_core.GuestRam, block: bc_core.BasicBlock,
-    pc: u32, reg: u8) -> Value fails { bc_core.GuestTrap }
+fn define(mut regs: [Value; 16], image: bc_core.BinaryImage, ram: bc_core.GuestRam, slot: bc_core.InsnSlot)
+    fails { bc_core.GuestTrap }
+{
+    match decode_static(slot.raw) {
+        .Mova { disp } => regs[0] = .Constant(pc_address(slot.pc, disp, .Long))
+        .MovImm { imm, n } => regs[n.to_u64()] = .Constant(imm.to_i32().to_u32())
+        .AddImm { imm, n } => regs[n.to_u64()] = add_constant(regs[n.to_u64()], imm.to_i32().to_u32())
+        .Unary { op, n } => match op {
+            .Shll | .Shal => regs[n.to_u64()] = multiply(regs[n.to_u64()], 2u32)
+            .Shll2 => regs[n.to_u64()] = multiply(regs[n.to_u64()], 4u32)
+            .Dt => regs[n.to_u64()] = add_constant(regs[n.to_u64()], 0xFFFF_FFFFu32)
+            .CmpPz | .CmpPl => {}
+            _ => clobber(mut regs, n)
+        }
+        .Alu { op, m, n } => match op {
+            .Mov => regs[n.to_u64()] = regs[m.to_u64()]
+            .Add => regs[n.to_u64()] = combine(regs[m.to_u64()], regs[n.to_u64()])
+            .ExtuB | .ExtuW => {
+                let size = if op is .ExtuB { 1u32 } else { 2u32 }
+                if regs[m.to_u64()] is .Loaded(entry) && entry.size == size && entry.factor == 1u32 && entry.bias == 0u32 {
+                    regs[n.to_u64()] = .Loaded(Entry { unsigned: true, ..entry })
+                } else { clobber(mut regs, n) }
+            }
+            .CmpEq | .CmpHs | .CmpGe | .CmpHi | .CmpGt | .CmpStr | .Tst | .Div0s |
+            .MulL | .MulsW | .MuluW | .DmulsL | .DmuluL => {}
+            _ => clobber(mut regs, n)
+        }
+        .LogicImm { op, memory, .. } => if !memory && op != bc_sh4.Logic.Tst { clobber(mut regs, 0u8) }
+        .Load { width, addr, n } => {
+            let size = width_bytes(width)
+            let value = Value.Unknown
+            if addr is .Pc(disp) {
+                let ptr = pc_address(slot.pc, disp, width)
+                if mapped(image, ram, ptr, size) { value = .Literal { ptr, size, value: table_word(ram, ptr, size)? } }
+            } else {
+                let ptr = match addr {
+                    .Indexed(m) => combine(regs[0], regs[m.to_u64()])
+                    .Indirect(m) | .PostInc(m) => regs[m.to_u64()]
+                    .Disp { base, disp } => add_constant(regs[base.to_u64()], disp)
+                    _ => Value.Unknown
+                }
+                if ptr is .Index { reg, scale, base, live_in } && (scale == 1u32 || scale == size) {
+                    value = .Loaded(Entry { addr: base, size, index: reg, stride: scale, live_in })
+                }
+                if addr is .PostInc(m) { regs[m.to_u64()] = add_constant(regs[m.to_u64()], size) }
+            }
+            regs[n.to_u64()] = value
+        }
+        .Store { width, addr: .PreDec(n), .. } =>
+            regs[n.to_u64()] = add_constant(regs[n.to_u64()], 0u32 - width_bytes(width))
+        .Stc { n, .. } | .Sts { n, .. } => clobber(mut regs, n)
+        .Ldc { reg: .Sr, .. } => { for n in 0u8..16u8 { clobber(mut regs, n) } }
+        .Ldc { m, memory: true, .. } | .Lds { m, memory: true, .. } => clobber(mut regs, m)
+        .Fload { addr: .PostInc(m), .. } => clobber(mut regs, m)
+        .Fstore { addr: .PreDec(n), .. } => clobber(mut regs, n)
+        .MacL { m, n } | .MacW { m, n } => {
+            clobber(mut regs, m)
+            clobber(mut regs, n)
+        }
+        _ => {}
+    }
+}
+
+// An unsigned range check guarding a switch: `reg < count` where the check
+// branches in range. `slot` runs after the check but before the table block.
+@derive(Copy)
+struct Bound {
+    reg: u8
+    count: u32
+    slot: Option<bc_core.InsnSlot>
+}
+
+fn trace(image: bc_core.BinaryImage, ram: bc_core.GuestRam, block: bc_core.BasicBlock, stop: u32,
+    bound: Option<Bound>) -> [Value; 16] fails { bc_core.GuestTrap }
 {
     let regs = [Value.Unknown; 16]
-    for i in 0u64..16u64 { regs[i] = .Index { reg: i.to_u8(), scale: 1u32, base: 0u32 } }
+    for i in 0u64..16u64 { regs[i] = .Index { reg: i.to_u8(), scale: 1u32, base: 0u32, live_in: true } }
+    if bound is .Some(check) && check.slot is .Some(slot) { define(mut regs, image, ram, slot)? }
     for slot in block.insns {
-        if slot.pc == pc { break }
-        match bc_sh4.decode_default(slot.raw) {
-            .Mova { disp } => regs[0] = .Constant(pc_address(slot.pc, disp, .Long))
-            .MovImm { imm, n } => regs[n.to_u64()] = .Constant(imm.to_i32().to_u32())
-            .AddImm { imm, n } => regs[n.to_u64()] = add_constant(regs[n.to_u64()], imm.to_i32().to_u32())
-            .Unary { op, n } => {
-                let i = n.to_u64()
-                let factor = match op {
-                    .Shll | .Shal => 2u32
-                    .Shll2 => 4u32
-                    _ => 0u32
-                }
-                if factor == 0u32 { regs[i] = .Unknown }
-                else if regs[i] is .Index { reg: src, scale, base } {
-                    regs[i] = .Index { reg: src, scale: scale * factor, base: base * factor }
-                } else { regs[i] = .Unknown }
-            }
-            .Alu { op: .Mov, m, n } => regs[n.to_u64()] = regs[m.to_u64()]
-            .Alu { op: .Add, m, n } => regs[n.to_u64()] = combine(regs[m.to_u64()], regs[n.to_u64()])
-            .Load { width, addr, n } => {
-                if width == bc_sh4.Width.Byte { return .Unknown }
-                let size = if width == bc_sh4.Width.Word { 2u32 } else { 4u32 }
-                let i = n.to_u64()
-                if addr is .Pc(disp) {
-                    let ptr = pc_address(slot.pc, disp, width)
-                    if !mapped(image, ptr, size) { return .Unknown }
-                    regs[i] = .Literal { ptr, size, value: table_word(ram, ptr, size)? }
-                } else {
-                    let ptr = match addr {
-                        .Indexed(m) => combine(regs[0], regs[m.to_u64()])
-                        .Indirect(m) => regs[m.to_u64()]
-                        .Disp { base, disp } => add_constant(regs[base.to_u64()], disp)
-                        _ => Value.Unknown
-                    }
-                    regs[i] = .Unknown
-                    if ptr is .Index { reg: src, scale, base } {
-                        if scale == 1u32 || scale == size {
-                            regs[i] = .Loaded { addr: base, size, index: src, indexed: true, bias: 0u32 }
-                        }
-                    }
-                }
-            }
-            .Nop | .Sett | .Clrt | .CmpEqImm { .. } => {}
-            _ => {
-                // Discard stale definitions across unmodelled clobbers.
-                for i in 0u64..16u64 { regs[i] = .Index { reg: i.to_u8(), scale: 1u32, base: 0u32 } }
-            }
-        }
+        if slot.pc == stop { break }
+        define(mut regs, image, ram, slot)?
     }
-    let value = regs[reg.to_u64()]
-    if value is .Literal { ptr, size, .. } {
-        return .Loaded { addr: ptr, size, index: reg, indexed: false, bias: 0u32 }
-    }
-    value
+    regs
 }
 
-// Recognize the unsigned range check before a switch. CMP/HI excludes
-// indices greater than the last case, CMP/HS excludes the limit itself.
-fn record_bound(mut bounds: Map<u32, (u8, u32)>, block: bc_core.BasicBlock, branch: bc_sh4.Inst,
-    taken: u32, next: u32)
+// CMP/HI excludes indices greater than the last case, CMP/HS excludes the
+// limit itself. The compare must directly precede the branch.
+fn record_bound(mut body: Body, image: bc_core.BinaryImage, ram: bc_core.GuestRam, block: bc_core.BasicBlock,
+    branch: bc_sh4.Inst, taken: u32, next: u32) fails { bc_core.GuestTrap }
 {
-    let tail = if branch.has_delay_slot() { 2u64 } else { 1u64 }
-    let len = block.insns.len()
-    if len < tail + 2u64 { return }
-    let cmp = bc_sh4.decode_default(block.insns[len - tail - 1u64].raw)
-    let .Alu { op, m, n } = cmp else { return }
-    if !(op is .CmpHi | .CmpHs) { return }
-    let set = bc_sh4.decode_default(block.insns[len - tail - 2u64].raw)
-    let .MovImm { imm, n: dest } = set else { return }
-    if imm < 0i8 || m != dest || m == n { return }
-    let count = if op is .CmpHi { imm.to_u32() + 1u32 } else { imm.to_u32() }
+    let last = block.insns.len() - 1u64
+    let slot: Option<bc_core.InsnSlot> = .None
+    if block.insns[last].is_delay_slot {
+        slot = .Some(block.insns[last])
+        last = last - 1u64
+    }
+    if last == 0u64 { return }
+    let check = block.insns[last - 1u64]
+    let .Alu { op, m, n } = decode_static(check.raw) else { return }
+    if !(op is .CmpHi | .CmpHs) || m == n { return }
+    let regs = trace(image, ram, block, check.pc, .None)?
+    let limit = match regs[m.to_u64()] {
+        .Constant(x) | .Literal { value: x, .. } => x
+        _ => return
+    }
     let head = if branch is .Bt { .. } | .BtS { .. } { next } else { taken }
-    if count > 0u32 { bounds.insert(head, (n, count)) }
+    if limit > MAX_TARGETS { return }
+    let count = if op is .CmpHi { limit + 1u32 } else { limit }
+    if count > 0u32 { body.bounds.insert(head, Bound { reg: n, count, slot }) }
 }
 
+// Every incomplete recovery is counted as unresolved. The branch itself
+// always reads the live table, so a missed target only costs a dispatch.
 @overflow(wrap)
 fn recover_table(image: bc_core.BinaryImage, ram: bc_core.GuestRam, block: bc_core.BasicBlock,
-    pc: u32, reg: u8, relative: bool, bound: Option<(u8, u32)>, mut spans: Vec<bc_core.CoverageSpan>)
+    mut body: Body, mut discovery: Discovery, branch: bc_core.InsnSlot, reg: u8, relative: bool)
     -> Option<bc_core.JumpTable> fails { bc_core.GuestTrap }
 {
-    let value = trace_table(image, ram, block, pc, reg)?
-    let .Loaded { addr, size, index, indexed, bias } = value else { return .None }
-    let table = bc_core.JumpTable { branch_pc: pc, table_addr: addr, index_reg: index }
-    let base = if relative { pc + 4u32 + bias } else { bias }
+    let bound = body.bounds.lookup(block.start_pc)
+    let regs = trace(image, ram, block, branch.pc, bound)?
+    let entry = match regs[reg.to_u64()] {
+        .Loaded(entry) => entry
+        .Literal { ptr, size, .. } => Entry { addr: ptr, size, index: reg }
+        _ => {
+            body.unresolved = body.unresolved + 1u64
+            return .None
+        }
+    }
+    let addr = entry.addr
+    let size = entry.size
+    let table = bc_core.JumpTable { branch_pc: branch.pc, table_addr: addr, index_reg: entry.index }
+    let base = if relative { branch.pc + 4u32 } else { 0u32 }
     // No index means a single literal. For stripped images, stop at the
     // first invalid entry, the first case body or the speculative scan cap.
-    let limit = if indexed { 256u32 } else { 1u32 }
+    let limit = if entry.stride == 0u32 { 1u32 } else { 256u32 }
+    let cases: Option<u32> = .None
+    if entry.live_in && bound is .Some(check) && check.reg == entry.index {
+        // An already scaled index counts bytes rather than entries.
+        limit = (check.count - 1u32) * entry.stride / size + 1u32
+        cases = .Some(limit)
+    }
     for sym in image.symbols {
         if sym.addr == addr && sym.kind == bc_core.SymbolKind.Object && sym.size >= size {
-            limit = sym.size / size
+            let count = sym.size / size
+            limit = std.num.min(cases ?? count, count)
             break
         }
     }
-    if indexed && bound is .Some(pair) && pair.0 == index { limit = std.num.min(limit, pair.1) }
     let end = addr
     let ceiling = 0xFFFF_FFFFu32
-    for _ in 0u32..limit {
-        if end >= ceiling || !mapped(image, end, size) { break }
-        let target = base + table_word(ram, end, size)?
-        if !executable(image, target) || (target >= addr && target < end + size) { break }
-        if decode_static(fetch(ram, target)?) is .Unknown { .. } { break }
+    for _ in 0u32..std.num.min(limit, MAX_TARGETS) {
+        if end >= ceiling || !mapped(image, ram, end, size) { break }
+        let target = base + entry.target(table_word(ram, end, size)?)
+        if !executable(image, ram, target) || (target >= addr && target < end + size) { break }
+        if decode_static(ram.read_ram_u16(target)?) is .Unknown { .. } { break }
         if target > addr { ceiling = std.num.min(ceiling, target) }
         table.targets.push(target)
         end = end + size
     }
-    if table.targets.is_empty() { return .None }
-    spans.push(bc_core.CoverageSpan { start_addr: addr, end_addr: end, kind: .JumpTableData })
+    let found = table.targets.len()
+    if found < (cases ?? 1u32).to_u64() { body.unresolved = body.unresolved + 1u64 }
+    if found == 0u64 { return .None }
+    discovery.spend(found)
+    discovery.tables.push(bc_core.CoverageSpan { start_addr: addr, end_addr: end, kind: .JumpTableData })
     .Some(table)
 }

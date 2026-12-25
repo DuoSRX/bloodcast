@@ -1,0 +1,853 @@
+namespace bc_lift
+
+// Adversarial differential tests. bc_sh4.step is always the oracle: the IR
+// evaluator runs random hostile programs, and audit_fixture_tests.blood is a
+// compiled snapshot of emitter output for the hand-written hazards below.
+
+const ARENA: u64 = 8192u64
+const DATA: u32 = 0x8C00_0800u32
+const NOP: u16 = 0x0009u16
+const RTS: u16 = 0x000Bu16
+const TRAP: u16 = 0xC310u16
+
+fn arena() -> bc_core.GuestRam {
+    bc_core.GuestRam { data: std.Vec.filled<u8>(ARENA, 0u8) }
+}
+
+// Hostile registers can address all of RAM. The zero pages are mapped lazily.
+fn full_ram() -> bc_core.GuestRam {
+    bc_core.GuestRam { data: std.Vec.zeroed_u8(bc_core.RAM_SIZE) }
+}
+
+fn recover_words(words: [u16]) -> bc_core.ProgramGraph fails { bc_core.GuestTrap } {
+    let image = test_image(words)
+    let ram = arena()
+    bc_core.load_image_into_ram(image, mut ram)?
+    recover_program(image, ram)?
+}
+
+fn trap_text(trap: bc_core.GuestTrap) -> str {
+    match trap {
+        .AlignmentFault { addr, size } => "alignment $addr $size"
+        .UnmappedRead { addr, size } => "read $addr $size"
+        .UnmappedWrite { addr, size } => "write $addr $size"
+        .IllegalInstruction { pc, raw } => "illegal $pc $raw"
+        .DelaySlotIllegal { pc, raw } => "slot $pc $raw"
+        .FpuException { pc } => "fpu $pc"
+        .DivisionByZero { pc } => "division $pc"
+        .UnimplementedOpcode { pc, raw } => "unimplemented $pc $raw"
+        .StepBudgetExceeded { pc } => "budget $pc"
+        .HostFault { addr, code } => "host $addr $code"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Random hostile programs
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+struct Attack {
+    // Empty selects the hand-written audit image, and the compiled backend.
+    words: Vec<u16>
+    state: Vec<u32>
+    start: u32
+    steps: u64
+    // Overlays written after lifting: (byte offset, new word).
+    patches: Vec<(u32, u16)> = []
+}
+
+// By convention R0..R3 hold scratch values, R4/R5 data pointers, R6/R7 code
+// pointers for self-modifying stores, R8..R11 branch targets and R12 a BRAF
+// offset. Slots, overlays and stray encodings break the convention at will.
+fn scratch(mut t: std.Tape) -> u16 { t.pick(4u64).to_u16() }
+
+fn hostile_branch(mut t: std.Tape) -> u16 {
+    let reach = t.pick(18u64).to_u16()
+    // Mostly forward, some backward, including the branch's own slot.
+    let disp = if reach < 14u16 { reach } else { 0xFFFFu16 - (reach - 14u16) }
+    let target = (8u64 + t.pick(4u64)).to_u16() << 8u16
+    match t.pick(18u64) {
+        0u64 => 0x8900u16 | (disp & 255u16)
+        1u64 => 0x8B00u16 | (disp & 255u16)
+        2u64 | 3u64 | 4u64 | 5u64 => 0x8D00u16 | (disp & 255u16)
+        6u64 | 7u64 | 8u64 | 9u64 => 0x8F00u16 | (disp & 255u16)
+        10u64 => 0xA000u16 | (disp & 4095u16)
+        11u64 => 0xB000u16 | (disp & 4095u16)
+        12u64 => if t.bool() { 0x0C23u16 } else { 0x0C03u16 }
+        13u64 => 0x402Bu16 | target
+        14u64 => 0x400Bu16 | target
+        15u64 => RTS
+        16u64 => 0x002Bu16
+        _ => if t.bool() { TRAP } else { 0x001Bu16 }
+    }
+}
+
+fn hostile_integer(mut t: std.Tape) -> u16 {
+    let n = scratch(mut t) << 8u16
+    let m = scratch(mut t) << 4u16
+    let target = (8u64 + t.pick(4u64)).to_u16() << 8u16
+    let code = (6u64 + t.pick(2u64)).to_u16() << 8u16
+    let ops = [
+        // T, PR and branch-register hazards.
+        0x0008u16, 0x0018u16, 0x0029u16 | n, 0x8800u16 | t.pick(4u64).to_u16(), 0x3000u16 | n | m, 0x3006u16 | n | m,
+        0x4010u16 | n, 0x4024u16 | n, 0x300Eu16 | n | m, 0x3104u16, 0x002Au16 | n, 0x002Au16 | target, 0x402Au16 | target,
+        0x4422u16, 0x4426u16, 0xEC00u16 | (t.pick(16u64) * 2u64).to_u16(), 0x7C02u16,
+        // Straight-line work, PC-relative and system operations.
+        NOP, 0xE000u16 | n | t.pick(256u64).to_u16(), 0x7000u16 | n | t.pick(256u64).to_u16(), 0x6003u16 | n | m,
+        0x9000u16 | n | t.pick(8u64).to_u16(), 0xD000u16 | n | t.pick(4u64).to_u16(), 0xC700u16 | t.pick(8u64).to_u16(),
+        0x600Cu16 | n | m, 0x4001u16 | n, 0x0002u16 | n, 0x400Eu16 | n, 0x4407u16, 0x403Eu16 | n, 0x0083u16 | n,
+        // Memory, with stores into the instruction stream.
+        0x2401u16 | m, 0x2406u16 | m, 0x6042u16 | n, 0x6056u16 | n, 0x045Fu16, 0x2001u16 | code | m,
+        0x2005u16 | code | m, 0x2000u16 | code | m, 0x8100u16 | (code >> 4u16) | t.pick(8u64).to_u16()
+    ]
+    ops[t.pick(ops.len())]
+}
+
+// Every PR/SZ/FR-sensitive encoding, interleaved with mode changes.
+fn hostile_float(mut t: std.Tape) -> u16 {
+    let n = t.pick(16u64).to_u16() << 8u16
+    let m = t.pick(16u64).to_u16() << 4u16
+    let r = scratch(mut t) << 8u16
+    let ops = [
+        0xF3FDu16, 0xF3FDu16, 0xFBFDu16, 0xFBFDu16, 0x406Au16 | r, 0x406Au16 | r, 0x4466u16, 0x006Au16 | r, 0x4462u16,
+        0xF00Cu16 | n | m, 0xF00Cu16 | n | m, 0xF048u16 | n, 0xF049u16 | n, 0xF40Au16 | m, 0xF40Bu16 | m,
+        0xF000u16 | n | m, 0xF001u16 | n | m, 0xF002u16 | n | m, 0xF003u16 | n | m, 0xF004u16 | n | m,
+        0xF005u16 | n | m, 0xF00Eu16 | n | m, 0xF08Du16 | n, 0xF09Du16 | n, 0xF00Du16 | n, 0xF01Du16 | n,
+        0xF02Du16 | n, 0xF03Du16 | n, 0xF04Du16 | n, 0xF05Du16 | n, 0xF06Du16 | n, 0xF07Du16 | n, 0xF0ADu16 | n,
+        0xF0BDu16 | n, 0xF0EDu16 | n, 0xF0FDu16 | n, 0x405Au16 | r, 0x005Au16 | r
+    ]
+    ops[t.pick(ops.len())]
+}
+
+fn hostile_words(mut t: std.Tape, float_share: u64) -> Vec<u16> {
+    let words: Vec<u16> = []
+    let count = 4u64 + t.pick(36u64)
+    for _ in 0u64..count {
+        let kind = t.pick(100u64)
+        words.push(if kind < 30u64 { hostile_branch(mut t) }
+            else if kind < 30u64 + float_share { hostile_float(mut t) }
+            else if kind < 98u64 { hostile_integer(mut t) }
+            // Data in the instruction stream.
+            else { t.pick(0x1_0000u64).to_u16() })
+    }
+    words
+}
+
+fn hostile_state(mut t: std.Tape) -> Vec<u32> {
+    let state: Vec<u32> = []
+    for _ in 0u64..96u64 { state.push(t.pick(0x1_0000_0000u64).to_u32()) }
+    state
+}
+
+fn hostile_patches(mut t: std.Tape, words: u64) -> Vec<(u32, u16)> {
+    let patches: Vec<(u32, u16)> = []
+    if t.pick(3u64) == 0u64 {
+        for _ in 0u64..1u64 + t.pick(3u64) {
+            let word = match t.pick(3u64) {
+                0u64 => hostile_branch(mut t)
+                1u64 => hostile_float(mut t)
+                _ => hostile_integer(mut t)
+            }
+            patches.push(((t.pick(words) * 2u64).to_u32(), word))
+        }
+    }
+    patches
+}
+
+fn hostile_attack(mut t: std.Tape, float_share: u64) -> Attack {
+    let words = hostile_words(mut t, float_share)
+    let start = if t.pick(4u64) == 0u64 { (t.pick(words.len()) * 2u64).to_u32() } else { 0u32 }
+    let patches = hostile_patches(mut t, words.len())
+    Attack { state: hostile_state(mut t), start, steps: 1u64 + t.pick(48u64), patches, words }
+}
+
+fn attack_cpu(c: Attack, size: u32) -> bc_core.CpuState {
+    let s: view Vec<u32> = c.state
+    let cpu = bc_core.CpuState.new(BASE + c.start)
+    for i in 0u64..16u64 {
+        let v = s[i]
+        // Bias scratch values towards small numbers and valid opcodes.
+        cpu.r[i] = if i < 4u64 { if (s[i + 60u64] & 3u32) == 0u32 { v } else { v & 15u32 } }
+            else if i < 6u64 || i == 15u64 { DATA + (v & 63u32) * 8u32 }
+            else if i == 12u64 { (v & 15u32) * 2u32 }
+            else { BASE + (v % (size + 8u32) & 0xFFFF_FFFEu32) }
+        cpu.fr[i] = s[i + 16u64]
+        cpu.xf[i] = s[i + 32u64]
+        // Short exponents make inexact, zero and overflowing sums common.
+        if (s[80] & 1u32) == 0u32 { cpu.fr[i] = (s[i + 16u64] & 0x80C0_0000u32) | 0x3F00_0000u32 }
+    }
+    if c.words.is_empty() && c.start == 0x0D0u32 {
+        cpu.r[1] = [0x7010u32, 0x0018u32, 0x000Bu32, 0xA000u32, 0x0009u32, 0xFFFFu32][s[1].to_u64() % 6u64]
+        cpu.r[6] = BASE + 0x0D2u32 + s[6] % 6u32 * 2u32
+    }
+    for i in 0u64..8u64 { cpu.r_bank[i] = if i < 4u64 { s[i + 48u64] } else { DATA + (s[i + 48u64] & 63u32) * 8u32 } }
+    cpu.sr = 0x4000_00F0u32 | (s[56] & 0x303u32)
+    if (s[57] & 15u32) == 0u32 { cpu.sr = s[56] & bc_core.SR_WRITE_MASK }
+    cpu.fpscr = s[58] & bc_core.FPSCR_WRITE_MASK
+    if (s[59] & 3u32) != 0u32 { cpu.fpscr = cpu.fpscr & 0xFFFF_F07Fu32 }
+    cpu.pr = BASE + (s[81] % (size + 8u32) & 0xFFFF_FFFEu32)
+    cpu.spc = BASE + (s[82] % (size + 8u32) & 0xFFFF_FFFEu32)
+    cpu.ssr = if (s[83] & 1u32) == 0u32 { s[84] } else { 0x4000_0000u32 | (s[84] & 1u32) }
+    cpu.vbr = DATA
+    cpu.gbr = DATA
+    cpu.fpul = s[85]
+    cpu.mach = s[86]
+    cpu.macl = s[87]
+    cpu
+}
+
+// `goal` is the cycle count of a lifted run that may have ended in a fault.
+// The reference replays exactly that many instructions, plus the fault.
+@derive(Copy)
+enum Driver { Steps, Ir, Compiled, Catch { goal: u64, fault: bool } }
+
+fn drive(c: Attack, driver: Driver, image: bc_core.BinaryImage, mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam)
+    -> bc_core.StepExit needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input } fails { bc_core.GuestTrap }
+{
+    bc_core.load_image_into_ram(image, mut ram)?
+    for i in 0u64..256u64 { ram.write_ram_u32(DATA + (i * 4u64).to_u32(), c.state[i % 96u64] & (if i % 3u64 == 0u64 { 0x3Fu32 } else { 0xFFFF_FFFFu32 }))? }
+    // Lift first: every overlay below is invisible to the graph.
+    let graph = if driver is .Ir { recover_program(image, ram)? } else { bc_core.ProgramGraph { entry_pc: BASE } }
+    for patch in c.patches { ram.write_ram_u16(BASE + patch.0, patch.1)? }
+    match driver {
+        .Steps => bc_sh4.run_steps(mut cpu, mut ram, c.steps)?
+        .Ir => eval_steps(graph, mut cpu, mut ram, c.steps)?
+        .Compiled => {
+            // Keep going after an exit: a corrupted PC shows up downstream.
+            let exit = bc_core.StepExit.Continue
+            for _ in 0u64..c.steps {
+                exit = bc_lift.audit_fixture.dispatch(mut cpu, mut ram)?
+                if exit is .Trap { .. } | .Halt { break }
+            }
+            if exit is .FallbackInterp { .. } { .Continue } else { exit }
+        }
+        .Catch { goal, fault } => {
+            let exit = bc_core.StepExit.Continue
+            while cpu.cycles < goal { exit = bc_sh4.step(mut cpu, mut ram)? }
+            if fault { exit = bc_sh4.step(mut cpu, mut ram)? }
+            exit
+        }
+    }
+}
+
+fn attack(c: Attack, driver: Driver) -> Observation {
+    let image = if c.words.is_empty() { audit_image() } else { test_image(c.words) }
+    let size = image.segments[0].mem_size
+    // Function entries can land anywhere, including inside a slot.
+    for i in 0u64..(c.state[88] % 4u32).to_u64() {
+        image.symbols.push(bc_core.Symbol { name: "s", addr: BASE + (c.state[89u64 + i] % size & 0xFFFF_FFFEu32), size: 0u32 })
+    }
+    let cpu = attack_cpu(c, size)
+    let ram = full_ram()
+    let outcome = provide { bc_core.StubHw } {
+        let result = try drive(c, driver, image, mut cpu, mut ram)
+        match result {
+            .Ok(exit) => outcome_text(exit)
+            .Err(trap) => trap_text(trap)
+        }
+    }
+    Observation { cpu, bytes: ram.data.slice(0u64, ARENA), sq0: ram.sq0, sq1: ram.sq1, qacr0: ram.qacr0, qacr1: ram.qacr1, outcome }
+}
+
+fn catch_up(c: Attack) -> Observation {
+    let lifted = attack(c, .Compiled)
+    let ended = lifted.outcome
+    let normal = ended.starts_with("continue") || ended.starts_with("branch") || ended.starts_with("call")
+        || ended.starts_with("jsr") || ended.starts_with("jmp") || ended.starts_with("return")
+        || ended.starts_with("trap") || ended.starts_with("halt")
+    attack(c, .Catch { goal: lifted.cpu.cycles, fault: !normal })
+}
+
+test "audit: IR matches the interpreter on hostile control flow, overlays and self-modifying code" {
+    verify.compare(
+        verify.TrialOptions { seed: 7001u64, trials: 4000u64 },
+        { mut t => hostile_attack(mut t, 10u64) },
+        { c => attack(c, .Ir) },
+        { c => attack(c, .Steps) },
+    )
+}
+
+test "audit: IR tracks PR, SZ and FR changes made between FPU instructions" {
+    verify.compare(
+        verify.TrialOptions { seed: 7002u64, trials: 4000u64 },
+        { mut t => hostile_attack(mut t, 60u64) },
+        { c => attack(c, .Ir) },
+        { c => attack(c, .Steps) },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Compiled audit fixture
+// ---------------------------------------------------------------------------
+
+const AUDIT_ENTRIES: [u32; 16] = [
+    0x000u32, 0x010u32, 0x020u32, 0x030u32, 0x044u32, 0x048u32, 0x050u32, 0x058u32,
+    0x060u32, 0x080u32, 0x0ACu32, 0x0D0u32, 0x0E0u32, 0x0F0u32, 0x100u32, 0x1E0u32
+]
+
+fn audit_image() -> bc_core.BinaryImage {
+    let words = std.Vec.filled<u16>(241u64, 0u16)
+    // BT/S whose next word is a branch: a fault when taken, and an ordinary
+    // BRA with its own slot when not.
+    put_words(mut words, 0x000u64, [0x8D02u16, 0xA003u16, 0xE001u16, 0u16, 0xE002u16, 0u16, RTS, 0x7001u16])
+    // Slots that overwrite the T bit deciding their own branch.
+    put_words(mut words, 0x010u64, [0x8F01u16, 0x8801u16, 0x0029u16, 0x8D00u16, 0x0008u16, RTS, 0x0129u16])
+    // A branch to its own slot runs the slot twice when taken.
+    put_words(mut words, 0x020u64, [0x8DFFu16, 0x7001u16, 0x8900u16, 0x0018u16, RTS, NOP])
+    // A branch into another branch's slot runs it without the transfer.
+    put_words(mut words, 0x030u64, [0x8902u16, 0x7102u16, NOP, 0xA002u16, 0x7101u16, RTS, 0x7104u16, RTS, 0x7108u16])
+    // Slots that overwrite PR and the target register, or observe the new PR.
+    put_words(mut words, 0x044u64, [RTS, 0x442Au16])
+    put_words(mut words, 0x048u64, [0x480Bu16, 0x082Au16, RTS, NOP])
+    put_words(mut words, 0x050u64, [0x0C03u16, 0x0C2Au16, RTS, NOP])
+    put_words(mut words, 0x058u64, [0x0C23u16, 0x3CCCu16])
+    // PR, SZ and FR change between instructions whose operands depend on
+    // them. FCNVSD only exists with PR set and FLDI0 only with it clear.
+    put_words(mut words, 0x060u64, [
+        0x416Au16, 0xF420u16, 0xF3FDu16, 0xF42Cu16, 0xF642u16, 0xFBFDu16, 0xF53Cu16, 0x426Au16,
+        0xF46Du16, 0x4462u16, 0x8F01u16, 0xF3FDu16, 0xF02Cu16, 0xF4ADu16, RTS, 0xF38Du16
+    ])
+    // Unsigned byte switch.
+    put_words(mut words, 0x080u64, [
+        0xE302u16, 0x3136u16, 0x8D0Eu16, NOP, 0xC702u16, 0x001Cu16, 0x600Cu16, 0x0023u16, 0x7101u16,
+        0u16, 0x0A06u16, 0x000Eu16, RTS, 0x7210u16, RTS, 0x7220u16, RTS, 0x7240u16, RTS, NOP
+    ])
+    // Signed word switch scaled in the delay slot of its range check.
+    put_words(mut words, 0x0A8u64, [
+        RTS, 0x7201u16, 0xE301u16, 0x3136u16, 0x8D08u16, 0x4100u16, 0xC701u16, 0x021Du16, 0x0223u16, NOP,
+        0xFFECu16, 4u16, RTS, 0x7202u16, RTS, 0x7203u16
+    ])
+    // Stores aimed anywhere in the rest of this function.
+    put_words(mut words, 0x0D0u64, [0x2611u16, 0x7001u16, 0x8F01u16, 0x7002u16, 0x7004u16, RTS, 0x7008u16])
+    // SLEEP in a slot halts before the transfer. SLEEP alone resumes after.
+    put_words(mut words, 0x0E0u64, [0x8F02u16, 0x001Bu16, 0x7001u16, 0x001Bu16, RTS, 0x7002u16])
+    // RTE restores SR before its slot, which may lose privilege or the FPU.
+    put_words(mut words, 0x0F0u64, [0x8900u16, 0x002Bu16, 0x0302u16])
+    // Longer than Blood's nesting limit for consecutive let statements.
+    for i in 0u64..110u64 { words[128u64 + i] = [0x6118u16, 0x621Eu16, 0x4105u16, 0xCA5Au16, 0x4422u16][i % 5u64] }
+    put_words(mut words, 0x1DCu64, [RTS, 0x412Eu16])
+    // A conditional transfer in the last two bytes of the segment.
+    put_words(mut words, 0x1E0u64, [0x8F00u16])
+    let image = test_image(words)
+    for offset in AUDIT_ENTRIES {
+        image.symbols.push(bc_core.Symbol { name: "audit_$offset", addr: BASE + offset, size: 0u32 })
+    }
+    image
+}
+
+test "audit: compiled audit fixture is exactly the emitted program" {
+    let ram = arena()
+    let image = audit_image()
+    bc_core.load_image_into_ram(image, mut ram)?
+    let source = emit_program(recover_program(image, ram)?, ram, "bc_lift.audit_fixture")
+    provide { std.sys.Host } { assert fixture_current("audit_fixture_tests.blood", source)? }
+}
+
+fn fixture_attack(mut t: std.Tape) -> Attack {
+    let start = AUDIT_ENTRIES[t.pick(AUDIT_ENTRIES.len())]
+    let patches = hostile_patches(mut t, 241u64)
+    Attack { words: [], start, steps: 1u64 + t.pick(4u64), patches, state: hostile_state(mut t) }
+}
+
+test "audit: compiled hazards match the interpreter, with and without overlays" {
+    verify.compare(
+        verify.TrialOptions { seed: 7003u64, trials: 6000u64 },
+        { mut t => fixture_attack(mut t) },
+        { c => attack(c, .Compiled) },
+        { c => catch_up(c) },
+    )
+}
+
+test "audit: IR matches the interpreter on the compiled hazards" {
+    verify.compare(
+        verify.TrialOptions { seed: 7004u64, trials: 2000u64 },
+        { mut t => fixture_attack(mut t) },
+        { c => attack(c, .Ir) },
+        { c => attack(c, .Steps) },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive opcode sweep
+// ---------------------------------------------------------------------------
+
+fn sweep_cpu(variant: u64) -> bc_core.CpuState {
+    let modes = [0x0004_0001u32, 0x000C_0001u32, 0x0014_0000u32, 0x0004_0001u32]
+    let fpscr = modes[variant / 2u64]
+    let cpu = bc_core.CpuState.new(BASE)
+    for i in 0u64..16u64 {
+        cpu.r[i] = DATA + 256u32 + i.to_u32() * 16u32
+        cpu.fr[i] = 0x3F80_0000u32 ^ (i.to_u32() * 0x0090_0000u32)
+        cpu.xf[i] = 0xC000_0000u32 ^ (i.to_u32() * 0x0011_0001u32)
+        if i < 8u64 { cpu.r_bank[i] = DATA + 512u32 + i.to_u32() * 16u32 }
+    }
+    // Keep @(R0,Rn) in RAM for one value of T and @R0 for the other.
+    if (variant & 1u64) == 0u64 { cpu.r[0] = 32u32 }
+    cpu.gbr = DATA
+    cpu.vbr = DATA
+    cpu.pr = BASE + 8u32
+    cpu.spc = BASE + 8u32
+    cpu.ssr = 0x4000_0001u32
+    cpu.fpul = 0x4049_0FDBu32
+    cpu.mach = 0x1234u32
+    cpu.fpscr = fpscr
+    cpu.sr = 0x4000_00F0u32 | (variant & 1u64).to_u32()
+    // User mode, then supervisor mode with the FPU disabled.
+    if variant == 6u64 { cpu.sr = 1u32 }
+    if variant == 7u64 { cpu.sr = bc_core.SR_MD | bc_core.SR_FD }
+    cpu
+}
+
+fn sweep_run(graph: Option<bc_core.ProgramGraph>, mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> str
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+{
+    let result = if graph is .Some(program) { try eval_steps(program, mut cpu, mut ram, 2u64) }
+        else { try bc_sh4.run_steps(mut cpu, mut ram, 2u64) }
+    match result {
+        .Ok(exit) => outcome_text(exit)
+        .Err(trap) => trap_text(trap)
+    }
+}
+
+// Returns the first encoding whose lifted execution differs after `prefix`,
+// across FPU modes, privilege, a disabled FPU and both values of T.
+fn sweep(prefix: Vec<u16>) -> str fails { bc_core.GuestTrap } {
+    let lifted = full_ram()
+    let reference = full_ram()
+    for op in 0u32..0x1_0000u32 {
+        let raw = op.to_u16()
+        let words = prefix.clone()
+        words.push(raw)
+        for _ in 0u64..6u64 { words.push(NOP) }
+        let image = test_image(words)
+        bc_core.load_image_into_ram(image, mut lifted)?
+        bc_core.load_image_into_ram(image, mut reference)?
+        let graph = Option.Some(recover_program(image, lifted)?)
+        for v in 0u64..8u64 {
+            let a = sweep_cpu(v)
+            let b = a.clone()
+            let got = provide { bc_core.StubHw } { sweep_run(graph, mut a, mut lifted) }
+            let want = provide { bc_core.StubHw } { sweep_run(.None, mut b, mut reference) }
+            if got != want || a != b { return "${opcode(raw)} variant $v: $got, want $want" }
+        }
+    }
+    if lifted.data == reference.data { "" } else { "memory" }
+}
+
+test "audit: every encoding matches the interpreter as an ordinary instruction" { assert sweep([])? == "" }
+test "audit: every encoding matches the interpreter in an unconditional slot" { assert sweep([RTS])? == "" }
+test "audit: every encoding matches the interpreter after BT/S, taken and untaken" { assert sweep([0x8D01u16])? == "" }
+
+test "audit: every encoding emits text without nested lets or unsafe" {
+    let ram = arena()
+    for hi in 0u32..256u32 {
+        let words: Vec<u16> = []
+        for lo in 0u32..256u32 { words.push((hi * 256u32 + lo).to_u16()) }
+        let image = test_image(words)
+        for i in 0u32..256u32 { image.symbols.push(bc_core.Symbol { name: "op", addr: BASE + i * 2u32, size: 2u32 }) }
+        bc_core.load_image_into_ram(image, mut ram)?
+        let graph = recover_program(image, ram)?
+        assert graph.functions.len() == 256u64
+        let source = emit_program(graph, ram, "audit.sweep")
+        assert !source.contains("let _ =") && !source.contains("unsafe")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recovery: reachability oracle, graph shape and hostile images
+// ---------------------------------------------------------------------------
+
+// Independent model of what direct control flow can execute from `entries`.
+fn reachable(words: Vec<u16>, entries: Vec<u32>) -> Set<u32> {
+    let seen = std.Set.new<u32>()
+    let slots = std.Set.new<u32>()
+    let size = words.len().to_u32() * 2u32
+    let work = entries.clone()
+    while !work.is_empty() {
+        let pc = work.pop() ?? 0u32
+        let at = pc.wrapping_sub(BASE)
+        if at >= size || seen.contains(at) { continue }
+        let inst = decode_static(words[(at / 2u32).to_u64()])
+        if inst is .Unknown { .. } { continue }
+        let next = pc + 2u32
+        if inst.has_delay_slot() {
+            let conditional = inst is .BtS { .. } | .BfS { .. }
+            let inside = next.wrapping_sub(BASE) < size
+            let legal = inside && !decode_static(words[(at / 2u32 + 1u32).to_u64()]).is_illegal_in_delay_slot()
+            // A transfer that always faults is not lifted.
+            if !legal && !(conditional && inside) { continue }
+            if legal { let _ = slots.insert(at + 2u32) }
+            if legal && !conditional {
+                if inst is .Bsr { .. } | .Bsrf { .. } | .Jsr { .. } { work.push(pc + 4u32) }
+            }
+            if conditional { work.push(next) }
+            if !legal { inst = .Nop }
+        } else if !(inst is .Trapa { .. }) { work.push(next) }
+        match inst {
+            .Bra { disp } | .Bsr { disp } | .BtS { disp } | .BfS { disp } | .Bt { disp } | .Bf { disp } =>
+                work.push(bc_sh4.branch_target(pc, disp))
+            _ => {}
+        }
+        let _ = seen.insert(at)
+    }
+    for at in slots.items() { let _ = seen.insert(at) }
+    seen
+}
+
+fn lifted_offsets(coverage: bc_core.LiftCoverage) -> Set<u32> {
+    let out = std.Set.new<u32>()
+    for span in coverage.spans {
+        if span.kind == bc_core.CoverageKind.LiftedCode {
+            for i in 0u32..(span.end_addr - span.start_addr) / 2u32 {
+                let _ = out.insert(span.start_addr - BASE + i * 2u32)
+            }
+        }
+    }
+    out
+}
+
+// Empty when every structural promise of the graph and its coverage holds.
+fn graph_defect(graph: bc_core.ProgramGraph) -> str {
+    let entries = std.Set.new<u32>()
+    for func in graph.functions { if !entries.insert(func.entry_pc) { return "duplicate function" } }
+    for func in graph.functions {
+        let starts = std.Set.new<u32>()
+        for block in func.blocks { if !starts.insert(block.start_pc) { return "duplicate block" } }
+        if func.blocks.is_empty() || func.blocks[0].start_pc != func.entry_pc { return "entry block" }
+        for block in func.blocks {
+            let pc = block.start_pc
+            for i in 0u64..block.insns.len() {
+                let slot = block.insns[i]
+                if slot.pc != pc { return "block $pc is not contiguous" }
+                if slot.is_delay_slot && i + 1u64 != block.insns.len() { return "slot at $pc is not last" }
+                pc = pc + 2u32
+            }
+            if pc != block.end_pc { return "block end $pc" }
+            let next: Vec<u32> = match block.term {
+                .Fallthrough { next_pc } => [next_pc]
+                .Jump { target, .. } => [target]
+                .CondBranch { taken, fallthrough, delayed } => {
+                    if fallthrough != block.end_pc { return "fallthrough of $pc" }
+                    let faults = delayed && !block.insns[block.insns.len() - 1u64].is_delay_slot
+                    if faults { [fallthrough] } else { [taken, fallthrough] }
+                }
+                .Call { ret_pc, .. } | .IndirectCall { ret_pc, .. } => [ret_pc]
+                .IndirectJump { table: .Some(table), .. } => table.targets
+                _ => []
+            }
+            for target in next {
+                if !starts.contains(target) && !entries.contains(target) && !func.has_unresolved {
+                    return "dangling edge from $pc to $target"
+                }
+            }
+        }
+    }
+    let coverage: view bc_core.LiftCoverage = graph.coverage
+    if coverage.lifted_code_bytes > coverage.total_code_bytes { return "byte totals" }
+    for i in 0u64..coverage.spans.len() {
+        let span = coverage.spans[i]
+        if span.start_addr >= span.end_addr { return "empty span" }
+        if i > 0u64 {
+            let before = coverage.spans[i - 1u64]
+            if before.end_addr > span.start_addr { return "overlapping spans" }
+            if before.end_addr == span.start_addr && before.kind == span.kind { return "split span" }
+        }
+    }
+    ""
+}
+
+// Empty when the lifted bytes are exactly the reachable ones. BRAF and JMP
+// tables legitimately add code that the model does not follow.
+fn coverage_defect(words: Vec<u16>) -> str fails { bc_core.GuestTrap } {
+    let graph = recover_words(words)?
+    let defect = graph_defect(graph)
+    if defect != "" { return defect }
+    let tables = false
+    for func in graph.functions {
+        for block in func.blocks { if block.term is .IndirectJump { table: .Some(_), .. } { tables = true } }
+    }
+    let got = lifted_offsets(graph.coverage)
+    let want = reachable(words, [BASE])
+    for at in want.items() { if !got.contains(at) { return "missed $at" } }
+    if !tables { for at in got.items() { if !want.contains(at) { return "invented $at" } } }
+    ""
+}
+
+test "audit: lifted coverage is exactly what direct control flow can reach" {
+    verify.compare(
+        verify.TrialOptions { seed: 7005u64, trials: 6000u64 },
+        { mut t => hostile_words(mut t, 10u64) },
+        { words =>
+            let defect = try coverage_defect(words)
+            match defect { .Ok(text) => text, .Err(trap) => trap_text(trap) }
+        },
+        { _words => "" },
+    )
+}
+
+fn hostile_image(mut t: std.Tape) -> bc_core.BinaryImage {
+    let bases = [
+        BASE, BASE + 64u32, BASE + 65u32, 0x0C00_0020u32, 0xAC00_0040u32, 0x8CFF_FFF0u32, 0x8FFF_FFF8u32,
+        0u32, 0x005F_8000u32, 0x1000_0000u32, 0xE000_0000u32, 0xFFFF_FFF0u32, 0xFFFF_FFFFu32
+    ]
+    let sizes = [0u32, 1u32, 80u32, 0x0100_0000u32, 0x7400_0000u32, 0x8000_0000u32, 0xFFFF_FFFFu32]
+    let image = bc_core.BinaryImage { name: "hostile", format: .Elf32Sh4, entry_pc: bases[t.pick(bases.len())] }
+    for _ in 0u64..1u64 + t.pick(4u64) {
+        let words = hostile_words(mut t, 10u64)
+        let source = test_image(words)
+        let data = source.segments[0].data.clone()
+        if t.bool() { let _ = data.pop() ?? 0u8 }
+        image.segments.push(bc_core.Segment {
+            name: "s", vaddr: bases[t.pick(bases.len())], mem_size: sizes[t.pick(sizes.len())],
+            executable: t.pick(3u64) != 0u64, writable: t.bool(), data
+        })
+    }
+    for _ in 0u64..t.pick(6u64) {
+        let addr = bases[t.pick(bases.len())].wrapping_add(t.pick(80u64).to_u32())
+        let kind = if t.bool() { bc_core.SymbolKind.Function } else { bc_core.SymbolKind.Object }
+        image.symbols.push(bc_core.Symbol { name: "x", addr, size: sizes[t.pick(sizes.len())], kind })
+    }
+    image
+}
+
+test "audit: hostile segments, symbols and sizes never trap or fail recovery" {
+    verify.property(verify.TrialOptions { seed: 7006u64, trials: 4000u64 }, { mut t =>
+        let image = hostile_image(mut t)
+        let ram = arena()
+        // Load whatever fits. The rest of RAM disagrees with the image.
+        for seg in image.segments {
+            if bc_core.classify_addr(seg.vaddr) is .MainRam { offset } && offset.to_u64() + seg.data.len() <= ARENA {
+                for i in 0u64..seg.data.len() { ram.data[offset.to_u64() + i] = seg.data[i] }
+            }
+        }
+        let result = try recover_program(image, ram)
+        match result {
+            .Ok(graph) => graph_defect(graph) == "" && emit_program(graph, ram, "x").len() > 0u64
+            .Err(_) => false
+        }
+    })
+}
+
+test "audit: BSS past the address space and code outside main RAM stay ordinary coverage" {
+    let image = test_image([RTS, NOP])
+    image.segments[0].mem_size = 0xFFFF_FFFFu32
+    image.segments.push(bc_core.Segment { name: "rom", vaddr: 0x1000u32, mem_size: 4u32, executable: true,
+        data: [0x0Bu8, 0u8, 9u8, 0u8] })
+    image.symbols.push(bc_core.Symbol { name: "rom", addr: 0x1000u32, size: 4u32 })
+    let ram = arena()
+    ram.write_ram_u16(BASE, RTS)?
+    ram.write_ram_u16(BASE + 2u32, NOP)?
+    let graph = recover_program(image, ram)?
+    assert graph.functions.len() == 1u64 && graph.coverage.spans.len() == 3u64
+    assert graph.coverage.spans[0].kind == bc_core.CoverageKind.UnreachedCode
+    assert graph.coverage.spans[2].kind == bc_core.CoverageKind.Bss
+    assert graph.coverage.spans[2].end_addr == 0xFFFF_FFFFu32
+    image.entry_pc = 0x1000u32
+    let lost = recover_program(image, ram)?
+    assert lost.functions.is_empty() && lost.coverage.unresolved_count == 1u64
+}
+
+test "audit: an untaken /S continues into the illegal slot word, not past it" {
+    // BT/S over a BRA, which has its own slot and target.
+    let graph = recover_words([0x8D02u16, 0xA003u16, NOP, 0u16, NOP, 0u16, RTS, NOP])?
+    let func: view bc_core.FunctionIr = graph.functions[0]
+    assert func.blocks[0].insns.len() == 1u64 && func.blocks[0].end_pc == BASE + 2u32
+    assert func.blocks[0].term is .CondBranch { fallthrough, .. } && fallthrough == BASE + 2u32
+    assert func.blocks[1].term is .Jump { target, .. } && target == BASE + 12u32
+    assert !func.has_unresolved && graph.coverage.lifted_code_bytes == 10u64
+    // An unconditional transfer can never get past such a slot.
+    let dead = recover_words([0xB002u16, 0xA003u16, NOP, NOP, RTS, NOP])?
+    assert dead.functions.len() == 1u64 && dead.functions[0].calls.is_empty()
+    assert dead.functions[0].blocks[0].term is .Unresolved { pc } && pc == BASE
+}
+
+test "audit: SLEEP resumes at a recovered block" {
+    let graph = recover_words([0x001Bu16, 0xAFFDu16, NOP])?
+    assert graph.functions[0].blocks.len() == 2u64 && graph.coverage.unresolved_count == 0u64
+    assert graph.coverage.lifted_code_bytes == 6u64
+}
+
+test "audit: transfers in the last two bytes of a segment stay unresolved in every form" {
+    for raw in [0x8D00u16, 0x8F00u16, 0xA000u16, 0xB000u16, 0x412Bu16, 0x410Bu16, 0x0123u16, RTS, 0x002Bu16] {
+        let graph = recover_words([NOP, raw])?
+        assert graph.functions.len() == 1u64 && graph.coverage.unresolved_count == 1u64
+        assert graph.functions[0].blocks[0].term is .Unresolved { pc } && pc == BASE + 2u32
+        assert graph.functions[0].calls.is_empty()
+    }
+}
+
+test "audit: functions sharing one long tail cannot make recovery quadratic" {
+    let words: Vec<u16> = []
+    for i in 0u32..500u32 {
+        words.push(0xA000u16 | (998u32 - i * 2u32).to_u16())
+        words.push(NOP)
+    }
+    for _ in 0u64..2000u64 { words.push(NOP) }
+    words.push(RTS)
+    words.push(NOP)
+    let image = test_image(words)
+    for i in 0u32..500u32 { image.symbols.push(bc_core.Symbol { name: "f", addr: BASE + i * 4u32, size: 4u32 }) }
+    let ram = arena()
+    bc_core.load_image_into_ram(image, mut ram)?
+    let graph = recover_program(image, ram)?
+    let slots = 0u64
+    for func in graph.functions { for block in func.blocks { slots = slots + block.insns.len() } }
+    assert graph.functions.len() < 500u64 && graph.coverage.unresolved_count > 0u64
+    assert slots < 65536u64 + words.len() * 17u64
+    assert graph_defect(graph) == ""
+}
+
+// ---------------------------------------------------------------------------
+// Jump tables
+// ---------------------------------------------------------------------------
+
+fn only_table(graph: bc_core.ProgramGraph) -> (u32, Vec<u32>) {
+    for func in graph.functions {
+        for block in func.blocks {
+            if block.term is .IndirectJump { table: .Some(table), .. } {
+                return (table.table_addr - BASE, [target - BASE for target in table.targets])
+            }
+        }
+    }
+    (0u32, [])
+}
+
+fn switch_words(size: u64, parts: Vec<(u64, Vec<u16>)>) -> Vec<u16> {
+    let words = std.Vec.filled<u16>(size / 2u64, NOP)
+    for part in parts { put_words(mut words, part.0, part.1) }
+    words
+}
+
+fn recover_from(words: Vec<u16>, entry: u32) -> bc_core.ProgramGraph fails { bc_core.GuestTrap } {
+    let image = test_image(words)
+    image.entry_pc = BASE + entry
+    let ram = arena()
+    bc_core.load_image_into_ram(image, mut ram)?
+    recover_program(image, ram)?
+}
+
+test "audit: byte tables sign-extend, zero-extend and scale like the guest" {
+    // MOV.B @(R0,R1),R0 / BRAF R0: -18 and +6 from the BRAF base at 0x12.
+    let signed = switch_words(32u64, [
+        (0u64, [RTS, NOP]),
+        (4u64, [0xE301u16, 0x3136u16, 0x8908u16, 0xC702u16, 0x001Cu16, 0x0023u16, NOP, 0u16, 0x06EEu16, 0u16,
+            RTS, NOP, RTS, NOP])
+    ])
+    assert only_table(recover_from(signed, 4u32)?) == (0x14u32, [0u32, 0x18u32])
+    // EXTU.B turns the same encoding into +0x90, and SHLL doubles it.
+    let unsigned = switch_words(0x140u64, [
+        (0u64, [0xE301u16, 0x3136u16, 0x8908u16, 0xC702u16, 0x001Cu16, 0x600Cu16, 0x0023u16, NOP]),
+        (0x10u64, [0x0890u16, 0u16, RTS, NOP, RTS, NOP])
+    ])
+    assert only_table(recover_from(unsigned, 0u32)?) == (0x10u32, [0xA0u32, 0x18u32])
+    let scaled = switch_words(0x140u64, [
+        (0u64, [0xE301u16, 0x3136u16, 0x8908u16, 0xC702u16, 0x001Cu16, 0x600Cu16, 0x4000u16, 0x0023u16, NOP, 0u16]),
+        (0x10u64, [NOP, 0u16, 0x0390u16, 0u16, RTS, NOP])
+    ])
+    scaled[3] = 0xC703u16
+    assert only_table(recover_from(scaled, 0u32)?) == (0x14u32, [0x12u32 + 0x120u32, 0x18u32])
+}
+
+test "audit: word tables honour EXTU.W and negative displacements" {
+    let words = switch_words(40u64, [
+        (0u64, [RTS, NOP]),
+        (4u64, [0xE301u16, 0x3136u16, 0x890Au16, 0xC703u16, 0x4100u16, 0x021Du16, 0x0223u16, NOP]),
+        (0x18u64, [0xFFECu16, 8u16, RTS, NOP, RTS, NOP])
+    ])
+    assert only_table(recover_from(words, 4u32)?) == (0x18u32, [0u32, 0x1Cu32])
+    // The same first entry zero-extended points outside the segment.
+    let extended = words.clone()
+    extended[8] = 0x622Du16
+    extended[9] = 0x0223u16
+    let graph = recover_from(extended, 4u32)?
+    assert only_table(graph).1.is_empty() && graph.coverage.unresolved_count == 1u64
+}
+
+test "audit: post-increment moves the table base and unrelated byte loads are harmless" {
+    let words = switch_words(36u64, [
+        (0u64, [0xC703u16, 0x6206u16, 0x6240u16, 0x4108u16, 0x031Eu16, 0x432Bu16, NOP, 0u16]),
+        (0x10u64, [0xBEEFu16, 0xDEADu16, 0x1Cu16, 0x8C00u16, 0x20u16, 0x8C00u16, RTS, NOP, RTS, NOP])
+    ])
+    assert only_table(recover_from(words, 0u32)?) == (0x14u32, [0x1Cu32, 0x20u32])
+}
+
+test "audit: range checks bound entries, whatever scales or replaces the index" {
+    // Three plausible entries follow. Only the check knows how many are real.
+    let tail = [8u16, 10u16, 12u16, 0u16, RTS, NOP, RTS, NOP]
+    let build = [
+        // R1 is already a byte offset: 0..=2 selects two entries.
+        [0xE302u16, 0x3136u16, 0x8909u16, 0xC702u16, NOP, 0x021Du16, 0x0223u16, NOP],
+        // The delay slot scales the index after the check on it: two entries.
+        [0xE301u16, 0x3136u16, 0x8D09u16, 0x4100u16, 0xC701u16, 0x021Du16, 0x0223u16, NOP],
+        // EXTS.B replaces the checked R1, so the check says nothing about it.
+        [0xE300u16, 0x3136u16, 0x8909u16, 0x612Eu16, 0xC701u16, 0x021Du16, 0x0223u16, NOP],
+        // MOV.W loads the limit (at 0x20) from a literal pool.
+        [0x930Eu16, 0x3132u16, 0x8909u16, 0x4100u16, 0xC701u16, 0x021Du16, 0x0223u16, NOP]
+    ]
+    let expected = [2u64, 2u64, 3u64, 2u64]
+    for i in 0u64..4u64 {
+        let words = switch_words(36u64, [(0u64, std.slice.to_vec(build[i])), (16u64, std.slice.to_vec(tail)), (32u64, [2u16, 0u16])])
+        assert only_table(recover_from(words, 0u32)?).1.len() == expected[i]
+    }
+}
+
+test "audit: a range-checked table with a bad entry is reported as incomplete" {
+    let words = switch_words(32u64, [
+        (0u64, [0xE303u16, 0x3136u16, 0x8909u16, 0x4100u16, 0xC701u16, 0x021Du16, 0x0223u16, NOP]),
+        (16u64, [8u16, 0x7001u16, 8u16, 8u16, RTS, NOP, RTS, NOP])
+    ])
+    let graph = recover_from(words, 0u32)?
+    assert only_table(graph).1.len() == 1u64
+    assert graph.coverage.unresolved_count == 1u64 && graph.functions[0].has_unresolved
+}
+
+test "audit: a hostile object symbol cannot turn a segment into jump targets" {
+    let words = switch_words(20000u64, [(0u64, [0xC701u16, 0x021Du16, 0x0223u16, NOP])])
+    for i in 4u64..words.len() - 2u64 { words[i] = 0xFFF8u16 }
+    let image = test_image(words)
+    image.symbols.push(bc_core.Symbol { name: "table", addr: BASE + 8u32, size: 0xFFFF_FFFFu32, kind: .Object })
+    let ram = bc_core.GuestRam { data: std.Vec.filled<u8>(20000u64, 0u8) }
+    bc_core.load_image_into_ram(image, mut ram)?
+    let graph = recover_program(image, ram)?
+    assert only_table(graph).1.len() == MAX_TARGETS.to_u64()
+}
+
+test "audit: tables emit one arm per distinct local case and none for other functions" {
+    let words = switch_words(32u64, [
+        (0u64, [0xE302u16, 0x3136u16, 0x8909u16, 0x4100u16, 0xC701u16, 0x021Du16, 0x0223u16, NOP]),
+        (16u64, [8u16, 8u16, 8u16, 0u16, RTS, NOP, RTS, NOP])
+    ])
+    let image = test_image(words)
+    let ram = arena()
+    bc_core.load_image_into_ram(image, mut ram)?
+    let source = emit_program(recover_program(image, ram)?, ram, "x")
+    assert source.split("0x8c000018u32 => continue(target)").len() == 2u64
+    image.symbols.push(bc_core.Symbol { name: "case", addr: BASE + 24u32, size: 4u32 })
+    let split = emit_program(recover_program(image, ram)?, ram, "x")
+    assert !split.contains("match target") && split.contains("return .IndirectJump { target }")
+}
+
+test "audit: slots cannot redirect their own transfer, and see the new PR" {
+    let ram = arena()
+    bc_core.load_image_into_ram(audit_image(), mut ram)?
+    provide { bc_core.StubHw } {
+        // RTS / LDS R4,PR
+        let cpu = bc_core.CpuState.new(BASE + 0x44u32)
+        cpu.pr = BASE + 0x200u32
+        cpu.r[4] = 77u32
+        assert bc_lift.audit_fixture.dispatch(mut cpu, mut ram)? == bc_core.StepExit.Return { target: BASE + 0x200u32 }
+        assert cpu.pr == 77u32 && cpu.pc == BASE + 0x200u32 && cpu.cycles == 2u64
+        // JSR @R8 / STS PR,R8
+        cpu.pc = BASE + 0x48u32
+        cpu.r[8] = BASE + 0x300u32
+        let link = BASE + 0x4Cu32
+        assert bc_lift.audit_fixture.dispatch(mut cpu, mut ram)?
+            == bc_core.StepExit.IndirectCall { target: BASE + 0x300u32, ret_pc: link }
+        assert cpu.r[8] == link && cpu.pr == link
+        // BRAF R12 / ADD R12,R12
+        cpu.pc = BASE + 0x58u32
+        cpu.r[12] = 0xFFFF_FFF0u32
+        assert bc_lift.audit_fixture.dispatch(mut cpu, mut ram)? == bc_core.StepExit.IndirectJump { target: BASE + 0x4Cu32 }
+        assert cpu.r[12] == 0xFFFF_FFE0u32
+    }
+}

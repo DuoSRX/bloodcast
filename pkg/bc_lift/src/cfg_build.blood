@@ -10,19 +10,20 @@ fn contains_bytes(seg: bc_core.Segment, addr: u32, size: u32) -> bool {
     addr >= seg.vaddr && (addr - seg.vaddr).to_u64() + size.to_u64() <= seg.data.len()
 }
 
-fn executable(image: bc_core.BinaryImage, pc: u32) -> bool {
-    if (pc & 1u32) != 0u32 { return false }
+// Segment headers are untrusted. Anything outside the main RAM window or
+// past the end of the backing buffer is unresolved, not a recovery failure.
+fn readable(image: bc_core.BinaryImage, ram: bc_core.GuestRam, addr: u32, size: u32, code: bool) -> bool {
+    if (addr & (size - 1u32)) != 0u32 { return false }
+    let .MainRam { offset } = bc_core.classify_addr(addr) else { return false }
+    if offset.to_u64() + size.to_u64() > ram.data.len() { return false }
     for seg in image.segments {
-        if seg.executable && contains_bytes(seg, pc, 2u32) { return true }
+        if (seg.executable || !code) && contains_bytes(seg, addr, size) { return true }
     }
     false
 }
 
-fn fetch(ram: bc_core.GuestRam, pc: u32) -> u16 fails { bc_core.GuestTrap } {
-    if !(bc_core.classify_addr(pc) is .MainRam { .. }) {
-        fail bc_core.GuestTrap.UnmappedRead { addr: pc, size: 2u8 }
-    }
-    ram.read_ram_u16(pc)?
+fn executable(image: bc_core.BinaryImage, ram: bc_core.GuestRam, pc: u32) -> bool {
+    readable(image, ram, pc, 2u32, true)
 }
 
 // Sets double as insertion-ordered work lists. Never hold an items_view
@@ -31,19 +32,26 @@ fn fetch(ram: bc_core.GuestRam, pc: u32) -> u16 fails { bc_core.GuestTrap } {
 struct Discovery {
     entries: Set<u32>
     tables: Vec<bc_core.CoverageSpan> = []
+    // Remaining instruction and table slots. Functions own copies of shared
+    // tails, so hostile code can otherwise make recovery quadratic.
+    budget: u64
+}
+
+fn Discovery.spend(mut discovery: Discovery, slots: u64) {
+    discovery.budget = discovery.budget - std.num.min(discovery.budget, slots)
 }
 
 struct Body {
     heads: Set<u32>
     visited: Set<u32>
     calls: Set<u32>
-    bounds: Map<u32, (u8, u32)>
+    bounds: Map<u32, Bound>
     indirect: bool = false
     unresolved: u64 = 0u64
 }
 
-fn Body.edge(mut body: Body, image: bc_core.BinaryImage, entries: Set<u32>, pc: u32) {
-    if !executable(image, pc) {
+fn Body.edge(mut body: Body, image: bc_core.BinaryImage, ram: bc_core.GuestRam, entries: Set<u32>, pc: u32) {
+    if !executable(image, ram, pc) {
         body.unresolved = body.unresolved + 1u64
     } else if !entries.contains(pc) || body.heads.contains(pc) {
         let _ = body.heads.insert(pc)
@@ -56,7 +64,7 @@ fn scan(mut body: Body, mut discovery: Discovery, image: bc_core.BinaryImage,
 {
     let block = bc_core.BasicBlock { id: 0u32, start_pc: start, end_pc: start }
     loop (pc: u32 = start) {
-        if !executable(image, pc) {
+        if !executable(image, ram, pc) {
             block.term = .Unresolved { pc }
             body.unresolved = body.unresolved + 1u64
             break
@@ -66,68 +74,77 @@ fn scan(mut body: Body, mut discovery: Discovery, image: bc_core.BinaryImage,
             break
         }
         let _ = body.visited.insert(pc)
-        let raw = fetch(ram, pc)?
+        let raw = ram.read_ram_u16(pc)?
         let inst = decode_static(raw)
         block.insns.push(bc_core.InsnSlot { pc, raw })
         let delayed = inst.has_delay_slot()
-        let after = pc + 4u32
-        let next = if delayed { after } else { pc + 2u32 }
-        block.end_pc = pc + 2u32
+        let conditional = inst is .Bf { .. } | .Bt { .. } | .BfS { .. } | .BtS { .. }
+        let next = pc + 2u32
+        block.end_pc = next
+        let can_take = true
         if delayed {
-            if !executable(image, pc + 2u32) {
+            let present = executable(image, ram, next)
+            let word = if present { ram.read_ram_u16(next)? } else { 0u16 }
+            if present && !decode_static(word).is_illegal_in_delay_slot() {
+                block.insns.push(bc_core.InsnSlot { pc: next, raw: word, is_delay_slot: true })
+                next = pc + 4u32
+                block.end_pc = next
+            } else if conditional && present {
+                // Taking this branch faults. An untaken /S has no slot, so the
+                // next word is an ordinary instruction, often another branch.
+                can_take = false
+            } else {
                 block.term = .Unresolved { pc }
                 body.unresolved = body.unresolved + 1u64
                 break
             }
-            let slot = fetch(ram, pc + 2u32)?
-            block.insns.push(bc_core.InsnSlot { pc: pc + 2u32, raw: slot, is_delay_slot: true })
-            block.end_pc = after
         }
         match inst {
             .Bra { disp } => {
                 let target = bc_sh4.branch_target(pc, disp)
                 block.term = .Jump { target, delayed }
-                body.edge(image, discovery.entries, target)
+                body.edge(image, ram, discovery.entries, target)
             }
             .Bf { disp } | .Bt { disp } | .BfS { disp } | .BtS { disp } => {
                 let taken = bc_sh4.branch_target(pc, disp)
                 block.term = .CondBranch { taken, fallthrough: next, delayed }
-                record_bound(mut body.bounds, block, inst, taken, next)
-                body.edge(image, discovery.entries, taken)
-                body.edge(image, discovery.entries, next)
+                record_bound(mut body, image, ram, block, inst, taken, next)?
+                if can_take { body.edge(image, ram, discovery.entries, taken) }
+                body.edge(image, ram, discovery.entries, next)
             }
             .Bsr { disp } => {
                 let target = bc_sh4.branch_target(pc, disp)
                 block.term = .Call { target, ret_pc: next }
                 let _ = body.calls.insert(target)
-                if executable(image, target) {
+                if executable(image, ram, target) {
                     let _ = discovery.entries.insert(target)
                 } else {
                     body.unresolved = body.unresolved + 1u64
                 }
-                body.edge(image, discovery.entries, next)
+                body.edge(image, ram, discovery.entries, next)
             }
             .Jsr { m } | .Bsrf { m } => {
                 block.term = .IndirectCall { reg: m, ret_pc: next }
                 body.unresolved = body.unresolved + 1u64
-                body.edge(image, discovery.entries, next)
+                body.edge(image, ram, discovery.entries, next)
             }
             .Jmp { m } | .Braf { m } => {
                 body.indirect = true
-                let table = recover_table(image, ram, block, pc, m, inst is .Braf { .. },
-                    body.bounds.lookup(start), mut discovery.tables)?
+                let table = recover_table(image, ram, block, mut body, mut discovery,
+                    bc_core.InsnSlot { pc, raw }, m, inst is .Braf { .. })?
                 if table is .Some(found) {
-                    for target in found.targets { body.edge(image, discovery.entries, target) }
-                } else {
-                    body.unresolved = body.unresolved + 1u64
+                    for target in found.targets { body.edge(image, ram, discovery.entries, target) }
                 }
                 block.term = .IndirectJump { reg: m, table }
             }
             .Rts | .Rte => block.term = .Return
             .Trapa { imm } => block.term = .Trap { code: imm }
-            // The shared IR has no Halt terminator. SLEEP retires at next,
-            // but stops discovery. Both backends return the actual Halt.
-            .Sleep => block.term = .Fallthrough { next_pc: next }
+            // The shared IR has no Halt terminator. SLEEP retires at next and
+            // both backends return the actual Halt. An interrupt resumes there.
+            .Sleep => {
+                block.term = .Fallthrough { next_pc: next }
+                body.edge(image, ram, discovery.entries, next)
+            }
             .Unknown { .. } => {
                 body.unresolved = body.unresolved + 1u64
                 block.term = .Unresolved { pc }
@@ -136,6 +153,7 @@ fn scan(mut body: Body, mut discovery: Discovery, image: bc_core.BinaryImage,
         }
         break
     }
+    discovery.spend(block.insns.len())
     block
 }
 
@@ -177,26 +195,38 @@ pub fn recover_program(image: bc_core.BinaryImage, ram: bc_core.GuestRam) -> bc_
     fails { bc_core.GuestTrap }
 {
     let graph = bc_core.ProgramGraph { entry_pc: image.entry_pc }
-    let discovery = Discovery { entries: std.Set.new<u32>() }
+    let words = 0u64
+    for seg in image.segments { if seg.executable { words = words + seg.data.len() / 2u64 } }
+    let discovery = Discovery { entries: std.Set.new<u32>(), budget: 65536u64 + words * 16u64 }
     let names = std.Map.new<u32, str>()
-    if executable(image, image.entry_pc) { let _ = discovery.entries.insert(image.entry_pc) }
+    if executable(image, ram, image.entry_pc) { let _ = discovery.entries.insert(image.entry_pc) }
+    else { graph.coverage.unresolved_count = 1u64 }
     for sym in image.symbols {
-        if sym.kind == bc_core.SymbolKind.Function && executable(image, sym.addr) {
+        if sym.kind == bc_core.SymbolKind.Function && executable(image, ram, sym.addr) {
             let _ = discovery.entries.insert(sym.addr)
             names.insert(sym.addr, sym.name.clone())
         }
     }
     loop (i: u64 = 0u64) {
         if i == discovery.entries.len() { break }
+        if discovery.budget == 0u64 {
+            // Execution is unaffected: dispatch interprets unlisted entries.
+            graph.coverage.unresolved_count = graph.coverage.unresolved_count + discovery.entries.len() - i
+            break
+        }
         let entry_pc = discovery.entries.items_view()[i]
         let body = Body { heads: std.Set.new<u32>(), visited: std.Set.new<u32>(), calls: std.Set.new<u32>(),
-            bounds: std.Map.new<u32, (u8, u32)>() }
+            bounds: std.Map.new<u32, Bound>() }
         let _ = body.heads.insert(entry_pc)
         let blocks: Vec<bc_core.BasicBlock> = []
         loop (j: u64 = 0u64) {
             if j == body.heads.len() { break }
             let head = body.heads.items_view()[j]
             if !body.visited.contains(head) {
+                if discovery.budget == 0u64 {
+                    body.unresolved = body.unresolved + 1u64
+                    break
+                }
                 blocks.push(scan(mut body, mut discovery, image, ram, head)?)
             }
             continue(j + 1u64)
