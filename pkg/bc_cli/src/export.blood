@@ -32,10 +32,50 @@ fn copy_file(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } 
     std.sys.Fs.write(dst, std.sys.Fs.read(src)?)?
 }
 
-fn copy_runtime(root: str, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn keep_lock_dep(block: str) -> bool {
+    for name in ["audio", "color", "gpu", "image", "shader", "verify"] {
+        if block.contains("name: \"$name\"") { return true }
+    }
+    false
+}
+
+fn copy_filtered_lock(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError, Usage } {
+    let text = std.sys.Fs.read_text(src) catch {
+        std.Malformed { .. } => fail Usage { message: "Workspace package.lock is not valid UTF-8" }
+        _ => ?
+    }
+    let out = std.text.Builder.new()
+    out.push_line("Lock {")
+    out.push_line("  deps: [")
+    let in_block = false
+    let block = std.text.Builder.new()
+    for ln in text.lines() {
+        let trimmed = ln.trim()
+        if !in_block {
+            if trimmed == "LockedDep {" {
+                in_block = true
+                block = std.text.Builder.new()
+                block.push_line(ln)
+            }
+        } else {
+            block.push_line(ln)
+            if trimmed == "}" {
+                in_block = false
+                let entry = block.finish()
+                block = std.text.Builder.new()
+                if keep_lock_dep(entry) { out.push_str(entry) }
+            }
+        }
+    }
+    out.push_line("  ]")
+    out.push_line("}")
+    std.sys.write_text(dst, out.finish())?
+}
+
+fn copy_runtime(root: str, dir: str) needs { std.sys.Fs } fails { std.sys.IoError, Usage } {
     // Blood only resolves .Path dependencies inside a common workspace.
     std.sys.write_text("$dir/workspace.blood", "Workspace { members: [\".\", \"pkg/*\"] }\n")?
-    copy_file("$root/package.lock", "$dir/package.lock")?
+    copy_filtered_lock("$root/package.lock", "$dir/package.lock")?
     for name in ["bc_core", "bc_sh4", "bc_loader", "bc_lift", "bc_runtime"] {
         let src = "$root/pkg/$name"
         let dst = "$dir/pkg/$name"
