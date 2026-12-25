@@ -1,0 +1,13 @@
+Package {
+    name: "bc_runtime"
+    deps: [
+        Dep { name: "bc_core", source: .Path { path: "../bc_core" } },
+        Dep { name: "bc_sh4", source: .Path { path: "../bc_sh4" } },
+        Dep { name: "bc_loader", source: .Path { path: "../bc_loader" } },
+        Dep { name: "audio", source: .Blood, caps: [.Fs] },
+        Dep { name: "image", source: .Blood },
+        Dep { name: "gpu", source: .Blood },
+        Dep { name: "shader", source: .Blood }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

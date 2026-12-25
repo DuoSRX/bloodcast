@@ -1,0 +1,286 @@
+namespace bc_runtime
+
+pub const SB_C2DSTAT: u32 = 0x005F_6800u32
+pub const SB_C2DLEN: u32 = 0x005F_6804u32
+pub const SB_C2DST: u32 = 0x005F_6808u32
+pub const SB_ISTNRM: u32 = 0x005F_6900u32
+pub const SB_ISTEXT: u32 = 0x005F_6904u32
+pub const SB_ISTERR: u32 = 0x005F_6908u32
+pub const SB_IML6NRM: u32 = 0x005F_6930u32
+pub const SAR2: u32 = 0xFFA0_0020u32
+pub const SCFTDR2: u32 = 0xFFE8_000Cu32
+pub const INTEVT: u32 = 0xFF00_0028u32
+const IPRA: u32 = 0xFFD0_0004u32
+const TSTR: u32 = 0xFFD8_0004u32
+priv const TCOR0: u32 = 0xFFD8_0008u32
+priv const CPU_HZ: u64 = 200_000_000u64
+priv const LOG_SIZE: u64 = 65536u64
+
+pub struct RuntimeState {
+    pub pvr: PvrState
+    pub aica: Aica
+    pads: [bc_core.PadState; 4] = [bc_core.PadState {}; 4]
+    registers: std.Map<u32, u32>
+    serial: Vec<u8> = []
+    head: u64 = 0u64
+    timer_phase: [u64; 3] = [0u64; 3]
+    line_phase: u64 = 0u64
+    fps: u64 = 60u64
+    vblank: bool = false
+    presented: bool = false
+    priority: u32 = 0u32
+    event: u32 = 0u32
+    fifo: [u32; 8] = [0u32; 8]
+}
+
+fn RuntimeState.new() -> RuntimeState {
+    let s = RuntimeState { pvr: PvrState.new(), aica: Aica.new(), registers: std.Map.new() }
+    for i in 0u32..3u32 {
+        s.store(TCOR0 + i * 12u32, 0xFFFF_FFFFu32)
+        s.store(TCOR0 + i * 12u32 + 4u32, 0xFFFF_FFFFu32)
+    }
+    s.store(0x005F_689Cu32, 0x0Bu32) // SB revision
+    s
+}
+
+pub linear struct Runtime {
+    cell: std.sync.Shared<std.sync.Mutex<RuntimeState>>
+}
+
+pub fn Runtime.new() -> Runtime {
+    Runtime { cell: std.sync.Shared.new_mutex(RuntimeState.new()) }
+}
+
+pub fn Runtime.release(move rt: Runtime) {
+    let Runtime { cell } = move rt
+    cell.release_mutex()
+}
+
+// The runtime is owned by one machine. No operation reenters this lock.
+// try_with_mutex avoids the blocking path's native thread dependencies on Wasm.
+fn Runtime.access<T>(rt: Runtime, body: |mut RuntimeState| -> T from { body }) -> T from { body } {
+    loop {
+        let .Some(result) = rt.cell.try_with_mutex(body) else { continue }
+        return result
+    }
+}
+
+fn RuntimeState.store(mut s: RuntimeState, addr: u32, value: u32) {
+    s.registers.insert(addr, value)
+    if (addr >= SB_ISTNRM && addr <= SB_IML6NRM + 8u32) || addr == IPRA ||
+        addr == 0xFFD8_0010u32 || addr == 0xFFD8_001Cu32 || addr == 0xFFD8_0028u32 {
+        s.update_irq()
+    }
+}
+
+priv fn RuntimeState.get(s: RuntimeState, addr: u32) -> u32 { s.registers.lookup(addr) ?? 0u32 }
+
+fn RuntimeState.raise_irq(mut s: RuntimeState, bits: u32) {
+    let status = s.get(SB_ISTNRM)
+    s.store(SB_ISTNRM, status | bits)
+}
+
+// Holly drives IRL13/11/9 at levels 2/4/6. TMU priorities come from IPRA.
+// Cache arbitration until a source or mask changes, including W1C writes.
+priv fn RuntimeState.update_irq(mut s: RuntimeState) {
+    s.priority = 0u32
+    s.event = 0u32
+    for level in [2u32, 4u32, 6u32] {
+        for offset in [0u32, 4u32, 8u32] {
+            let status = s.get(SB_ISTNRM + offset)
+            if (status & s.get(SB_ISTNRM + offset + level * 8u32)) != 0u32 {
+                s.priority = level
+                s.event = 0x3E0u32 - level * 32u32
+            }
+        }
+    }
+    let ipra = s.get(IPRA)
+    for i in 0u32..3u32 {
+        let level = (ipra >> (12u32 - 4u32 * i)) & 15u32
+        if level > s.priority && (s.get(TCOR0 + 8u32 + 12u32 * i) & 0x120u32) == 0x120u32 {
+            s.priority = level
+            s.event = 0x400u32 + i * 32u32
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn RuntimeState.interrupt(mut s: RuntimeState, mut cpu: bc_core.CpuState) {
+    if s.priority <= ((cpu.sr & bc_core.SR_IMASK) >> 4u32) || cpu.bl_flag() || cpu.in_delay_slot { return }
+    cpu.ssr = cpu.sr
+    cpu.spc = cpu.pc
+    cpu.sgr = cpu.r[15]
+    let sr = cpu.sr | bc_core.SR_MD | bc_core.SR_RB | bc_core.SR_BL
+    cpu.set_sr(sr)
+    cpu.pc = cpu.vbr + 0x600u32
+    let event = s.event
+    s.store(INTEVT, event)
+}
+
+priv fn register_address(addr: u32) -> u32 {
+    let phys = addr & 0x1FFF_FFFCu32
+    if phys >= 0x1F00_0000u32 { phys | 0xE000_0000u32 } else { phys }
+}
+
+priv fn RuntimeState.read(s: RuntimeState, addr: u32) -> u32 {
+    let key = register_address(addr)
+    let word = s.get(key)
+    if key == SB_ISTNRM {
+        let ext = if s.get(SB_ISTEXT) != 0u32 { 0x4000_0000u32 } else { 0u32 }
+        let err = if s.get(SB_ISTERR) != 0u32 { 0x8000_0000u32 } else { 0u32 }
+        return (word | ext | err) >> ((addr & 3u32) * 8u32)
+    }
+    if key == 0xFFE8_0010u32 { word = word | 0x60u32 } // SCFSR2 TEND + TDFE
+    word >> ((addr & 3u32) * 8u32)
+}
+
+priv fn RuntimeState.write(mut s: RuntimeState, addr: u32, val: u32, mask: u32) {
+    let key = register_address(addr)
+    let shift = (addr & 3u32) * 8u32
+    let old = s.get(key)
+    let v = (old & (0xFFFF_FFFFu32 ^ (mask << shift))) | (val << shift)
+    if key == SB_ISTNRM || key == SB_ISTERR {
+        s.store(key, old & (0xFFFF_FFFFu32 ^ (val << shift)))
+        return
+    }
+    if key == SCFTDR2 && shift == 0u32 {
+        let b = (val & 255u32).to_u8()
+        if s.serial.len() < LOG_SIZE { s.serial.push(b) } else {
+            s.serial[s.head] = b
+            s.head = (s.head + 1u64) % LOG_SIZE
+        }
+    }
+    if key >= 0x1000_0000u32 && key < 0x1400_0000u32 {
+        let index = ((key >> 2u32) & 7u32).to_u64()
+        s.fifo[index] = v
+        if index == 7u64 {
+            let packet = s.fifo
+            s.submit(packet)
+        }
+        return
+    }
+    s.store(key, v)
+}
+
+pub fn Runtime.scif_output(rt: Runtime) -> str {
+    let result = ""
+    rt.access({ mut s =>
+        result = if s.head == 0u64 { std.text.from_utf8_lossy(s.serial) } else {
+            let bytes = std.slice.to_vec(s.serial[s.head..])
+            bytes.push_bytes(s.serial[..s.head])
+            std.text.from_utf8_lossy(bytes)
+        }
+    })
+    result
+}
+
+pub layer Bus.Live(rt: view Runtime): bc_core.Bus {
+    fn read8(addr: u32) -> u8 { rt.access({ mut s => (s.read(addr) & 255u32).to_u8() }) }
+    fn read16(addr: u32) -> u16 { rt.access({ mut s => (s.read(addr) & 65535u32).to_u16() }) }
+    fn read32(addr: u32) -> u32 { rt.access({ mut s => s.read(addr) }) }
+    fn write8(addr: u32, val: u8) { rt.access({ mut s => s.write(addr, val.to_u32(), 255u32) }) }
+    fn write16(addr: u32, val: u16) { rt.access({ mut s => s.write(addr, val.to_u32(), 65535u32) }) }
+    fn write32(addr: u32, val: u32) { rt.access({ mut s => s.write(addr, val, 0xFFFF_FFFFu32) }) }
+    fn sq_burst(dest_addr: u32, words: [u32; 8]) {
+        rt.access({ mut s =>
+            for i in 0u64..8u64 {
+                let addr = (dest_addr & 0xFFFF_FFE0u32) + i.to_u32() * 4u32
+                if bc_core.classify_addr(addr) is .MmioAicaRam { offset } {
+                    std.bytes.store_u32_le_slice(mut s.aica.ram, offset.to_u64(), words[i])
+                } else { s.write(addr, words[i], 0xFFFF_FFFFu32) }
+            }
+        })
+    }
+    fn vblank_poll() -> bool { rt.access({ mut s => s.vblank }) }
+}
+
+// SH-4 peripheral clock = core / 4. TMU0..2 each have a prescaler,
+// reload latch and sticky UNF. Preserve fractional ticks across short steps.
+priv fn RuntimeState.timers(mut s: RuntimeState, cycles: u64) {
+    let enabled = s.get(TSTR)
+    if enabled == 0u32 { return }
+    for i in 0u32..3u32 {
+        if (enabled & (1u32 << i)) == 0u32 { continue }
+        let base = TCOR0 + i * 12u32
+        let tcr = s.get(base + 8u32)
+        let scale = tcr & 7u32
+        if scale > 4u32 { continue }
+        let divider = 16u64 << (scale * 2u32).to_u64()
+        let elapsed = s.timer_phase[i.to_u64()] + cycles
+        s.timer_phase[i.to_u64()] = elapsed % divider
+        let ticks = elapsed / divider
+        if ticks == 0u64 { continue }
+        let count = s.get(base + 4u32).to_u64()
+        if ticks <= count { s.store(base + 4u32, (count - ticks).to_u32()) } else {
+            let reload = s.get(base).to_u64()
+            let extra = (ticks - count - 1u64) % (reload + 1u64)
+            s.store(base + 4u32, (reload - extra).to_u32())
+            s.store(base + 8u32, tcr | 0x100u32)
+        }
+    }
+}
+
+priv fn RuntimeState.advance(mut s: RuntimeState, cycles: u64) {
+    s.timers(cycles)
+    let lines = ((s.pvr.reg(PVR_SPG_LOAD) >> 16u32) & 1023u32) + 1u32
+    let interrupt = s.pvr.reg(PVR_SPG_VBLANK_INT)
+    let blank = s.pvr.reg(PVR_SPG_VBLANK)
+    s.line_phase = s.line_phase + cycles * s.fps * lines.to_u64()
+    while s.line_phase >= CPU_HZ {
+        s.line_phase = s.line_phase - CPU_HZ
+        let line = (s.pvr.line + 1u32) % lines
+        s.pvr.line = line
+        if line == (blank & 1023u32) % lines {
+            s.vblank = true
+            s.presented = true
+        }
+        if line == ((blank >> 16u32) & 1023u32) % lines { s.vblank = false }
+        if line == (interrupt & 1023u32) % lines { s.raise_irq(8u32) }
+        if line == ((interrupt >> 16u32) & 1023u32) % lines { s.raise_irq(16u32) }
+    }
+}
+
+// Bus.write32 cannot borrow guest RAM. Drain channel 2 immediately after
+// retiring the triggering instruction / lifted block, before the next poll.
+priv fn RuntimeState.channel2(mut s: RuntimeState, ram: bc_core.GuestRam) {
+    if (s.get(SB_C2DST) & 1u32) == 0u32 { return }
+    let src = s.get(SAR2) & 0x1FFF_FFE0u32
+    let dst = s.get(SB_C2DSTAT) & 0x03FF_FFE0u32
+    let length = s.get(SB_C2DLEN) & 0x00FF_FFE0u32
+    for i in 0u32..(length / 32u32) {
+        let offset = i * 32u32
+        let at = ((src + offset) & bc_core.RAM_MASK).to_u64()
+        if dst >= 0x0100_0000u32 {
+            let dest = ((dst + offset) & bc_core.VRAM_MASK).to_u64()
+            s.pvr.vram.copy_from_slice(dest, ram.data, at, 32u64)
+        } else {
+            let packet = [0u32; 8]
+            for j in 0u64..8u64 { packet[j] = std.bytes.load_u32_le(ram.data, at + 4u64 * j) }
+            s.submit(packet)
+        }
+    }
+    s.store(SAR2, src + length)
+    s.store(SAR2 + 8u32, 0u32)
+    let chcr = s.get(SAR2 + 12u32)
+    s.store(SAR2 + 12u32, chcr | 2u32)
+    s.store(SB_C2DST, 0u32)
+    s.store(SB_C2DLEN, 0u32)
+    s.raise_irq(1u32 << 19u32)
+}
+
+pub fn Runtime.tick(rt: Runtime, ram: bc_core.GuestRam, cycles: u32) -> bool {
+    rt.access({ mut s =>
+        s.channel2(ram)
+        s.advance(cycles.to_u64())
+        std.mem.replace(mut s.presented, false)
+    })
+}
+
+fn Runtime.retire(rt: Runtime, ram: bc_core.GuestRam, cycles: u32, mut cpu: bc_core.CpuState) -> bool {
+    rt.access({ mut s =>
+        s.channel2(ram)
+        s.advance(cycles.to_u64())
+        s.interrupt(mut cpu)
+        std.mem.replace(mut s.presented, false)
+    })
+}

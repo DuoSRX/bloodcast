@@ -1,0 +1,269 @@
+namespace bc_runtime
+
+// Relative offsets. The service also accepts absolute guest addresses.
+pub const PVR_ID: u32 = 0u32
+pub const PVR_REVISION: u32 = 4u32
+pub const PVR_STARTRENDER: u32 = 0x14u32
+pub const PVR_BKG_COLOR: u32 = 0x40u32
+pub const PVR_FB_R_CTRL: u32 = 0x44u32
+pub const PVR_FB_W_CTRL: u32 = 0x48u32
+pub const PVR_FB_R_SOF1: u32 = 0x50u32
+pub const PVR_FB_R_SIZE: u32 = 0x5Cu32
+pub const PVR_SPG_VBLANK_INT: u32 = 0xCCu32
+pub const PVR_SPG_LOAD: u32 = 0xD8u32
+pub const PVR_SPG_VBLANK: u32 = 0xDCu32
+pub const PVR_SPG_STATUS: u32 = 0x10Cu32
+pub const PVR_TA_LIST_INIT: u32 = 0x144u32
+
+@derive(Copy)
+struct Color {
+    r: f32 = 0.0f32
+    g: f32 = 0.0f32
+    b: f32 = 0.0f32
+    a: f32 = 1.0f32
+}
+
+@derive(Copy)
+struct Vertex {
+    x: f32 = 0.0f32
+    y: f32 = 0.0f32
+    z: f32 = 0.0f32
+    u: f32 = 0.0f32
+    v: f32 = 0.0f32
+    color: Color = Color {}
+    offset: Color = Color {}
+}
+
+@derive(Copy)
+struct Material {
+    pcw: u32 = 0u32
+    isp: u32 = 0u32
+    tsp: u32 = 0u32
+    tcw: u32 = 0u32
+    list: u32 = 0u32
+    clip: [u32; 4] = [0u32; 4]
+}
+
+struct Triangle {
+    a: Vertex
+    b: Vertex
+    c: Vertex
+    mat: Material
+}
+
+priv struct TileAccelerator {
+    mat: Material = Material {}
+    face: Color = Color {}
+    offset: Color = Color {}
+    clip: [u32; 4] = [0u32; 4]
+    first: Option<[u32; 8]> = .None
+    count: u64 = 0u64
+    prev: [Vertex; 2] = [Vertex {}; 2]
+    triangles: Vec<Triangle> = []
+}
+
+pub struct PvrState {
+    pub vram: Vec<u8>
+    regs: Vec<u32>
+    line: u32 = 0u32
+    ta: TileAccelerator = TileAccelerator {}
+    scene: Vec<Triangle> = []
+    rendered: bool = false
+}
+
+pub fn PvrState.new() -> PvrState {
+    let p = PvrState { vram: std.Vec.filled(8388608u64, 0u8), regs: std.Vec.filled(2048u64, 0u32) }
+    p.set(PVR_ID, 0x17FD_11DBu32)
+    p.set(PVR_REVISION, 0x11u32)
+    p.set(PVR_SPG_LOAD, (524u32 << 16u32) | 857u32)
+    p.set(PVR_SPG_VBLANK, 480u32)
+    p.set(PVR_SPG_VBLANK_INT, 480u32)
+    p.set(0x11Cu32, 128u32) // punch-through alpha reference
+    p
+}
+
+priv fn PvrState.set(mut p: PvrState, offset: u32, val: u32) { p.regs[((offset & 8191u32) >> 2u32).to_u64()] = val }
+fn PvrState.reg(p: PvrState, offset: u32) -> u32 { p.regs[((offset & 8191u32) >> 2u32).to_u64()] }
+
+priv fn RuntimeState.pvr_write(mut s: RuntimeState, offset: u32, val: u32) {
+    let key = offset & 0x1FFCu32
+    if key == PVR_ID || key == PVR_REVISION || key == PVR_SPG_STATUS { return }
+    if key == PVR_TA_LIST_INIT || (key == 8u32 && (val & 1u32) != 0u32) {
+        s.pvr.ta = TileAccelerator {}
+        s.pvr.set(key, 0u32)
+        return
+    }
+    if key == PVR_STARTRENDER {
+        std.mem.swap(mut s.pvr.scene, mut s.pvr.ta.triangles)
+        s.pvr.ta.triangles.clear()
+        s.pvr.rendered = true
+        s.presented = true
+        s.raise_irq(7u32)
+        return
+    }
+    if key == PVR_FB_R_CTRL { s.pvr.rendered = false }
+    let shift = (offset & 3u32) * 8u32
+    let old = s.pvr.reg(key)
+    s.pvr.set(key, (old & ((1u32 << shift) - 1u32)) | (val << shift))
+}
+
+pub layer Pvr.Live(rt: view Runtime): bc_core.Pvr {
+    fn reg_read(offset: u32) -> u32 {
+        rt.access({ mut s =>
+            if (offset & 0x1FFCu32) == PVR_SPG_STATUS {
+                s.pvr.line | if s.vblank { 0x2000u32 } else { 0u32 }
+            } else { s.pvr.reg(offset) }
+        })
+    }
+    fn reg_write(offset: u32, val: u32) { rt.access({ mut s => s.pvr_write(offset, val) }) }
+    fn vram_read32(offset: u32) -> u32 {
+        rt.access({ mut s => std.bytes.load_u32_le(s.pvr.vram, (offset & 0x7F_FFFCu32).to_u64()) })
+    }
+    fn vram_write32(offset: u32, val: u32) {
+        rt.access({ mut s => std.bytes.store_u32_le_slice(mut s.pvr.vram, (offset & 0x7F_FFFCu32).to_u64(), val) })
+    }
+    fn ta_submit_32(words: [u32; 8]) { rt.access({ mut s => s.submit(words) }) }
+    fn present_frame() { rt.access({ mut s => s.presented = true }) }
+}
+
+fn byte_unit(bits: u32) -> f32 { (bits & 255u32).to_f32() / 255.0f32 }
+
+fn argb(word: u32) -> Color {
+    Color { r: byte_unit(word >> 16u32), g: byte_unit(word >> 8u32), b: byte_unit(word), a: byte_unit(word >> 24u32) }
+}
+
+fn real(word: u32) -> f32 { std.f32.from_bits(word) }
+
+priv fn unit(word: u32) -> f32 {
+    let x = real(word)
+    if std.f32.is_finite(x) { std.f32.clamp(x, 0.0f32, 1.0f32) } else { 0.0f32 }
+}
+
+priv fn floats(words: [u32; 8], start: u64) -> Color {
+    Color { a: unit(words[start]), r: unit(words[start + 1u64]), g: unit(words[start + 2u64]), b: unit(words[start + 3u64]) }
+}
+
+priv fn intensity(c: Color, factor: f32) -> Color {
+    Color { r: c.r * factor, g: c.g * factor, b: c.b * factor, a: c.a }
+}
+
+priv fn Vertex.uv16(mut vertex: Vertex, pair: u32) {
+    vertex.u = real(pair & 0xFFFF_0000u32)
+    vertex.v = real(pair << 16u32)
+}
+
+priv fn TileAccelerator.emit(mut ta: TileAccelerator, a: Vertex, b: Vertex, c: Vertex) {
+    if ta.triangles.len() < 262144u64 {
+        ta.triangles.push(Triangle { a, b, c, mat: ta.mat })
+    }
+}
+
+priv fn TileAccelerator.strip(mut ta: TileAccelerator, w: [u32; 8], more: [u32; 8]) {
+    let mode = (ta.mat.pcw >> 4u32) & 3u32
+    let textured = (ta.mat.pcw & 8u32) != 0u32
+    let v = Vertex { x: real(w[1]), y: real(w[2]), z: real(w[3]) }
+    if textured {
+        if (ta.mat.pcw & 1u32) != 0u32 { v.uv16(w[4]) } else {
+            v.u = real(w[4])
+            v.v = real(w[5])
+        }
+    }
+    let offset = (ta.mat.pcw & 4u32) != 0u32
+    match mode {
+        0u32 => { // types 0, 3, 4
+            v.color = argb(w[6])
+            if offset { v.offset = argb(w[7]) }
+        }
+        1u32 => { // type 1 or 64-byte types 5, 6
+            v.color = if textured { floats(more, 0u64) } else { floats(w, 4u64) }
+            if offset && textured { v.offset = floats(more, 4u64) }
+        }
+        _ => { // types 2, 7, 8
+            v.color = intensity(ta.face, unit(w[6]))
+            if offset { v.offset = intensity(ta.offset, unit(w[7])) }
+        }
+    }
+    // Alternating slots keep the winding consistent across a strip.
+    if ta.count >= 2u64 {
+        let a = ta.prev[0]
+        let b = ta.prev[1]
+        ta.emit(a, b, v)
+    }
+    ta.prev[ta.count % 2u64] = v
+    ta.count = if (w[0] & 0x1000_0000u32) != 0u32 { 0u64 } else { ta.count + 1u64 }
+}
+
+priv fn TileAccelerator.quad(mut ta: TileAccelerator, w: [u32; 8], more: [u32; 8]) {
+    let a = Vertex { x: real(w[1]), y: real(w[2]), z: real(w[3]), color: ta.face, offset: ta.offset }
+    let b = Vertex { x: real(w[4]), y: real(w[5]), z: real(w[6]), color: ta.face, offset: ta.offset }
+    let c = Vertex { x: real(w[7]), y: real(more[0]), z: real(more[1]), color: ta.face, offset: ta.offset }
+    if ta.mat.list == 1u32 || ta.mat.list == 3u32 {
+        ta.emit(a, b, c)
+        return
+    }
+    a.uv16(more[5])
+    b.uv16(more[6])
+    c.uv16(more[7])
+    let d = Vertex {
+        x: real(more[2]), y: real(more[3]), z: a.z + c.z - b.z,
+        u: a.u + c.u - b.u, v: a.v + c.v - b.v, color: ta.face, offset: ta.offset
+    }
+    ta.emit(a, b, c)
+    ta.emit(a, c, d)
+}
+
+// The second half of a 64-byte parameter is raw data, even when its
+// high bits resemble another PCW. Never feed it to the command decoder.
+priv fn TileAccelerator.packet(mut ta: TileAccelerator, w: [u32; 8]) -> u32 {
+    if ta.first is .Some(first) {
+        ta.first = .None
+        if (first[0] >> 29u32) == 4u32 {
+            ta.face = floats(w, 0u64)
+            ta.offset = floats(w, 4u64)
+        } else if (ta.mat.pcw >> 29u32) == 5u32 || (ta.mat.list & 1u32) != 0u32 {
+            ta.quad(first, w)
+        } else { ta.strip(first, w) }
+        return 0u32
+    }
+    let pcw = w[0]
+    let list = (pcw >> 24u32) & 7u32
+    let kind = pcw >> 29u32
+    match kind {
+        0u32 => {
+            let done = ta.mat.list
+            ta.count = 0u64
+            ta.mat = Material {}
+            return if done == 4u32 { 1u32 << 21u32 } else { 128u32 << done }
+        }
+        1u32 => ta.clip = [w[4] & 63u32, w[5] & 31u32, w[6] & 63u32, w[7] & 31u32]
+        2u32 => {
+            ta.count = 0u64
+            ta.mat.list = list
+        }
+        4u32 | 5u32 => {
+            ta.count = 0u64
+            ta.mat = Material { pcw, list, isp: w[1], tsp: w[2], tcw: w[3], clip: ta.clip }
+            if kind == 5u32 {
+                ta.face = argb(w[4])
+                ta.offset = argb(w[5])
+            } else if ((pcw >> 4u32) & 3u32) == 2u32 && (list & 1u32) == 0u32 {
+                if (pcw & 12u32) == 12u32 || (pcw & 64u32) != 0u32 { ta.first = .Some(w) }
+                else { ta.face = floats(w, 4u64) }
+            }
+        }
+        7u32 => {
+            let ctrl = ta.mat.pcw
+            if (ctrl >> 29u32) == 5u32 || (ta.mat.list & 1u32) != 0u32 ||
+                (ctrl & 0x38u32) == 0x18u32 || (ctrl & 0x48u32) == 0x48u32 {
+                ta.first = .Some(w)
+            } else if ctrl != 0u32 { ta.strip(w, [0u32; 8]) }
+        }
+        _ => {}
+    }
+    0u32
+}
+
+fn RuntimeState.submit(mut s: RuntimeState, packet: [u32; 8]) {
+    let irq = s.pvr.ta.packet(packet)
+    if irq != 0u32 { s.raise_irq(irq) }
+}

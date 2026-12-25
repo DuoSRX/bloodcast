@@ -1,0 +1,455 @@
+namespace bc_runtime
+
+priv const SQ: u32 = 0xE000_0000u32
+priv const QACR0: u32 = 0xFF00_0038u32
+priv const START: u32 = 0xA05F_8014u32
+priv const WHITE: u32 = 0xFFFF_FFFFu32
+priv const BLACK: u32 = 0xFF00_0000u32
+
+priv fn pixel(bytes: [u8], stride: u32, x: u32, y: u32) -> u32 {
+    std.bytes.load_u32_le(bytes, (y * stride + x).to_u64() * 4u64)
+}
+
+priv fn vertex(x: f32, y: f32, color: u32, last: bool) -> [u32; 8] {
+    let u = (x - 8.0f32) / 64.0f32
+    let v = (y - 8.0f32) / 64.0f32
+    let flags = if last { 0xF000_0000u32 } else { 0xE000_0000u32 }
+    [flags, std.f32.to_bits(x), std.f32.to_bits(y), 0x3F80_0000u32,
+        std.f32.to_bits(u), std.f32.to_bits(v), color, 0u32]
+}
+
+priv fn strip() -> [[u32; 8]; 6] {
+    // Gouraud, texture, GEQUAL, modulate RGBA, 8x8 twiddled RGB565.
+    let header = [0x8000_000Au32, 0xC000_0000u32, 192u32, 0x0800_0000u32, 0u32, 0u32, 0u32, 0u32]
+    [header, vertex(8.0f32, 8.0f32, 0xFFFF_0000u32, false), vertex(72.0f32, 8.0f32, 0xFF00_FF00u32, false),
+        vertex(8.0f32, 72.0f32, 0xFF00_00FFu32, false), vertex(72.0f32, 72.0f32, WHITE, true), [0u32; 8]]
+}
+
+priv fn texture() needs { bc_core.Pvr } fails { bc_core.GuestTrap } {
+    for i in 0u32..32u32 { bc_core.Pvr.vram_write32(i * 4u32, WHITE)? }
+    bc_core.Pvr.vram_write32(0u32, 0xFFFF_001Fu32)?
+}
+
+test "PREF strip, render completion, projection, 2x and 4x scaling and wireframe" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    provide { Bus.Live(m.rt), Pvr.Live(m.rt), Input.Live(m.rt), Audio.Live(m.rt) } {
+        assert bc_core.mem_read_u32(m.ram, 0xA05F_8000u32)? == 0x17FD_11DBu32
+        assert bc_core.Pvr.reg_read(PVR_REVISION)? == 17u32
+        texture()?
+        bc_core.mem_write_u32(mut m.ram, QACR0, 0x10u32)?
+        for packet in strip() {
+            for i in 0u64..8u64 { bc_core.mem_write_u32(mut m.ram, SQ + i.to_u32() * 4u32, packet[i])? }
+            bc_core.mem_pref(mut m.ram, SQ)?
+        }
+        bc_core.mem_write_u32(mut m.ram, START, WHITE)?
+        assert (bc_core.Bus.read32(SB_ISTNRM)? & 135u32) == 135u32
+        bc_core.Pvr.reg_write(PVR_TA_LIST_INIT, 0x8000_0000u32)?
+    }
+    let frame = m.framebuffer_rgba()
+    assert frame.len() == 1228800u64
+    assert pixel(frame, 640u32, 24u32, 24u32) == 0xFF42_427Cu32
+    assert pixel(frame, 640u32, 8u32, 8u32) == 0xFF02_0000u32
+    assert pixel(frame, 640u32, 71u32, 71u32) == 0xFFFD_FDFBu32
+    m.enhancements.widescreen_16_9 = true
+    m.render_into(mut frame)
+    assert frame.len() == 854u64 * 480u64 * 4u64
+    assert pixel(frame, 854u32, 24u32, 24u32) == BLACK
+    assert pixel(frame, 854u32, 131u32, 24u32) == 0xFF42_427Cu32
+    m.enhancements.widescreen_16_9 = false
+    m.enhancements.res_scale = 2u8
+    m.render_into(mut frame)
+    assert frame.len() == 1280u64 * 960u64 * 4u64
+    assert pixel(frame, 1280u32, 48u32, 48u32) == 0xFF41_417Eu32
+    m.enhancements.res_scale = 4u8
+    m.render_into(mut frame)
+    assert frame.len() == 2560u64 * 1920u64 * 4u64
+    assert pixel(frame, 2560u32, 96u32, 96u32) == 0xFF40_407Fu32
+    m.enhancements = bc_core.Enhancements { wireframe: true }
+    m.render_into(mut frame)
+    assert pixel(frame, 640u32, 8u32, 21u32) == 0xFF3C_14DCu32
+    assert pixel(frame, 640u32, 24u32, 24u32) == 0xFF42_427Cu32
+    pvr_pipeline().validate()?
+    pvr_pipeline(true).validate()?
+}
+
+test "RGB565 direct framebuffer with 320x240 scanout and PNG" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    provide { Bus.Live(m.rt), Pvr.Live(m.rt), Audio.Live(m.rt) } {
+        bc_core.Pvr.reg_write(PVR_FB_R_CTRL, 5u32)?
+        bc_core.Pvr.reg_write(PVR_FB_R_SOF1, 2048u32)?
+        bc_core.Pvr.reg_write(PVR_FB_R_SIZE, 159u32 | (239u32 << 10u32) | (1u32 << 20u32))?
+        bc_core.mem_write_u16(mut m.ram, 0xA500_0800u32, 0xF800u16)?
+        bc_core.mem_write_u16(mut m.ram, 0xA500_0802u32, 0x07E0u16)?
+        bc_core.mem_write_u16(mut m.ram, 0xA500_0A80u32, 0x001Fu16)?
+    }
+    let pixels = m.framebuffer_rgba()
+    assert pixel(pixels, 640u32, 1u32, 1u32) == 0xFF00_00FFu32
+    assert pixel(pixels, 640u32, 2u32, 0u32) == 0xFF00_FF00u32
+    assert pixel(pixels, 640u32, 0u32, 2u32) == 0xFFFF_0000u32
+    let png = m.framebuffer_png()?
+    assert std.bytes.eq(png[..8], [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    assert std.bytes.load_u32_be(png, 16u64) == 640u32
+}
+
+priv fn setup_maple(mut ram: bc_core.GuestRam) fails { bc_core.GuestTrap } {
+    let chain = [0u32, 0x0C00_2000u32, 0x2001u32, 0x700u32,
+        1u32, 0x0C00_2100u32, 0x0100_2009u32, FT0_CONTROLLER,
+        0x8000_0000u32, 0x0C00_2120u32, 0x2005u32]
+    for i in 0u64..chain.len() { ram.write_ram_u32(0x1000u32 + i.to_u32() * 4u32, chain[i])? }
+}
+
+test "Maple DMA chained info, GetCondition and Reset" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.set_pad(0u8, bc_core.PadState { buttons: 0xFFF3u16, joy_x: 3u8, joy_y: 205u8, l_trigger: 11u8, r_trigger: 64u8 })
+    setup_maple(mut m.ram)?
+    provide { Bus.Live(m.rt), Pvr.Live(m.rt), Input.Live(m.rt), Audio.Live(m.rt) } {
+        bc_core.mem_write_u32(mut m.ram, 0xA05F_6C04u32, 0x0C00_1000u32)?
+        bc_core.mem_write_u32(mut m.ram, 0xA05F_6C18u32, 1u32)?
+        assert bc_core.Bus.read32(bc_core.HOLLY_SB_MDST)? == 0u32
+        assert bc_core.Bus.read32(SB_ISTNRM)? == 0x1000u32
+    }
+    assert m.ram.read_ram_u32(0x2000u32)? == 0x1C20_0005u32
+    assert m.ram.read_ram_u32(0x2004u32)? == FT0_CONTROLLER
+    assert m.ram.read_ram_u32(0x2100u32)? == 0x0320_0008u32
+    assert m.ram.read_ram_u32(0x2104u32)? == FT0_CONTROLLER
+    assert m.ram.read_ram_u32(0x2108u32)? == 0x0B40_FFF3u32
+    assert m.ram.read_ram_u32(0x210Cu32)? == 0x8080_CD03u32
+    assert m.ram.read_ram_u32(0x2120u32)? == 0x0020_0007u32
+}
+
+test "AICA looping PCM16, key off and finite stereo" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    provide { Audio.Live(m.rt) } {
+        bc_core.Audio.ram_write32(0x100u32, 0xC000_4000u32)?
+        bc_core.Audio.reg_write(4u32, 0x100u32)?
+        bc_core.Audio.reg_write(12u32, 2u32)?
+        bc_core.Audio.reg_write(0x24u32, 0x0F00u32)?
+        bc_core.Audio.reg_write(0u32, 0xC200u32)?
+        let buf = m.mix_audio_frames(256u64)
+        assert buf.frames() == 256u64 && buf.all_finite() && buf.sample_rate == 48000u32
+        assert buf.samples[0] == 0.5f32 && buf.samples[1] == 0.5f32
+        assert buf.samples[4] == -0.5f32 && std.f32.abs(buf.samples[511]) == 0.5f32
+        bc_core.Audio.reg_write(0u32, 0x8000u32)?
+        let silent = m.mix_audio_frames(16u64)
+        for x in silent.samples { assert x == 0.0f32 }
+    }
+}
+
+test "SCIF console and transmit ready flags" {
+    let rt = Runtime.new()
+    defer rt.release()
+    provide { Bus.Live(rt) } {
+        for b in b"Hello Bloodcast\n" { bc_core.Bus.write8(SCFTDR2, b)? }
+        bc_core.Bus.write16(0xFFE8_0010u32, 0u16)?
+        assert bc_core.Bus.read16(0xFFE8_0010u32)? == 0x60u16
+    }
+    assert rt.scif_output() == "Hello Bloodcast\n"
+}
+
+test "SH4 guest writes texture, queues a strip, reads Maple, prints and renders" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    // Guest uses r1 as a packet stream, r2 as SQ0. The host supplies
+    // register arguments and data, all MMIO writes execute on the SH-4.
+    let code: Vec<u16> = [0x2432u16, 0x2EF2u16] // mov.l r3,@r4 / mov.l r15,@r14
+    for _ in 0u64..6u64 {
+        for j in 0u16..8u16 {
+            code.push(0x6016u16) // mov.l @r1+,r0
+            code.push(0x1200u16 | j) // mov.l r0,@(j*4,r2)
+        }
+        code.push(0x0283u16) // pref @r2
+    }
+    code.push(0x2652u16) // mov.l r5,@r6 (MDSTAR)
+    code.push(0x2872u16) // mov.l r7,@r8 (MDST)
+    code.push(0x5DC2u16) // mov.l @(8,r12),r13
+    code.push(0x29B0u16) // mov.b r11,@r9 (SCIF)
+    code.push(0x2A72u16) // mov.l r7,@r10 (STARTRENDER)
+    code.push(0x001Bu16) // sleep
+    let bytes: Vec<u8> = []
+    for op in code {
+        bytes.push((op & 255u16).to_u8())
+        bytes.push((op >> 8u16).to_u8())
+    }
+    m.load_bytes("guest.bin", bytes)?
+    m.cpu.r = [0u32, 0x8C00_3000u32, SQ, 0x10u32, QACR0, 0x0C00_1000u32, 0xA05F_6C04u32, 1u32,
+        0xA05F_6C18u32, SCFTDR2, START, 65u32, 0x8C00_2100u32, 0u32, 0xA400_0000u32, WHITE]
+    setup_maple(mut m.ram)?
+    m.set_pad(0u8, bc_core.PadState { buttons: 0xFFF3u16 })
+    let src = 0x3000u32
+    for packet in strip() {
+        for word in packet {
+            m.ram.write_ram_u32(src, word)?
+            src = src + 4u32
+        }
+    }
+    assert m.step_frame(1000u64)? == bc_core.StepExit.Continue
+    assert m.cpu.r[13] == 0xFFF3u32 && m.ram.qacr0 == 0x10u32
+    assert m.scif_output() == "A"
+    let pixels = m.framebuffer_rgba()
+    assert pixel(pixels, 640u32, 8u32, 8u32) == 0xFF02_02FBu32
+    assert pixel(pixels, 640u32, 24u32, 24u32) == BLACK
+    assert m.step_frame(2u64)? == bc_core.StepExit.Halt
+}
+
+test "channel 2 DMA drains six TA packets and raises W1C interrupt" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    let src = 0x3000u32
+    for packet in strip() {
+        for word in packet {
+            m.ram.write_ram_u32(src, word)?
+            src = src + 4u32
+        }
+    }
+    provide { Bus.Live(m.rt), Pvr.Live(m.rt) } {
+        texture()?
+        bc_core.Bus.write32(SAR2, 0x0C00_3000u32)?
+        bc_core.Bus.write32(SB_C2DSTAT, 0x1000_0000u32)?
+        bc_core.Bus.write32(SB_C2DLEN, 192u32)?
+        bc_core.Bus.write32(SB_C2DST, 1u32)?
+        assert !m.rt.tick(m.ram, 1u32)
+        assert bc_core.Bus.read32(SB_C2DST)? == 0u32
+        assert bc_core.Bus.read32(SAR2)? == 0x0C00_30C0u32
+        assert bc_core.Bus.read32(SB_ISTNRM)? == 0x0008_0080u32
+        bc_core.Bus.write32(SB_ISTNRM, 0x80u32)?
+        assert bc_core.Bus.read32(SB_ISTNRM)? == 0x0008_0000u32
+        bc_core.Pvr.reg_write(PVR_STARTRENDER, 1u32)?
+    }
+    assert pixel(m.framebuffer_rgba(), 640u32, 24u32, 24u32) == 0xFF42_427Cu32
+}
+
+test "TMU prescaler and raster status, 60 and 120 Hz live cadence" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    provide { Bus.Live(m.rt), Pvr.Live(m.rt) } {
+        bc_core.Bus.write32(0xFFD8_0008u32, 31u32)?
+        bc_core.Bus.write32(0xFFD8_000Cu32, 1u32)?
+        bc_core.Bus.write8(0xFFD8_0004u32, 1u8)?
+        assert !m.rt.tick(m.ram, 31u32)
+        assert bc_core.Bus.read32(0xFFD8_000Cu32)? == 0u32
+        assert !m.rt.tick(m.ram, 1u32)
+        assert bc_core.Bus.read32(0xFFD8_000Cu32)? == 31u32
+        assert bc_core.Bus.read16(0xFFD8_0010u32)? == 0x100u16
+        assert m.rt.tick(m.ram, 3050000u32)
+        assert bc_core.Bus.vblank_poll()
+        assert (bc_core.Pvr.reg_read(PVR_SPG_STATUS)? & 0x2000u32) != 0u32
+        assert (bc_core.Bus.read32(SB_ISTNRM)? & 8u32) != 0u32
+        assert !m.rt.tick(m.ram, 283302u32)
+        assert !bc_core.Bus.vblank_poll()
+        assert bc_core.Pvr.reg_read(PVR_SPG_STATUS)? == 0u32
+        m.enhancements.fps_cap = 120u16
+        assert m.frame_hz() == 120u64
+        let _ = m.step_frame_with(4000000u64, { mut cpu, mut _ram, _rt =>
+            cpu.cycles = cpu.cycles + 1000u64
+            bc_core.StepExit.Continue
+        })?
+        assert m.cpu.cycles == 1524000u64
+        assert bc_core.Bus.vblank_poll()
+    }
+}
+
+test "lifted dispatch falls back to interpreter and honors present" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.load_bytes("nop.bin", [9u8, 0u8, 27u8, 0u8])?
+    let _ = m.step_frame_with(20u64, { mut cpu, mut _ram, rt =>
+        if cpu.cycles == 0u64 { bc_core.StepExit.FallbackInterp { pc: cpu.pc } }
+        else {
+            provide { Pvr.Live(rt) } { bc_core.Pvr.present_frame() }
+            bc_core.StepExit.Continue
+        }
+    })?
+    assert m.cpu.pc == bc_core.DC_DEFAULT_ENTRY_PC + 2u32 && m.cpu.cycles == 2u64
+}
+
+test "twiddled rectangular texture, VQ codebook, YUV and 16-bit formats" {
+    assert twiddle(1u32, 0u32) == 2u32 && twiddle(0u32, 1u32) == 1u32
+    assert texel_index(10u32, 1u32, 16u32, 8u32, false) == 73u32
+    assert rgba(decode16(0xFC00u32, 0u32)) == 0xFF00_00FFu32
+    assert rgba(decode16(0x70AFu32, 2u32)) == 0x77FF_AA00u32
+    let p = PvrState.new()
+    p.vram[2048] = 7u8
+    p.vram[60] = 0xE0u8
+    p.vram[61] = 7u8
+    let mat = Material { tcw: 0x4800_0000u32 }
+    assert rgba(sample_texture(p.vram, mat, 0.125f32, 0.0f32)) == 0xFF00_FF00u32
+    mat.tcw = 0x1C00_0000u32
+    std.bytes.store_u32_le_slice(mut p.vram, 0u64, 0xFF80_4080u32)
+    assert rgba(sample_texture(p.vram, mat, 0.0f32, 0.0f32)) == 0xFF40_4040u32
+    assert rgba(sample_texture(p.vram, mat, 0.125f32, 0.0f32)) == WHITE
+}
+
+test "AICA PCM8 pan and stateful Yamaha ADPCM" {
+    let a = Aica.new()
+    a.ram[0] = 0x80u8
+    a.write(12u32, 2u32)
+    a.write(0x24u32, 0x0F0Fu32)
+    a.write(0u32, 0xC080u32)
+    let buf = a.mix_audio_frames(4u64)
+    assert buf.samples[0] == 0.0f32 && buf.samples[1] == -1.0f32
+    a.ram[0] = 0x77u8
+    a.write(0x24u32, 0x0F00u32)
+    a.write(0u32, 0xC300u32)
+    let adpcm = a.mix_audio_frames(6u64)
+    assert adpcm.samples[0] == 238.0f32 / 32768.0f32
+    assert adpcm.samples[0] == adpcm.samples[2] && adpcm.samples[4] > adpcm.samples[2]
+    assert adpcm.samples[6] == adpcm.samples[0]
+}
+
+test "Holly level 6 and TMU priority vector through INTEVT" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.load_bytes("nop.bin", [9u8, 0u8, 9u8, 0u8])?
+    m.cpu.vbr = 0x8C00_0000u32
+    m.cpu.set_sr(bc_core.SR_MD | 0x60u32)
+    provide { Bus.Live(m.rt), Pvr.Live(m.rt) } {
+        bc_core.Bus.write32(SB_IML6NRM, 1u32)?
+        bc_core.Pvr.reg_write(PVR_STARTRENDER, 1u32)?
+        let _ = m.step_frame(1u64)?
+        assert !m.cpu.bl_flag()
+        m.cpu.set_sr(bc_core.SR_MD)
+        let _ = m.step_frame(1u64)?
+        assert m.cpu.bl_flag() && m.cpu.rb_flag() && m.cpu.spc == 0x8C01_0004u32
+        assert m.cpu.pc == 0x8C00_0600u32 && bc_core.Bus.read32(INTEVT)? == 0x320u32
+        bc_core.Bus.write32(SB_ISTNRM, 7u32)?
+        bc_core.Bus.write16(IPRA, 0x9000u16)?
+        bc_core.Bus.write32(0xFFD8_000Cu32, 0u32)?
+        bc_core.Bus.write16(0xFFD8_0010u32, 0x20u16)?
+        bc_core.Bus.write8(TSTR, 1u8)?
+        m.cpu.set_sr(bc_core.SR_MD)
+        m.cpu.pc = bc_core.DC_DEFAULT_ENTRY_PC
+        let _ = m.step_frame_with(16u64, { mut cpu, mut _ram, _rt =>
+            cpu.cycles = cpu.cycles + 16u64
+            bc_core.StepExit.Continue
+        })?
+        assert bc_core.Bus.read32(INTEVT)? == 0x400u32 && m.cpu.bl_flag()
+    }
+}
+
+test "64-byte UV16 float color packets, depth rejection, source alpha and punch-through" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    provide { Pvr.Live(m.rt) } {
+        texture()?
+        let packets = strip()
+        let header = packets[0]
+        header[0] = 0x8000_001Bu32
+        bc_core.Pvr.ta_submit_32(header)?
+        for i in 1u64..4u64 {
+            let v = packets[i]
+            v[4] = 0x3F00_3F00u32
+            if i == 3u64 { v[0] = 0xF000_0000u32 }
+            bc_core.Pvr.ta_submit_32(v)?
+            bc_core.Pvr.ta_submit_32([0x3F80_0000u32, 0x3F80_0000u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32])?
+        }
+        bc_core.Pvr.ta_submit_32([0u32; 8])?
+        // Opaque green behind red, transparent cutout, then half-blue over red.
+        for list in [0u32, 4u32, 2u32] {
+            header[0] = 0x8000_0000u32 | (list << 24u32)
+            header[2] = 0x9410_0000u32
+            bc_core.Pvr.ta_submit_32(header)?
+            for i in 1u64..4u64 {
+                let v = packets[i]
+                v[3] = if list == 0u32 { 0x3F00_0000u32 } else { 0x4000_0000u32 }
+                v[6] = match list { 0u32 => 0xFF00_FF00u32, 4u32 => 0x0100_FF00u32, _ => 0x8000_00FFu32 }
+                if i == 3u64 { v[0] = 0xF000_0000u32 }
+                bc_core.Pvr.ta_submit_32(v)?
+            }
+            bc_core.Pvr.ta_submit_32([0u32; 8])?
+        }
+        bc_core.Pvr.reg_write(PVR_STARTRENDER, 1u32)?
+    }
+    assert pixel(m.framebuffer_rgba(), 640u32, 24u32, 24u32) == 0xFF80_007Fu32
+}
+
+test "sprite continuations, object list set and user tile clip" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    provide { Pvr.Live(m.rt) } {
+        bc_core.Pvr.ta_submit_32([0x4000_0000u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32])?
+        bc_core.Pvr.ta_submit_32([0x2000_0000u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32])?
+        bc_core.Pvr.ta_submit_32([0xA002_0000u32, 0xE000_0000u32, 0u32, 0u32, WHITE, 0u32, 0u32, 0u32])?
+        let one = 0x3F80_0000u32
+        let side = 0x4280_0000u32
+        bc_core.Pvr.ta_submit_32([0xF000_0000u32, 0u32, 0u32, one, side, 0u32, one, side])?
+        bc_core.Pvr.ta_submit_32([side, one, 0u32, side, 0u32, 0u32, 0u32, 0u32])?
+        bc_core.Pvr.reg_write(PVR_STARTRENDER, 1u32)?
+    }
+    let pixels = m.framebuffer_rgba()
+    assert pixel(pixels, 640u32, 10u32, 20u32) == WHITE
+    assert pixel(pixels, 640u32, 20u32, 10u32) == WHITE
+    assert pixel(pixels, 640u32, 32u32, 10u32) == BLACK
+}
+
+test "single-volume shadow darkens only receiver pixels" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    provide { Pvr.Live(m.rt) } {
+        bc_core.Pvr.reg_write(0x74u32, 0x180u32)?
+        bc_core.Pvr.ta_submit_32([0x8000_0080u32, 0xC000_0000u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32])?
+        bc_core.Pvr.ta_submit_32(vertex(0.0f32, 0.0f32, WHITE, false))?
+        bc_core.Pvr.ta_submit_32(vertex(128.0f32, 0.0f32, WHITE, false))?
+        bc_core.Pvr.ta_submit_32(vertex(0.0f32, 128.0f32, WHITE, true))?
+        bc_core.Pvr.ta_submit_32([0u32; 8])?
+        bc_core.Pvr.ta_submit_32([0x8100_0000u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32])?
+        let z = 0x4000_0000u32
+        let side = 0x4280_0000u32
+        bc_core.Pvr.ta_submit_32([0xF000_0000u32, 0u32, 0u32, z, side, 0u32, z, 0u32])?
+        bc_core.Pvr.ta_submit_32([side, z, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32])?
+        bc_core.Pvr.ta_submit_32([0u32; 8])?
+        bc_core.Pvr.reg_write(PVR_STARTRENDER, 1u32)?
+    }
+    let pixels = m.framebuffer_rgba()
+    assert pixel(pixels, 640u32, 24u32, 24u32) == 0xFF7F_7F7Fu32
+    assert pixel(pixels, 640u32, 48u32, 48u32) == WHITE
+}
+
+test "reciprocal depth selects UVs and bilinear taps straddle texel centers" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    provide { Pvr.Live(m.rt) } {
+        let packets = strip()
+        let header = packets[0]
+        header[2] = 0u32
+        // Affine u,v at (24.5,24.5) would select (2,2). Weighting B by
+        // four yields (4,1) instead. Only that texel is red.
+        bc_core.Pvr.vram_write32(64u32, 0xF800_0000u32)?
+        bc_core.Pvr.ta_submit_32(header)?
+        for i in 1u64..4u64 {
+            let v = packets[i]
+            if i == 2u64 { v[3] = 0x4080_0000u32 }
+            bc_core.Pvr.ta_submit_32(v)?
+        }
+        bc_core.Pvr.reg_write(PVR_STARTRENDER, 1u32)?
+    }
+    assert pixel(m.framebuffer_rgba(), 640u32, 24u32, 24u32) == 0xFF00_00FFu32
+    let p = PvrState.new()
+    std.bytes.store_u32_le_slice(mut p.vram, 0u64, 0x001F_F800u32)
+    let mat = Material { tsp: 0x2000u32, tcw: 0x0C00_0000u32 }
+    assert rgba(sample_texture(p.vram, mat, 0.125f32, 0.0625f32)) == 0xFF80_0080u32
+}
+
+test "direct display formats wrap at 8 MB and preserve ARGB" {
+    let p = PvrState.new()
+    std.bytes.store_u32_le_slice(mut p.vram, 0u64, 0x8812_3456u32)
+    assert display_pixel(p.vram, 0u32, 3u32) == 0x8856_3412u32
+    assert display_pixel(p.vram, 0u32, 2u32) == 0xFF56_3412u32
+    p.vram[8388607] = 0x7Cu8
+    assert display_pixel(p.vram, 8388606u32, 0u32) == 0xFF00_00FFu32
+    assert display_pixel(p.vram, 8388607u32, 2u32) == 0xFF7C_5634u32
+}
+
+test "GPU host accepts opaque and translucent pipelines and releases shader handles" {
+    provide { gpu.Gpu.Sim } {
+        let solid = create_pvr_pipeline()?
+        defer gpu.Gpu.destroy_render_pipeline(move solid)
+        let blended = create_pvr_pipeline(true)?
+        defer gpu.Gpu.destroy_render_pipeline(move blended)
+        assert gpu.SimGpuTape.live_pipelines() == 2u64
+        assert gpu.SimGpuTape.live_shaders() == 0u64
+    }
+}

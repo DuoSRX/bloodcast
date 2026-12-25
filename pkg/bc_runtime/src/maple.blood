@@ -1,0 +1,92 @@
+namespace bc_runtime
+
+// Maple payload words are big-endian on the wire, observed in little-endian RAM.
+pub const FT0_CONTROLLER: u32 = 0x0100_0000u32
+
+priv fn maple_text(mut ram: bc_core.GuestRam, addr: u32, size: u32, value: [u8]) {
+    for i in 0u32..size {
+        let c = if i.to_u64() < value.len() { value[i.to_u64()] } else { 32u8 }
+        ram.write_ram_u8(addr + i, c)
+    }
+}
+
+priv fn maple_reply(mut ram: bc_core.GuestRam, dst: u32, request: u32, function: u32, pad: bc_core.PadState)
+    fails { bc_core.GuestTrap }
+{
+    let address = ((request & 0xFF00u32) << 8u32) | ((request >> 8u32) & 0xFF00u32)
+    if (request & 0x3F00u32) != 0x2000u32 {
+        ram.write_ram_u32(dst, 0xFFFF_FFFFu32)?
+        return
+    }
+    match request & 255u32 {
+        1u32 => {
+            ram.write_ram_u32(dst, address | 0x1C00_0005u32)?
+            ram.write_ram_u32(dst + 4u32, FT0_CONTROLLER)?
+            ram.write_ram_u32(dst + 8u32, 0x000F_06FEu32)?
+            ram.write_ram_u32(dst + 12u32, 0u32)?
+            ram.write_ram_u32(dst + 16u32, 0u32)?
+            ram.write_ram_u16(dst + 20u32, 0x00FFu16)?
+            maple_text(mut ram, dst + 22u32, 30u32, b"Dreamcast Controller")
+            maple_text(mut ram, dst + 52u32, 60u32, b"Produced By or Under License From SEGA ENTERPRISES,LTD.")
+            ram.write_ram_u32(dst + 112u32, 0xF401_AE01u32)?
+        }
+        5u32 => ram.write_ram_u32(dst, address | 7u32)?
+        9u32 => {
+            if function != FT0_CONTROLLER {
+                ram.write_ram_u32(dst, address | 254u32)?
+                return
+            }
+            ram.write_ram_u32(dst, address | 0x0300_0008u32)?
+            ram.write_ram_u32(dst + 4u32, FT0_CONTROLLER)?
+            ram.write_ram_u16(dst + 8u32, pad.buttons)?
+            ram.write_ram_u8(dst + 10u32, pad.r_trigger)
+            ram.write_ram_u8(dst + 11u32, pad.l_trigger)
+            ram.write_ram_u8(dst + 12u32, pad.joy_x)
+            ram.write_ram_u8(dst + 13u32, pad.joy_y)
+            ram.write_ram_u16(dst + 14u32, 0x8080u16)?
+        }
+        _ => ram.write_ram_u32(dst, address | 253u32)?
+    }
+}
+
+// Each normal descriptor includes a receive address, frame header and N
+// payload words. Control descriptors (NOP/reset) consist of the tag alone.
+priv fn maple_chain(mut ram: bc_core.GuestRam, dma_addr: u32, pads: [bc_core.PadState; 4])
+    fails { bc_core.GuestTrap }
+{
+    let pos = dma_addr & bc_core.RAM_MASK
+    let limit = pos + bc_core.RAM_SIZE.to_u32()
+    while pos < limit {
+        let tag = ram.read_ram_u32(pos)?
+        pos = pos + 4u32
+        if (tag & 0x700u32) == 0u32 {
+            let dst = ram.read_ram_u32(pos)? & 0x00FF_FFE0u32
+            let req = ram.read_ram_u32(pos + 4u32)?
+            let len = tag & 255u32
+            let func = if len > 0u32 { ram.read_ram_u32(pos + 8u32)? } else { 0u32 }
+            let port = (tag >> 16u32) & 3u32
+            maple_reply(mut ram, dst, req, func, pads[port.to_u64()])?
+            pos = pos + 8u32 + len * 4u32
+        }
+        if (tag & 0x8000_0000u32) != 0u32 { return }
+    }
+    fail .HostFault { addr: dma_addr, code: 1u32 }
+}
+
+pub layer Input.Live(rt: view Runtime): bc_core.Input {
+    fn poll_pad(port: u8) -> bc_core.PadState {
+        if port >= 4u8 { return bc_core.PadState {} }
+        rt.access({ mut s => s.pads[port.to_u64()] })
+    }
+
+    fn maple_dma(mut ram: bc_core.GuestRam, dma_addr: u32) fails { bc_core.GuestTrap } {
+        let pads = rt.access({ mut s => s.pads })
+        defer rt.access({ mut s => s.store(bc_core.HOLLY_SB_MDST, 0u32) })
+        maple_chain(mut ram, dma_addr, pads)?
+        rt.access({ mut s => s.raise_irq(0x1000u32) })
+    }
+}
+
+pub fn Runtime.set_pad(rt: Runtime, port: u8, pad: bc_core.PadState) {
+    if port < 4u8 { rt.access({ mut s => s.pads[port.to_u64()] = pad }) }
+}
