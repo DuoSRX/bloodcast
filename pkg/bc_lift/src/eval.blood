@@ -117,6 +117,14 @@ fn linear(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, inst: bc_sh4.Ins
     .Continue
 }
 
+fn slot_privileged(inst: bc_sh4.Inst) -> bool {
+    match inst {
+        .Rte | .Sleep | .Ldtlb => true
+        .Ldc { reg, .. } | .Stc { reg, .. } => reg != bc_sh4.Special.Gbr
+        _ => false
+    }
+}
+
 @overflow(wrap)
 fn transfer(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, inst: bc_sh4.Inst,
     block: bc_core.BasicBlock, i: u64) -> bc_core.StepExit
@@ -190,7 +198,9 @@ fn transfer(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, inst: bc_sh4.I
         }
         let raw = bc_core.mem_read_u16(ram, cpu.pc)?
         let slot = bc_sh4.decode(raw, cpu.fpscr)
-        if slot.is_illegal_in_delay_slot() { fail bc_core.GuestTrap.DelaySlotIllegal { pc: cpu.pc, raw } }
+        if slot.is_illegal_in_delay_slot() || (!cpu.md_flag() && slot_privileged(slot)) {
+            fail bc_core.GuestTrap.DelaySlotIllegal { pc: cpu.pc, raw }
+        }
         let result = if i + 1u64 < block.insns.len() && block.insns[i + 1u64].raw == raw {
             linear(mut cpu, mut ram, slot, raw)?
         } else { bc_sh4.step(mut cpu, mut ram)? }

@@ -49,22 +49,25 @@ fn fixture_image() -> bc_core.BinaryImage {
     image
 }
 
+// Compare a generated fixture with fresh emitter output, or rewrite it.
+fn fixture_current(name: str, source: str) -> bool
+    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed }
+{
+    let path = if std.sys.Fs.exists("pkg/bc_lift")? { "pkg/bc_lift/src/$name" } else { "src/$name" }
+    if std.sys.Env.var("BC_UPDATE_LIFT_FIXTURE") == Option.Some("1") {
+        std.sys.write_text(path, source)?
+        return true
+    }
+    std.sys.Fs.read_text(path)? == source
+}
+
 test "compiled fixture is exactly the emitted program" {
     let ram = test_ram()
     let image = fixture_image()
     bc_core.load_image_into_ram(image, mut ram)?
     let prog = recover_program(image, ram)?
     let source = emit_program(prog, ram, "bc_lift.fixture")
-    provide { std.sys.Host } {
-        let path = if std.sys.Fs.exists("pkg/bc_lift")? {
-            "pkg/bc_lift/src/fixture_tests.blood"
-        } else { "src/fixture_tests.blood" }
-        if std.sys.Env.var("BC_UPDATE_LIFT_FIXTURE") == Option.Some("1") {
-            std.sys.write_text(path, source)?
-        } else {
-            assert std.sys.Fs.read_text(path)? == source
-        }
-    }
+    provide { std.sys.Host } { assert fixture_current("fixture_tests.blood", source)? }
     assert prog.functions.len() == 12u64
 }
 

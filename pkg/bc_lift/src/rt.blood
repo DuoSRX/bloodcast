@@ -146,6 +146,15 @@ pub fn step_fallback(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc
     bc_sh4.step(mut cpu, mut ram)?
 }
 
+/// Step one straight-line instruction that has no inline lowering. This is a
+/// plain statement at the call site: Blood nests the scope after every `let`,
+/// so a long run of `let _ = step_fallback(..)?` exceeds the compiler's
+/// nesting limit.
+pub fn step_linear(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam)
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input } fails { bc_core.GuestTrap }
+{
+    let _ = bc_sh4.step(mut cpu, mut ram)?
+}
 // The reference arithmetic kernels are private to bc_sh4. Use its public
 // single-step interface for precision/exception-sensitive arithmetic (including
 // FMAC, FIPR and FTRV). Transfers and bank changes below operate on raw bits,
@@ -154,6 +163,12 @@ pub fn step_fallback(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc
 pub fn fpu_step(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, raw: u16)
     needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input } fails { bc_core.GuestTrap }
 {
+    if raw == 0xFFFDu16 {
+        if cpu.in_delay_slot {
+            fail bc_core.GuestTrap.DelaySlotIllegal { pc: cpu.pc, raw }
+        }
+        fail bc_core.GuestTrap.IllegalInstruction { pc: cpu.pc, raw }
+    }
     let inst = bc_sh4.decode(raw, cpu.fpscr)
     if cpu.in_delay_slot && inst is .Unknown { .. } {
         fail bc_core.GuestTrap.DelaySlotIllegal { pc: cpu.pc, raw }

@@ -152,11 +152,22 @@ fn emit_linear(mut out: FunctionSource, slot: bc_core.InsnSlot) {
     }
     if text != "" { line(mut out, text) }
     else if !(inst is .Nop) {
-        line(mut out, "let _ = $STEP")
+        line(mut out, "bc_lift.rt.step_linear(mut cpu, mut ram)?")
         return
     }
     retire(mut out)
     if !slot.is_delay_slot { line(mut out, "cpu.pc = ${literal(slot.pc + 2u32)}") }
+}
+
+// Traps, halts and transfers that cannot complete their slot leave the
+// function through the interpreter, which owns their exact exit state.
+fn interpreted(block: bc_core.BasicBlock, i: u64) -> bool {
+    let inst = decode_static(block.insns[i].raw)
+    if inst is .Unknown { .. } | .Trapa { .. } | .Sleep { return true }
+    if !inst.has_delay_slot() { return false }
+    if i + 1u64 >= block.insns.len() { return !(block.term is .CondBranch { .. }) }
+    let slot = decode_static(block.insns[i + 1u64].raw)
+    slot.is_illegal_in_delay_slot() || slot is .Sleep || slot_privileged(slot)
 }
 
 @overflow(wrap)
@@ -166,18 +177,17 @@ fn emit_transfer(mut out: FunctionSource, block: bc_core.BasicBlock, i: u64, hin
     let link = literal(pc + 4u32)
     let inst = bc_sh4.decode_default(branch.raw)
     let delayed = inst.has_delay_slot()
+    if delayed && i + 1u64 >= block.insns.len() {
+        // Only a taken /S executes the next word as a slot, where it is illegal.
+        let condition = if inst is .BtS { .. } { "cpu.t_flag()" } else { "!cpu.t_flag()" }
+        line(mut out, "if $condition { return $STEP }")
+        retire(mut out)
+        line(mut out, "cpu.pc = ${literal(block.end_pc)}")
+        leave(mut out, block)
+        return
+    }
     if delayed {
-        if i + 1u64 >= block.insns.len() {
-            line(mut out, "return $STEP")
-            return
-        }
         let slot = block.insns[i + 1u64]
-        let op = decode_static(slot.raw)
-        if op.is_illegal_in_delay_slot() || op is .Sleep {
-            comment(mut out, slot, hint)
-            line(mut out, "return $STEP")
-            return
-        }
         line(mut out, "if ram.read_ram_u16(${literal(slot.pc)})? != ${opcode(slot.raw)} { return $STEP }")
     }
     let conditional = block.term is .CondBranch { .. }
@@ -246,14 +256,13 @@ fn emit_transfer(mut out: FunctionSource, block: bc_core.BasicBlock, i: u64, hin
         .Bsrf { .. } | .Jsr { .. } => line(mut out, "return .IndirectCall { target, ret_pc: $link }")
         .Rts | .Rte => line(mut out, "return .Return { target }")
         .Braf { .. } | .Jmp { .. } => {
+            let local = std.Set.new<u32>()
             if block.term is .IndirectJump { table: .Some(table), .. } {
-                let seen = std.Set.new<u32>()
+                for dest in table.targets { if out.local.contains(dest) { let _ = local.insert(dest) } }
+            }
+            if !local.is_empty() {
                 line(mut out, "match target {")
-                for dest in table.targets {
-                    if out.local.contains(dest) && seen.insert(dest) {
-                        line(mut out, "    ${literal(dest)} => continue(target)")
-                    }
-                }
+                for dest in local.items_view() { line(mut out, "    ${literal(dest)} => continue(target)") }
                 line(mut out, "    _ => return .IndirectJump { target }")
                 line(mut out, "}")
             } else { line(mut out, "return .IndirectJump { target }") }
@@ -267,12 +276,17 @@ fn emit_transfer(mut out: FunctionSource, block: bc_core.BasicBlock, i: u64, hin
     }
 }
 
+// Continue at the next sequential instruction.
+fn leave(mut out: FunctionSource, block: bc_core.BasicBlock) {
+    line(mut out, if out.local.contains(block.end_pc) { "continue(cpu.pc)" } else { "return .Continue" })
+}
+
 fn emit_block(mut out: FunctionSource, block: bc_core.BasicBlock, hint: u32) {
     for i in 0u64..block.insns.len() {
         let slot = block.insns[i]
         let inst = decode_static(slot.raw)
         comment(mut out, slot, hint)
-        if inst is .Unknown { .. } | .Trapa { .. } | .Sleep {
+        if interpreted(block, i) {
             line(mut out, "return $STEP")
             return
         }
@@ -286,8 +300,7 @@ fn emit_block(mut out: FunctionSource, block: bc_core.BasicBlock, hint: u32) {
         emit_linear(mut out, slot)
     }
     if block.term is .Unresolved { .. } { line(mut out, "return .FallbackInterp { pc: cpu.pc }") }
-    else if out.local.contains(block.end_pc) { line(mut out, "continue(cpu.pc)") }
-    else { line(mut out, "return .Continue") }
+    else { leave(mut out, block) }
 }
 
 /// The IR owns the instruction snapshot. Data, FPSCR and code guards use

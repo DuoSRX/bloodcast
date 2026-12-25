@@ -31,16 +31,21 @@ fn span(mut coverage: bc_core.LiftCoverage, start: u32, end: u32, kind: bc_core.
     coverage.spans.push(bc_core.CoverageSpan { start_addr: start, end_addr: end, kind })
 }
 
+// Segment sizes are untrusted, so clamp to the last representable address.
+fn end_address(start: u32, size: u64) -> u32 {
+    std.num.min(start.to_u64() + size, 0xFFFF_FFFFu64).to_u32()
+}
+
 fn build_coverage(mut coverage: bc_core.LiftCoverage, functions: Vec<bc_core.FunctionIr>,
     image: bc_core.BinaryImage, tables: Vec<bc_core.CoverageSpan>)
 {
     let events: Vec<Boundary> = []
     for seg in image.segments {
-        let end = seg.vaddr + seg.data.len().to_u32()
+        let end = end_address(seg.vaddr, seg.data.len())
         let kind: bc_core.CoverageKind = if seg.executable { .UnreachedCode }
             else if seg.writable { .WritableData } else { .ReadOnlyData }
         mark(mut events, seg.vaddr, end, kind)
-        mark(mut events, end, seg.vaddr + seg.mem_size, .Bss)
+        mark(mut events, end, end_address(seg.vaddr, seg.mem_size.to_u64()), .Bss)
     }
     for func in functions {
         for block in func.blocks {
