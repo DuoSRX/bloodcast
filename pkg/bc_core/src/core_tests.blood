@@ -130,3 +130,34 @@ test "load_image_into_ram_and_bss" {
         assert mem_read_u32(ram, 0x8C01_0004u32)? == 0u32
     }
 }
+
+test "load_image_rejects_bss_wrapping_past_16mb" {
+    provide { StubHw } {
+        let ram = GuestRam.new()
+        mem_write_u32(mut ram, 0x8C00_0000u32, 0xCAFE_BABEu32)?
+
+        let seg = Segment {
+            name: ".data"
+            vaddr: 0x8CFF_FFFCu32
+            mem_size: 8u32
+            writable: true
+            data: [1u8, 2u8, 3u8, 4u8]
+        }
+        let img = BinaryImage {
+            name: "wrap.elf"
+            format: BinaryFormat.Elf32Sh4
+            entry_pc: 0x8C01_0000u32
+            segments: [move seg]
+        }
+        let failed = try {
+            load_image_into_ram(img, mut ram)?
+            false
+        } catch {
+            GuestTrap.UnmappedWrite { .. } => true
+            _ => ?
+        }
+        assert failed
+        // RAM offset 0 must not have been clobbered
+        assert mem_read_u32(ram, 0x8C00_0000u32)? == 0xCAFE_BABEu32
+    }
+}

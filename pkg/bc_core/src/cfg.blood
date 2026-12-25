@@ -124,25 +124,25 @@ pub struct ProgramGraph {
 /// Loads all segments of a `BinaryImage` into `GuestRam` (zero-filling BSS tails).
 pub fn load_image_into_ram(image: BinaryImage, mut ram: GuestRam) fails { GuestTrap } {
     for seg in image.segments {
-        if seg.data.len() > 0u64 {
-            ram.load_segment(seg.vaddr, seg.data)?
-        }
         let data_len = seg.data.len()
         let mem_len = seg.mem_size.to_u64()
+        let total_len = if mem_len > data_len { mem_len } else { data_len }
+        if total_len == 0u64 {
+            continue
+        }
+        let base_off = match classify_addr(seg.vaddr) {
+            AddrSpace.MainRam { offset } => offset.to_u64()
+            _ => fail GuestTrap.UnmappedWrite { addr: seg.vaddr, size: 1u8 }
+        }
+        if base_off + total_len > RAM_SIZE {
+            fail GuestTrap.UnmappedWrite { addr: seg.vaddr, size: 1u8 }
+        }
+        for i in 0u64..data_len {
+            ram.data[base_off + i] = seg.data[i]
+        }
         if mem_len > data_len {
-            let bss_start = seg.vaddr + data_len.to_u32()
-            let bss_len = mem_len - data_len
-            match classify_addr(bss_start) {
-                AddrSpace.MainRam { offset } => {
-                    let start = offset.to_u64()
-                    if start + bss_len > RAM_SIZE {
-                        fail GuestTrap.UnmappedWrite { addr: bss_start, size: 1u8 }
-                    }
-                    for i in 0u64..bss_len {
-                        ram.data[start + i] = 0u8
-                    }
-                }
-                _ => fail GuestTrap.UnmappedWrite { addr: bss_start, size: 1u8 }
+            for i in data_len..mem_len {
+                ram.data[base_off + i] = 0u8
             }
         }
     }
