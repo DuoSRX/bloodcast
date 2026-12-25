@@ -1,0 +1,258 @@
+namespace bc_cli
+
+// SPDX-License-Identifier: MIT
+// A freestanding SH-4 program. All addresses and vertices go through guest
+// instructions and the Dreamcast bus. The host has no demo-specific hooks.
+const TABLE: u32 = RODATA + 256u32
+const BANNER: u32 = TABLE + 16u32
+const TEXTURE: u32 = BANNER + 32u32
+const PCM: u32 = TEXTURE + 512u32
+const SCENE: u32 = PCM + 2048u32
+const NOP: u16 = 9u16
+const RTS: u16 = 11u16
+
+struct Branch {
+    at: u64
+    opcode: u16
+    label: str
+}
+
+struct Assembly {
+    code: Vec<u8> = []
+    pool: Vec<u8> = []
+    labels: Map<str, u32>
+    branches: Vec<Branch> = []
+    symbols: Vec<bc_core.Symbol> = []
+}
+
+fn Assembly.mark(mut a: Assembly, name: str) {
+    a.labels.insert(name.clone(), ENTRY + a.code.len().to_u32())
+}
+
+fn Assembly.function(mut a: Assembly, name: str) {
+    a.mark(name)
+    a.symbols.push(bc_core.Symbol { name: name.clone(), addr: ENTRY + a.code.len().to_u32(), size: 0u32 })
+}
+
+fn Assembly.emit(mut a: Assembly, words: [u16]) {
+    for w in words { a.code.push_u16_le(w) }
+}
+
+// MOV.L @(disp,PC),Rn with a nearby, non-executable constant pool.
+fn Assembly.literal(mut a: Assembly, reg: u16, value: u32) {
+    let base = (a.code.len() + 4u64) & 0xFFFF_FFFCu64
+    let disp = (768u64 + a.pool.len() - base) / 4u64
+    assert disp < 256u64 && a.pool.len() < 256u64
+    a.code.push_u16_le(0xD000u16 | (reg << 8u16) | disp.to_u16())
+    a.pool.push_u32_le(value)
+}
+
+fn Assembly.branch(mut a: Assembly, opcode: u16, label: str) {
+    a.branches.push(Branch { at: a.code.len(), opcode, label: label.clone() })
+    a.code.push_u16_le(opcode)
+}
+
+fn Assembly.call(mut a: Assembly, name: str) {
+    a.branch(0xB000u16, name)
+    a.emit([NOP])
+}
+
+fn Assembly.finish(mut a: Assembly) fails { std.NotFound } {
+    assert a.code.len() <= 768u64
+    for b in a.branches {
+        let dest = a.labels.get(b.label)? - ENTRY
+        let disp = (dest.to_i32() - b.at.to_i32() - 4i32) / 2i32
+        let mask = if b.opcode < 0xA000u16 { 255u16 } else { 4095u16 }
+        let half = (mask.to_i32() + 1i32) / 2i32
+        assert disp >= -half && disp < half
+        a.code.put_u16_le(b.at, b.opcode | (disp.to_u16() & mask))
+    }
+    let end = ENTRY + a.code.len().to_u32()
+    for i in 0u64..a.symbols.len() {
+        let index = a.symbols.len() - i - 1u64
+        let start = a.symbols[index].addr
+        a.symbols[index].size = end - start
+        end = start
+    }
+    a.pool.resize_u8(256u64, 0u8)
+    for name in ["ruby", "ice", "gold", "violet"] { a.pool.push_u32_le(a.labels.get(name)?) }
+    a.symbols.push(bc_core.Symbol { name: "palettes", addr: TABLE, size: 16u32, kind: .Object })
+    a.symbols.push(bc_core.Symbol { name: "controller", addr: DATA, size: 48u32, kind: .Object })
+}
+
+fn bootstrap(mut a: Assembly) {
+    a.function("_start")
+    a.literal(15u16, bc_core.DC_DEFAULT_STACK_PTR)
+    a.branch(0xA000u16, "main")
+    a.emit([NOP])
+    a.function("main")
+    a.literal(4u16, BANNER)
+    a.call("scif_puts")
+    a.call("init_pvr")
+    a.call("play_chime")
+    a.mark("frame")
+    a.call("poll_controller")
+    a.emit([0x8800u16]) // cmp/eq #0,r0 (no new A/B press)
+    a.branch(0x8900u16, "draw")
+    a.call("play_chime")
+    a.mark("draw")
+    a.call("render_frame")
+    a.branch(0xA000u16, "frame")
+    a.emit([NOP])
+
+    a.function("scif_puts")
+    a.literal(1u16, 0xFFE8_000Cu32)
+    a.literal(2u16, 0xFFE8_0010u32)
+    a.mark("serial")
+    a.emit([0x6021u16, 0xC820u16]) // wait for SCFSR2.TDFE
+    a.branch(0x8900u16, "serial")
+    a.emit([0x6044u16, 0x8800u16]) // mov.b @r4+,r0 / cmp/eq #0,r0
+    a.branch(0x8900u16, "done")
+    a.emit([0x2100u16, 0x6021u16, 0xC99Fu16]) // transmit then clear TDFE/TEND
+    a.branch(0xA000u16, "serial")
+    a.emit([0x2201u16]) // delay slot: mov.w r0,@r2
+    a.mark("done")
+    a.emit([RTS, NOP])
+}
+
+// Copy a counted sequence of longwords from ROM data to a device aperture.
+fn upload(mut a: Assembly, name: str, src: u32, dst: u32, count: u32) {
+    a.literal(1u16, src)
+    a.literal(2u16, dst)
+    a.literal(3u16, count)
+    a.mark(name)
+    a.emit([0x6016u16, 0x2202u16, 0x7204u16, 0x4310u16]) // load+, store, add #4, dt
+    a.branch(0x8B00u16, name)
+}
+
+fn devices(mut a: Assembly) {
+    a.function("init_pvr")
+    a.literal(1u16, 0xFF00_0038u32)
+    a.emit([0xE010u16, 0x2102u16, 0x1101u16]) // QACR0/1 -> TA FIFO
+    a.literal(1u16, 0xA05F_8040u32)
+    a.literal(0u16, 0x000D_0A22u32)
+    a.emit([0x2102u16])
+    upload(mut a, "texels", TEXTURE, 0xA400_0000u32, 128u32) // P2 alias of 0x04000000
+    upload(mut a, "samples", PCM, 0xA080_0000u32, 512u32)
+    a.emit([RTS, NOP])
+
+    a.function("play_chime")
+    a.literal(1u16, 0xA070_0000u32)
+    for pair in [(0u16, 0x8000u32), (3u16, 1024u32), (6u16, 0x6800u32),
+                 (9u16, 0x0F00u32), (0u16, 0xC000u32)] {
+        a.literal(0u16, pair.1)
+        a.emit([0x1100u16 | pair.0]) // key off, LEA, pitch (-3 octaves), level, key on
+    }
+    a.emit([RTS, NOP])
+}
+
+// R0 holds active-high button bits. Step four pixels while held, with
+// independent limits for each direction so the crystal stays on screen.
+fn move_axis(mut a: Assembly, bit: u16, delta: u16, limit: u32, skip: str) {
+    a.emit([0xC800u16 | bit]) // tst #mask,r0
+    a.branch(0x8900u16, skip)
+    a.literal(3u16, limit)
+    a.emit([0x3230u16]) // cmp/eq r3,r2
+    a.branch(0x8900u16, skip)
+    a.emit([0x7200u16 | delta])
+    a.mark(skip)
+}
+
+fn controller(mut a: Assembly) {
+    a.function("poll_controller")
+    a.literal(1u16, 0xA05F_6C04u32)
+    a.literal(2u16, DATA & 0x1FFF_FFFFu32)
+    a.emit([0x2122u16, 0xE201u16, 0x1124u16, 0x1125u16]) // MDSTAR, MDEN, MDST
+    a.mark("wait_dma")
+    a.emit([0x5015u16, 0xC801u16])
+    a.branch(0x8B00u16, "wait_dma")
+    a.literal(1u16, DATA | 0x2000_0000u32)
+    a.emit([0x501Au16, 0x6007u16, 0x5214u16]) // not GetCondition.buttons / load X
+    move_axis(mut a, 64u16, 252u16, 128u32, "left")
+    move_axis(mut a, 128u16, 4u16, 512u32, "right")
+    a.emit([0x1124u16, 0x5215u16])
+    move_axis(mut a, 16u16, 252u16, 144u32, "up")
+    move_axis(mut a, 32u16, 4u16, 320u32, "down")
+    a.emit([0x1125u16, 0x5217u16, 0x1107u16, 0x6227u16, 0x2029u16, RTS, 0xC906u16])
+}
+
+// R7 holds a palette XOR mask. R1 is the packet stream, R2 the queue,
+// R3 the count. Only crystal coordinates need the per-frame transform.
+fn render(mut a: Assembly, packets: u32, vertices: u32) {
+    a.function("render_frame")
+    a.literal(1u16, DATA | 0x2000_0000u32)
+    a.emit([0x5017u16, 0x4001u16, 0xC903u16, 0x4008u16]) // (buttons >> 1 & 3) * 4
+    a.literal(2u16, TABLE)
+    a.emit([0x032Eu16, 0x432Bu16, NOP]) // mov.l @(r0,r2),r3 / jmp @r3
+    for pair in [("ruby", 0u32), ("ice", 0x00FE_A5F0u32), ("gold", 0x0000_AC25u32),
+                 ("violet", 0x0050_28BFu32)] {
+        a.mark(pair.0)
+        a.literal(7u16, pair.1)
+        a.branch(0xA000u16, "rotate")
+        a.emit([NOP])
+    }
+    a.mark("rotate")
+    // Frame counter -> angle, FSCA FPUL,DR0. FR2/3 = center, FR4 = depth
+    // origin, FR5 = tilt, FR6 = hover amplitude.
+    a.emit([0x5016u16, 0x7001u16, 0x1106u16, 0x4018u16, 0x405Au16, 0xF0FDu16,
+        0x5014u16, 0x405Au16, 0xF22Du16, 0x5015u16, 0x405Au16, 0xF32Du16])
+    a.literal(0u16, std.f32.to_bits(512.0f32))
+    a.emit([0x405Au16, 0xF40Du16])
+    a.literal(0u16, std.f32.to_bits(0.32f32))
+    a.emit([0x405Au16, 0xF50Du16, 0xE00Cu16, 0x405Au16, 0xF62Du16, 0xF36Eu16])
+    a.literal(1u16, 0xA05F_8144u32) // TA_LIST_INIT
+    a.literal(0u16, 0x8000_0000u32)
+    a.emit([0x2102u16])
+    a.literal(1u16, SCENE)
+    a.literal(2u16, 0xE000_0000u32)
+    a.literal(3u16, packets)
+    a.mark("scenery")
+    for i in 0u16..8u16 { a.emit([0x6016u16, 0x1200u16 | i]) }
+    a.emit([0x0283u16, 0x4310u16]) // pref @r2 / dt r3
+    a.branch(0x8B00u16, "scenery")
+    a.literal(3u16, vertices)
+    a.mark("crystal")
+    a.emit([
+        0x6016u16, 0x2202u16, 0xF719u16, 0xF819u16, 0xF919u16, // PCW, x, y, z
+        0xFA7Cu16, 0xFA12u16, 0xFA9Eu16, 0xFA20u16, // X = x*cos + z*sin + cx
+        0xF912u16, 0xF702u16, 0xF971u16, // Z = z*cos - x*sin
+        0xFB9Cu16, 0xFB52u16, 0xF8B0u16, 0xF830u16, 0xF940u16, // Y += tilt*Z + cy
+        0xFA1Du16, 0x005Au16, 0x1201u16, // flds fr10,fpul / sts fpul,r0
+        0xF81Du16, 0x005Au16, 0x1202u16,
+        0xF91Du16, 0x005Au16, 0x1203u16,
+        0x6016u16, 0x1204u16, 0x6016u16, 0x1205u16,
+        0x6016u16, 0x207Au16, 0x1206u16, 0x6016u16, 0x1207u16, 0x0283u16, 0x4310u16])
+    a.branch(0x8B00u16, "crystal")
+    a.emit([0xE000u16])
+    for i in 0u16..8u16 { a.emit([0x1200u16 | i]) }
+    a.emit([0x0283u16]) // end of list
+    a.literal(1u16, 0xA05F_8014u32)
+    a.emit([0xE001u16, RTS, 0x2102u16]) // present exactly at the return boundary
+}
+
+fn build_demo() -> Vec<u8> fails { std.NotFound } {
+    let packets = backdrop()
+    let fixed = packets.len()
+    crystal(mut packets)
+    let a = Assembly { labels: Map.new() }
+    bootstrap(mut a)
+    devices(mut a)
+    controller(mut a)
+    render(mut a, fixed.to_u32(), (packets.len() - fixed).to_u32())
+    a.finish()?
+    a.pool.push_str("Bloodcast KOS Demo Ready\n")
+    a.pool.resize_u8((TEXTURE - RODATA).to_u64(), 0u8)
+    assets(mut a.pool)
+    assert RODATA + a.pool.len().to_u32() == SCENE
+    for packet in packets {
+        for word in packet { a.pool.push_u32_le(word) }
+    }
+    assert RODATA + a.pool.len().to_u32() <= DATA
+    let data: Vec<u8> = []
+    // Maple descriptor, position, frame counter, buttons and aligned reply.
+    for word in [0x8000_0001u32, 0x0C02_0020u32, 0x0100_2009u32, 0x0100_0000u32,
+                 320u32, 208u32, 18u32, 0u32, 0u32, 0u32, 0u32, 0u32] {
+        data.push_u32_le(word)
+    }
+    demo_elf(a.code, a.pool, data, a.symbols)
+}

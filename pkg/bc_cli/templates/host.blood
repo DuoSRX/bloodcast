@@ -1,0 +1,13 @@
+namespace game
+
+fn step(mut machine: bc_runtime.DreamcastMachine) -> bc_core.StepExit fails { bc_core.GuestTrap } {
+    let budget = 199999999u64 / machine.frame_hz() + 1u64
+    machine.step_frame_with(budget, { mut cpu, mut ram, rt =>
+        provide {
+            bc_runtime.Bus.Live(rt), bc_runtime.Pvr.Live(rt),
+            bc_runtime.Audio.Live(rt), bc_runtime.Input.Live(rt)
+        } {
+            game.lifted.dispatch(mut cpu, mut ram)?
+        }
+    })?
+}

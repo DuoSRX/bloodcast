@@ -1,0 +1,81 @@
+namespace bc_cli
+
+struct Usage { message: str }
+
+struct RunOptions {
+    frames: u64 = 1u64
+    png: str = ""
+    pad: u16 = 65535u16
+    enhancements: bc_core.Enhancements = bc_core.Enhancements {}
+    engine: str = ""
+}
+
+fn argument(args: [str], mut i: u64) -> str fails { Usage } {
+    let option = args[i]
+    i = i + 1u64
+    if i >= args.len() || args[i].is_empty() || args[i].starts_with("-") {
+        fail Usage { message: "Missing value after $option" }
+    }
+    args[i].clone()
+}
+
+fn pad_buttons(s: str) -> u16 fails { Usage } {
+    let bits = 0u16
+    for name in std.text.lower(s).split(",") {
+        let mask = match name {
+            "a" => 4u16
+            "b" => 2u16
+            "start" => 8u16
+            "up" => 16u16
+            "down" => 32u16
+            "left" => 64u16
+            "right" => 128u16
+            _ => fail Usage { message: "Unknown pad button $name" }
+        }
+        bits = bits | mask
+    }
+    bits ^ 65535u16
+}
+
+fn run_options(args: [str], compiled: bool) -> RunOptions fails { Usage } {
+    let run = RunOptions {}
+    let i = 0u64
+    while i < args.len() {
+        let opt = args[i]
+        match opt {
+            "--frames" => {
+                let value = argument(args, mut i)?
+                run.frames = std.num.parse_u64(value) ?? 0u64
+                if run.frames == 0u64 { fail Usage { message: "Expected a positive frame count" } }
+            }
+            "--png" => run.png = argument(args, mut i)?
+            "--pad" => run.pad = pad_buttons(argument(args, mut i)?)?
+            "--wireframe" => run.enhancements.wireframe = true
+            "--widescreen" => run.enhancements.widescreen_16_9 = true
+            "--scale" => run.enhancements.res_scale = match argument(args, mut i)? {
+                "1" => 1u8, "2" => 2u8, "4" => 4u8
+                _ => fail Usage { message: "Expected --scale 1, 2 or 4" }
+            }
+            "--fps" => run.enhancements.fps_cap = match argument(args, mut i)? {
+                "60" => 60u16, "120" => 120u16
+                _ => fail Usage { message: "Expected --fps 60 or 120" }
+            }
+            "--interp" | "--lifted" => {
+                if compiled || !run.engine.is_empty() { fail Usage { message: "Unexpected engine option $opt" } }
+                run.engine = opt.clone()
+            }
+            _ => fail Usage { message: "Unknown run option $opt" }
+        }
+        i = i + 1u64
+    }
+    run
+}
+
+fn save_frame(m: bc_runtime.DreamcastMachine, path: str) needs { std.sys.Fs }
+    fails { Usage, std.sys.IoError }
+{
+    if !path.is_empty() {
+        let bytes = m.framebuffer_png() ?? fail Usage { message: "PNG encoding failed" }
+        std.sys.Fs.write(path, bytes)?
+    }
+}

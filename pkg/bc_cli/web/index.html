@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bloodcast · Dreamcast player</title>
+<style>
+  :root { color-scheme: dark; --edge: #32303d; --muted: #aca8ba; --accent: #ff536d; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: radial-gradient(ellipse at 28% 10%, #241824, #100f16 64%);
+    color: #faf6f7; font: 15px system-ui, sans-serif; min-height: 100vh; }
+  main { width: min(1180px, 94%); margin: auto; padding: 4vh 0; }
+  header, nav, .row, .status { display: flex; gap: 10px; align-items: center; }
+  header { margin-bottom: 26px; }
+  h1 { font-size: 23px; letter-spacing: -1px; margin: 0 auto 0 0; }
+  h2, .label, small { font: 600 11px ui-monospace, monospace; text-transform: uppercase;
+    letter-spacing: 1.5px; color: var(--muted); }
+  h2 { margin: 0 0 18px; }
+  .status { color: #83edd1; font: 13px ui-monospace, monospace; }
+  .status::before { content: ""; background: currentColor; width: 7px; height: 7px;
+    border-radius: 50%; box-shadow: 0 0 12px currentColor; }
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 22px; }
+  .screen { min-width: 0; }
+  .video { background: #090710; border-radius: 12px; overflow: hidden; aspect-ratio: 4/3;
+    display: grid; place-items: center; border: 1px solid #454051; box-shadow: 0 14px 60px #0004; }
+  canvas { display: block; width: 100%; }
+  nav { padding: 14px 0; flex-wrap: wrap; }
+  output { margin-left: auto; color: var(--muted); font: 12px ui-monospace, monospace; }
+  aside { align-self: start; background: #1a1922; border-radius: 12px; border: 1px solid var(--edge); }
+  section { padding: 22px; }
+  section + section { border-top: 1px solid var(--edge); }
+  button, select { border-radius: 7px; font: 600 14px system-ui, sans-serif; color: inherit;
+    border: 1px solid #423f50; background: #282632; min-height: 37px; padding: 6px 12px; cursor: pointer; }
+  button:hover, select:hover { border-color: var(--muted); }
+  button:active, button.held, button[aria-pressed=true] { background: var(--accent); color: #170915; }
+  #pause { min-width: 84px; background: #f8edf1; color: #170915; }
+  :focus-visible { outline: 2px solid #83edd1; outline-offset: 3px; }
+  select { width: 96px; }
+  input { accent-color: var(--accent); width: 20px; height: 20px; cursor: pointer; }
+  .row { justify-content: space-between; min-height: 44px; }
+  .controls { display: flex; align-items: center; gap: 14px; justify-content: space-between; }
+  .pad { display: grid; grid-template-columns: repeat(3,36px); gap: 3px; }
+  .pad button, .action { user-select: none; touch-action: none; padding: 0; font-size: 17px; }
+  .pad button:first-child { grid-column: 2; }
+  .pad button:nth-child(2) { grid-column: 1; }
+  .pad button:nth-child(3) { grid-column: 3; }
+  .pad button:last-child { grid-column: 2; }
+  .action { border-radius: 50%; width: 43px; height: 43px; color: #ff8695; }
+  .action + .action { transform: translateY(-16px); }
+  p { font-size: 13px; color: var(--muted); line-height: 1.7; margin-bottom: 0; }
+  pre { color: #e6dae8; font: 13px/1.6 ui-monospace, monospace; white-space: pre-wrap;
+    overflow-wrap: anywhere; max-height: 9em; overflow: auto; margin: 0; }
+  @media (max-width: 840px) {
+    main { padding-top: 16px; }
+    header { margin-bottom: 14px; }
+    .layout { grid-template-columns: 1fr; gap: 6px; }
+    aside { display: flex; flex-wrap: wrap; }
+    section { flex: 1 1 245px; padding: 16px; }
+    section + section { border-top: 0; }
+    .controls { justify-content: space-around; }
+    small { display: none; }
+  }
+</style>
+<main>
+  <header>
+    <svg width="32" height="36" viewBox="0 0 32 36" aria-hidden="true">
+      <path fill="#ff536d" d="M16 0 31 18 16 36 1 18Z"/>
+      <path fill="#ffa4a9" d="M16 0 9 18H1Z"/><path fill="#a11240" d="M9 18H31L16 36Z"/>
+    </svg>
+    <h1>Bloodcast</h1><small>Dreamcast / SH-4</small>
+    <span class="status" id="status" role="status">Loading…</span>
+  </header>
+  <div class="layout">
+    <div class="screen">
+      <div class="video"><canvas width="640" height="480" aria-label="Dreamcast video"></canvas></div>
+      <nav aria-label="Playback">
+        <button id="pause">Pause</button><button id="reset">Reset</button>
+        <button id="sound" aria-pressed="false">Sound off</button>
+        <output id="stats"></output>
+      </nav>
+    </div>
+    <aside>
+      <section>
+        <h2>Maple · Port 1</h2>
+        <div class="controls">
+          <div class="pad">
+            <button data-bit="16" aria-label="Up">↑</button><button data-bit="64" aria-label="Left">←</button>
+            <button data-bit="128" aria-label="Right">→</button><button data-bit="32" aria-label="Down">↓</button>
+          </div>
+          <div><button class="action" data-bit="4">A</button> <button class="action" data-bit="2">B</button></div>
+        </div>
+        <p>Arrow keys to move · Z / X for A / B<br>Enter for Start · Gamepad supported</p>
+      </section>
+      <section>
+        <h2>Enhancements</h2>
+        <label class="row">Resolution <select id="scale"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
+        <label class="row">Frame cap <select id="fps"><option value="60">60 fps</option><option value="120">120 fps</option></select></label>
+        <label class="row">16:9 widescreen <input type="checkbox" id="wide"></label>
+        <label class="row">Wireframe <input type="checkbox" id="wire"></label>
+      </section>
+      <section>
+        <h2>SCIF console</h2>
+        <pre id="serial">Waiting for guest…</pre>
+      </section>
+    </aside>
+  </div>
+</main>
+<script type="module" src="./boot.js"></script>
+</html>

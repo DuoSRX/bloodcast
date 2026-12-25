@@ -1,0 +1,120 @@
+namespace game
+
+// One opaque i64 handle per machine. The host owns a single output allocation
+// in linear memory and supplies it as a checked mutable slice on each step.
+// These offsets leave room for UTF-8 replacement of every byte of the SCIF ring.
+const AUDIO: u32 = 196608u32
+const FB: u32 = AUDIO + 6400u32
+const CAPACITY: u32 = FB + 3416u32 * 1920u32 * 4u32
+
+linear struct Player {
+    machine: bc_runtime.DreamcastMachine
+    pixels: Vec<u8> = []
+    base: u32
+    serial: u32 = 0u32
+    samples: u32 = 0u32
+}
+
+fn close(move player: Player) {
+    let Player { machine, .. } = move player
+    machine.release()
+}
+
+@export("bc_output_size")
+pub fn bc_output_size() -> u32 { CAPACITY }
+
+@export("bc_init")
+pub fn bc_init(base: u32) -> u64 {
+    if base == 0u32 || base > 0xFFFF_FFFFu32 - CAPACITY { return 0u64 }
+    let machine = bc_runtime.DreamcastMachine.new()
+    let ready: Option<()> = try boot(mut machine)
+    if ready.is_none() {
+        machine.release()
+        return 0u64
+    }
+    let player = Player { machine, base }
+    match std.hot.try_box_new(move player) {
+        .Ok(handle) => handle
+        .Err(unused) => {
+            close(move unused)
+            0u64
+        }
+    }
+}
+
+@export("bc_release")
+pub fn bc_release(id: u64) { close(std.hot.box_into_inner<Player>(id)) }
+
+@export("bc_step_frame")
+pub fn bc_step_frame(id: u64, mut output: [u8]) -> u32 {
+    if output.len() < CAPACITY.to_u64() { return 0u32 }
+    let player = std.hot.box_take<Player>(id)
+    let status = step_into(mut player, mut output)
+    std.hot.box_put(id, move player)
+    status
+}
+
+fn step_into(mut p: Player, mut output: [u8]) -> u32 {
+    let result = try step(mut p.machine)
+    let .Ok(status) = result else { return 0u32 }
+    p.machine.render_into(mut p.pixels)
+    let _ = std.slice.copy_bytes(mut output[FB.to_u64()..], p.pixels)
+    let log = p.machine.scif_output()
+    p.serial = std.slice.copy_bytes(mut output[..AUDIO.to_u64()], log).to_u32()
+    let audio = p.machine.mix_audio_frames(48000u64 / p.machine.frame_hz())
+    p.samples = audio.samples.len().to_u32()
+    for i in 0u64..audio.samples.len() {
+        std.bytes.store_u32_le_slice(mut output, AUDIO.to_u64() + i * 4u64, std.f32.to_bits(audio.samples[i]))
+    }
+    if status is .Trap { .. } | .Halt { 2u32 } else { 1u32 }
+}
+
+@export("bc_set_pad")
+pub fn bc_set_pad(id: u64, buttons: u32) {
+    std.hot.with_box<Player, ()>(id, { p =>
+        p.machine.set_pad(0u8, bc_core.PadState { buttons: buttons.to_u16() })
+    })
+}
+
+@export("bc_set_enhancements")
+pub fn bc_set_enhancements(id: u64, wide: u32, scale: u32, fps: u32, wire: u32) {
+    std.hot.with_box_mut<Player, ()>(id, { mut p =>
+        p.machine.enhancements = bc_core.Enhancements {
+            widescreen_16_9: wide != 0u32, res_scale: scale.to_u8(),
+            fps_cap: fps.to_u16(), wireframe: wire != 0u32
+        }
+    })
+}
+
+@export("bc_fb_ptr")
+pub fn bc_fb_ptr(id: u64) -> u32 { std.hot.with_box<Player, u32>(id, { p => p.base + FB }) }
+
+@export("bc_fb_width")
+pub fn bc_fb_width(id: u64) -> u32 {
+    std.hot.with_box<Player, u32>(id, { p => bc_runtime.frame_size(p.machine.enhancements).width })
+}
+
+@export("bc_fb_height")
+pub fn bc_fb_height(id: u64) -> u32 {
+    std.hot.with_box<Player, u32>(id, { p => bc_runtime.frame_size(p.machine.enhancements).height })
+}
+
+@export("bc_scif_ptr")
+pub fn bc_scif_ptr(id: u64) -> u32 { std.hot.with_box<Player, u32>(id, { p => p.base }) }
+
+@export("bc_scif_len")
+pub fn bc_scif_len(id: u64) -> u32 { std.hot.with_box<Player, u32>(id, { p => p.serial }) }
+
+@export("bc_audio_ptr")
+pub fn bc_audio_ptr(id: u64) -> u32 { std.hot.with_box<Player, u32>(id, { p => p.base + AUDIO }) }
+
+@export("bc_audio_len")
+pub fn bc_audio_len(id: u64) -> u32 { std.hot.with_box<Player, u32>(id, { p => p.samples }) }
+
+@export("bc_wgsl_len")
+pub fn bc_wgsl_len() -> u32 { bc_runtime.PVR2_WGSL_SOURCE.len().to_u32() }
+
+@export("bc_wgsl")
+pub fn bc_wgsl(mut dst: [u8]) -> u32 {
+    std.slice.copy_bytes(mut dst, bc_runtime.PVR2_WGSL_SOURCE).to_u32()
+}

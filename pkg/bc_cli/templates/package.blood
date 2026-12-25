@@ -1,0 +1,10 @@
+Package {
+    name: "game"
+    TARGET
+    deps: [
+        Dep { name: "bc_core", source: .Path { path: "pkg/bc_core" } },
+        Dep { name: "bc_sh4", source: .Path { path: "pkg/bc_sh4" } },
+        Dep { name: "bc_lift", source: .Path { path: "pkg/bc_lift" } },
+        Dep { name: "bc_runtime", source: .Path { path: "pkg/bc_runtime" }, caps: [.Fs] }
+    ]
+}
