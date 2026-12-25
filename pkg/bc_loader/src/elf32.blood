@@ -1,0 +1,241 @@
+namespace bc_loader
+
+fn has_elf_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 4u64 && std.bytes.eq(bytes[..4u64], b"\x7fELF")
+}
+
+// Widen all file offsets before arithmetic. Each table is checked once,
+// including any padding beyond the standard ELF32 entry size.
+@derive(Copy)
+struct HeaderTable {
+    start: u64
+    stride: u64
+    count: u64
+}
+
+fn header_table(bytes: [u8], offset_field: u64, size_field: u64, minimum: u64)
+    -> HeaderTable fails { LoadError }
+{
+    let start = std.bytes.load_u32_le(bytes, offset_field).to_u64()
+    let stride = std.bytes.load_u16_le(bytes, size_field).to_u64()
+    let count = std.bytes.load_u16_le(bytes, size_field + 2u64).to_u64()
+    if count > 0u64 && (start < 52u64 || stride < minimum || start + stride * count > bytes.len()) {
+        fail .MalformedHeader
+    }
+    HeaderTable { start, stride, count }
+}
+
+fn section_data(bytes: [u8], header: u64) -> [u8] from { bytes } fails { LoadError } {
+    let start = std.bytes.load_u32_le(bytes, header + 16u64).to_u64()
+    let size = std.bytes.load_u32_le(bytes, header + 20u64).to_u64()
+    if start + size > bytes.len() { fail .MalformedHeader }
+    bytes[start..start + size]
+}
+
+fn string_table(bytes: [u8], sections: HeaderTable, index: u64) -> [u8] from { bytes } fails { LoadError } {
+    if index >= sections.count { fail .MalformedHeader }
+    let header = sections.start + index * sections.stride
+    if std.bytes.load_u32_le(bytes, header + 4u64) != 3u32 { fail .MalformedHeader }
+    section_data(bytes, header)?
+}
+
+fn elf_string(strings: [u8], offset: u32) -> str fails { LoadError } {
+    let start = offset.to_u64()
+    if start >= strings.len() { fail .MalformedHeader }
+    let end = std.bytes.find_byte(strings, start, strings.len(), 0u8)
+    if end == strings.len() { fail .MalformedHeader }
+    std.text.from_utf8_lossy(strings[start..end])
+}
+
+fn read_symbols(bytes: [u8], sections: HeaderTable, header: u64, mut symbols: Vec<bc_core.Symbol>)
+    fails { LoadError }
+{
+    let table = section_data(bytes, header)?
+    let link = std.bytes.load_u32_le(bytes, header + 24u64).to_u64()
+    let strings = string_table(bytes, sections, link)?
+    let stride = std.bytes.load_u32_le(bytes, header + 36u64).to_u64()
+    if stride < 16u64 || table.len() % stride != 0u64 { fail .MalformedHeader }
+    for i in 0u64..(table.len() / stride) {
+        let pos = i * stride
+        let offset = std.bytes.load_u32_le(table, pos)
+        let index = std.bytes.load_u16_le(table, pos + 14u64)
+        let tag = table[pos + 12u64] & 15u8
+        // Omit undefined references and section/file metadata.
+        if offset == 0u32 || index == 0u16 || tag == 3u8 || tag == 4u8 { continue }
+        let kind: bc_core.SymbolKind = match tag {
+            0u8 => .Label
+            1u8 => .Object
+            2u8 => .Function
+            _ => .Unknown
+        }
+        let symbol = bc_core.Symbol {
+            name: elf_string(strings, offset)?,
+            addr: std.bytes.load_u32_le(table, pos + 4u64),
+            size: std.bytes.load_u32_le(table, pos + 8u64),
+            kind
+        }
+        symbols.push(move symbol)
+    }
+}
+
+fn read_sections(bytes: [u8], sections: HeaderTable, mut image: bc_core.BinaryImage) fails { LoadError } {
+    let index = std.bytes.load_u16_le(bytes, 50u64).to_u64()
+    let names = if index == 0u64 { bytes[..0] } else { string_table(bytes, sections, index)? }
+    for i in 0u64..sections.count {
+        let header = sections.start + i * sections.stride
+        if std.bytes.load_u32_le(bytes, header + 4u64) == 2u32 {
+            read_symbols(bytes, sections, header, mut image.symbols)?
+        }
+        // PT_LOAD has no name. Use the allocated section at its base, if present.
+        let flags = std.bytes.load_u32_le(bytes, header + 8u64)
+        let offset = std.bytes.load_u32_le(bytes, header)
+        if index == 0u64 || offset == 0u32 || (flags & 2u32) == 0u32 { continue }
+        let addr = std.bytes.load_u32_le(bytes, header + 12u64)
+        for segment in mut image.segments {
+            if segment.vaddr == addr {
+                segment.name = elf_string(names, offset)?
+            }
+        }
+    }
+}
+
+pub fn load_elf32(name: str, bytes: [u8]) -> bc_core.BinaryImage fails { LoadError } {
+    if bytes.len() < 52u64 { fail .TooShort }
+    if !has_elf_magic(bytes) { fail .BadMagic }
+    if bytes[4] != 1u8 { fail .NotElf32 }
+    if bytes[5] != 1u8 { fail .NotLittleEndian }
+    let machine = std.bytes.load_u16_le(bytes, 18u64)
+    if machine != 42u16 { fail .NotSh4 { machine } }
+    if std.bytes.load_u16_le(bytes, 40u64) != 52u16 { fail .MalformedHeader }
+    let programs = header_table(bytes, 28u64, 42u64, 32u64)?
+    let sections = header_table(bytes, 32u64, 46u64, 40u64)?
+    let image = bc_core.BinaryImage {
+        name: name.clone(), format: .Elf32Sh4, entry_pc: std.bytes.load_u32_le(bytes, 24u64)
+    }
+    for i in 0u64..programs.count {
+        let pos = programs.start + i * programs.stride
+        if std.bytes.load_u32_le(bytes, pos) != 1u32 { continue }
+        let start = std.bytes.load_u32_le(bytes, pos + 4u64).to_u64()
+        let vaddr = std.bytes.load_u32_le(bytes, pos + 8u64)
+        let size = std.bytes.load_u32_le(bytes, pos + 16u64).to_u64()
+        let mem_size = std.bytes.load_u32_le(bytes, pos + 20u64)
+        let flags = std.bytes.load_u32_le(bytes, pos + 24u64)
+        if start + size > bytes.len() || size > mem_size.to_u64()
+            || vaddr.to_u64() + mem_size.to_u64() > 0x1_0000_0000u64 {
+            fail .InvalidSegment
+        }
+        let executable = (flags & 1u32) != 0u32
+        let segment = bc_core.Segment {
+            name: if executable { ".text" } else { ".data" },
+            vaddr, mem_size, executable, writable: (flags & 2u32) != 0u32,
+            data: std.slice.to_vec(bytes[start..start + size])
+        }
+        image.segments.push(move segment)
+    }
+    if image.segments.len() == 0u64 { fail .InvalidSegment }
+    read_sections(bytes, sections, mut image)?
+    image
+}
+
+fn append_name(mut strings: Vec<u8>, name: str) -> u32 {
+    let offset = strings.len().to_u32()
+    strings.push_str(name)
+    strings.push_byte(0u8)
+    offset
+}
+
+fn align_word(mut out: Vec<u8>) {
+    while out.len() % 4u64 != 0u64 { out.push_byte(0u8) }
+}
+
+/// Emit a little-endian SH-4 ET_EXEC with one RX segment and global symbols.
+pub fn build_test_elf32(entry_pc: u32, code_vaddr: u32, code: [u8], symbols: [bc_core.Symbol]) -> Vec<u8> {
+    let out = std.Vec.filled<u8>(84u64, 0u8)
+    out.copy_from_slice(0u64, b"\x7fELF\x01\x01\x01", 0u64, 7u64)
+    out.put_u16_le(16u64, 2u16)
+    out.put_u16_le(18u64, 42u16)
+    out.put_u32_le(20u64, 1u32)
+    out.put_u32_le(24u64, entry_pc)
+    out.put_u32_le(28u64, 52u32)
+    out.put_u32_le(36u64, 9u32) // EF_SH4
+    out.put_u16_le(40u64, 52u16)
+    out.put_u16_le(42u64, 32u16)
+    out.put_u16_le(44u64, 1u16)
+    out.put_u16_le(46u64, 40u16)
+    out.put_u16_le(48u64, 5u16)
+    out.put_u16_le(50u64, 4u16)
+
+    // PT_LOAD, with file and memory sizes equal.
+    out.put_u32_le(52u64, 1u32)
+    out.put_u32_le(56u64, 84u32)
+    out.put_u32_le(60u64, code_vaddr)
+    out.put_u32_le(64u64, code_vaddr)
+    out.put_u32_le(68u64, code.len().to_u32())
+    out.put_u32_le(72u64, code.len().to_u32())
+    out.put_u32_le(76u64, 5u32)
+    out.put_u32_le(80u64, 2u32)
+    out.push_bytes(code)
+    align_word(mut out)
+
+    let symtab = out.len().to_u32()
+    let strings: Vec<u8> = [0u8]
+    out.push_bytes([0u8; 16]) // STN_UNDEF
+    for symbol in symbols {
+        out.push_u32_le(append_name(mut strings, symbol.name))
+        out.push_u32_le(symbol.addr)
+        out.push_u32_le(symbol.size)
+        let tag = match symbol.kind {
+            .Function => 2u8
+            .Object => 1u8
+            .Label => 0u8
+            .Unknown => 13u8
+        }
+        out.push_byte(0x10u8 | tag)
+        out.push_byte(0u8)
+        out.push_u16_le(1u16)
+    }
+    let strtab = out.len().to_u32()
+    out.push_bytes(strings)
+    let shstrtab = out.len().to_u32()
+    out.push_byte(0u8)
+    let text_name = append_name(mut out, ".text") - shstrtab
+    let sym_name = append_name(mut out, ".symtab") - shstrtab
+    let str_name = append_name(mut out, ".strtab") - shstrtab
+    let shstr_name = append_name(mut out, ".shstrtab") - shstrtab
+    let names_size = out.len().to_u32() - shstrtab
+    align_word(mut out)
+
+    let headers = out.len()
+    out.put_u32_le(32u64, headers.to_u32())
+    out.resize_u8(headers + 200u64, 0u8)
+    let text = headers + 40u64
+    out.put_u32_le(text, text_name)
+    out.put_u32_le(text + 4u64, 1u32) // SHT_PROGBITS
+    out.put_u32_le(text + 8u64, 6u32) // SHF_ALLOC | SHF_EXECINSTR
+    out.put_u32_le(text + 12u64, code_vaddr)
+    out.put_u32_le(text + 16u64, 84u32)
+    out.put_u32_le(text + 20u64, code.len().to_u32())
+    out.put_u32_le(text + 32u64, 2u32)
+    let sym = headers + 80u64
+    out.put_u32_le(sym, sym_name)
+    out.put_u32_le(sym + 4u64, 2u32)
+    out.put_u32_le(sym + 16u64, symtab)
+    out.put_u32_le(sym + 20u64, strtab - symtab)
+    out.put_u32_le(sym + 24u64, 3u32) // sh_link -> .strtab
+    out.put_u32_le(sym + 28u64, 1u32) // first non-local
+    out.put_u32_le(sym + 32u64, 4u32)
+    out.put_u32_le(sym + 36u64, 16u32)
+    let names = headers + 120u64
+    out.put_u32_le(names, str_name)
+    out.put_u32_le(names + 4u64, 3u32)
+    out.put_u32_le(names + 16u64, strtab)
+    out.put_u32_le(names + 20u64, strings.len().to_u32())
+    out.put_u32_le(names + 32u64, 1u32)
+    let sections = headers + 160u64
+    out.put_u32_le(sections, shstr_name)
+    out.put_u32_le(sections + 4u64, 3u32)
+    out.put_u32_le(sections + 16u64, shstrtab)
+    out.put_u32_le(sections + 20u64, names_size)
+    out.put_u32_le(sections + 32u64, 1u32)
+    out
+}

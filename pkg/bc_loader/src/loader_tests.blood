@@ -1,0 +1,297 @@
+namespace bc_loader
+
+const BASE: u32 = bc_core.DC_DEFAULT_ENTRY_PC
+
+fn sample_elf() -> Vec<u8> {
+    let symbols: Vec<bc_core.Symbol> = [
+        bc_core.Symbol { name: "_start", addr: BASE + 2u32, size: 4u32 },
+        bc_core.Symbol { name: "word", addr: BASE, size: 2u32, kind: .Object },
+        bc_core.Symbol { name: "slot", addr: BASE + 4u32, size: 0u32, kind: .Label }
+    ]
+    build_test_elf32(BASE + 2u32, BASE, b"\x34\x12\x0b\x00\x09\x00", symbols)
+}
+
+test "elf32_fixture_round_trip_into_guest_ram" {
+    let elf = sample_elf()
+    let image = load_elf32("kos.elf", elf)?
+    assert image.name == "kos.elf"
+    assert image.format == bc_core.BinaryFormat.Elf32Sh4
+    assert image.entry_pc == BASE + 2u32
+    assert image.segments.len() == 1u64
+    assert image.segments[0].name == ".text"
+    assert image.segments[0].vaddr == BASE
+    assert image.segments[0].mem_size == 6u32
+    assert image.segments[0].executable
+    assert !image.segments[0].writable
+    assert image.symbols.len() == 3u64
+    assert image.symbols[0].name == "_start"
+    assert image.symbols[0].kind == bc_core.SymbolKind.Function
+    assert image.symbols[0].addr == image.entry_pc
+    assert image.symbols[0].size == 4u32
+    assert image.symbols[1].name == "word"
+    assert image.symbols[1].kind == bc_core.SymbolKind.Object
+    assert image.symbols[2].kind == bc_core.SymbolKind.Label
+    let ram = bc_core.GuestRam.new()
+    bc_core.load_image_into_ram(image, mut ram)?
+    assert ram.read_ram_u16(BASE)? == 0x1234u16
+    assert ram.read_ram_u16(image.entry_pc)? == 0x000Bu16
+    assert ram.read_ram_u16(BASE + 4u32)? == 0x0009u16
+}
+
+test "elf32_resolves_section_names_without_symbols" {
+    let symbols: Vec<bc_core.Symbol> = []
+    let elf = build_test_elf32(BASE, BASE, b"\x09\x00", symbols)
+    let headers = std.bytes.load_u32_le(elf, 32u64).to_u64()
+    let names = std.bytes.load_u32_le(elf, headers + 176u64).to_u64()
+    elf.copy_from_str(names + 1u64, ".init", 0u64, 5u64)
+    let image = load_elf32("init.elf", elf)?
+    assert image.symbols.len() == 0u64
+    assert image.segments[0].name == ".init"
+}
+
+test "elf32_stripped_multiple_loads_and_bss" {
+    let elf = sample_elf()
+    // Relocate the program table to the end and remove the section table.
+    let ph = elf.len()
+    let first = std.slice.to_vec(elf[52..84])
+    elf.push_bytes(first)
+    elf.push_bytes(first)
+    elf.put_u32_le(28u64, ph.to_u32())
+    elf.put_u16_le(44u64, 2u16)
+    elf.put_u32_le(32u64, 0u32)
+    elf.put_u16_le(48u64, 0u16)
+    elf.put_u16_le(50u64, 0u16)
+    elf.put_u32_le(ph + 40u64, BASE + 16u32)
+    elf.put_u32_le(ph + 48u64, 2u32)
+    elf.put_u32_le(ph + 52u64, 4u32)
+    elf.put_u32_le(ph + 56u64, 6u32)
+    let image = load_auto("boot", elf)?
+    assert image.segments.len() == 2u64
+    assert image.symbols.len() == 0u64
+    assert image.segments[1].writable
+    assert !image.segments[1].executable
+    let ram = bc_core.GuestRam.new()
+    ram.write_ram_u32(BASE + 16u32, 0xFFFF_FFFFu32)?
+    bc_core.load_image_into_ram(image, mut ram)?
+    assert ram.read_ram_u32(BASE + 16u32)? == 0x1234u32
+}
+
+test "elf32_rejects_truncation_magic_class_encoding_and_machine" {
+    let elf = sample_elf()
+    assert try {
+        let _ = load_elf32("", elf[..51])?
+        false
+    } catch { LoadError.TooShort => true, _ => ? }
+    elf[0] = 0u8
+    assert try {
+        let _ = load_elf32("", elf)?
+        false
+    } catch { LoadError.BadMagic => true, _ => ? }
+    elf[0] = 127u8
+    elf[4] = 2u8
+    assert try {
+        let _ = load_auto("", elf)?
+        false
+    } catch { LoadError.NotElf32 => true, _ => ? }
+    elf[4] = 1u8
+    elf[5] = 2u8
+    assert try {
+        let _ = load_elf32("", elf)?
+        false
+    } catch { LoadError.NotLittleEndian => true, _ => ? }
+    elf[5] = 1u8
+    elf.put_u16_le(18u64, 3u16)
+    assert try {
+        let _ = load_elf32("", elf)?
+        false
+    } catch {
+        LoadError.NotSh4 { machine } => machine == 3u16
+        _ => ?
+    }
+}
+
+test "elf32_rejects_bad_program_headers_and_segments" {
+    let elf = sample_elf()
+    elf.put_u32_le(28u64, 0xFFFF_FFFFu32)
+    assert try {
+        let _ = load_elf32("", elf)?
+        false
+    } catch { LoadError.MalformedHeader => true, _ => ? }
+    elf.put_u32_le(28u64, 52u32)
+    elf.put_u32_le(72u64, 5u32)
+    assert try {
+        let _ = load_elf32("", elf)?
+        false
+    } catch { LoadError.InvalidSegment => true, _ => ? }
+    elf.put_u32_le(72u64, 6u32)
+    elf.put_u32_le(56u64, 0xFFFF_FFFFu32)
+    assert try {
+        let _ = load_elf32("", elf)?
+        false
+    } catch { LoadError.InvalidSegment => true, _ => ? }
+}
+
+test "elf32_rejects_invalid_symbol_link_and_name_offset" {
+    let elf = sample_elf()
+    let sym = std.bytes.load_u32_le(elf, 32u64).to_u64() + 80u64
+    elf.put_u32_le(sym + 24u64, 5u32)
+    assert try {
+        let _ = load_elf32("", elf)?
+        false
+    } catch { LoadError.MalformedHeader => true, _ => ? }
+    elf.put_u32_le(sym + 24u64, 3u32)
+    let table = std.bytes.load_u32_le(elf, sym + 16u64).to_u64()
+    elf.put_u32_le(table + 16u64, 0xFFFF_FFFFu32)
+    assert try {
+        let _ = load_elf32("", elf)?
+        false
+    } catch { LoadError.MalformedHeader => true, _ => ? }
+}
+
+test "scramble_known_slice_order_and_raw_loading" {
+    // Slice IDs for 256 + 128 + 64 bytes, followed by three unchanged bytes.
+    let data = std.Vec.from_fn<u8>(451u64, { i => (i / 32u64).to_u8() })
+    let disk = scramble_1st_read(data)
+    let order = [6u8, 5u8, 0u8, 3u8, 2u8, 1u8, 7u8, 4u8, 8u8, 11u8, 10u8, 9u8, 12u8, 13u8]
+    for i in 0u64..451u64 {
+        if i < 448u64 { assert disk[i] == order[i / 32u64] } else { assert disk[i] == data[i] }
+    }
+    let image = load_raw_bin("1ST_READ.BIN", disk, BASE + 32u32, true)?
+    assert image.entry_pc == BASE + 32u32
+    assert image.format == bc_core.BinaryFormat.RawBin
+    assert std.bytes.eq(image.segments[0].data, data)
+    let plain = load_auto("boot.bin", data)?
+    assert plain.entry_pc == BASE
+    assert std.bytes.eq(plain.segments[0].data, data)
+}
+
+fn scramble_round_trip(size: u64, salt: u64) -> bool {
+    let data = std.Vec.from_fn<u8>(size, { i => (std.rand.splitmix_word(salt, i) & 255u64).to_u8() })
+    let disk = scramble_1st_read(data)
+    std.bytes.eq(descramble_1st_read(disk), data)
+}
+
+test "scramble_boundary_sizes" {
+    for size in [0u64, 1u64, 31u64, 32u64, 33u64, 2047u64, 2048u64, 2049u64,
+        65535u64, 65536u64, 65537u64, 2_097_419u64] {
+        assert scramble_round_trip(size, 0u64)
+    }
+}
+
+test "scramble_property" {
+    verify.property(verify.TrialOptions { seed: 42u64, trials: 64u64 }, { mut t =>
+        let size = match t.pick(5u64) {
+            0u64 => t.pick(2048u64)
+            1u64 => 2048u64
+            2u64 => 65536u64
+            3u64 => t.uint_span(65504u64, 65568u64)
+            _ => t.pick(131072u64)
+        }
+        scramble_round_trip(size, t.draw<u64>())
+    })
+}
+
+test "gdi_tracks_and_boot_metadata" {
+    let disc = parse_gdi("3\r\n1 0 4 2352 track01.bin 0\r\n2 450 0 2352 track02.raw 0\r\n3\t45000 4 2048 \"Track  03.iso\" 16\r\n")?
+    assert disc.tracks.len() == 3u64
+    assert disc.tracks[1].ctrl == 0u32
+    assert disc.tracks[2].track_num == 3u32
+    assert disc.tracks[2].lba == 45000u32
+    assert disc.tracks[2].sector_size == 2048u32
+    assert disc.tracks[2].filename == "Track  03.iso"
+    assert disc.tracks[2].offset == 16u64
+    let ip = std.Vec.filled<u8>(256u64, 32u8)
+    ip.copy_from_str(0u64, "SEGA SEGAKATANA", 0u64, 15u64)
+    ip.copy_from_str(16u64, "SEGA ENTERPRISES", 0u64, 16u64)
+    ip.copy_from_str(64u64, "T-12345N  V1.000", 0u64, 16u64)
+    ip.copy_from_str(96u64, "1ST_READ.BIN", 0u64, 12u64)
+    ip.copy_from_str(128u64, "Loader demo", 0u64, 11u64)
+    let info = parse_ip_bin(ip)?
+    assert info.hardware_id == "SEGA SEGAKATANA"
+    assert info.maker_id == "SEGA ENTERPRISES"
+    assert info.product_number == "T-12345N"
+    assert info.version == "V1.000"
+    assert info.boot_filename == "1ST_READ.BIN"
+    assert info.title == "Loader demo"
+}
+
+test "gdi_bad_count_quotes_numbers_and_ip_magic" {
+    for invalid in ["2\n1 0 4 2352 a 0", "1\n1 0 4 2352 \"a 0", "1\n1 NaN 4 2352 a 0"] {
+        assert try {
+            let _ = parse_gdi(invalid)?
+            false
+        } catch { LoadError.MalformedGdi => true, _ => ? }
+    }
+    assert try {
+        let _ = parse_ip_bin([0u8; 256])?
+        false
+    } catch { LoadError.BadMagic => true, _ => ? }
+}
+
+// The root spans two blocks with padding before the boot record. The file
+// ends three bytes into its second block. Raw headers are deliberately nonzero.
+fn sample_track(stride: u64, header: u64, origin: u32) -> Vec<u8> {
+    let track = std.Vec.filled<u8>(23u64 * stride, 0u8)
+    if header > 0u64 {
+        for i in 0u64..23u64 {
+            let start = i * stride
+            track[start + 15u64] = if header == 16u64 { 1u8 } else { 2u8 }
+            track[start + 16u64] = 0xFFu8
+            track[start + header + 2048u64] = 0xEEu8
+        }
+    }
+    let pvd = 16u64 * stride + header
+    track.copy_from_slice(pvd, b"\x01CD001\x01", 0u64, 7u64)
+    track.put_u16_le(pvd + 128u64, 2048u16)
+    let root = pvd + 156u64
+    track[root] = 34u8
+    track.put_u32_le(root + 2u64, origin + 19u32)
+    track.put_u32_le(root + 10u64, 4096u32)
+    track[root + 25u64] = 2u8
+    track[root + 32u64] = 1u8
+    track[19u64 * stride + header] = 0u8
+    let record = 20u64 * stride + header
+    track[record] = 48u8
+    track.put_u32_le(record + 2u64, origin + 21u32)
+    track.put_u32_le(record + 10u64, 2051u32)
+    track[record + 32u64] = 14u8
+    track.copy_from_str(record + 33u64, "1ST_READ.BIN;1", 0u64, 14u64)
+    track[21u64 * stride + header] = 0x09u8
+    track[21u64 * stride + header + 2047u64] = 0x0Bu8
+    track.copy_from_slice(22u64 * stride + header, b"end", 0u64, 3u64)
+    track
+}
+
+test "iso9660_cooked_mode1_and_raw_mode1_and_mode2" {
+    for header in [0u64, 16u64, 24u64] {
+        let stride = if header == 0u64 { 2048u64 } else { 2352u64 }
+        let origin = if header == 0u64 { 0u32 } else { 45000u32 }
+        let track = sample_track(stride, header, origin)
+        let file = extract_iso9660_file(track, stride.to_u32(), 45000u32, "1st_read.bin")?
+        assert file.len() == 2051u64
+        assert file[0] == 0x09u8
+        assert file[2047] == 0x0Bu8
+        assert std.bytes.eq(file[2048..], b"end")
+    }
+}
+
+test "iso9660_rejects_missing_truncated_and_malformed_files" {
+    let track = sample_track(2048u64, 0u64, 0u32)
+    assert try {
+        let _ = extract_iso9660_file(track, 2336u32, 0u32, "1ST_READ.BIN")?
+        false
+    } catch { LoadError.UnsupportedSectorSize { size } => size == 2336u32, _ => ? }
+    assert try {
+        let _ = extract_iso9660_file(track, 2048u32, 0u32, "MISSING.BIN")?
+        false
+    } catch { LoadError.MissingBootBinary => true, _ => ? }
+    assert try {
+        let _ = extract_iso9660_file(track[..22u64 * 2048u64], 2048u32, 0u32, "1ST_READ.BIN")?
+        false
+    } catch { LoadError.TooShort => true, _ => ? }
+    track[20u64 * 2048u64 + 32u64] = 255u8
+    assert try {
+        let _ = extract_iso9660_file(track, 2048u32, 0u32, "1ST_READ.BIN")?
+        false
+    } catch { LoadError.MalformedHeader => true, _ => ? }
+}

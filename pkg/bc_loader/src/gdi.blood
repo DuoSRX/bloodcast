@@ -1,0 +1,221 @@
+namespace bc_loader
+
+pub struct GdiTrack {
+    pub track_num: u32
+    pub lba: u32
+    pub ctrl: u32
+    pub sector_size: u32
+    pub filename: str
+    pub offset: u64
+}
+
+pub struct GdiDisc {
+    pub tracks: Vec<GdiTrack> = []
+}
+
+pub struct IpBinInfo {
+    pub hardware_id: str
+    pub maker_id: str
+    pub product_number: str
+    pub version: str
+    pub boot_filename: str
+    pub title: str
+}
+
+fn gdi_number(field: str) -> u32 fails { LoadError } {
+    std.num.parse_u32(field) ?? fail .MalformedGdi
+}
+
+// Preserve spaces inside quoted track filenames, including repeated spaces.
+fn track_fields(line: [u8]) -> Vec<str> fails { LoadError } {
+    let fields: Vec<str> = []
+    let pos = 0u64
+    while pos < line.len() {
+        if std.bytes.is_space(line[pos]) {
+            pos = pos + 1u64
+            continue
+        }
+        if fields.len() >= 6u64 { fail .MalformedGdi }
+        let quoted = line[pos] == '"'
+        if quoted {
+            if fields.len() != 4u64 { fail .MalformedGdi }
+            pos = pos + 1u64
+        }
+        let start = pos
+        if quoted {
+            pos = std.bytes.find_byte(line, start, line.len(), '"')
+            if pos == line.len() { fail .MalformedGdi }
+        } else {
+            while pos < line.len() && !std.bytes.is_space(line[pos]) {
+                if line[pos] == '"' { fail .MalformedGdi }
+                pos = pos + 1u64
+            }
+        }
+        if start == pos { fail .MalformedGdi }
+        let field = std.bytes.to_str(line[start..pos]) ?? fail .MalformedGdi
+        fields.push(move field)
+        if quoted {
+            pos = pos + 1u64
+            if pos < line.len() && !std.bytes.is_space(line[pos]) { fail .MalformedGdi }
+        }
+    }
+    if fields.len() != 6u64 { fail .MalformedGdi }
+    fields
+}
+
+pub fn parse_gdi(text: str) -> GdiDisc fails { LoadError } {
+    let disc = GdiDisc {}
+    let count = 0u32
+    for line in std.text.lines(text) {
+        let row = std.text.trim(line)
+        if row.len() == 0u64 { continue }
+        if count == 0u32 {
+            count = gdi_number(row)?
+            if count == 0u32 { fail .MalformedGdi }
+            continue
+        }
+        let fields = track_fields(row)?
+        let track_num = gdi_number(fields[0])?
+        if track_num.to_u64() != disc.tracks.len() + 1u64 || track_num > count { fail .MalformedGdi }
+        let track = GdiTrack {
+            track_num,
+            lba: gdi_number(fields[1])?,
+            ctrl: gdi_number(fields[2])?,
+            sector_size: gdi_number(fields[3])?,
+            filename: fields[4].clone(),
+            offset: std.num.parse_u64(fields[5]) ?? fail .MalformedGdi
+        }
+        disc.tracks.push(move track)
+    }
+    if count == 0u32 || disc.tracks.len() != count.to_u64() { fail .MalformedGdi }
+    disc
+}
+
+fn ip_field(field: [u8]) -> str {
+    let end = std.bytes.find_byte(field, 0u64, field.len(), 0u8)
+    std.text.from_utf8_lossy(std.bytes.trim_ascii(field[..end]))
+}
+
+/// The first 256 bytes hold all fixed-width metadata, before the bootstrap.
+pub fn parse_ip_bin(bytes: [u8]) -> IpBinInfo fails { LoadError } {
+    if bytes.len() < 256u64 { fail .TooShort }
+    let hardware_id = ip_field(bytes[..16])
+    if hardware_id != "SEGA SEGAKATANA" { fail .BadMagic }
+    let boot_filename = ip_field(bytes[96..112])
+    if boot_filename.len() == 0u64 { fail .MissingBootBinary }
+    IpBinInfo {
+        hardware_id, maker_id: ip_field(bytes[16..32]),
+        product_number: ip_field(bytes[64..74]), version: ip_field(bytes[74..80]),
+        boot_filename, title: ip_field(bytes[128..256])
+    }
+}
+
+const BLOCK_SIZE: u64 = 2048u64
+
+// The mode byte is per sector. Only expose the logical ISO block so that
+// neither headers nor trailing error correction bytes enter a file.
+fn iso_block(track: [u8], stride: u64, block: u64) -> [u8] from { track } fails { LoadError } {
+    if block >= track.len() / stride { fail .TooShort }
+    let pos = block * stride
+    let header = if stride == BLOCK_SIZE {
+        0u64
+    } else {
+        match track[pos + 15u64] {
+            1u8 => 16u64
+            2u8 => 24u64
+            _ => fail .MalformedHeader
+        }
+    }
+    track[pos + header..pos + header + BLOCK_SIZE]
+}
+
+fn primary_volume(track: [u8], stride: u64) -> [u8] from { track } fails { LoadError } {
+    let block = 16u64
+    while block < track.len() / stride {
+        let descriptor = iso_block(track, stride, block)?
+        if !std.bytes.eq(descriptor[1..6], b"CD001") || descriptor[6] != 1u8 {
+            fail .BadMagic
+        }
+        if descriptor[0] == 1u8 { return descriptor }
+        if descriptor[0] == 255u8 { fail .MalformedHeader }
+        block = block + 1u64
+    }
+    fail .TooShort
+}
+
+@derive(Copy)
+struct Extent {
+    first: u64
+    length: u64
+}
+
+fn iso_extent(record: [u8], origin: u64) -> Extent fails { LoadError } {
+    let lba = std.bytes.load_u32_le(record, 2u64).to_u64()
+    if lba < origin { fail .MalformedHeader }
+    Extent {
+        first: lba - origin + record[1].to_u64(),
+        length: std.bytes.load_u32_le(record, 10u64).to_u64()
+    }
+}
+
+fn root_file(track: [u8], stride: u64, root: Extent, origin: u64, filename: str)
+    -> Extent fails { LoadError }
+{
+    let cursor = 0u64
+    while cursor < root.length {
+        let block = iso_block(track, stride, root.first + cursor / BLOCK_SIZE)?
+        let offset = cursor % BLOCK_SIZE
+        let length = block[offset].to_u64()
+        if length == 0u64 {
+            // Zero padding ends this sector, not the entire directory.
+            cursor = cursor + BLOCK_SIZE - offset
+            continue
+        }
+        if length < 34u64 || offset + length > BLOCK_SIZE || cursor + length > root.length {
+            fail .MalformedHeader
+        }
+        let record = block[offset..offset + length]
+        let end = 33u64 + record[32].to_u64()
+        if end > length { fail .MalformedHeader }
+        if (record[25] & 2u8) == 0u8 {
+            let version = std.bytes.find_byte(record, 33u64, end, ';')
+            if std.bytes.eq_ignore_ascii_case(record, 33u64, version, filename) {
+                if (record[25] & 0x80u8) != 0u8 || record[26] != 0u8 { fail .MalformedHeader }
+                return iso_extent(record, origin)?
+            }
+        }
+        cursor = cursor + length
+    }
+    fail .MissingBootBinary
+}
+
+/// Read a contiguous root file from the data track, starting at its GDI byte
+/// offset. GD-ROM extents use disc LBAs, standalone ISOs use local block IDs.
+pub fn extract_iso9660_file(track_bytes: [u8], sector_size: u32, track_start_lba: u32, filename: str)
+    -> Vec<u8> fails { LoadError }
+{
+    if sector_size != 2048u32 && sector_size != 2352u32 {
+        fail .UnsupportedSectorSize { size: sector_size }
+    }
+    let stride = sector_size.to_u64()
+    let pvd = primary_volume(track_bytes, stride)?
+    if pvd[156] < 34u8 { fail .MalformedHeader }
+    let root_record = pvd[156..190]
+    let root_lba = std.bytes.load_u32_le(root_record, 2u64)
+    let origin = if root_lba >= track_start_lba { track_start_lba.to_u64() } else { 0u64 }
+    let root = iso_extent(root_record, origin)?
+    let file = root_file(track_bytes, stride, root, origin, filename)?
+    let blocks = (file.length + BLOCK_SIZE - 1u64) / BLOCK_SIZE
+    if file.first + blocks > track_bytes.len() / stride { fail .TooShort }
+    let data = std.Vec.with_capacity_u8(file.length)
+    for i in 0u64..blocks {
+        let block = iso_block(track_bytes, stride, file.first + i)?
+        let remaining = file.length - i * BLOCK_SIZE
+        if remaining < BLOCK_SIZE {
+            data.push_bytes(block[..remaining])
+        } else {
+            data.push_bytes(block)
+        }
+    }
+    data
+}

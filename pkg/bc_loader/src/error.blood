@@ -1,0 +1,15 @@
+namespace bc_loader
+
+@derive(Copy, Eq)
+pub enum LoadError {
+    TooShort
+    BadMagic
+    NotElf32
+    NotLittleEndian
+    NotSh4 { machine: u16 }
+    MalformedHeader
+    InvalidSegment
+    MalformedGdi
+    MissingBootBinary
+    UnsupportedSectorSize { size: u32 }
+}

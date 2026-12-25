@@ -1,0 +1,65 @@
+namespace bc_loader
+
+/// KallistiOS scramble order. The PRNG runs continuously across chunks,
+/// including the draw for the last slice of each chunk.
+fn permute_slices(src: [u8], decode: bool) -> Vec<u8> {
+    let output = std.Vec.filled<u8>(src.len(), 0u8)
+    let seed = src.len() & 0xFFFFu64
+    let chunk = 2_097_152u64
+    let start = 0u64
+    while chunk >= 32u64 {
+        while src.len() - start >= chunk {
+            let count = chunk / 32u64
+            let indices = std.Vec.from_fn<u64>(count, { i => i })
+            for n in 0u64..count {
+                let last = count - 1u64 - n
+                seed = (seed * 2109u64 + 9273u64) & 0x7FFFu64
+                let draw = (seed + 0xC000u64) & 0xFFFFu64
+                let pick = (draw * last) >> 16u64
+                let plain = start + indices[pick] * 32u64
+                let disk = start + n * 32u64
+                indices[pick] = indices[last]
+                if decode {
+                    output.copy_from_slice(plain, src, disk, 32u64)
+                } else {
+                    output.copy_from_slice(disk, src, plain, 32u64)
+                }
+            }
+            start = start + chunk
+        }
+        chunk = chunk / 2u64
+    }
+    output.copy_from_slice(start, src, start, src.len() - start)
+    output
+}
+
+pub fn descramble_1st_read(src: [u8]) -> Vec<u8> {
+    permute_slices(src, true)
+}
+
+pub fn scramble_1st_read(src: [u8]) -> Vec<u8> {
+    permute_slices(src, false)
+}
+
+pub fn load_raw_bin(name: str, bytes: [u8], base_addr: u32 = bc_core.DC_DEFAULT_ENTRY_PC,
+    scrambled: bool = false) -> bc_core.BinaryImage fails { LoadError }
+{
+    if bytes.len() == 0u64 { fail .TooShort }
+    if bytes.len() > 0xFFFF_FFFFu64 || base_addr.to_u64() + bytes.len() > 0x1_0000_0000u64 {
+        fail .InvalidSegment
+    }
+    let data = if scrambled { descramble_1st_read(bytes) } else { std.slice.to_vec(bytes) }
+    let segment = bc_core.Segment {
+        name: ".text", vaddr: base_addr, mem_size: bytes.len().to_u32(),
+        executable: true, writable: true, data
+    }
+    bc_core.BinaryImage {
+        name: name.clone(), format: .RawBin, entry_pc: base_addr, segments: [segment]
+    }
+}
+
+/// Scrambling has no magic. Call load_raw_bin explicitly for scrambled files.
+pub fn load_auto(name: str, bytes: [u8]) -> bc_core.BinaryImage fails { LoadError } {
+    if has_elf_magic(bytes) { return load_elf32(name, bytes)? }
+    load_raw_bin(name, bytes)?
+}
