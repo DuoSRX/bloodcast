@@ -132,7 +132,7 @@ priv fn mix3(a: Color, b: Color, c: Color, u: f32, v: f32, w: f32) -> Color {
     }
 }
 
-priv fn shade(t: Triangle, vram: [u8], u: f32, v: f32, w: f32) -> Color {
+priv fn shade(t: Triangle, p: PvrState, u: f32, v: f32, w: f32) -> Color {
     let base = t.c.color
     let offset = t.c.offset
     let mat = t.mat
@@ -142,7 +142,7 @@ priv fn shade(t: Triangle, vram: [u8], u: f32, v: f32, w: f32) -> Color {
     }
     if (mat.tsp & 0x100000u32) == 0u32 { base.a = 1.0f32 }
     if (mat.pcw & 8u32) != 0u32 {
-        let tex = sample_texture(vram, mat, t.a.u * u + t.b.u * v + t.c.u * w, t.a.v * u + t.b.v * v + t.c.v * w)
+        let tex = sample_texture(p, mat, t.a.u * u + t.b.u * v + t.c.u * w, t.a.v * u + t.b.v * v + t.c.v * w)
         if (mat.tsp & 0x80000u32) != 0u32 { tex.a = 1.0f32 }
         match (mat.tsp >> 6u32) & 3u32 {
             0u32 => base = tex
@@ -202,6 +202,11 @@ priv fn clipped(m: Material, x: f32, y: f32) -> bool {
     if mode == 2u32 { !inside } else { inside }
 }
 
+// The ISP tests 32 pixels per 100 MHz clock, about 173 screens per 60 Hz
+// field. Allow well beyond that in clipped bounding boxes, in guest pixels so
+// every scale renders the same triangles, then drop what a hostile scene adds.
+priv const SCENE_FILL: u64 = 512u64 * 640u64 * 480u64
+
 // Guest-space edge equations. Sample pixel centers and include only top
 // and left boundaries so adjacent translucent primitives never blend twice.
 @derive(Copy)
@@ -217,7 +222,10 @@ priv struct Edge {
 priv fn edge(a: Vertex, b: Vertex, sign: f32) -> Edge {
     let dx = (b.x - a.x) * sign
     let dy = (b.y - a.y) * sign
-    Edge { x: a.x, y: a.y, dx, dy, inclusive: dy < 0.0f32 || (dy == 0.0f32 && dx > 0.0f32),
+    // Neighbors walk a shared edge in opposite directions. Anchor both at the
+    // same endpoint so rounding cannot leave a crack or cover a pixel twice.
+    let at = if b.x < a.x || (b.x == a.x && b.y < a.y) { b } else { a }
+    Edge { x: at.x, y: at.y, dx, dy, inclusive: dy < 0.0f32 || (dy == 0.0f32 && dx > 0.0f32),
         thickness: std.f32.sqrt(dx * dx + dy * dy) }
 }
 
@@ -227,7 +235,7 @@ priv fn min3(a: f32, b: f32, c: f32) -> f32 { std.f32.min(a, std.f32.min(b, c)) 
 priv fn max3(a: f32, b: f32, c: f32) -> f32 { std.f32.max(a, std.f32.max(b, c)) }
 
 priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
-    mut depth: [f32], mut pixels: [u8], mut shadows: [u8])
+    mut depth: [f32], mut pixels: [u8], mut shadows: [u8], mut fill: u64)
 {
     let a = t.a
     let b = t.b
@@ -247,6 +255,9 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
     let y0 = std.f32.clamp(min3(a.y, b.y, c.y) * scale, 0.0f32, size.height.to_f32()).to_u32()
     let x1 = std.f32.clamp((max3(a.x, b.x, c.x) + pad) * scale + 1.0f32, 0.0f32, size.width.to_f32()).to_u32()
     let y1 = std.f32.clamp(max3(a.y, b.y, c.y) * scale + 1.0f32, 0.0f32, size.height.to_f32()).to_u32()
+    let cost = (x1 - x0).to_u64() * (y1 - y0).to_u64() / (size.scale * size.scale).to_u64()
+    if cost > fill { return }
+    fill = fill - cost
     let reference = byte_unit(p.reg(0x11Cu32))
     let inv_area = sign / area
     for row in y0..y1 {
@@ -270,7 +281,7 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
                 continue
             }
             if !depth_pass(t.mat.isp >> 29u32, z, depth[index]) { continue }
-            let color = shade(t, p.vram, u / z, v / z, w / z)
+            let color = shade(t, p, u / z, v / z, w / z)
             if t.mat.list == 4u32 && color.a < reference { continue }
             if shadows.len() > 0u64 { shadows[index] = ((t.mat.pcw >> 7u32) & 1u32).to_u8() }
             let at = index * 4u64
@@ -288,6 +299,11 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
 }
 
 pub fn render_scene(pvr: PvrState, enh: bc_core.Enhancements, mut rgba_out: Vec<u8>) {
+    render_limited(pvr, enh, mut rgba_out, SCENE_FILL)
+}
+
+fn render_limited(pvr: PvrState, enh: bc_core.Enhancements, mut rgba_out: Vec<u8>, limit: u64) {
+    let fill = limit
     let size = frame_size(enh)
     let count = size.width.to_u64() * size.height.to_u64()
     rgba_out.resize_u8(count * 4u64, 0u8)
@@ -305,7 +321,9 @@ pub fn render_scene(pvr: PvrState, enh: bc_core.Enhancements, mut rgba_out: Vec<
         let modifier = (list & 1u32) != 0u32
         if modifier && shadows.len() == 0u64 { continue }
         for t in pvr.scene {
-            if t.mat.list == list { rasterize(t, pvr, size, enh.wireframe, mut depth, mut rgba_out, mut shadows) }
+            if t.mat.list == list {
+                rasterize(t, pvr, size, enh.wireframe, mut depth, mut rgba_out, mut shadows, mut fill)
+            }
         }
         if modifier {
             let scale = pvr.reg(0x74u32) & 255u32

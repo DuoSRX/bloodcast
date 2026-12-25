@@ -96,7 +96,7 @@ test "RGB565 direct framebuffer with 320x240 scanout and PNG" {
 priv fn setup_maple(mut ram: bc_core.GuestRam) fails { bc_core.GuestTrap } {
     let chain = [0u32, 0x0C00_2000u32, 0x2001u32, 0x700u32,
         1u32, 0x0C00_2100u32, 0x0100_2009u32, FT0_CONTROLLER,
-        0x8000_0000u32, 0x0C00_2120u32, 0x2005u32]
+        0x8000_0000u32, 0x0C00_2120u32, 0x2003u32]
     for i in 0u64..chain.len() { ram.write_ram_u32(0x1000u32 + i.to_u32() * 4u32, chain[i])? }
 }
 
@@ -276,11 +276,11 @@ test "twiddled rectangular texture, VQ codebook, YUV and 16-bit formats" {
     p.vram[60] = 0xE0u8
     p.vram[61] = 7u8
     let mat = Material { tcw: 0x4800_0000u32 }
-    assert rgba(sample_texture(p.vram, mat, 0.125f32, 0.0f32)) == 0xFF00_FF00u32
+    assert rgba(sample_texture(p, mat, 0.125f32, 0.0f32)) == 0xFF00_FF00u32
     mat.tcw = 0x1C00_0000u32
     std.bytes.store_u32_le_slice(mut p.vram, 0u64, 0xFF80_4080u32)
-    assert rgba(sample_texture(p.vram, mat, 0.0f32, 0.0f32)) == 0xFF40_4040u32
-    assert rgba(sample_texture(p.vram, mat, 0.125f32, 0.0f32)) == WHITE
+    assert rgba(sample_texture(p, mat, 0.0f32, 0.0f32)) == 0xFF40_4040u32
+    assert rgba(sample_texture(p, mat, 0.125f32, 0.0f32)) == WHITE
 }
 
 test "AICA PCM8 pan and stateful Yamaha ADPCM" {
@@ -430,7 +430,7 @@ test "reciprocal depth selects UVs and bilinear taps straddle texel centers" {
     let p = PvrState.new()
     std.bytes.store_u32_le_slice(mut p.vram, 0u64, 0x001F_F800u32)
     let mat = Material { tsp: 0x2000u32, tcw: 0x0C00_0000u32 }
-    assert rgba(sample_texture(p.vram, mat, 0.125f32, 0.0625f32)) == 0xFF80_0080u32
+    assert rgba(sample_texture(p, mat, 0.125f32, 0.0625f32)) == 0xFF80_0080u32
 }
 
 test "direct display formats wrap at 8 MB and preserve ARGB" {

@@ -42,14 +42,13 @@ fn tex16(vram: [u8], at: u32) -> u32 {
     std.bytes.load_u16_le(vram, (at & 0x7F_FFFEu32).to_u64()).to_u32()
 }
 
-priv fn tex_coord(value: f32, size: u32, clamp: bool, flip: bool) -> u32 {
-    if !std.f32.is_finite(value) { return 0u32 }
-    let f = std.f32.clamp(value, -65536.0f32, 65536.0f32)
-    let t = f - std.f32.floor(f)
-    if clamp { t = std.f32.clamp(f, 0.0f32, 1.0f32) }
-    else if flip && (std.f32.floor(f).to_i32() & 1i32) != 0i32 { t = 1.0f32 - t }
-    let pos = (t * size.to_f32()).to_u32()
-    if pos < size { pos } else { size - 1u32 }
+// Sizes are powers of two. Work on whole texels, since reflecting the
+// fractional coordinate would land one texel past every mirrored edge.
+priv fn wrap_texel(at: i32, size: u32, clamp: bool, flip: bool) -> u32 {
+    let last = size.to_i32() - 1i32
+    if clamp { return std.num.clamp(at, 0i32, last).to_u32() }
+    let i = (at & last).to_u32()
+    if flip && (at & size.to_i32()) != 0i32 { size - 1u32 - i } else { i }
 }
 
 priv fn yuv422(even: u32, odd: u32, second: bool) -> Color {
@@ -58,34 +57,70 @@ priv fn yuv422(even: u32, odd: u32, second: bool) -> Color {
     let u = (even & 255u32).to_f32() - 128.0f32
     let v = (odd & 255u32).to_f32() - 128.0f32
     Color {
-        r: (y + 1.375f32 * v) / 255.0f32,
-        g: (y - 0.34375f32 * u - 0.6875f32 * v) / 255.0f32,
-        b: (y + 1.71875f32 * u) / 255.0f32
+        r: std.f32.clamp((y + 1.375f32 * v) / 255.0f32, 0.0f32, 1.0f32),
+        g: std.f32.clamp((y - 0.34375f32 * u - 0.6875f32 * v) / 255.0f32, 0.0f32, 1.0f32),
+        b: std.f32.clamp((y + 1.71875f32 * u) / 255.0f32, 0.0f32, 1.0f32)
     }
 }
 
-priv fn nearest(vram: [u8], mat: Material, u: f32, v: f32) -> Color {
-    let w = 8u32 << ((mat.tsp >> 3u32) & 7u32)
-    let h = 8u32 << (mat.tsp & 7u32)
-    let x = tex_coord(u, w, (mat.tsp & 0x10000u32) != 0u32, (mat.tsp & 0x40000u32) != 0u32)
-    let y = tex_coord(v, h, (mat.tsp & 0x8000u32) != 0u32, (mat.tsp & 0x20000u32) != 0u32)
-    let linear = (mat.tcw & 0x0400_0000u32) != 0u32
+// Palette RAM has 1024 entries at 0x1000. PAL_RAM_CTRL picks their format.
+priv fn palette(p: PvrState, index: u32) -> Color {
+    let entry = p.reg(0x1000u32 + index * 4u32)
+    let format = p.reg(0x108u32) & 3u32
+    if format == 3u32 { argb(entry) } else { decode16(entry & 65535u32, format) }
+}
+
+// Mipmapped textures store their smaller levels first, down from 1x1.
+priv fn mip_offset(side: u32) -> u32 { (side * side - 1u32) / 3u32 }
+
+// Paletted textures are always twiddled and reuse bit 26 as a selector.
+priv fn Material.paletted(mat: Material) -> bool {
     let format = (mat.tcw >> 27u32) & 7u32
+    format == 5u32 || format == 6u32
+}
+
+priv fn Material.linear(mat: Material) -> bool { !mat.paletted() && (mat.tcw & 0x0400_0000u32) != 0u32 }
+priv fn Material.mipmapped(mat: Material) -> bool { !mat.linear() && (mat.tcw & 0x8000_0000u32) != 0u32 }
+priv fn Material.width(mat: Material) -> u32 { 8u32 << ((mat.tsp >> 3u32) & 7u32) }
+
+// Mipmapped textures are square whatever the V size field says.
+priv fn Material.height(mat: Material) -> u32 {
+    if mat.mipmapped() { mat.width() } else { 8u32 << (mat.tsp & 7u32) }
+}
+
+priv fn texel(p: PvrState, mat: Material, tx: i32, ty: i32) -> Color {
+    let format = (mat.tcw >> 27u32) & 7u32
+    let linear = mat.linear()
+    let mipmap = mat.mipmapped()
+    let w = mat.width()
+    let h = mat.height()
+    let x = wrap_texel(tx, w, (mat.tsp & 0x10000u32) != 0u32, (mat.tsp & 0x40000u32) != 0u32)
+    let y = wrap_texel(ty, h, (mat.tsp & 0x8000u32) != 0u32, (mat.tsp & 0x20000u32) != 0u32)
     let base = (mat.tcw & 0x000F_FFFFu32) * 8u32
     let pos = texel_index(x, y, w, h, linear)
+    if mipmap { pos = pos + 3u32 + mip_offset(w) }
+    if mat.paletted() {
+        let four = format == 5u32
+        let at = base + if four { pos >> 1u32 } else { pos }
+        let code = p.vram[(at & bc_core.VRAM_MASK).to_u64()].to_u32()
+        if four { code = ((code >> ((pos & 1u32) * 4u32)) & 15u32) | (((mat.tcw >> 21u32) & 63u32) << 4u32) }
+        else { code = code | (((mat.tcw >> 25u32) & 3u32) << 8u32) }
+        return palette(p, code)
+    }
     let step = if linear { 2u32 } else { 4u32 }
     if (mat.tcw & 0x4000_0000u32) != 0u32 {
         let index = texel_index(x >> 1u32, y >> 1u32, w / 2u32, h / 2u32, linear)
-        let code = vram[((base + 2048u32 + index) & bc_core.VRAM_MASK).to_u64()]
+        if mipmap { index = index + 1u32 + mip_offset(w / 2u32) }
+        let code = p.vram[((base + 2048u32 + index) & bc_core.VRAM_MASK).to_u64()]
         pos = code.to_u32() * 4u32 + (x & 1u32) * 2u32 + (y & 1u32)
         step = 4u32
     }
     let at = base + pos * 2u32
     if format == 3u32 {
         let start = at - (x & 1u32) * step
-        return yuv422(tex16(vram, start), tex16(vram, start + step), (x & 1u32) != 0u32)
+        return yuv422(tex16(p.vram, start), tex16(p.vram, start + step), (x & 1u32) != 0u32)
     }
-    decode16(tex16(vram, at), format)
+    decode16(tex16(p.vram, at), format)
 }
 
 priv fn lerp_color(a: Color, b: Color, t: f32) -> Color {
@@ -95,21 +130,24 @@ priv fn lerp_color(a: Color, b: Color, t: f32) -> Color {
     }
 }
 
-fn sample_texture(vram: [u8], mat: Material, u: f32, v: f32) -> Color {
-    if (mat.tsp & 0x6000u32) == 0u32 { return nearest(vram, mat, u, v) }
-    if !std.f32.is_finite(u) || !std.f32.is_finite(v) { return Color {} }
+priv fn tex_coord(value: f32) -> f32 {
+    if std.f32.is_finite(value) { std.f32.clamp(value, -65536.0f32, 65536.0f32) } else { 0.0f32 }
+}
+
+fn sample_texture(p: PvrState, mat: Material, u: f32, v: f32) -> Color {
+    let x = tex_coord(u) * mat.width().to_f32()
+    let y = tex_coord(v) * mat.height().to_f32()
+    if (mat.tsp & 0x6000u32) == 0u32 {
+        return texel(p, mat, std.f32.floor(x).to_i32(), std.f32.floor(y).to_i32())
+    }
     // Fetch on either side of the texel center. Each tap applies wrapping,
     // mirroring and clamping independently, including at the texture seam.
-    let w = (8u32 << ((mat.tsp >> 3u32) & 7u32)).to_f32()
-    let h = (8u32 << (mat.tsp & 7u32)).to_f32()
-    let x = std.f32.clamp(u, -65536.0f32, 65536.0f32) * w - 0.5f32
-    let y = std.f32.clamp(v, -65536.0f32, 65536.0f32) * h - 0.5f32
-    let a = std.f32.floor(x) / w
-    let b = std.f32.floor(y) / h
-    let c = a + 1.0f32 / w
-    let d = b + 1.0f32 / h
-    let fx = x - std.f32.floor(x)
-    let top = lerp_color(nearest(vram, mat, a, b), nearest(vram, mat, c, b), fx)
-    let bottom = lerp_color(nearest(vram, mat, a, d), nearest(vram, mat, c, d), fx)
-    lerp_color(top, bottom, y - std.f32.floor(y))
+    let left = std.f32.floor(x - 0.5f32)
+    let top = std.f32.floor(y - 0.5f32)
+    let fx = x - 0.5f32 - left
+    let a = left.to_i32()
+    let b = top.to_i32()
+    let upper = lerp_color(texel(p, mat, a, b), texel(p, mat, a + 1i32, b), fx)
+    let lower = lerp_color(texel(p, mat, a, b + 1i32), texel(p, mat, a + 1i32, b + 1i32), fx)
+    lerp_color(upper, lower, y - 0.5f32 - top)
 }

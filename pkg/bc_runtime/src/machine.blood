@@ -72,6 +72,9 @@ pub fn DreamcastMachine.frame_hz(m: DreamcastMachine) -> u64 {
     if m.enhancements.fps_cap == 120u16 { 120u64 } else { 60u64 }
 }
 
+// Clock granularity while the CPU sleeps, well under one scanline.
+priv const IDLE_CYCLES: u64 = 512u64
+
 // Lifted code owns PC updates and normally charges cpu.cycles itself. A
 // FallbackInterp exit asks for an interpreter step at the supplied PC.
 @overflow(wrap)
@@ -86,14 +89,18 @@ pub fn DreamcastMachine.step_frame_with(mut m: DreamcastMachine, budget: u64,
     provide { Bus.Live(m.rt), Pvr.Live(m.rt), Audio.Live(m.rt), Input.Live(m.rt) } {
         while m.cpu.cycles - start < budget {
             let before = m.cpu.cycles
-            outcome = dispatch(mut m.cpu, mut m.ram, m.rt)?
-            if outcome is .FallbackInterp { pc } {
-                m.cpu.pc = pc
-                outcome = bc_sh4.step(mut m.cpu, mut m.ram)?
+            if m.rt.access({ mut s => s.asleep }) {
+                m.cpu.cycles = before + std.num.min(IDLE_CYCLES, budget - (before - start))
+            } else {
+                outcome = dispatch(mut m.cpu, mut m.ram, m.rt)?
+                if outcome is .FallbackInterp { pc } {
+                    m.cpu.pc = pc
+                    outcome = bc_sh4.step(mut m.cpu, mut m.ram)?
+                }
             }
             if m.cpu.cycles == before { m.cpu.cycles = before + 1u64 }
-            let cycles = (m.cpu.cycles - before).to_u32()
-            if m.rt.retire(m.ram, cycles, mut m.cpu) { break }
+            let cycles = std.num.min(m.cpu.cycles - before, 0xFFFF_FFFFu64).to_u32()
+            if m.rt.retire(m.ram, cycles, mut m.cpu, mut outcome) { break }
             match outcome {
                 .Halt | .Trap { .. } => break
                 _ => {}

@@ -32,13 +32,19 @@ let samples = m.mix_audio_frames(48000u64 / m.frame_hz())
   halt, trap or cycle limit. A delayed instruction includes its slot. A lifted
   block may finish past the budget. Execution advances the guest clock without
   sleeping. The host schedules presentation using `frame_hz()` and drains the
-  48 kHz interleaved stereo mixer according to elapsed time.
+  48 kHz interleaved stereo mixer according to elapsed time. One call mixes at
+  most `MAX_MIX_FRAMES` (a minute), so size playback from `buf.frames()`.
+- A guest that sleeps with a raster or timer interrupt enabled idles until it
+  fires, across `step_frame` calls if needed. `.Halt` means nothing can wake it.
 - Set `m.enhancements` live. RGBA8 rows are tightly packed from the top left.
   Widescreen centers the 640×480 coordinate space in 854×480 before scaling
-  by 1, 2 or 4. Geometry outside the original horizontal bounds can become
-  visible. A direct framebuffer keeps its aspect ratio with side borders.
+  by 1, 2 or 4. Any other `res_scale` renders at 1. Geometry outside the
+  original horizontal bounds can become visible. A direct framebuffer keeps its
+  aspect ratio with side borders.
   Use `m.render_into(mut pixels)` to reuse a vector or `m.framebuffer_png()?`
-  for PNG bytes. The CPU renderer is deterministic and needs no graphics device.
+  for PNG bytes. A scene may fill 512 screens of clipped triangle bounding
+  boxes, several times the hardware's rate. Triangles past that are dropped.
+  The CPU renderer is deterministic and needs no graphics device.
 
 ## Lifted blocks and hardware services
 
@@ -63,6 +69,9 @@ Maple runs inside the core memory write. Channel 2 DMA drains at retirement
 because the bus service has no RAM argument. End a lifted block after starting
 DMA or before polling it. Hosts stepping the CPU manually can use
 `rt.tick(ram, cycles)` to drain DMA and advance timers and raster status.
+A Maple descriptor or receive address outside main RAM stops the chain and sets
+the illegal-address bit in `SB_ISTERR`. A chain without an end marker fails with
+`GuestTrap.HostFault`. Channel 2 DMA from outside main RAM moves no data.
 The machine runner also vectors enabled Holly and TMU interrupts into the CPU.
 
 ## WebGPU
@@ -82,5 +91,8 @@ bindings and submission. Hosts can also upload the CPU framebuffer directly.
 This is an instruction-clocked homebrew runtime. It models the two VRAM
 aliases with the common offset supplied by `bc_core`. TA output goes to the
 host framebuffer. It supports single-volume shadows and submission-order
-translucency. It does not implement render-to-texture, dual-volume shading,
-order-independent transparency, the AICA ARM processor or its effects DSP.
+translucency. Textures may be twiddled, linear, VQ, paletted or mipmapped, and
+always sample the top mip level. It does not implement the YUV converter (its
+input is discarded), bump maps, linear texture strides, render-to-texture,
+dual-volume shading, order-independent transparency, the AICA ARM processor or
+its effects DSP.
