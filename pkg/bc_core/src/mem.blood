@@ -59,9 +59,14 @@ pub fn classify_addr(addr: u32) -> AddrSpace {
     if addr >= 0xE000_0000u32 && addr <= 0xE3FF_FFFFu32 {
         return AddrSpace.StoreQueue { offset: addr & 0x03FF_FFFFu32 }
     }
-    // P4 SH-4 on-chip registers: 0xFF00_0000 .. 0xFFFF_FFFF
+    // P4 SH-4 cache/TLB control and on-chip registers: 0xE400_0000 .. 0xFFFF_FFFF
+    // Must not fall through to 29-bit physical masking (otherwise 0xF000_0000 icache
+    // flushes would collide with the 0x1000_0000 PowerVR2 Tile Accelerator FIFO).
     if addr >= 0xFF00_0000u32 {
         return AddrSpace.MmioSh4 { offset: addr & 0x00FF_FFFFu32 }
+    }
+    if addr >= 0xE400_0000u32 {
+        return AddrSpace.MmioSh4 { offset: addr }
     }
     // Mask P0/P1/P2/P3 upper 3 bits -> 29-bit physical address
     let phys = addr & 0x1FFF_FFFFu32

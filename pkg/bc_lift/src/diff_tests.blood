@@ -378,7 +378,7 @@ test "faulting delay slots retain fault PC and clear transient state" {
             _ => ?
         }
         assert fault && reference && cpu == expected
-        assert cpu.cycles == 1u64 && cpu.pc == BASE + 2u32 && !cpu.in_delay_slot && cpu.delay_target == 0u32
+        assert cpu.cycles == 0u64 && cpu.pc == BASE && !cpu.in_delay_slot && cpu.delay_target == 0u32
     }
 }
 

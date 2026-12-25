@@ -202,6 +202,9 @@ fn emit_transfer(mut out: FunctionSource, block: bc_core.BasicBlock, i: u64, hin
         }
     }
     line(mut out, "let target = $target")
+    if delayed {
+        line(mut out, "let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)")
+    }
     if inst is .Bsr { .. } | .Jsr { .. } | .Bsrf { .. } { line(mut out, "cpu.pr = $link") }
     if inst is .Rte {
         line(mut out, "let saved = cpu.ssr")
@@ -214,9 +217,21 @@ fn emit_transfer(mut out: FunctionSource, block: bc_core.BasicBlock, i: u64, hin
         if conditional {
             line(mut out, "cpu.in_delay_slot = cond")
             line(mut out, "cpu.delay_target = if cond { target } else { 0u32 }")
+            line(mut out, "errdefer if cond {")
+            line(mut out, "    cpu.set_sr(saved_sr)")
+            line(mut out, "    cpu.pc = ${literal(pc)}")
+            line(mut out, "    cpu.pr = saved_pr")
+            line(mut out, "    cpu.cycles = saved_cycles")
+            line(mut out, "}")
         } else {
             line(mut out, "cpu.in_delay_slot = true")
             line(mut out, "cpu.delay_target = target")
+            line(mut out, "errdefer {")
+            line(mut out, "    cpu.set_sr(saved_sr)")
+            line(mut out, "    cpu.pc = ${literal(pc)}")
+            line(mut out, "    cpu.pr = saved_pr")
+            line(mut out, "    cpu.cycles = saved_cycles")
+            line(mut out, "}")
         }
         line(mut out, "defer {")
         line(mut out, "    cpu.in_delay_slot = false")

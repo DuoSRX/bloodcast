@@ -122,7 +122,13 @@ fn transfer(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, inst: bc_sh4.I
     block: bc_core.BasicBlock, i: u64) -> bc_core.StepExit
     needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input } fails { bc_core.GuestTrap }
 {
-    let pc = cpu.pc
+    let (pc, saved_pr, saved_sr, saved_cycles) = (cpu.pc, cpu.pr, cpu.sr, cpu.cycles)
+    errdefer {
+        cpu.set_sr(saved_sr)
+        cpu.pc = pc
+        cpu.pr = saved_pr
+        cpu.cycles = saved_cycles
+    }
     let link = pc + 4u32
     let target = 0u32
     let exit: bc_core.StepExit = match inst {
@@ -189,8 +195,7 @@ fn transfer(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, inst: bc_sh4.I
             linear(mut cpu, mut ram, slot, raw)?
         } else { bc_sh4.step(mut cpu, mut ram)? }
         if result == bc_core.StepExit.Halt {
-            cpu.pc = pc + 2u32
-            return result
+            exit = result
         }
     }
     cpu.pc = target

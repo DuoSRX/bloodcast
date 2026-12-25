@@ -40,10 +40,17 @@ pub fn fn_8c000000(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c00000au32)? != 0x7001u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
+                let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c00000au32
                 cpu.in_delay_slot = true
                 cpu.delay_target = target
+                errdefer {
+                    cpu.set_sr(saved_sr)
+                    cpu.pc = 0x8c000008u32
+                    cpu.pr = saved_pr
+                    cpu.cycles = saved_cycles
+                }
                 defer {
                     cpu.in_delay_slot = false
                     cpu.delay_target = 0u32
@@ -73,10 +80,17 @@ pub fn fn_8c000010(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 if ram.read_ram_u16(0x8c000012u32)? != 0x0008u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let cond = cpu.t_flag()
                 let target = if cond { 0x8c000016u32 } else { 0x8c000014u32 }
+                let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c000012u32
                 cpu.in_delay_slot = cond
                 cpu.delay_target = if cond { target } else { 0u32 }
+                errdefer if cond {
+                    cpu.set_sr(saved_sr)
+                    cpu.pc = 0x8c000010u32
+                    cpu.pr = saved_pr
+                    cpu.cycles = saved_cycles
+                }
                 defer {
                     cpu.in_delay_slot = false
                     cpu.delay_target = 0u32
@@ -93,10 +107,17 @@ pub fn fn_8c000010(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 if ram.read_ram_u16(0x8c000018u32)? != 0x0018u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let cond = !cpu.t_flag()
                 let target = if cond { 0x8c00001cu32 } else { 0x8c00001au32 }
+                let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c000018u32
                 cpu.in_delay_slot = cond
                 cpu.delay_target = if cond { target } else { 0u32 }
+                errdefer if cond {
+                    cpu.set_sr(saved_sr)
+                    cpu.pc = 0x8c000016u32
+                    cpu.pr = saved_pr
+                    cpu.cycles = saved_cycles
+                }
                 defer {
                     cpu.in_delay_slot = false
                     cpu.delay_target = 0u32
@@ -120,10 +141,17 @@ pub fn fn_8c000010(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c00001eu32)? != 0x0329u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
+                let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c00001eu32
                 cpu.in_delay_slot = true
                 cpu.delay_target = target
+                errdefer {
+                    cpu.set_sr(saved_sr)
+                    cpu.pc = 0x8c00001cu32
+                    cpu.pr = saved_pr
+                    cpu.cycles = saved_cycles
+                }
                 defer {
                     cpu.in_delay_slot = false
                     cpu.delay_target = 0u32
@@ -165,11 +193,18 @@ pub fn fn_8c000020(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 if ram.read_ram_u16(cpu.pc)? != 0xb00du16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c000024u32)? != 0x0a2au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = 0x8c000040u32
+                let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
                 cpu.pr = 0x8c000026u32
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c000024u32
                 cpu.in_delay_slot = true
                 cpu.delay_target = target
+                errdefer {
+                    cpu.set_sr(saved_sr)
+                    cpu.pc = 0x8c000022u32
+                    cpu.pr = saved_pr
+                    cpu.cycles = saved_cycles
+                }
                 defer {
                     cpu.in_delay_slot = false
                     cpu.delay_target = 0u32
@@ -190,10 +225,17 @@ pub fn fn_8c000020(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c00002au32)? != 0x7001u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
+                let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c00002au32
                 cpu.in_delay_slot = true
                 cpu.delay_target = target
+                errdefer {
+                    cpu.set_sr(saved_sr)
+                    cpu.pc = 0x8c000028u32
+                    cpu.pr = saved_pr
+                    cpu.cycles = saved_cycles
+                }
                 defer {
                     cpu.in_delay_slot = false
                     cpu.delay_target = 0u32
@@ -227,11 +269,18 @@ pub fn fn_8c000030(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 if ram.read_ram_u16(cpu.pc)? != 0x480bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c000034u32)? != 0xe8ffu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.r[8]
+                let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
                 cpu.pr = 0x8c000036u32
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c000034u32
                 cpu.in_delay_slot = true
                 cpu.delay_target = target
+                errdefer {
+                    cpu.set_sr(saved_sr)
+                    cpu.pc = 0x8c000032u32
+                    cpu.pr = saved_pr
+                    cpu.cycles = saved_cycles
+                }
                 defer {
                     cpu.in_delay_slot = false
                     cpu.delay_target = 0u32
@@ -252,10 +301,17 @@ pub fn fn_8c000030(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c00003au32)? != 0x7001u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
+                let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c00003au32
                 cpu.in_delay_slot = true
                 cpu.delay_target = target
+                errdefer {
+                    cpu.set_sr(saved_sr)
+                    cpu.pc = 0x8c000038u32
+                    cpu.pr = saved_pr
+                    cpu.cycles = saved_cycles
+                }
                 defer {
                     cpu.in_delay_slot = false
                     cpu.delay_target = 0u32
@@ -299,10 +355,17 @@ pub fn fn_8c000050(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 if ram.read_ram_u16(cpu.pc)? != 0x0223u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c000058u32)? != 0xe200u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = 0x8c00005au32 + cpu.r[2]
+                let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c000058u32
                 cpu.in_delay_slot = true
                 cpu.delay_target = target
+                errdefer {
+                    cpu.set_sr(saved_sr)
+                    cpu.pc = 0x8c000056u32
+                    cpu.pr = saved_pr
+                    cpu.cycles = saved_cycles
+                }
                 defer {
                     cpu.in_delay_slot = false
                     cpu.delay_target = 0u32
@@ -327,10 +390,17 @@ pub fn fn_8c000050(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c000068u32)? != 0x0009u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
+                let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c000068u32
                 cpu.in_delay_slot = true
                 cpu.delay_target = target
+                errdefer {
+                    cpu.set_sr(saved_sr)
+                    cpu.pc = 0x8c000066u32
+                    cpu.pr = saved_pr
+                    cpu.cycles = saved_cycles
+                }
                 defer {
                     cpu.in_delay_slot = false
                     cpu.delay_target = 0u32
@@ -350,10 +420,17 @@ pub fn fn_8c000050(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c00006eu32)? != 0x0009u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
+                let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c00006eu32
                 cpu.in_delay_slot = true
                 cpu.delay_target = target
+                errdefer {
+                    cpu.set_sr(saved_sr)
+                    cpu.pc = 0x8c00006cu32
+                    cpu.pr = saved_pr
+                    cpu.cycles = saved_cycles
+                }
                 defer {
                     cpu.in_delay_slot = false
                     cpu.delay_target = 0u32
@@ -402,10 +479,17 @@ pub fn fn_8c000070(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c000080u32)? != 0xf41du16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
+                let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c000080u32
                 cpu.in_delay_slot = true
                 cpu.delay_target = target
+                errdefer {
+                    cpu.set_sr(saved_sr)
+                    cpu.pc = 0x8c00007eu32
+                    cpu.pr = saved_pr
+                    cpu.cycles = saved_cycles
+                }
                 defer {
                     cpu.in_delay_slot = false
                     cpu.delay_target = 0u32
@@ -465,10 +549,17 @@ pub fn fn_8c000090(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c00009eu32)? != 0x6053u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
+                let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c00009eu32
                 cpu.in_delay_slot = true
                 cpu.delay_target = target
+                errdefer {
+                    cpu.set_sr(saved_sr)
+                    cpu.pc = 0x8c00009cu32
+                    cpu.pr = saved_pr
+                    cpu.cycles = saved_cycles
+                }
                 defer {
                     cpu.in_delay_slot = false
                     cpu.delay_target = 0u32
@@ -552,10 +643,17 @@ pub fn fn_8c0000b0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c0000c8u32)? != 0x3124u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
+                let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c0000c8u32
                 cpu.in_delay_slot = true
                 cpu.delay_target = target
+                errdefer {
+                    cpu.set_sr(saved_sr)
+                    cpu.pc = 0x8c0000c6u32
+                    cpu.pr = saved_pr
+                    cpu.cycles = saved_cycles
+                }
                 defer {
                     cpu.in_delay_slot = false
                     cpu.delay_target = 0u32
@@ -584,10 +682,17 @@ pub fn fn_8c0000d0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 if ram.read_ram_u16(cpu.pc)? != 0x482bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c0000d2u32)? != 0xe800u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.r[8]
+                let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c0000d2u32
                 cpu.in_delay_slot = true
                 cpu.delay_target = target
+                errdefer {
+                    cpu.set_sr(saved_sr)
+                    cpu.pc = 0x8c0000d0u32
+                    cpu.pr = saved_pr
+                    cpu.cycles = saved_cycles
+                }
                 defer {
                     cpu.in_delay_slot = false
                     cpu.delay_target = 0u32
@@ -625,10 +730,17 @@ pub fn fn_8c0000e0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 if ram.read_ram_u16(cpu.pc)? != 0xa000u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c0000e8u32)? != 0x7001u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = 0x8c0000eau32
+                let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c0000e8u32
                 cpu.in_delay_slot = true
                 cpu.delay_target = target
+                errdefer {
+                    cpu.set_sr(saved_sr)
+                    cpu.pc = 0x8c0000e6u32
+                    cpu.pr = saved_pr
+                    cpu.cycles = saved_cycles
+                }
                 defer {
                     cpu.in_delay_slot = false
                     cpu.delay_target = 0u32
@@ -657,10 +769,17 @@ pub fn fn_8c0000e0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c0000ecu32)? != 0x0009u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
+                let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c0000ecu32
                 cpu.in_delay_slot = true
                 cpu.delay_target = target
+                errdefer {
+                    cpu.set_sr(saved_sr)
+                    cpu.pc = 0x8c0000eau32
+                    cpu.pr = saved_pr
+                    cpu.cycles = saved_cycles
+                }
                 defer {
                     cpu.in_delay_slot = false
                     cpu.delay_target = 0u32
@@ -689,12 +808,19 @@ pub fn fn_8c0000f0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 if ram.read_ram_u16(0x8c0000f2u32)? != 0x7001u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if !cpu.md_flag() { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.spc
+                let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
                 let saved = cpu.ssr
                 cpu.set_sr(saved)
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c0000f2u32
                 cpu.in_delay_slot = true
                 cpu.delay_target = target
+                errdefer {
+                    cpu.set_sr(saved_sr)
+                    cpu.pc = 0x8c0000f0u32
+                    cpu.pr = saved_pr
+                    cpu.cycles = saved_cycles
+                }
                 defer {
                     cpu.in_delay_slot = false
                     cpu.delay_target = 0u32
@@ -728,10 +854,17 @@ pub fn fn_8c000040(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c000044u32)? != 0x301cu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
+                let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c000044u32
                 cpu.in_delay_slot = true
                 cpu.delay_target = target
+                errdefer {
+                    cpu.set_sr(saved_sr)
+                    cpu.pc = 0x8c000042u32
+                    cpu.pr = saved_pr
+                    cpu.cycles = saved_cycles
+                }
                 defer {
                     cpu.in_delay_slot = false
                     cpu.delay_target = 0u32

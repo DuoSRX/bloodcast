@@ -24,6 +24,14 @@ test "cpu_sr_and_rb_bank_swap" {
     assert !cpu.rb_flag()
     assert cpu.r[0] == 0x1111_2222u32
     assert cpu.r_bank[0] == 0xAAAA_BBBBu32
+
+    // User mode (MD=0) forces bank 0 even if RB=1
+    cpu.set_sr(SR_RB)
+    assert !cpu.md_flag() && cpu.rb_flag()
+    assert cpu.r[0] == 0x1111_2222u32
+    // Returning to privileged mode with RB=1 activates bank 1
+    cpu.set_sr(SR_MD | SR_RB)
+    assert cpu.r[0] == 0xAAAA_BBBBu32
 }
 
 test "cpu_fpu_banks_and_dr_layout" {
@@ -64,6 +72,9 @@ test "dreamcast_address_classification" {
     assert classify_addr(0xA070_2800u32) == AddrSpace.MmioAicaReg { offset: 0x2800u32 }
     assert classify_addr(0xA080_0100u32) == AddrSpace.MmioAicaRam { offset: 0x0100u32 }
     assert classify_addr(0xFF00_0038u32) == AddrSpace.MmioSh4 { offset: 0x38u32 }
+    // P4 icache/ocache control (0xF000_0000..0xF7FF_FFFF) must NOT collide with TA FIFO
+    assert classify_addr(0xF000_0000u32) == AddrSpace.MmioSh4 { offset: 0xF000_0000u32 }
+    assert classify_addr(0xF400_0000u32) == AddrSpace.MmioSh4 { offset: 0xF400_0000u32 }
 }
 
 test "guest_ram_little_endian_and_alignment" {

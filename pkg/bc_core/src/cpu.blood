@@ -145,12 +145,12 @@ pub fn CpuState.swap_r_banks(mut c: CpuState) {
 }
 
 /// Writes SR with SH-4 writable bit mask and swaps R0..R7 <-> R0_BANK..R7_BANK
-/// whenever SR.RB changes.
+/// whenever the effective register bank (MD == 1 && RB == 1) changes.
 pub fn CpuState.set_sr(mut c: CpuState, val: u32) {
     let masked = val & SR_WRITE_MASK
-    let old_rb = (c.sr & SR_RB) != 0u32
-    let new_rb = (masked & SR_RB) != 0u32
-    if old_rb != new_rb {
+    let old_bank1 = (c.sr & SR_MD) != 0u32 && (c.sr & SR_RB) != 0u32
+    let new_bank1 = (masked & SR_MD) != 0u32 && (masked & SR_RB) != 0u32
+    if old_bank1 != new_bank1 {
         c.swap_r_banks()
     }
     c.sr = masked
