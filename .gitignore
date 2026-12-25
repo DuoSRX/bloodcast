@@ -10,6 +10,7 @@
 /bc_cli
 /bc_studio
 /exports/
+/roms/
 
 # OS / editor noise
 .DS_Store
