@@ -1,0 +1,116 @@
+namespace bc_studio
+
+// Full-width map of every mapped byte, coloured by what the lifter made of it.
+
+priv const STRIP_H: f32 = 30.0f32
+priv const LEGEND: [bc_core.CoverageKind; 6] = [
+    bc_core.CoverageKind.LiftedCode, bc_core.CoverageKind.UnreachedCode, bc_core.CoverageKind.JumpTableData,
+    bc_core.CoverageKind.ReadOnlyData, bc_core.CoverageKind.WritableData, bc_core.CoverageKind.Bss
+]
+
+priv fn swatch(kind: bc_core.CoverageKind) -> ui.Style {
+    let base = ui.Style { radius: 3.0f32 }
+    // BSS holds no bytes in the file, so it is drawn hollow everywhere.
+    if kind == bc_core.CoverageKind.Bss {
+        return ui.Style { bg: .Some(tint(coverage_color(kind), 0.35f32)), border: .Some(ink(STEEL)), border_w: 1.0f32, ..base }
+    }
+    ui.Style { bg: .Some(ink(coverage_color(kind))), ..base }
+}
+
+priv fn legend(mut v: ui.View<Msg>, s: StudioState) {
+    v.row("legend", ui.Box { w: .Hug, h: .Hug, gap: 14.0f32, align: .Center }) { mut v =>
+        for i in 0u64..LEGEND.len() {
+            let kind = LEGEND[i]
+            v.row_ix(i, ui.Box { w: .Hug, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                let style = v.style(swatch(kind))
+                v.rect("swatch", ui.Box { style, w: fixed(10.0f32), h: fixed(10.0f32) })
+                let capped = kind == bc_core.CoverageKind.Bss && s.program.strip.bss_capped
+                write(mut v, "label", if capped { "BSS, not to scale" } else { coverage_label(kind) }, MUTED, sans(PT_SMALL))
+            }
+        }
+    }
+}
+
+priv fn telemetry(s: StudioState) -> str {
+    let c: view bc_core.LiftCoverage = s.program.graph.coverage
+    "${grouped(c.lifted_code_bytes)} of ${plural(c.total_code_bytes, "code byte", "code bytes")} lifted  ·  ${plural(c.function_count, "function", "functions")}  ·  ${plural(c.block_count, "block", "blocks")}  ·  ${grouped(c.unresolved_count)} unresolved"
+}
+
+/// Describes the byte under the pointer.
+priv fn readout(s: StudioState, addr: u32) -> str {
+    for span in s.program.graph.coverage.spans {
+        if addr >= span.start_addr && addr < span.end_addr {
+            let owner = if s.program.function_at(addr) is .Some(index) { "  ·  ${s.program.graph.functions[index].name}" } else { "" }
+            return "${address(addr)}  ·  ${coverage_label(span.kind)}$owner"
+        }
+    }
+    address(addr)
+}
+
+priv fn paint_strip(mut v: ui.View<Msg>, s: StudioState, scale: f32) {
+    let strip: view Strip = s.program.strip
+    for cell in strip.cells {
+        let x = cell.x * scale
+        let w = std.f32.max(cell.w * scale, 1.0f32)
+        if cell.kind == bc_core.CoverageKind.Bss {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x, y: 0.0f32, w, h: STRIP_H }, fill: tint(coverage_color(cell.kind), 0.35f32),
+                radius: 3.0f32, border_w: 1.0f32, border_color: ink(STEEL)
+            })
+        } else { paint_fill(mut v, x, 0.0f32, w, STRIP_H, ink(coverage_color(cell.kind))) }
+    }
+    // A quiet lit edge keeps the strip from reading as a flat progress bar.
+    for area in strip.regions { paint_fill(mut v, area.x * scale, 0.0f32, area.w * scale, 1.0f32, tint(0xFF_FFFFu32, 0.16f32)) }
+}
+
+// Brackets the selected function and marks the live PC under the strip.
+priv fn paint_marks(mut v: ui.View<Msg>, s: StudioState, scale: f32) {
+    let strip: view Strip = s.program.strip
+    if s.selected < s.program.graph.functions.len() {
+        for block in s.program.graph.functions[s.selected].blocks {
+            if strip.position(block.start_pc) is .Some(from) && strip.position(block.end_pc) is .Some(to) {
+                paint_fill(mut v, from * scale, 2.0f32, std.f32.max((to - from) * scale, 2.0f32), 2.0f32, ink(TEXT))
+            }
+        }
+    }
+    let font = mono(10.0f32)
+    let next = 0.0f32
+    for area in strip.regions {
+        let x = area.x * scale
+        if x < next { continue }
+        let text = hex(area.start)
+        paint(mut v, text, x, 7.0f32, 70.0f32, 13.0f32, MUTED, font)
+        next = x + v.measure_text(text, font) + 12.0f32
+    }
+}
+
+pub fn coverage_card(mut v: ui.View<Msg>, s: StudioState, width: f32) {
+    let card = v.style(panel_style())
+    let inner = width - 28.0f32
+    let scale = inner / STRIP_UNITS
+    v.col("coverage", ui.Box { style: card, h: fixed(COVERAGE_H), gap: 10.0f32, pad: ui.Insets { left: 14.0f32, top: 12.0f32, right: 14.0f32, bottom: 9.0f32 } }) { mut v =>
+        v.row("head", ui.Box { h: fixed(18.0f32), gap: 12.0f32, align: .Center }) { mut v =>
+            write(mut v, "title", "Lift coverage", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
+            if s.hover is .Some(addr) {
+                write(mut v, "detail", readout(s, addr), TEXT, sans(PT_BODY))
+            } else {
+                write(mut v, "detail", telemetry(s), MUTED, sans(PT_BODY))
+            }
+            gap(mut v, "space")
+            legend(mut v, s)
+        }
+        v.col("map", ui.Box { gap: 0.0f32 }) { mut v =>
+            v.stack("strip", ui.Box { h: fixed(STRIP_H) }) { mut v => paint_strip(mut v, s, scale) }
+            v.on_input({ move event =>
+                let addr = s.program.strip.address_at(event.x / scale)
+                match event.kind {
+                    .Move => ui.Reply.Send(Msg.Hover(addr))
+                    .Leave => ui.Reply.Send(Msg.Hover(.None))
+                    .Down { .. } => if addr is .Some(at) { ui.Reply.Send(Msg.GoTo(at)) } else { ui.Reply.Take }
+                    _ => ui.Reply.Pass
+                }
+            })
+            v.stack("marks", ui.Box { h: fixed(20.0f32) }) { mut v => paint_marks(mut v, s, scale) }
+        }
+    }
+}

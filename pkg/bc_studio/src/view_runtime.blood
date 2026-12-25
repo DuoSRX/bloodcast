@@ -1,0 +1,130 @@
+namespace bc_studio
+
+// Right rail: the running guest, its transport, enhancements and serial log.
+
+priv const CONSOLE_LINE: f32 = 16.0f32
+
+priv fn display(mut v: ui.View<Msg>, s: StudioState, height: f32) {
+    let bezel = v.style(ui.Style { bg: .Some(ink(0x00_0000u32)), border: .Some(ink(EDGE_WARM)), border_w: 1.0f32, radius: 8.0f32, clip_children: true })
+    v.col("bezel", ui.Box { style: bezel, w: fixed(STAGE_W), h: fixed(height), align: .Center, justify: .Center }) { mut v =>
+        // The bezel's border takes a point on every side.
+        let ratio = if s.enhancements.widescreen_16_9 { 480.0f32 / 854.0f32 } else { 0.75f32 }
+        let w = std.f32.min(STAGE_W - 2.0f32, (height - 2.0f32) / ratio)
+        let size = ui.Size { w: std.f32.round(w), h: std.f32.round(w * ratio) }
+        if s.viewport.image.is_none() {
+            write(mut v, "blank", "No frame yet", MUTED, sans(PT_BODY))
+        } else { v.image("frame", size, s.viewport.image) }
+    }
+    v.on_input({ move event =>
+        match event.kind {
+            .Key { key, .. } => if pad_bit(key) is .Some(bit) { ui.Reply.Send(Msg.PadDown(bit)) } else { ui.Reply.Pass }
+            .KeyUp { key } => if pad_bit(key) is .Some(bit) { ui.Reply.Send(Msg.PadUp(bit)) } else { ui.Reply.Pass }
+            .Blur => ui.Reply.Send(Msg.PadRelease)
+            _ => ui.Reply.Pass
+        }
+    })
+}
+
+/// Controller bit for a host key while the viewport has focus.
+pub fn pad_bit(key: ui.KeyIn) -> Option<u8> {
+    match key {
+        .Up => .Some(4u8)
+        .Down => .Some(5u8)
+        .Left => .Some(6u8)
+        .Right => .Some(7u8)
+        .Enter => .Some(3u8)
+        .Char { ch } => match ch {
+            122u32 | 90u32 => .Some(2u8)
+            120u32 | 88u32 => .Some(1u8)
+            97u32 | 65u32 => .Some(10u8)
+            115u32 | 83u32 => .Some(9u8)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn viewport_card(mut v: ui.View<Msg>, s: StudioState, stage_h: f32) {
+    let card = v.style(panel_style())
+    v.col("viewport", ui.Box { style: card, h: fixed(stage_h + VIEWPORT_CHROME_H), gap: 10.0f32, pad: ui.Insets.all(12.0f32) }) { mut v =>
+        v.row("title", ui.Box { h: fixed(18.0f32), align: .Center, gap: 8.0f32 }) { mut v =>
+            write(mut v, "name", "PVR2 viewport", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
+            gap(mut v, "space")
+            let rate = if s.playing && s.measured_fps > 0u64 { "${s.measured_fps} fps" } else { "${s.enhancements.fps_cap} fps cap" }
+            write(mut v, "badge", "${s.viewport.w} × ${s.viewport.h}  ·  $rate", MUTED, sans(PT_BODY))
+        }
+        display(mut v, s, stage_h)
+        v.row("transport", ui.Box { gap: 8.0f32, align: .Center }) { mut v =>
+            action_button(mut v, "play", if s.playing { "pause.fill" } else { "play.fill" }, if s.playing { "Pause" } else { "Play" }, 118.0f32, .Primary, Msg.TogglePlay)
+            action_button(mut v, "step", "forward.frame.fill", "Step Frame", 128.0f32, .Quiet, Msg.StepFrame)
+            action_button(mut v, "reset", "arrow.counterclockwise", "Reset", 106.0f32, .Quiet, Msg.Reset)
+        }
+    }
+}
+
+priv fn control(mut v: ui.View<Msg>, key: str, label: str, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { gap: 5.0f32 }) { mut v =>
+        write(mut v, "label", label, MUTED, sans(PT_SMALL))
+        segmented(mut v, "track", { mut v => body(mut v) })
+    }
+}
+
+priv fn enhancements_card(mut v: ui.View<Msg>, s: StudioState) {
+    let card = v.style(panel_style())
+    let e = s.enhancements
+    v.col("enhancements", ui.Box { style: card, h: fixed(ENHANCEMENTS_H), gap: 10.0f32, pad: ui.Insets.all(12.0f32) }) { mut v =>
+        v.row("a", ui.Box { gap: 12.0f32 }) { mut v =>
+            control(mut v, "aspect", "Widescreen", { mut v =>
+                segment(mut v, "4:3", !e.widescreen_16_9, Msg.SetWidescreen(false))
+                segment(mut v, "16:9", e.widescreen_16_9, Msg.SetWidescreen(true))
+            })
+            control(mut v, "scale", "Resolution", { mut v =>
+                segment(mut v, "1x", e.res_scale == 1u8, Msg.SetScale(1u8))
+                segment(mut v, "2x", e.res_scale == 2u8, Msg.SetScale(2u8))
+                segment(mut v, "4x", e.res_scale == 4u8, Msg.SetScale(4u8))
+            })
+        }
+        v.row("b", ui.Box { gap: 12.0f32 }) { mut v =>
+            control(mut v, "rate", "Frame rate", { mut v =>
+                segment(mut v, "60 FPS", e.fps_cap == 60u16, Msg.SetFps(60u16))
+                segment(mut v, "120 FPS", e.fps_cap == 120u16, Msg.SetFps(120u16))
+            })
+            control(mut v, "geometry", "Wireframe", { mut v =>
+                segment(mut v, "Off", !e.wireframe, Msg.SetWireframe(false))
+                segment(mut v, "On", e.wireframe, Msg.SetWireframe(true))
+            })
+        }
+    }
+}
+
+priv fn console_card(mut v: ui.View<Msg>, s: StudioState, height: f32) {
+    v.col("console", ui.Box { style: v.style(panel_style()), h: .Fill }) { mut v =>
+        v.row("title", ui.Box { h: fixed(34.0f32), align: .Center, pad: ui.Insets.xy(12.0f32, 0.0f32) }) { mut v =>
+            write(mut v, "name", "SCIF console", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
+            gap(mut v, "space")
+            write(mut v, "count", plural(s.console.len(), "line", "lines"), MUTED, sans(PT_BODY))
+        }
+        horizontal_rule(mut v, "rule")
+        let well = v.style(ui.Style { bg: .Some(ink(WELL)) })
+        // Follows the newest line. Older output leaves through the top.
+        let room = (std.f32.max(height - 52.0f32, CONSOLE_LINE) / CONSOLE_LINE).to_u64()
+        v.col("log", ui.Box { style: well, h: .Fill, pad: ui.Insets.xy(12.0f32, 8.0f32) }) { mut v =>
+            if s.console.len() == 0u64 { write(mut v, "empty", "No serial output yet", FAINT, mono(PT_CODE)) }
+            let count = std.num.min(s.console.len(), room)
+            for i in s.console.len() - count..s.console.len() {
+                let newest = i + 1u64 == s.console.len()
+                v.row_ix(i, ui.Box { h: fixed(CONSOLE_LINE), align: .Center }) { mut v =>
+                    write(mut v, "line", s.console[i], if newest { TEXT } else { MUTED }, mono(PT_CODE))
+                }
+            }
+        }
+    }
+}
+
+pub fn right_rail(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
+    v.col("runtime", ui.Box { w: fixed(RIGHT_W), h: .Fill, gap: GUTTER }) { mut v =>
+        viewport_card(mut v, s, at.stage_h)
+        enhancements_card(mut v, s)
+        console_card(mut v, s, at.console_h)
+    }
+}

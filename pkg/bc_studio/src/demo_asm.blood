@@ -1,0 +1,244 @@
+namespace bc_studio
+
+// A small two-pass SH-4 assembler. It exists so the bundled demo is real
+// machine code that the loader, lifter and runtime treat like any other
+// binary. Operands follow Renesas order: source first, destination last.
+
+@derive(Copy, Eq)
+priv enum PatchKind {
+    Disp8
+    Disp12
+    Mova
+    Word
+}
+
+priv struct Patch {
+    at: u64
+    label: str
+    kind: PatchKind
+    anchor: u64 = 0u64
+}
+
+priv struct Literal {
+    at: u64
+    value: u32
+    label: str = ""
+}
+
+struct Assembler {
+    base: u32
+    code: Vec<u16> = []
+    symbols: Vec<bc_core.Symbol> = []
+    labels: Map<str, u64>
+    patches: Vec<Patch> = []
+    pending: Vec<Literal> = []
+    address_literals: Vec<Literal> = []
+}
+
+fn Assembler.new(base: u32) -> Assembler {
+    Assembler { base, labels: std.Map.new<str, u64>() }
+}
+
+fn Assembler.pc(a: Assembler) -> u32 { a.base + a.code.len().to_u32() * 2u32 }
+
+fn Assembler.op(mut a: Assembler, raw: u16) { a.code.push(raw) }
+
+fn Assembler.label(mut a: Assembler, name: str) { a.labels.insert(name.clone(), a.code.len()) }
+
+fn Assembler.symbol(mut a: Assembler, name: str, kind: bc_core.SymbolKind) {
+    a.label(name)
+    a.symbols.push(bc_core.Symbol { name: name.clone(), addr: a.pc(), size: 0u32, kind })
+}
+
+/// Opens a function, sizing the previous one up to this address.
+fn Assembler.func(mut a: Assembler, name: str) {
+    a.close()
+    a.symbol(name, .Function)
+}
+
+fn Assembler.close(mut a: Assembler) {
+    a.pool()
+    let here = a.pc()
+    let count = a.symbols.len()
+    if count > 0u64 && a.symbols[count - 1u64].size == 0u32 {
+        a.symbols[count - 1u64].size = here - a.symbols[count - 1u64].addr
+    }
+}
+
+/// Encodes `0xOnmL`: opcode nibble, destination, source, low nibble.
+fn Assembler.rr(mut a: Assembler, raw: u16, m: u16, n: u16) { a.op(raw | (n << 8u16) | (m << 4u16)) }
+
+fn Assembler.r1(mut a: Assembler, raw: u16, n: u16) { a.op(raw | (n << 8u16)) }
+
+@overflow(wrap)
+fn Assembler.imm(mut a: Assembler, raw: u16, value: i32, n: u16) {
+    a.op(raw | (n << 8u16) | (value.to_u32() & 255u32).to_u16())
+}
+
+fn Assembler.mov(mut a: Assembler, value: i32, n: u16) { a.imm(0xE000u16, value, n) }
+fn Assembler.add(mut a: Assembler, value: i32, n: u16) { a.imm(0x7000u16, value, n) }
+fn Assembler.copy_reg(mut a: Assembler, m: u16, n: u16) { a.rr(0x6003u16, m, n) }
+
+/// mov.l @(offset,Rm),Rn
+fn Assembler.load(mut a: Assembler, m: u16, offset: u16, n: u16) { a.rr(0x5000u16 | (offset / 4u16), m, n) }
+/// mov.l Rm,@(offset,Rn)
+fn Assembler.store(mut a: Assembler, m: u16, n: u16, offset: u16) { a.rr(0x1000u16 | (offset / 4u16), m, n) }
+
+fn Assembler.push(mut a: Assembler, m: u16) { a.rr(0x2006u16, m, 15u16) }
+fn Assembler.pop(mut a: Assembler, n: u16) { a.rr(0x6006u16, 15u16, n) }
+fn Assembler.push_pr(mut a: Assembler) { a.r1(0x4022u16, 15u16) }
+fn Assembler.pop_pr(mut a: Assembler) { a.r1(0x4026u16, 15u16) }
+fn Assembler.nop(mut a: Assembler) { a.op(9u16) }
+
+fn Assembler.ret(mut a: Assembler) {
+    a.op(0x000Bu16)
+    a.nop()
+}
+
+fn Assembler.branch(mut a: Assembler, raw: u16, label: str) {
+    let wide = raw >= 0xA000u16
+    a.patches.push(Patch { at: a.code.len(), label: label.clone(), kind: if wide { .Disp12 } else { .Disp8 } })
+    a.op(raw)
+}
+
+fn Assembler.bra(mut a: Assembler, label: str) {
+    a.branch(0xA000u16, label)
+    a.nop()
+}
+
+fn Assembler.call(mut a: Assembler, label: str) {
+    a.branch(0xB000u16, label)
+    a.nop()
+}
+
+/// bsr with the argument set up in the delay slot.
+fn Assembler.call_with(mut a: Assembler, label: str, value: i32) {
+    a.branch(0xB000u16, label)
+    a.mov(value, 4u16)
+}
+
+fn Assembler.mova(mut a: Assembler, label: str) {
+    a.patches.push(Patch { at: a.code.len(), label: label.clone(), kind: .Mova })
+    a.op(0xC700u16)
+}
+
+/// mov.l =value,Rn through the next literal pool.
+fn Assembler.lit(mut a: Assembler, value: u32, n: u16) {
+    a.pending.push(Literal { at: a.code.len(), value })
+    a.op(0xD000u16 | (n << 8u16))
+}
+
+/// mov.l =label,Rn, as compilers emit before a far `jsr`.
+fn Assembler.lit_label(mut a: Assembler, label: str, n: u16) {
+    a.pending.push(Literal { at: a.code.len(), value: 0u32, label: label.clone() })
+    a.op(0xD000u16 | (n << 8u16))
+}
+
+/// Loads a single-precision constant, clobbering r3.
+fn Assembler.fconst(mut a: Assembler, value: f32, n: u16) {
+    a.lit(std.f32.to_bits(value), 3u16)
+    a.r1(0x405Au16, 3u16) // lds r3,fpul
+    a.r1(0xF00Du16, n) // fsts fpul,FRn
+}
+
+fn Assembler.fmov(mut a: Assembler, m: u16, n: u16) { a.rr(0xF00Cu16, m, n) }
+fn Assembler.fadd(mut a: Assembler, m: u16, n: u16) { a.rr(0xF000u16, m, n) }
+fn Assembler.fsub(mut a: Assembler, m: u16, n: u16) { a.rr(0xF001u16, m, n) }
+fn Assembler.fmul(mut a: Assembler, m: u16, n: u16) { a.rr(0xF002u16, m, n) }
+
+/// lds Rn,fpul / float fpul,FRm
+fn Assembler.to_float(mut a: Assembler, n: u16, m: u16) {
+    a.r1(0x405Au16, n)
+    a.r1(0xF02Du16, m)
+}
+
+fn Assembler.align4(mut a: Assembler) {
+    if a.pc() % 4u32 != 0u32 { a.nop() }
+}
+
+/// Signed 16-bit case offsets relative to the instruction after `braf` slot.
+fn Assembler.table(mut a: Assembler, name: str, anchor: u64, cases: [str]) {
+    a.align4()
+    a.symbol(name, .Object)
+    let count = a.symbols.len()
+    a.symbols[count - 1u64].size = cases.len().to_u32() * 2u32
+    for label in cases {
+        a.patches.push(Patch { at: a.code.len(), label: label.clone(), kind: .Word, anchor })
+        a.op(0u16)
+    }
+}
+
+/// Flushes pending literals after an unconditional transfer.
+@overflow(wrap)
+fn Assembler.pool(mut a: Assembler) {
+    if a.pending.is_empty() { return }
+    a.align4()
+    let pending = std.mem.take(mut a.pending)
+    let start = a.code.len()
+    let placed: Vec<Literal> = []
+    for item in pending {
+        let slot = placed.len()
+        for i in 0u64..placed.len() {
+            if placed[i].value == item.value && placed[i].label == item.label { slot = i }
+        }
+        if slot == placed.len() {
+            placed.push(Literal { at: a.code.len(), value: item.value, label: item.label.clone() })
+            a.op((item.value & 0xFFFFu32).to_u16())
+            a.op((item.value >> 16u32).to_u16())
+        }
+        let pc = a.base + item.at.to_u32() * 2u32
+        let target = a.base + (start + slot * 2u64).to_u32() * 2u32
+        let disp = (target - ((pc & 0xFFFF_FFFCu32) + 4u32)) / 4u32
+        assert disp < 256u32
+        a.code[item.at] = a.code[item.at] | disp.to_u16()
+    }
+    for item in placed {
+        if item.label != "" {
+            a.address_literals.push(Literal { at: item.at, value: 0u32, label: item.label.clone() })
+        }
+    }
+}
+
+@overflow(wrap)
+fn Assembler.resolve(a: Assembler, label: str) -> u64 {
+    let .Some(at) = a.labels.lookup(label) else {
+        assert false
+        return 0u64
+    }
+    at
+}
+
+/// Applies every patch and returns little-endian code bytes.
+@overflow(wrap)
+fn Assembler.finish(mut a: Assembler) -> Vec<u8> {
+    a.close()
+    let patches = std.mem.take(mut a.patches)
+    for p in patches {
+        let target = a.resolve(p.label).to_i64()
+        let at = p.at.to_i64()
+        let bits = match p.kind {
+            .Disp8 => {
+                let disp = target - at - 2i64
+                assert disp >= -128i64 && disp < 128i64
+                disp.to_u64() & 255u64
+            }
+            .Disp12 => {
+                let disp = target - at - 2i64
+                assert disp >= -2048i64 && disp < 2048i64
+                disp.to_u64() & 4095u64
+            }
+            .Mova => ((target - (at & -2i64) - 2i64) / 2i64).to_u64() & 255u64
+            .Word => ((target - p.anchor.to_i64()) * 2i64).to_u64() & 0xFFFFu64
+        }
+        a.code[p.at] = a.code[p.at] | bits.to_u16()
+    }
+    let addresses = std.mem.take(mut a.address_literals)
+    for item in addresses {
+        let value = a.base + a.resolve(item.label).to_u32() * 2u32
+        a.code[item.at] = (value & 0xFFFFu32).to_u16()
+        a.code[item.at + 1u64] = (value >> 16u32).to_u16()
+    }
+    let bytes: Vec<u8> = []
+    for word in a.code { bytes.push_u16_le(word) }
+    bytes
+}

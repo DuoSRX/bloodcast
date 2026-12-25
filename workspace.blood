@@ -4,6 +4,7 @@ Workspace {
         "pkg/bc_sh4",
         "pkg/bc_loader",
         "pkg/bc_lift",
-        "pkg/bc_runtime"
+        "pkg/bc_runtime",
+        "pkg/bc_studio"
     ]
 }

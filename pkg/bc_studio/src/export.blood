@@ -1,0 +1,164 @@
+namespace bc_studio
+
+// Writes a self-contained project: the lifted program, a host for it, the
+// guest's segments, and a copy of the runtime packages it links against.
+
+pub struct ExportResult {
+    pub dir: str
+    pub files: u64
+}
+
+pub enum ExportError {
+    NoToolkit
+    NoFunctions
+    WriteFailed { path: str }
+}
+
+pub fn ExportError.text(err: ExportError) -> str {
+    match err {
+        .NoToolkit => "Runtime sources not found. Start Studio inside the Bloodcast checkout to export."
+        .NoFunctions => "There are no lifted functions to export"
+        .WriteFailed { path } => "Could not write $path"
+    }
+}
+
+priv const TOOLKIT: [str; 5] = ["bc_core", "bc_sh4", "bc_loader", "bc_lift", "bc_runtime"]
+
+/// A valid Blood namespace for `name`: `Sonic 2.elf` becomes `sonic_2`.
+pub fn namespace_for(name: str) -> str {
+    let stem = std.text.ascii_lower_str(name)
+    for ext in [".elf", ".bin", ".gdi"] {
+        if stem.ends_with(ext) { stem = stem[..stem.len() - ext.len()].clone() }
+    }
+    let out = std.text.Builder.new()
+    let gap = true
+    for i in 0u64..stem.len() {
+        let b = stem.byte(i)
+        if (b >= 'a' && b <= 'z') || is_digit(b) {
+            // A leading digit would read as a number.
+            if out.len() == 0u64 && is_digit(b) { out.push_str("guest_") }
+            out.push_str(stem[i..i + 1u64])
+            gap = false
+        } else if !gap {
+            out.push_str("_")
+            gap = true
+        }
+    }
+    let joined = out.finish()
+    let clean = if joined.ends_with("_") { joined[..joined.len() - 1u64].clone() } else { joined }
+    if clean.len() == 0u64 { "guest" } else { clean }
+}
+
+// Text safe inside a Blood string, an HTML title and a comment.
+priv fn plain_title(name: str) -> str {
+    let out = std.text.Builder.new()
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        let safe = is_word(b) || b == ' ' || b == '.' || b == '-' || b == '(' || b == ')'
+        out.push_str(if safe { name[i..i + 1u64] } else { "_" })
+    }
+    out.finish()
+}
+
+priv fn format_source(format: bc_core.BinaryFormat) -> str {
+    match format {
+        .Elf32Sh4 => ".Elf32Sh4"
+        .RawBin => ".RawBin"
+        .GdiDisc => ".GdiDisc"
+    }
+}
+
+// Describes the segments and packs their bytes into one file.
+priv fn guest_source(image: bc_core.BinaryImage, ns: str, title: str, mut packed: Vec<u8>) -> str {
+    let rows = std.text.Builder.new()
+    for seg in image.segments {
+        let start = packed.len()
+        packed.push_bytes(seg.data)
+        rows.push_line("            bc_core.Segment {")
+        rows.push_line("                name: \"${plain_title(seg.name)}\", vaddr: ${address(seg.vaddr)}u32, mem_size: ${seg.mem_size}u32,")
+        rows.push_line("                executable: ${seg.executable}, writable: ${seg.writable}, data: std.slice.to_vec(bytes[${start}u64..${packed.len()}u64])")
+        rows.push_line("            },")
+    }
+    let out = std.text.Builder.new()
+    out.push_line("namespace $ns")
+    out.push_line("")
+    out.push_line("/// The original segments, cut from the packed guest file.")
+    out.push_line("pub fn guest_image(bytes: [u8]) -> Option<bc_core.BinaryImage> {")
+    out.push_line("    if bytes.len() != ${packed.len()}u64 { return .None }")
+    out.push_line("    .Some(bc_core.BinaryImage {")
+    out.push_line("        name: \"$title\", format: ${format_source(image.format)}, entry_pc: ${address(image.entry_pc)}u32,")
+    out.push_line("        segments: [")
+    out.push_str(rows.finish())
+    out.push_line("        ]")
+    out.push_line("    })")
+    out.push_line("}")
+    out.finish()
+}
+
+struct Writer {
+    root: str
+    files: u64 = 0u64
+}
+
+priv fn Writer.put(mut w: Writer, name: str, bytes: [u8]) needs { std.sys.Fs } fails { ExportError } {
+    let path = std.path.join(w.root, name)
+    let parent = std.path.parent(path) ?? w.root.clone()
+    std.sys.Fs.make_dir_all(parent) catch { _ => fail .WriteFailed { path: move parent } }
+    std.sys.Fs.write_atomic(path, bytes) catch { _ => fail .WriteFailed { path: move path } }
+    w.files = w.files + 1u64
+}
+
+/// The directory that holds the runtime packages, at or above `from`.
+pub fn find_toolkit(from: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = from.clone()
+    for _ in 0u64..32u64 {
+        let marker = std.path.join(dir, "pkg/bc_runtime/package.blood")
+        if std.sys.Fs.exists(marker) ?? false { return .Some(std.path.join(dir, "pkg")) }
+        let above = std.path.parent(dir) ?? { return .None }
+        if above == dir { return .None }
+        dir = move above
+    }
+    .None
+}
+
+// Copies one package, leaving its tests behind.
+priv fn vendor(mut w: Writer, from: str, to: str) needs { std.sys.Fs } fails { ExportError } {
+    let entries = std.sys.Fs.list(from) catch { _ => fail .NoToolkit }
+    for entry in entries {
+        let source = std.path.join(from, entry.name)
+        let target = std.path.join(to, entry.name)
+        if entry.name.starts_with(".") || entry.name.ends_with("_tests.blood") { continue }
+        match entry.kind {
+            .Dir => vendor(mut w, source, target)?
+            .File => {
+                let bytes = std.sys.Fs.read(source) catch { _ => fail .NoToolkit }
+                w.put(target, bytes)?
+            }
+            .Symlink | .Other => {}
+        }
+    }
+}
+
+pub fn export_project(program: Program, ram: bc_core.GuestRam, target: ExportTarget, root: str, toolkit: str)
+    -> ExportResult needs { std.sys.Fs } fails { ExportError }
+{
+    if program.graph.functions.len() == 0u64 { fail .NoFunctions }
+    let ns = namespace_for(program.image.name)
+    let title = plain_title(program.image.name)
+    let kind = if target == ExportTarget.Native { "native" } else { "wasm" }
+    let w = Writer { root: std.path.join(root, "$ns-$kind") }
+    let native = target == ExportTarget.Native
+    let packed: Vec<u8> = []
+    let guest = guest_source(program.image, ns, title, mut packed)
+    w.put("workspace.blood", WORKSPACE)?
+    w.put("package.blood", fill_template(if native { NATIVE_PACKAGE } else { WASM_PACKAGE }, ns, title))?
+    w.put("README.md", fill_template(if native { NATIVE_README } else { WASM_README }, ns, title))?
+    w.put("build.sh", fill_template(if native { NATIVE_BUILD } else { WASM_BUILD }, ns, title))?
+    w.put("src/main.blood", fill_template(if native { NATIVE_MAIN } else { WASM_MAIN }, ns, title))?
+    w.put("src/guest.blood", guest)?
+    w.put("src/lifted.blood", bc_lift.emit_program(program.graph, ram, "$ns.lifted"))?
+    w.put(if native { "guest.bin" } else { "web/guest.bin" }, packed)?
+    if !native { w.put("web/index.html", fill_template(WEB_PAGE, ns, title))? }
+    for name in TOOLKIT { vendor(mut w, std.path.join(toolkit, name), "vendor/$name")? }
+    ExportResult { dir: w.root.clone(), files: w.files }
+}

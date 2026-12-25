@@ -6,9 +6,12 @@
 *.so
 *.wasm
 *.dSYM/
-bloodcast
-bc_cli
-bc_studio
+/bloodcast
+/bc_cli
+/bc_studio
+
+# Projects written by the Studio's export buttons
+/exports/
 
 # OS / editor noise
 .DS_Store

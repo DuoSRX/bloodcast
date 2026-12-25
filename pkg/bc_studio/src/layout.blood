@@ -1,0 +1,125 @@
+namespace bc_studio
+
+// Pane geometry shared by the views and by the reducer, which needs the list
+// heights to scroll a selection into view.
+
+pub const EDGE: f32 = 12.0f32
+pub const HEADER_H: f32 = 58.0f32
+pub const COVERAGE_H: f32 = 102.0f32
+pub const STATUS_H: f32 = 28.0f32
+pub const LEFT_W: f32 = 228.0f32
+pub const RIGHT_W: f32 = 392.0f32
+/// Everything in the viewport card except its picture.
+pub const VIEWPORT_CHROME_H: f32 = 94.0f32
+pub const STAGE_W: f32 = 368.0f32
+pub const STAGE_H: f32 = 276.0f32
+/// Room the console keeps when a short window squeezes the picture.
+pub const CONSOLE_MIN_H: f32 = 102.0f32
+pub const ENHANCEMENTS_H: f32 = 130.0f32
+pub const REGISTERS_H: f32 = 182.0f32
+pub const FUNCTION_ROW_H: f32 = 44.0f32
+/// Space above the first function row.
+pub const LIST_PAD: f32 = 6.0f32
+pub const CODE_HEAD_H: f32 = 48.0f32
+pub const COLUMN_HEAD_H: f32 = 26.0f32
+pub const FILTER_H: f32 = 78.0f32
+
+@derive(Copy)
+pub struct Layout {
+    pub inner_w: f32
+    pub main_h: f32
+    pub code_w: f32
+    pub function_list_h: f32
+    pub code_list_h: f32
+    pub stage_h: f32
+    pub console_h: f32
+}
+
+pub fn Layout.of(width: f32, height: f32) -> Layout {
+    let inner_w = width - EDGE * 2.0f32
+    // The two extra points are the hairlines under the header and over the status bar.
+    let main_h = std.f32.max(height - HEADER_H - COVERAGE_H - STATUS_H - EDGE * 2.0f32 - GUTTER - 2.0f32, 200.0f32)
+    let below = VIEWPORT_CHROME_H + ENHANCEMENTS_H + GUTTER * 2.0f32
+    let stage_h = std.f32.max(std.f32.min(STAGE_H, main_h - below - CONSOLE_MIN_H), 120.0f32)
+    // Cards lose a point to each border, and one to the rule under their head.
+    Layout {
+        inner_w, main_h,
+        code_w: inner_w - GUTTER * 2.0f32 - LEFT_W - RIGHT_W,
+        function_list_h: main_h - REGISTERS_H - GUTTER - FILTER_H - 3.0f32,
+        code_list_h: main_h - CODE_HEAD_H - COLUMN_HEAD_H - 4.0f32,
+        stage_h, console_h: main_h - below - stage_h
+    }
+}
+
+/// Row tops of a virtual list. The last entry is the full content height.
+pub struct RowTops { tops: Vec<f32> = [0.0f32] }
+
+pub fn RowTops.push(mut r: RowTops, height: f32) {
+    let last = r.tops[r.tops.len() - 1u64]
+    r.tops.push(last + height)
+}
+
+pub fn RowTops.count(r: RowTops) -> u64 { r.tops.len() - 1u64 }
+pub fn RowTops.total(r: RowTops) -> f32 { r.tops[r.tops.len() - 1u64] }
+
+/// The nearest offset that keeps the content inside a `view_h` tall pane.
+pub fn RowTops.clamp(r: RowTops, offset: f32, view_h: f32) -> f32 {
+    std.f32.max(std.f32.min(offset, r.total() - view_h), 0.0f32)
+}
+
+// Index of the row that contains `y`.
+fn RowTops.row_at(r: RowTops, y: f32) -> u64 {
+    let low = 0u64
+    let high = r.count()
+    while low < high {
+        let mid = (low + high) / 2u64
+        if r.tops[mid + 1u64] <= y { low = mid + 1u64 } else { high = mid }
+    }
+    low
+}
+
+/// The rows a pane at `offset` has to draw.
+pub fn RowTops.window(r: RowTops, offset: f32, view_h: f32) -> ui.ListAt {
+    let count = r.count()
+    if count == 0u64 { return ui.ListAt.none() }
+    let first = std.num.min(r.row_at(offset), count - 1u64)
+    let end = std.num.min(r.row_at(offset + view_h) + 1u64, count)
+    ui.ListAt { first, end, anchor: first, top: r.tops[first] - offset, sticky: .None, count }
+}
+
+/// The offset that shows `row`, unchanged when it is already in view.
+pub fn RowTops.reveal(r: RowTops, row: u64, offset: f32, view_h: f32) -> f32 {
+    if row >= r.count() { return r.clamp(offset, view_h) }
+    if r.tops[row] >= offset && r.tops[row + 1u64] <= offset + view_h { return r.clamp(offset, view_h) }
+    let middle = (r.tops[row] + r.tops[row + 1u64] - view_h) / 2.0f32
+    r.clamp(middle, view_h)
+}
+
+/// A virtual list with a slim position thumb. Rows leave the last 10 points
+/// free for it. `send` receives the offset the wheel asks for.
+pub fn scroll_list(mut v: ui.View<Msg>, key: str, rows: RowTops, at: f32, view_h: f32, width: f32,
+    row: |mut ui.View<Msg>, u64| -> (), send: |f32| -> Msg)
+{
+    let offset = rows.clamp(at, view_h)
+    let shown = rows.window(offset, view_h)
+    let total = rows.total()
+    v.stack(key, ui.Box { h: fixed(view_h) }) { mut v =>
+        if total > view_h {
+            let thumb = std.f32.max(view_h * view_h / total, 28.0f32)
+            let y = (view_h - thumb) * offset / (total - view_h)
+            paint_fill(mut v, width - 7.0f32, y + 3.0f32, 3.0f32, thumb - 6.0f32, ink(0x45_4354u32), 1.5f32)
+        }
+        v.list("rows", ui.Box { h: .Fill }, shown) { mut v =>
+            for i in shown.first..shown.end { row(mut v, i) }
+        }
+        v.on_input({ move event =>
+            match event.kind {
+                .Wheel { dy, .. } => {
+                    let next = rows.clamp(offset + dy, view_h)
+                    if next == offset { ui.Reply.Take } else { ui.Reply.Send(send(next)) }
+                }
+                _ => ui.Reply.Pass
+            }
+        })
+    }
+}

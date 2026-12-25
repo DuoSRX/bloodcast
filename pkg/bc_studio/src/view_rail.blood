@@ -1,0 +1,103 @@
+namespace bc_studio
+
+// Left rail: the functions explorer and the live CPU registers.
+
+priv fn function_row(mut v: ui.View<Msg>, func: bc_core.FunctionIr, index: u64, selected: bool, live: bool, width: f32) {
+    let style = v.style(if selected {
+        ui.Style { bg: .Some(ink(ARTERIAL)), border: .Some(ink(0x8C_1A30u32)), border_w: 1.0f32, radius: 7.0f32 }
+    } else {
+        ui.Style { hover_bg: .Some(ink(0x1B_1B25u32)), pressed_bg: .Some(ink(0x24_2430u32)), radius: 7.0f32 }
+    })
+    v.stack("select", ui.Box { style, w: fixed(width), h: fixed(FUNCTION_ROW_H - 2.0f32) }) { mut v =>
+        v.on_click(Msg.Select(index))
+        v.describe(0u8, func.name)
+        if live { paint_fill(mut v, 10.0f32, 12.0f32, 6.0f32, 6.0f32, ink(RUBY), 3.0f32) }
+        let x = if live { 22.0f32 } else { 10.0f32 }
+        let blocks = plural(func.blocks.len(), "block", "blocks")
+        let blocks_w = v.measure_text(blocks, sans(PT_SMALL))
+        paint(mut v, func.name, x, 6.0f32, width - x - 12.0f32, 15.0f32, if selected { 0xFF_FFFFu32 } else { TEXT }, sans(PT_BODY, ui.FACE_MEDIUM))
+        let quiet = if selected { 0xE6_B9C1u32 } else { MUTED }
+        paint(mut v, address(func.entry_pc), 10.0f32, 22.0f32, 90.0f32, 14.0f32, quiet, mono(10.5f32))
+        paint(mut v, blocks, width - blocks_w - 11.0f32, 22.0f32, blocks_w + 2.0f32, 14.0f32, quiet, sans(PT_SMALL))
+        let flag = if func.has_unresolved { "unresolved" } else if func.has_indirect_jump { "switch" } else { "" }
+        if flag.len() > 0u64 {
+            let rgb = if selected { 0xFF_FFFFu32 } else if func.has_unresolved { 0xFB_7A8Eu32 } else { AMBER }
+            let flag_w = v.measure_text(flag, sans(PT_SMALL, ui.FACE_MEDIUM))
+            paint(mut v, flag, width - flag_w - 11.0f32, 6.0f32, flag_w + 2.0f32, 15.0f32, rgb, sans(PT_SMALL, ui.FACE_MEDIUM))
+        }
+    }
+}
+
+priv fn functions_card(mut v: ui.View<Msg>, s: StudioState, list_h: f32) {
+    let card = v.style(panel_style())
+    let functions: view Vec<bc_core.FunctionIr> = s.program.graph.functions
+    let live = s.program.function_at(s.cpu.pc)
+    v.col("functions", ui.Box { style: card, h: .Fill }) { mut v =>
+        v.col("head", ui.Box { gap: 10.0f32, pad: ui.Insets { left: 12.0f32, top: 12.0f32, right: 12.0f32, bottom: 10.0f32 } }) { mut v =>
+            v.row("title", ui.Box { h: fixed(16.0f32), align: .Center }) { mut v =>
+                write(mut v, "name", "Functions", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
+                gap(mut v, "space")
+                write(mut v, "count", grouped(functions.len()), MUTED, sans(PT_BODY))
+            }
+            let field = v.style(field_style(sans(PT_BODY), PT_BODY, s.filter.len() == 0u64))
+            v.field("filter", "Filter by name or address", s.filter, ui.FieldSpec { h: fixed(FIELD_H), style: field }, { move text => Msg.FilterChanged(move text) })
+        }
+        horizontal_rule(mut v, "rule")
+        if s.functions.visible.len() == 0u64 {
+            v.row("empty", ui.Box { h: fixed(44.0f32), align: .Center, pad: ui.Insets.xy(14.0f32, 0.0f32) }) { mut v =>
+                write(mut v, "text", if functions.len() == 0u64 { "No functions recovered" } else { "No function matches" }, MUTED, sans(PT_BODY))
+            }
+            return
+        }
+        scroll_list(mut v, "list", s.functions.tops, s.functions.scroll, list_h, LEFT_W - 2.0f32, { mut v, row =>
+            if row == 0u64 { v.spacer("top", .Fill, fixed(LIST_PAD)) }
+            else { listed_function(mut v, s, s.functions.visible[row - 1u64], live) }
+        }, { to => Msg.ScrollFunctions(to) })
+    }
+}
+
+priv fn listed_function(mut v: ui.View<Msg>, s: StudioState, index: u64, live: Option<u64>) {
+    v.row_ix(index, ui.Box { h: fixed(FUNCTION_ROW_H), pad: ui.Insets { left: LIST_PAD } }) { mut v =>
+        function_row(mut v, s.program.graph.functions[index], index, index == s.selected, live == .Some(index), LEFT_W - 20.0f32)
+    }
+}
+
+priv fn register(mut v: ui.View<Msg>, key: str, name: str, value: str, lit: bool) {
+    let style = v.style(ui.Style {
+        bg: .Some(ink(if lit { 0x24_0E15u32 } else { WELL })), border: .Some(ink(if lit { ARTERIAL } else { HAIRLINE })),
+        border_w: 1.0f32, radius: 6.0f32
+    })
+    v.col(key, ui.Box { style, h: fixed(40.0f32), gap: 2.0f32, justify: .Center, pad: ui.Insets.xy(9.0f32, 0.0f32) }) { mut v =>
+        write(mut v, "name", name, MUTED, sans(10.5f32))
+        write(mut v, "value", value, TEXT, mono(11.5f32))
+    }
+}
+
+priv fn registers_card(mut v: ui.View<Msg>, s: StudioState) {
+    let card = v.style(panel_style())
+    let c: view CpuSnapshot = s.cpu
+    v.col("registers", ui.Box { style: card, h: fixed(REGISTERS_H), gap: 6.0f32, pad: ui.Insets.all(12.0f32) }) { mut v =>
+        v.row("title", ui.Box { h: fixed(18.0f32), align: .Center }) { mut v =>
+            write(mut v, "name", "SH-4 registers", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
+        }
+        v.row("a", ui.Box { gap: 6.0f32 }) { mut v =>
+            register(mut v, "pc", "PC", hex(c.pc), true)
+            register(mut v, "pr", "PR", hex(c.pr), false)
+        }
+        v.row("b", ui.Box { gap: 6.0f32 }) { mut v =>
+            register(mut v, "sp", "SP", hex(c.r[15]), false)
+            register(mut v, "t", "SR.T", if c.sr & bc_core.SR_T != 0u32 { "1" } else { "0" }, c.sr & bc_core.SR_T != 0u32)
+        }
+        v.row("c", ui.Box { gap: 6.0f32 }) { mut v =>
+            register(mut v, "fpscr", "FPSCR", hex(c.fpscr), false)
+            register(mut v, "cycles", "Cycles", grouped(c.cycles), false)
+        }
+    }
+}
+
+pub fn left_rail(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
+    v.col("rail", ui.Box { w: fixed(LEFT_W), h: .Fill, gap: GUTTER }) { mut v =>
+        functions_card(mut v, s, at.function_list_h)
+        registers_card(mut v, s)
+    }
+}

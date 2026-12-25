@@ -1,0 +1,71 @@
+namespace bc_studio
+
+// Renders the real studio view through an offscreen pkg/ui window. Used by
+// `--headless-render` and by the tests.
+
+@derive(Copy)
+pub enum RenderError {
+    NoWindow
+    Blank
+    Encode
+}
+
+pub fn RenderError.text(err: RenderError) -> str {
+    match err {
+        .NoWindow => "This host could not open an offscreen window"
+        .Blank => "The renderer returned no pixels"
+        .Encode => "The frame could not be encoded as PNG"
+    }
+}
+
+/// Uploads the guest frame when it changed since the last upload.
+pub fn StudioState.sync_viewport(mut s: StudioState, mut w: ui.Window) needs { ui.WindowHost } {
+    if s.viewport.rev == s.viewport.uploaded || s.viewport.w == 0u32 { return }
+    let view_w = s.viewport.w.to_u64()
+    let view_h = s.viewport.h.to_u64()
+    s.viewport.image = if s.viewport.image.is_none() { w.upload_image(s.viewport.rgba, view_w, view_h) }
+        else { w.replace_image(s.viewport.image, s.viewport.rgba, view_w, view_h) }
+    s.viewport.uploaded = s.viewport.rev
+}
+
+/// Draws one settled frame and returns its pixels as RGBA rows from the top.
+pub fn render_studio(mut s: StudioState, width: f32, height: f32, retina: bool) -> image.Image
+    needs { ui.WindowHost } fails { RenderError }
+{
+    let scale: ui.BackingScale = if retina { .Retina2x } else { .Scale1x }
+    let w = ui.Window.open(width, height, "Bloodcast Recompiler Studio", .Dark, .Headless { scale })
+    defer w.close()
+    if !w.is_open() { fail .NoWindow }
+    s.sync_viewport(mut w)
+    let scene = ui.Scene.open<Msg>(4096u64, width, height)
+    defer scene.close()
+    scene.prefer(.Instant)
+    // The second pass picks up glyphs and layout the first one measured.
+    for _ in 0u64..3u64 {
+        let kind = scene.step_host_with(s, mut w, { state, mut v => studio_view(mut v, state) })
+        let _ = w.present_offscreen(mut scene, kind, true)
+    }
+    let size = w.pixel_size()
+    let pixels = std.Vec.filled<u8>(size.w.to_u64() * size.h.to_u64() * 4u64, 0u8)
+    if w.read_pixels(mut pixels) == 0u64 { fail .Blank }
+    // The host reads back BGRA.
+    let at = 0u64
+    while at + 3u64 < pixels.len() {
+        let blue = pixels[at]
+        pixels[at] = pixels[at + 2u64]
+        pixels[at + 2u64] = blue
+        pixels[at + 3u64] = 255u8
+        at = at + 4u64
+    }
+    // The image belonged to this window.
+    s.viewport.image = ui.ImageId.none()
+    s.viewport.uploaded = 0u64
+    image.Image { w: size.w, h: size.h, pixels: move pixels }
+}
+
+pub fn render_studio_png(mut s: StudioState, width: f32, height: f32, retina: bool) -> Vec<u8>
+    needs { ui.WindowHost } fails { RenderError }
+{
+    let frame = render_studio(mut s, width, height, retina)?
+    image.png_encode(frame) catch { _ => fail .Encode }
+}

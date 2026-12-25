@@ -1,0 +1,150 @@
+namespace bc_studio
+
+// Center split: SH-4 on the left, the Blood it became on the right. Both
+// columns are painted into one row per instruction, so they cannot drift.
+
+priv const PC_W: f32 = 66.0f32
+priv const RAW_W: f32 = 36.0f32
+priv const SOURCE_X: f32 = 330.0f32
+priv const NUMBER_W: f32 = 33.0f32
+
+@derive(Copy)
+struct CodeMetrics {
+    row_w: f32
+    advance: f32
+    asm_w: f32
+    source_x: f32
+    source_w: f32
+}
+
+priv fn paint_tokens(mut v: ui.View<Msg>, text: str, tokens: Vec<Token>, x: f32, y: f32, w: f32, advance: f32) {
+    let fit = (w / advance).to_u64()
+    let cut = text.len() > fit
+    let limit = if cut { fit - 1u64 } else { text.len() }
+    for token in tokens {
+        if token.start >= limit { break }
+        let end = std.num.min(token.end, limit)
+        let at = x + token.start.to_f32() * advance
+        paint(mut v, text[token.start..end], at, y, (end - token.start).to_f32() * advance + 4.0f32, CODE_LINE, token_color(token.kind), mono(PT_CODE))
+    }
+    if cut { paint(mut v, "…", x + limit.to_f32() * advance, y, advance * 2.0f32, CODE_LINE, FAINT, mono(PT_CODE)) }
+}
+
+priv fn paint_source(mut v: ui.View<Msg>, row: CodeRow, m: CodeMetrics, guards: bool, top: f32) {
+    let y = top
+    for line in row.lines {
+        if line.bookkeeping && !guards { continue }
+        let number = "${line.number}"
+        paint(mut v, number, m.source_x + NUMBER_W - 10.0f32 - number.len().to_f32() * m.advance, y, 40.0f32, CODE_LINE, FAINT, mono(PT_CODE))
+        paint_tokens(mut v, line.text, line.tokens, m.source_x + NUMBER_W, y, m.source_w - NUMBER_W, m.advance)
+        y = y + CODE_LINE
+    }
+}
+
+priv fn paint_names(mut v: ui.View<Msg>, label: str, names: Vec<str>, y: f32, limit: u64) -> f32 {
+    if names.len() == 0u64 { return y }
+    paint(mut v, label, 12.0f32, y, PC_W, CODE_LINE, MUTED, sans(PT_SMALL))
+    let shown = if names.len() > limit { limit - 1u64 } else { names.len() }
+    for i in 0u64..shown {
+        paint(mut v, names[i], 12.0f32 + PC_W, y + i.to_f32() * CODE_LINE, SOURCE_X - PC_W - 24.0f32, CODE_LINE, TEXT, sans(PT_SMALL))
+    }
+    if shown < names.len() {
+        paint(mut v, "and ${names.len() - shown} more", 12.0f32 + PC_W, y + shown.to_f32() * CODE_LINE, 200.0f32, CODE_LINE, MUTED, sans(PT_SMALL))
+        return y + (shown + 1u64).to_f32() * CODE_LINE
+    }
+    y + shown.to_f32() * CODE_LINE
+}
+
+// Fills the space beside the emitted signature with who calls whom.
+priv fn paint_relations(mut v: ui.View<Msg>, listing: Listing) {
+    let below = paint_names(mut v, "Called by", listing.callers, 0.0f32, 3u64)
+    let _ = paint_names(mut v, "Calls", listing.callees, below, 4u64)
+}
+
+priv fn code_row(mut v: ui.View<Msg>, s: StudioState, row: CodeRow, index: u64, m: CodeMetrics) {
+    let live = row.kind == RowKind.Instruction && row.pc == s.cpu.pc
+    let block = row.kind == RowKind.Block
+    let style = v.style(if live { ui.Style { bg: .Some(tint(CRIMSON, 0.20f32)) } }
+        else if block { ui.Style { bg: .Some(ink(RAISED)) } }
+        else { ui.Style { hover_bg: .Some(ink(0x14_141Cu32)) } })
+    let pad = if block { BLOCK_PAD } else { 0.0f32 }
+    v.stack_ix(index, ui.Box { style, w: fixed(m.row_w), h: fixed(row.points(s.show_guards)) }) { mut v =>
+        if row.kind == RowKind.Frame {
+            if index == 0u64 { paint_relations(mut v, s.listing) }
+        } else {
+            paint(mut v, hex(row.pc), 12.0f32, pad, PC_W, CODE_LINE, if live { 0xFF_FFFFu32 } else if block { 0xF2_B8C2u32 } else { FAINT }, mono(PT_CODE))
+        }
+        if block {
+            paint_fill(mut v, 0.0f32, 0.0f32, 2.0f32, CODE_LINE + pad * 2.0f32, ink(CRIMSON))
+            paint(mut v, row.note, 12.0f32 + PC_W, pad, 160.0f32, CODE_LINE, MUTED, sans(PT_SMALL, ui.FACE_MEDIUM))
+        }
+        if row.kind == RowKind.Instruction {
+            paint(mut v, hex(row.raw.to_u32(), 4u64), 12.0f32 + PC_W, pad, RAW_W, CODE_LINE, FAINT, mono(PT_CODE))
+            // Delay slots sit one step in, the way the branch owns them.
+            let x = 12.0f32 + PC_W + RAW_W + if row.delay_slot { 12.0f32 } else { 0.0f32 }
+            paint_tokens(mut v, row.asm_text, row.asm_tokens, x, pad, m.asm_w, m.advance)
+            if row.note.len() > 0u64 {
+                let used = x + row.asm_text.len().to_f32() * m.advance + 9.0f32
+                let room = m.source_x - used + 2.0f32
+                if room > 40.0f32 {
+                    paint(mut v, row.note, used, pad, room, CODE_LINE, if row.link is .Some(_) { 0xFB_7A8Eu32 } else { FAINT }, mono(PT_CODE))
+                }
+            }
+        }
+        paint_source(mut v, row, m, s.show_guards, pad)
+    }
+    if row.link is .Some(target) { v.on_click(Msg.GoTo(target)) }
+}
+
+priv fn code_head(mut v: ui.View<Msg>, s: StudioState, func: bc_core.FunctionIr, roomy: bool) {
+    v.row("head", ui.Box { h: fixed(CODE_HEAD_H), gap: 8.0f32, align: .Center, pad: ui.Insets { left: 14.0f32, right: 9.0f32 } }) { mut v =>
+        write(mut v, "name", func.name, TEXT, sans(14.0f32, ui.FACE_SEMIBOLD))
+        write(mut v, "entry", address(func.entry_pc), MUTED, mono(PT_CODE))
+        if func.has_indirect_jump { chip(mut v, "switch", "Jump table", AMBER) }
+        if func.has_unresolved { chip(mut v, "open", "Unresolved call", RUBY) }
+        gap(mut v, "space")
+        if roomy { write(mut v, "size", "${plural(s.listing.instructions, "instruction", "instructions")}  →  ${plural(s.listing.source_lines, "line", "lines")}", MUTED, sans(PT_SMALL)) }
+        v.row("mode", ui.Box { w: fixed(132.0f32), h: .Hug }) { mut v =>
+            segmented(mut v, "guards", { mut v =>
+                segment(mut v, "Compact", !s.show_guards, Msg.ToggleGuards)
+                segment(mut v, "Full", s.show_guards, Msg.ToggleGuards)
+            })
+        }
+    }
+}
+
+priv fn column_heads(mut v: ui.View<Msg>, m: CodeMetrics) {
+    let style = v.style(ui.Style { bg: .Some(ink(WELL)) })
+    v.stack("columns", ui.Box { style, h: fixed(COLUMN_HEAD_H) }) { mut v =>
+        let font = sans(PT_SMALL, ui.FACE_MEDIUM)
+        paint(mut v, "Address", 12.0f32, 6.0f32, 60.0f32, 14.0f32, MUTED, font)
+        paint(mut v, "SH-4 disassembly", 12.0f32 + PC_W, 6.0f32, 140.0f32, 14.0f32, MUTED, font)
+        paint(mut v, "Lifted Blood", m.source_x + NUMBER_W, 6.0f32, 140.0f32, 14.0f32, MUTED, font)
+    }
+}
+
+pub fn code_card(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
+    let width = at.code_w - 2.0f32
+    let card = v.style(panel_style())
+    v.col("code", ui.Box { style: card, w: fixed(at.code_w), h: .Fill }) { mut v =>
+        if s.selected >= s.program.graph.functions.len() {
+            v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0f32 }) { mut v =>
+                write(mut v, "title", "No code recovered", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
+                write(mut v, "hint", "The entry point is outside every executable segment.", MUTED, sans(PT_BODY))
+            }
+            return
+        }
+        code_head(mut v, s, s.program.graph.functions[s.selected], width >= 640.0f32)
+        let advance = v.measure_text("0000000000000000", mono(PT_CODE)) / 16.0f32
+        let m = CodeMetrics {
+            row_w: width - 10.0f32, advance, asm_w: SOURCE_X - PC_W - RAW_W - 20.0f32,
+            source_x: SOURCE_X, source_w: width - SOURCE_X - 10.0f32
+        }
+        horizontal_rule(mut v, "rule")
+        column_heads(mut v, m)
+        horizontal_rule(mut v, "rule2")
+        scroll_list(mut v, "listing", s.code_tops, s.code_scroll, at.code_list_h, width, { mut v, row =>
+            code_row(mut v, s, s.listing.rows[row], row, m)
+        }, { to => Msg.ScrollCode(to) })
+    }
+}
