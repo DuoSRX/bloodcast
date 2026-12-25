@@ -30,7 +30,7 @@ priv fn maple_reply(mut ram: bc_core.GuestRam, dst: u32, request: u32, function:
             maple_text(mut ram, dst + 52u32, 60u32, b"Produced By or Under License From SEGA ENTERPRISES,LTD.")
             ram.write_ram_u32(dst + 112u32, 0xF401_AE01u32)?
         }
-        5u32 => ram.write_ram_u32(dst, address | 7u32)?
+        3u32 | 4u32 => ram.write_ram_u32(dst, address | 7u32)? // reset, shutdown
         9u32 => {
             if function != FT0_CONTROLLER {
                 ram.write_ram_u32(dst, address | 254u32)?
@@ -49,26 +49,31 @@ priv fn maple_reply(mut ram: bc_core.GuestRam, dst: u32, request: u32, function:
     }
 }
 
+fn main_ram(addr: u32) -> bool { (addr & 0x1C00_0000u32) == 0x0C00_0000u32 }
+
 // Each normal descriptor includes a receive address, frame header and N
 // payload words. Control descriptors (NOP/reset) consist of the tag alone.
-priv fn maple_chain(mut ram: bc_core.GuestRam, dma_addr: u32, pads: [bc_core.PadState; 4])
+// Report false for an address outside main RAM, before writing through it.
+priv fn maple_chain(mut ram: bc_core.GuestRam, dma_addr: u32, pads: [bc_core.PadState; 4]) -> bool
     fails { bc_core.GuestTrap }
 {
-    let pos = dma_addr & bc_core.RAM_MASK
+    if !main_ram(dma_addr) { return false }
+    let pos = dma_addr & 0x00FF_FFE0u32
     let limit = pos + bc_core.RAM_SIZE.to_u32()
     while pos < limit {
         let tag = ram.read_ram_u32(pos)?
         pos = pos + 4u32
         if (tag & 0x700u32) == 0u32 {
-            let dst = ram.read_ram_u32(pos)? & 0x00FF_FFE0u32
+            let dst = ram.read_ram_u32(pos)?
+            if !main_ram(dst) { return false }
             let req = ram.read_ram_u32(pos + 4u32)?
             let len = tag & 255u32
             let func = if len > 0u32 { ram.read_ram_u32(pos + 8u32)? } else { 0u32 }
             let port = (tag >> 16u32) & 3u32
-            maple_reply(mut ram, dst, req, func, pads[port.to_u64()])?
+            maple_reply(mut ram, dst & 0x00FF_FFE0u32, req, func, pads[port.to_u64()])?
             pos = pos + 8u32 + len * 4u32
         }
-        if (tag & 0x8000_0000u32) != 0u32 { return }
+        if (tag & 0x8000_0000u32) != 0u32 { return true }
     }
     fail .HostFault { addr: dma_addr, code: 1u32 }
 }
@@ -82,8 +87,13 @@ pub layer Input.Live(rt: view Runtime): bc_core.Input {
     fn maple_dma(mut ram: bc_core.GuestRam, dma_addr: u32) fails { bc_core.GuestTrap } {
         let pads = rt.access({ mut s => s.pads })
         defer rt.access({ mut s => s.store(bc_core.HOLLY_SB_MDST, 0u32) })
-        maple_chain(mut ram, dma_addr, pads)?
-        rt.access({ mut s => s.raise_irq(0x1000u32) })
+        let done = maple_chain(mut ram, dma_addr, pads)?
+        rt.access({ mut s =>
+            if done { s.raise_irq(0x1000u32) } else {
+                let errors = s.get(SB_ISTERR)
+                s.store(SB_ISTERR, errors | 0x100u32) // Maple illegal address
+            }
+        })
     }
 }
 

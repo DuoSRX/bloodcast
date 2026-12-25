@@ -119,8 +119,12 @@ priv fn mix_voice(mut v: Voice, regs: [u32], ram: [u8], mut out: [f32]) {
     }
 }
 
+// One call mixes at most a minute. A host catching up on wall-clock time
+// after a suspend would otherwise ask for an unbounded allocation.
+pub const MAX_MIX_FRAMES: u64 = 2_880_000u64
+
 pub fn Aica.mix_audio_frames(mut a: Aica, frames: u64) -> audio.Buffer {
-    let buf = audio.Buffer.silent(audio.SR, frames)
+    let buf = audio.Buffer.silent(audio.SR, std.num.min(frames, MAX_MIX_FRAMES))
     for i in 0u64..64u64 {
         if !a.voices[i].playing { continue }
         let base = i * 32u64
