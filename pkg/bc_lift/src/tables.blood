@@ -42,7 +42,7 @@ fn Entry.target(entry: Entry, word: u32) -> u32 {
     value * entry.factor + entry.bias
 }
 
-// Small symbolic domain for register definitions leading to BRAF/JMP.
+// Small symbolic domain for register definitions leading to indirect transfers.
 // An address can be a literal pool pointer plus one scaled variable.
 // `live_in` marks a register's value on block entry, which is what a range
 // check in the preceding block constrains, as opposed to a redefinition.
@@ -202,15 +202,41 @@ fn record_bound(mut body: Body, image: bc_core.BinaryImage, ram: bc_core.GuestRa
     if count > 0u32 { body.bounds.insert(head, Bound { reg: n, count, slot }) }
 }
 
+fn recover_call(image: bc_core.BinaryImage, ram: bc_core.GuestRam, block: bc_core.BasicBlock,
+    mut body: Body, mut discovery: Discovery, pc: u32, reg: u8, relative: bool)
+    fails { bc_core.GuestTrap }
+{
+    let bound = body.bounds.lookup(block.start_pc)
+    let regs = trace(image, ram, block, pc, bound)?
+    match regs[reg.to_u64()] {
+        .Literal { value, .. } | .Constant(value) => {
+            let target = if relative { block.end_pc.wrapping_add(value) } else { value }
+            if executable(image, ram, target) {
+                let _ = body.calls.insert(target)
+                let _ = discovery.entries.insert(target)
+            } else { body.unresolved = body.unresolved + 1u64 }
+        }
+        .Loaded(entry) => {
+            let table = read_table(image, ram, mut body, mut discovery, pc, relative, entry, bound)?
+            if table is .Some(found) {
+                for target in found.targets {
+                    let _ = body.calls.insert(target)
+                    let _ = discovery.entries.insert(target)
+                }
+            }
+        }
+        _ => body.unresolved = body.unresolved + 1u64
+    }
+}
+
 // Every incomplete recovery is counted as unresolved. The branch itself
 // always reads the live table, so a missed target only costs a dispatch.
-@overflow(wrap)
 fn recover_table(image: bc_core.BinaryImage, ram: bc_core.GuestRam, block: bc_core.BasicBlock,
-    mut body: Body, mut discovery: Discovery, branch: bc_core.InsnSlot, reg: u8, relative: bool)
+    mut body: Body, mut discovery: Discovery, pc: u32, reg: u8, relative: bool)
     -> Option<bc_core.JumpTable> fails { bc_core.GuestTrap }
 {
     let bound = body.bounds.lookup(block.start_pc)
-    let regs = trace(image, ram, block, branch.pc, bound)?
+    let regs = trace(image, ram, block, pc, bound)?
     let entry = match regs[reg.to_u64()] {
         .Loaded(entry) => entry
         .Literal { ptr, size, .. } => Entry { addr: ptr, size, index: reg }
@@ -219,10 +245,18 @@ fn recover_table(image: bc_core.BinaryImage, ram: bc_core.GuestRam, block: bc_co
             return .None
         }
     }
+    read_table(image, ram, mut body, mut discovery, pc, relative, entry, bound)?
+}
+
+@overflow(wrap)
+fn read_table(image: bc_core.BinaryImage, ram: bc_core.GuestRam, mut body: Body, mut discovery: Discovery,
+    pc: u32, relative: bool, entry: Entry, bound: Option<Bound>)
+    -> Option<bc_core.JumpTable> fails { bc_core.GuestTrap }
+{
     let addr = entry.addr
     let size = entry.size
-    let table = bc_core.JumpTable { branch_pc: branch.pc, table_addr: addr, index_reg: entry.index }
-    let base = if relative { branch.pc + 4u32 } else { 0u32 }
+    let table = bc_core.JumpTable { branch_pc: pc, table_addr: addr, index_reg: entry.index }
+    let base = if relative { pc + 4u32 } else { 0u32 }
     // No index means a single literal. For stripped images, stop at the
     // first invalid entry, the first case body or the speculative scan cap.
     let limit = if entry.stride == 0u32 { 1u32 } else { 256u32 }

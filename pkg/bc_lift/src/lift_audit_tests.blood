@@ -457,12 +457,13 @@ test "audit: every encoding emits text without nested lets or unsafe" {
 // Recovery: reachability oracle, graph shape and hostile images
 // ---------------------------------------------------------------------------
 
-// Independent model of what direct control flow can execute from `entries`.
-fn reachable(words: Vec<u16>, entries: Vec<u32>) -> Set<u32> {
+// Decode direct edges independently, following recorded callees only
+// when the traversal actually reaches their indirect call site.
+fn reachable(words: Vec<u16>, graph: bc_core.ProgramGraph) -> Set<u32> {
     let seen = std.Set.new<u32>()
     let slots = std.Set.new<u32>()
     let size = words.len().to_u32() * 2u32
-    let work = entries.clone()
+    let work: Vec<u32> = [BASE]
     while !work.is_empty() {
         let pc = work.pop() ?? 0u32
         let at = pc.wrapping_sub(BASE)
@@ -486,6 +487,15 @@ fn reachable(words: Vec<u16>, entries: Vec<u32>) -> Set<u32> {
         match inst {
             .Bra { disp } | .Bsr { disp } | .BtS { disp } | .BfS { disp } | .Bt { disp } | .Bf { disp } =>
                 work.push(bc_sh4.branch_target(pc, disp))
+            .Jsr { .. } | .Bsrf { .. } => {
+                for func in graph.functions {
+                    for block in func.blocks {
+                        if block.term is .IndirectCall { ret_pc, .. } && ret_pc == pc + 4u32 {
+                            for target in func.calls { work.push(target) }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         let _ = seen.insert(at)
@@ -567,7 +577,7 @@ fn coverage_defect(words: Vec<u16>) -> str fails { bc_core.GuestTrap } {
         for block in func.blocks { if block.term is .IndirectJump { table: .Some(_), .. } { tables = true } }
     }
     let got = lifted_offsets(graph.coverage)
-    let want = reachable(words, [BASE])
+    let want = reachable(words, graph)
     for at in want.items() { if !got.contains(at) { return "missed $at" } }
     if !tables { for at in got.items() { if !want.contains(at) { return "invented $at" } } }
     ""

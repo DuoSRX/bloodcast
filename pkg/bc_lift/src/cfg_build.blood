@@ -26,14 +26,19 @@ fn executable(image: bc_core.BinaryImage, ram: bc_core.GuestRam, pc: u32) -> boo
     readable(image, ram, pc, 2u32, true)
 }
 
+// Bound both long straight-line runs and dense graphs of tiny blocks.
+// Charge in instruction slots, including the overhead of owning a block
+// or function. Keep the smaller image-relative budget for shared tails.
+const MAX_WORK: u64 = 1_048_576u64
+const BLOCK_COST: u64 = 8u64
+const FUNCTION_COST: u64 = 32u64
+
 // Sets double as insertion-ordered work lists. Never hold an items_view
 // across an insertion. A slot is not visited as an ordinary instruction
 // unless an independent edge also enters it.
 struct Discovery {
     entries: Set<u32>
     tables: Vec<bc_core.CoverageSpan> = []
-    // Remaining instruction and table slots. Functions own copies of shared
-    // tails, so hostile code can otherwise make recovery quadratic.
     budget: u64
 }
 
@@ -64,7 +69,7 @@ fn scan(mut body: Body, mut discovery: Discovery, image: bc_core.BinaryImage,
 {
     let block = bc_core.BasicBlock { id: 0u32, start_pc: start, end_pc: start }
     loop (pc: u32 = start) {
-        if !executable(image, ram, pc) {
+        if block.insns.len() >= discovery.budget || !executable(image, ram, pc) {
             block.term = .Unresolved { pc }
             body.unresolved = body.unresolved + 1u64
             break
@@ -125,13 +130,14 @@ fn scan(mut body: Body, mut discovery: Discovery, image: bc_core.BinaryImage,
             }
             .Jsr { m } | .Bsrf { m } => {
                 block.term = .IndirectCall { reg: m, ret_pc: next }
-                body.unresolved = body.unresolved + 1u64
+                // Targets are discovery hints only. The live register still
+                // decides the call before its delay slot runs.
+                recover_call(image, ram, block, mut body, mut discovery, pc, m, inst is .Bsrf { .. })?
                 body.edge(image, ram, discovery.entries, next)
             }
             .Jmp { m } | .Braf { m } => {
                 body.indirect = true
-                let table = recover_table(image, ram, block, mut body, mut discovery,
-                    bc_core.InsnSlot { pc, raw }, m, inst is .Braf { .. })?
+                let table = recover_table(image, ram, block, mut body, mut discovery, pc, m, inst is .Braf { .. })?
                 if table is .Some(found) {
                     for target in found.targets { body.edge(image, ram, discovery.entries, target) }
                 }
@@ -153,7 +159,7 @@ fn scan(mut body: Body, mut discovery: Discovery, image: bc_core.BinaryImage,
         }
         break
     }
-    discovery.spend(block.insns.len())
+    discovery.spend(BLOCK_COST + block.insns.len())
     block
 }
 
@@ -191,13 +197,35 @@ fn split_blocks(mut func: bc_core.FunctionIr, heads: Set<u32>, blocks: Vec<bc_co
     }
 }
 
+// Edges to another function deliberately skip local scanning. If the
+// budget runs out before that entry, its callers need fallback too.
+fn references_missing(func: bc_core.FunctionIr, missing: Set<u32>) -> bool {
+    for target in func.calls { if missing.contains(target) { return true } }
+    for block in func.blocks {
+        match block.term {
+            .Fallthrough { next_pc } => if missing.contains(next_pc) { return true }
+            .Jump { target, .. } => if missing.contains(target) { return true }
+            .CondBranch { taken, fallthrough, .. } => {
+                if missing.contains(taken) || missing.contains(fallthrough) { return true }
+            }
+            .Call { ret_pc, .. } | .IndirectCall { ret_pc, .. } => if missing.contains(ret_pc) { return true }
+            .IndirectJump { table: .Some(table), .. } => {
+                for target in table.targets { if missing.contains(target) { return true } }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 pub fn recover_program(image: bc_core.BinaryImage, ram: bc_core.GuestRam) -> bc_core.ProgramGraph
     fails { bc_core.GuestTrap }
 {
     let graph = bc_core.ProgramGraph { entry_pc: image.entry_pc }
     let words = 0u64
     for seg in image.segments { if seg.executable { words = words + seg.data.len() / 2u64 } }
-    let discovery = Discovery { entries: std.Set.new<u32>(), budget: 65536u64 + words * 16u64 }
+    let budget = std.num.min(65536u64 + words * 16u64, MAX_WORK)
+    let discovery = Discovery { entries: std.Set.new<u32>(), budget }
     let names = std.Map.new<u32, str>()
     if executable(image, ram, image.entry_pc) { let _ = discovery.entries.insert(image.entry_pc) }
     else { graph.coverage.unresolved_count = 1u64 }
@@ -211,7 +239,12 @@ pub fn recover_program(image: bc_core.BinaryImage, ram: bc_core.GuestRam) -> bc_
         if i == discovery.entries.len() { break }
         if discovery.budget == 0u64 {
             // Execution is unaffected: dispatch interprets unlisted entries.
-            graph.coverage.unresolved_count = graph.coverage.unresolved_count + discovery.entries.len() - i
+            let missing = std.Set.new<u32>()
+            for pc in discovery.entries.items_view()[i..] { let _ = missing.insert(pc) }
+            for func in mut graph.functions {
+                if references_missing(func, missing) { func.has_unresolved = true }
+            }
+            graph.coverage.unresolved_count = graph.coverage.unresolved_count + missing.len()
             break
         }
         let entry_pc = discovery.entries.items_view()[i]
@@ -240,6 +273,7 @@ pub fn recover_program(image: bc_core.BinaryImage, ram: bc_core.GuestRam) -> bc_
         graph.coverage.unresolved_count = graph.coverage.unresolved_count + body.unresolved
         graph.coverage.block_count = graph.coverage.block_count + func.blocks.len()
         graph.functions.push(move func)
+        discovery.spend(FUNCTION_COST)
         continue(i + 1u64)
     }
     graph.coverage.function_count = graph.functions.len()

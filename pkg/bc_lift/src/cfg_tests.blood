@@ -115,3 +115,74 @@ test "PC-relative long literal and BRAF recover a negative displacement" {
     assert graph.coverage.lifted_code_bytes == 12u64
     assert graph.coverage.spans[1].kind == bc_core.CoverageKind.JumpTableData
 }
+
+fn literal_call_image(call: u16, slot: u16) -> bc_core.BinaryImage {
+    // MOV.L @(8,PC),R2 loads the pool at +12. BSRF adds the link at +6.
+    let word = if call == 0x420Bu16 { BASE + 16u32 } else { 10u32 }
+    test_image([
+        0xD202u16, call, slot, RTS, NOP, 0u16, word.to_u16(), (word >> 16u32).to_u16(), RTS, NOP
+    ])
+}
+
+test "literal JSR and BSRF discover callees and keep indirect exits" {
+    for call in [0x420Bu16, 0x0203u16] {
+        let image = literal_call_image(call, NOP)
+        let ram = test_ram()
+        bc_core.load_image_into_ram(image, mut ram)?
+        let graph = recover_program(image, ram)?
+        assert graph.functions.len() == 2u64 && graph.functions[1].entry_pc == BASE + 16u32
+        let caller: view bc_core.FunctionIr = graph.functions[0]
+        assert caller.calls.len() == 1u64 && caller.calls[0] == BASE + 16u32
+        assert !caller.has_unresolved && graph.coverage.unresolved_count == 0u64
+        assert caller.blocks[0].term is .IndirectCall { reg, ret_pc } && reg == 2u8 && ret_pc == BASE + 6u32
+        assert caller.blocks[1].start_pc == BASE + 6u32 && graph.coverage.lifted_code_bytes == 14u64
+    }
+}
+
+test "literal BSRF wraps a negative displacement after register arithmetic" {
+    // Link at +12 plus (-14 + 2) calls the start of the segment.
+    let graph = recover_from([
+        RTS, NOP, 0xD202u16, 0x7202u16, 0x0203u16, NOP, RTS, NOP, 0xFFF2u16, 0xFFFFu16
+    ], 4u32)?
+    assert graph.functions.len() == 2u64 && graph.functions[0].calls[0] == BASE
+    assert graph.coverage.unresolved_count == 0u64
+}
+
+test "overwritten or external JSR targets stay unresolved" {
+    for op in [0x6233u16, NOP] {
+        // MOV R3,R2 discards a valid literal. NOP leaves an external one.
+        let high = if op == NOP { 0xAC00u16 } else { 0x8C00u16 }
+        let graph = recover_words([0xD202u16, op, 0x420Bu16, NOP, RTS, NOP, 16u16, high, RTS, NOP])?
+        assert graph.functions.len() == 1u64 && graph.functions[0].calls.is_empty()
+        assert graph.functions[0].has_unresolved && graph.coverage.unresolved_count == 1u64
+    }
+}
+
+test "indexed JSR table discovers distinct functions instead of local blocks" {
+    let graph = recover_words([
+        0xD103u16, 0x4208u16, 0x312Cu16, 0x6312u16, 0x430Bu16, NOP, RTS, NOP,
+        20u16, 0x8C00u16, 32u16, 0x8C00u16, 36u16, 0x8C00u16, 32u16, 0x8C00u16,
+        RTS, NOP, RTS, NOP
+    ])?
+    assert graph.functions.len() == 3u64 && graph.functions[0].blocks.len() == 2u64
+    assert graph.functions[0].calls.len() == 2u64 && graph.coverage.unresolved_count == 0u64
+    assert graph.functions[1].entry_pc == BASE + 32u32 && graph.functions[2].entry_pc == BASE + 36u32
+}
+
+test "dense call chains leave a marked fallback at the recovery budget" {
+    // Each BSR calls its own continuation, so the next block is a new function.
+    let words: Vec<u16> = []
+    for _ in 0u64..26000u64 {
+        words.push(0xB000u16)
+        words.push(NOP)
+    }
+    words.push(RTS)
+    words.push(NOP)
+    let image = test_image(words)
+    let ram = bc_core.GuestRam { data: std.Vec.zeroed_u8(words.len() * 2u64) }
+    bc_core.load_image_into_ram(image, mut ram)?
+    let graph = recover_program(image, ram)?
+    assert graph.functions.len() < 26000u64 && graph.coverage.unresolved_count == 1u64
+    assert !graph.functions[0].has_unresolved && graph.functions[graph.functions.len() - 1u64].has_unresolved
+    assert graph_defect(graph) == ""
+}

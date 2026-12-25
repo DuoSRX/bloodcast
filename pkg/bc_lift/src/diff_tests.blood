@@ -399,3 +399,27 @@ test "compare random sequences of compiled functions with shared registers and R
         { c => observe(c, .Reference) },
     )
 }
+
+test "literal calls read live pool data before the delay slot replaces R2" {
+    for call in [0x420Bu16, 0x0203u16] {
+        let image = literal_call_image(call, 0xE22Au16) // MOV #42,R2
+        let ram = test_ram()
+        bc_core.load_image_into_ram(image, mut ram)?
+        let graph = recover_program(image, ram)?
+        assert graph.functions[0].calls[0] == BASE + 16u32
+        for target in [BASE + 16u32, BASE + 6u32] {
+            // Retarget the same recovered call without changing its code.
+            let link = BASE + 6u32
+            ram.write_ram_u32(BASE + 12u32, if call == 0x420Bu16 { target } else { target - link })?
+            let cpu = bc_core.CpuState.new(BASE)
+            let reference = cpu.clone()
+            provide { bc_core.StubHw } {
+                let got = eval_steps(graph, mut cpu, mut ram, 2u64)?
+                let expected = bc_sh4.run_steps(mut reference, mut ram, 2u64)?
+                assert got == expected && cpu == reference
+                assert got == bc_core.StepExit.IndirectCall { target, ret_pc: link }
+                assert cpu.pc == target && cpu.pr == link && cpu.r[2] == 42u32
+            }
+        }
+    }
+}
