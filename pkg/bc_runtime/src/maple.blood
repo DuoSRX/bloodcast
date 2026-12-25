@@ -22,7 +22,8 @@ priv fn maple_reply(mut ram: bc_core.GuestRam, dst: u32, request: u32, function:
         1u32 => {
             ram.write_ram_u32(dst, address | 0x1C00_0005u32)?
             ram.write_ram_u32(dst + 4u32, FT0_CONTROLLER)?
-            ram.write_ram_u32(dst + 8u32, 0x000F_06FEu32)?
+            // Capability bits 0x000F06FE are big-endian on the wire.
+            ram.write_ram_u32(dst + 8u32, 0xFE06_0F00u32)?
             ram.write_ram_u32(dst + 12u32, 0u32)?
             ram.write_ram_u32(dst + 16u32, 0u32)?
             ram.write_ram_u16(dst + 20u32, 0x00FFu16)?

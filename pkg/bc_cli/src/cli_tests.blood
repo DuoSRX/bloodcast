@@ -126,6 +126,11 @@ test "GDI locates IP.BIN boot file relative to the descriptor and honors the tra
         std.sys.write_text(desc, "2\n1 0 4 2352 unused.bin 0\n2 45000 4 2048 \"Track 03.iso\" 16\n")?
         assert execute(["inspect", desc.clone()])?.contains("GDI disc")
         assert execute(["disasm", desc.clone()])?.contains("sleep")
+        let trace = temp.join("trace.log")?
+        assert execute(["run", desc.clone(), "--trace", trace.clone(), "--press-start", "0"])? == ""
+        assert std.sys.Fs.read_text(trace)?.contains("frame 1 cycles 1 pc 8c010002")
+        let again: Option<str> = try execute(["run", desc.clone(), "--trace", trace.clone()])
+        assert again.is_none()
         let bin = temp.join("1ST_READ.BIN")?
         std.sys.Fs.write(bin, [27u8, 0u8])?
         assert execute(["inspect", bin.clone()])?.contains("Raw binary")

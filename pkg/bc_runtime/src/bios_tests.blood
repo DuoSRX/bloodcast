@@ -1,0 +1,324 @@
+namespace bc_runtime
+
+priv const BUF: u32 = 0x8C02_0000u32
+
+// Exercise the installed TRAPA, RTS and its delay slot, including the
+// register bank in which Katana actually sees the return value.
+priv fn syscall(mut m: DreamcastMachine, vector: u32, op: u32, a: u32 = 0u32, b: u32 = 0u32, n: u32 = 0u32)
+    -> u32 needs { std.sys.Fs } fails { bc_core.GuestTrap }
+{
+    m.cpu.pc = m.ram.read_ram_u32(vector)?
+    m.cpu.pr = bc_core.DC_DEFAULT_ENTRY_PC
+    m.cpu.r[4] = a
+    m.cpu.r[5] = b
+    m.cpu.r[6] = n
+    m.cpu.r[7] = op
+    let before = m.cpu.cycles
+    let sr = m.cpu.sr
+    assert m.step_disc_frame(3u64)? is .Return { .. }
+    assert m.cpu.pc == m.cpu.pr && m.cpu.cycles == before + 3u64 && m.cpu.sr == sr
+    m.cpu.r[0]
+}
+
+test "BIOS vectors restore SYSINFO, expose ROMFONT and leave guest TRAPA alone" {
+    provide { std.sys.MemFs } {
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.load_bytes("guest.bin", [0xB0u8, 0xC3u8])?
+        assert m.cpu.vbr == 0x8C00_0000u32
+        for i in 0u64..6u64 {
+            let entry = BIOS_STUB + 8u32 * i.to_u32()
+            assert m.ram.read_ram_u32(VECTORS[i])? == entry
+            assert m.ram.read_ram_u16(entry)? == (0xC300u32 | VECTORS[i]).to_u16()
+        }
+        m.ram.write_ram_u32(0x68u32, 0u32)?
+        assert syscall(mut m, 0xB0u32, 0u32)? == 0u32
+        assert syscall(mut m, 0xB0u32, 3u32)? == 0x8C00_0068u32
+        assert m.ram.read_ram_u32(0x68u32)? != 0u32 && m.ram.read_ram_u8(0x7Du32) == 1u8
+        assert syscall(mut m, 0xB0u32, 2u32, 5u32, BUF)? == 704u32
+        assert syscall(mut m, 0xB4u32, 0u32)? == 0x0010_0000u32
+        assert syscall(mut m, 0xB4u32, 1u32)? == 0u32
+        assert syscall(mut m, 0xB4u32, 2u32)? == 0u32
+        provide { Bus.Live(m.rt) } { assert bc_core.Bus.read32(0xA010_0000u32)? == 0u32 }
+        assert syscall(mut m, 0xE0u32, 2u32, 0x8C03_0000u32)? == 0u32
+        assert m.step_frame(1u64)? is .Trap { code: 0xB0u8 }
+        assert m.cpu.pc == 0x8C03_0100u32
+        m.cpu.pc = m.ram.read_ram_u32(0xE0u32)?
+        m.cpu.r[7] = BIOS_ERROR
+        assert m.step_frame(3u64)? is .Halt
+    }
+}
+
+test "BIOS flash headers, settings CRC, bounded read and NOR program and erase" {
+    provide { std.sys.MemFs } {
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.load_bytes("guest.bin", [9u8, 0u8])?
+        for i in 0u32..5u32 {
+            assert syscall(mut m, 0xB8u32, 0u32, i, BUF)? == 0u32
+            assert m.ram.read_ram_u32(BUF)? == PART_START[i.to_u64()]
+            assert m.ram.read_ram_u32(BUF + 4u32)? == PART_SIZE[i.to_u64()]
+        }
+        assert syscall(mut m, 0xB8u32, 1u32, 0x1A000u32, BUF, 96u32)? == 0u32
+        assert std.bytes.eq(m.ram.data[0x20000..0x20010], b"00000Dreamcast  ")
+        assert flash_crc(m.ram.data[0x20000..0x2005E]) == m.ram.read_ram_u16(BUF + 94u32)?
+        assert syscall(mut m, 0xB8u32, 1u32, 0x1C000u32, BUF, 128u32)? == 0u32
+        assert std.bytes.eq(m.ram.data[0x20000..0x20010], b"KATANA_FLASH____")
+        assert m.ram.read_ram_u16(BUF + 64u32)? == 5u16
+        assert flash_crc(m.ram.data[0x20040..0x2007E]) == m.ram.read_ram_u16(BUF + 126u32)?
+        assert syscall(mut m, 0xB8u32, 1u32, 0x1FFFFu32, BUF, 2u32)? == BIOS_ERROR
+        assert syscall(mut m, 0xB8u32, 1u32, 0u32, 0x8CFF_FFFFu32, 2u32)? == BIOS_ERROR
+        m.ram.write_ram_u8(BUF, 0x35u8)
+        assert syscall(mut m, 0xB8u32, 2u32, 0x10040u32, BUF, 1u32)? == 1u32
+        provide { Bus.Live(m.rt) } { assert bc_core.Bus.read8(0xA021_0040u32)? == 0x35u8 }
+        assert syscall(mut m, 0xB8u32, 3u32, 0x10000u32)? == 0u32
+        assert syscall(mut m, 0xB8u32, 1u32, 0x10040u32, BUF, 1u32)? == 0u32
+        assert m.ram.read_ram_u8(BUF) == 255u8
+    }
+}
+
+priv fn synthetic_gdi() needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Root in a cooked track. The executable starts in the following raw
+    // track, after its byte offset, and spans a change of sector mode.
+    std.sys.write_text("/test.gdi", "4\n1 0 4 2048 cd.iso 0\n2 100 0 2352 audio.raw 0\n3 45000 4 2048 boot.iso 0\n4 45019 4 2352 \"game data.bin\" 7\n")?
+    let track = std.Vec.filled(19u64 * 2048u64, 0u8)
+    track.copy_from_str(0u64, "SEGA SEGAKATANA ", 0u64, 16u64)
+    track.copy_from_str(96u64, "MAIN.BIN", 0u64, 8u64)
+    let pvd = 16u64 * 2048u64
+    track.copy_from_slice(pvd, b"\x01CD001\x01", 0u64, 7u64)
+    track.put_u16_le(pvd + 128u64, 2048u16)
+    track[pvd + 156u64] = 34u8
+    track.put_u32_le(pvd + 158u64, 45018u32)
+    track.put_u32_le(pvd + 166u64, 2048u32)
+    let root = 18u64 * 2048u64
+    track[root] = 44u8
+    track.put_u32_le(root + 2u64, 45019u32)
+    track.put_u32_le(root + 10u64, 2049u32)
+    track[root + 32u64] = 10u8
+    track.copy_from_str(root + 33u64, "MAIN.BIN;1", 0u64, 10u64)
+    std.sys.Fs.write("/boot.iso", track)?
+    let raw = std.Vec.filled(4711u64, 0u8)
+    raw[22] = 1u8
+    raw[23] = 9u8
+    raw[2070] = 0x42u8
+    raw[2374] = 2u8
+    raw[2383] = 0xABu8
+    std.sys.Fs.write("/game data.bin", raw)?
+}
+
+priv fn submit_cmd(mut m: DreamcastMachine, cmd: u32, args: [u32]) -> u32
+    needs { std.sys.Fs } fails { bc_core.GuestTrap }
+{
+    assert write_words(mut m.ram, BUF, args) == 0u32
+    let id = syscall(mut m, 0xBCu32, 0u32, cmd, BUF)?
+    assert id != 0u32
+    assert syscall(mut m, 0xBCu32, 1u32, id, BUF)? == BUSY
+    assert syscall(mut m, 0xC0u32, 2u32)? == 0u32
+    id
+}
+
+test "GDI streams across tracks and DMA, PIO, TOC and split transfers use real FADs" {
+    provide { std.sys.MemFs } {
+        synthetic_gdi()?
+        let disc = GdromDisc.open("/test.gdi")?
+        let image = disc.boot_image()?
+        assert image.segments[0].data.len() == 2049u64 && image.segments[0].data[2048] == 0xABu8
+        let bytes = disc.read(45168u32, 3u32)?
+        assert bytes.len() == 6144u64 && bytes[0] == 44u8 && bytes[2048] == 9u8 && bytes[4096] == 0xABu8
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.load_binary(image)?
+        m.attach_gdi("/test.gdi")?
+        assert syscall(mut m, 0xBCu32, 3u32)? == 0u32
+        assert syscall(mut m, 0xBCu32, 4u32, BUF)? == 0u32
+        assert get(m.ram, BUF + 4u32) == 128u32
+        let dst = 0x0C04_0000u32
+        let toc = submit_cmd(mut m, 19u32, [1u32, dst])?
+        assert syscall(mut m, 0xBCu32, 1u32, toc, BUF)? == COMPLETE
+        assert get(m.ram, dst + 8u32) == (0x4100_0000u32 | 45150u32)
+        assert get(m.ram, dst + 396u32) == 0x4103_0000u32
+        assert get(m.ram, dst + 400u32) == 0x4104_0000u32
+        assert get(m.ram, dst + 404u32) == (0x4100_0000u32 | 45171u32)
+        for cmd in [16u32, 17u32] {
+            let id = submit_cmd(mut m, cmd, [45169u32, 2u32, dst])?
+            assert syscall(mut m, 0xBCu32, 1u32, id, BUF)? == COMPLETE
+            assert get(m.ram, BUF + 8u32) == 4096u32
+            assert m.ram.read_ram_u8(dst + 2048u32) == 0xABu8
+            assert syscall(mut m, 0xBCu32, 1u32, id, BUF)? == 0u32
+        }
+        provide { Bus.Live(m.rt) } { assert (bc_core.Bus.read32(SB_ISTNRM)? & 0x4000u32) != 0u32 }
+        assert syscall(mut m, 0xBCu32, 5u32)? == 0u32
+        provide { Bus.Live(m.rt) } { assert (bc_core.Bus.read32(SB_ISTNRM)? & 0x4000u32) == 0u32 }
+        let stream = submit_cmd(mut m, 28u32, [45169u32, 2u32, 0u32])?
+        assert syscall(mut m, 0xBCu32, 1u32, stream, BUF)? == STREAMING
+        assert write_words(mut m.ram, BUF, [dst, 2047u32]) == 0u32
+        assert syscall(mut m, 0xBCu32, 6u32, stream, BUF)? == 0u32
+        assert write_words(mut m.ram, BUF, [dst, 2049u32]) == 0u32
+        assert syscall(mut m, 0xBCu32, 12u32, stream, BUF)? == 0u32
+        assert get(m.ram, dst) == 0xAB42u32
+        assert syscall(mut m, 0xBCu32, 1u32, stream, BUF)? == COMPLETE
+        let bad = submit_cmd(mut m, 17u32, [45171u32, 1u32, dst])?
+        assert syscall(mut m, 0xBCu32, 1u32, bad, BUF)? == BIOS_ERROR
+        assert get(m.ram, BUF) != 0u32
+    }
+}
+
+test "disc interpreter fast forwards read-only waits up to the exact TMU interrupt boundary" {
+    provide { std.sys.MemFs } {
+        let reference = bc_core.CpuState.new(bc_core.DC_DEFAULT_ENTRY_PC)
+        for fast in [false, true] {
+            let m = DreamcastMachine.new()
+            defer m.release()
+            // mov.l @r1,r0 / tst r0,r0 / bt -4
+            m.load_bytes("wait.bin", [0x12u8, 0x60u8, 8u8, 0x20u8, 0xFCu8, 0x89u8])?
+            m.cpu.set_sr(bc_core.SR_MD)
+            m.cpu.r[1] = BUF
+            m.cpu.set_t(true)
+            assert bc_sh4.poll_period(m.cpu, mut m.ram) == 3u64
+            m.cpu.r[1] = SB_ISTNRM
+            assert bc_sh4.poll_period(m.cpu, mut m.ram) == 0u64
+            m.cpu.r[1] = BUF
+            m.ram.write_ram_u16(0x600u32, 0x001Bu16)?
+            provide { Bus.Live(m.rt) } {
+                bc_core.Bus.write16(IPRA, 0x9000u16)?
+                bc_core.Bus.write32(0xFFD8_000Cu32, 351u32)?
+                bc_core.Bus.write16(0xFFD8_0010u32, 0x20u16)?
+                bc_core.Bus.write8(TSTR, 1u8)?
+            }
+            let outcome = if fast { m.step_disc_frame(6500u64)? } else { m.step_frame(6500u64)? }
+            assert outcome is .Halt
+            assert m.cpu.cycles == 5633u64 && m.cpu.pc == 0x8C00_0602u32
+            if fast { assert m.cpu == reference } else { reference = m.cpu.clone() }
+        }
+    }
+}
+
+test "RTC latches and G2 channel zero copies AICA wave RAM in both directions" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.load_bytes("guest.bin", [9u8, 0u8, 9u8, 0u8])?
+    put(mut m.ram, BUF, 0xDEAD_BEEFu32)
+    provide { Bus.Live(m.rt), Audio.Live(m.rt) } {
+        bc_core.Bus.write32(0xA071_0008u32, 1u32)?
+        bc_core.Bus.write32(0xA071_0004u32, 0x3456u32)?
+        bc_core.Bus.write32(0xA071_0000u32, 0x0012u32)?
+        assert bc_core.Bus.read32(0xA071_0008u32)? == 0u32
+        assert bc_core.Bus.read32(0xA071_0004u32)? == 0x3456u32
+        assert bc_core.Bus.read32(0xA071_0000u32)? == 0x0012u32
+        for dir in 0u32..2u32 {
+            bc_core.Bus.write32(ADSTAG, 0x0080_0040u32)?
+            bc_core.Bus.write32(ADSTAG + 4u32, BUF + dir * 32u32)?
+            bc_core.Bus.write32(ADSTAG + 8u32, 0x8000_0020u32)?
+            bc_core.Bus.write32(ADSTAG + 12u32, dir)?
+            bc_core.Bus.write32(ADSTAG + 20u32, 1u32)?
+            bc_core.Bus.write32(ADST, 1u32)?
+            let _ = m.step_frame(1u64)?
+            assert bc_core.Audio.ram_read32(64u32)? == 0xDEAD_BEEFu32
+            assert bc_core.Bus.read32(ADST)? == 0u32 && bc_core.Bus.read32(ADSTAG + 20u32)? == 0u32
+            assert bc_core.Bus.read32(SB_ISTNRM)? == 0x8000u32
+            bc_core.Bus.write32(SB_ISTNRM, 0x8000u32)?
+        }
+        assert get(m.ram, BUF + 32u32) == 0xDEAD_BEEFu32
+    }
+}
+
+test "channel 2 YUV420 DMA assembles UYVY rows and signals the last macroblock" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.ram.write_ram_u8(BUF, 0x11u8)
+    m.ram.write_ram_u8(BUF + 64u32, 0x33u8)
+    m.ram.write_ram_u8(BUF + 128u32, 0x22u8)
+    m.ram.write_ram_u8(BUF + 129u32, 0x44u8)
+    m.ram.write_ram_u8(BUF + 320u32, 0x55u8)
+    provide { Bus.Live(m.rt), Pvr.Live(m.rt) } {
+        bc_core.Pvr.reg_write(YUV_CTRL, 0u32)?
+        bc_core.Pvr.reg_write(YUV_BASE, 0x100u32)?
+        bc_core.Bus.write32(SAR2, BUF)?
+        bc_core.Bus.write32(SB_C2DSTAT, 0x1080_0000u32)?
+        bc_core.Bus.write32(SB_C2DLEN, 384u32)?
+        bc_core.Bus.write32(SB_C2DST, 1u32)?
+        let _ = m.rt.tick(m.ram, 1u32)
+        assert bc_core.Pvr.reg_read(YUV_COUNT)? == 1u32
+        assert bc_core.Pvr.vram_read32(256u32)? == 0x4433_2211u32
+        assert bc_core.Pvr.vram_read32(528u32)? == 0x5500u32
+        assert bc_core.Bus.read32(SB_ISTNRM)? == 0x0008_0040u32
+    }
+}
+
+test "GDC sessions, playback state, subcode, version and disc parameters" {
+    provide { std.sys.MemFs } {
+        synthetic_gdi()?
+        std.sys.Fs.write("/audio.raw", std.Vec.filled(4704u64, 0u8))?
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.load_bytes("guest.bin", [9u8, 0u8])?
+        let dst = BUF + 128u32
+        assert syscall(mut m, 0xC0u32, 4u32, BUF)? == 0u32 && get(m.ram, BUF) == 7u32
+        m.attach_gdi("/test.gdi")?
+        assert syscall(mut m, 0xC0u32, 0u32, 0u32, 0u32, BIOS_ERROR)? == 0u32
+        assert write_words(mut m.ram, BUF, [1u32, 2u32, 3u32, 4u32]) == 0u32
+        assert syscall(mut m, 0xC0u32, 1u32, BUF, 0u32, BIOS_ERROR)? == 0u32
+        assert syscall(mut m, 0xC0u32, 2u32, dst, 0u32, BIOS_ERROR)? == 0u32
+        assert get(m.ram, dst + 12u32) == 4u32
+        assert syscall(mut m, 0xC0u32, 3u32, dst, 0u32, BIOS_ERROR)? == 0u32
+        assert get(m.ram, dst + 4u32) == 128u32
+        let toc = submit_cmd(mut m, 18u32, [dst])?
+        assert syscall(mut m, 0xBCu32, 1u32, toc, BUF)? == COMPLETE
+        assert get(m.ram, dst + 404u32) == (0x0100_0000u32 | 252u32)
+        let session = submit_cmd(mut m, 35u32, [2u32, 6u32, dst])?
+        assert syscall(mut m, 0xBCu32, 1u32, session, BUF)? == COMPLETE
+        assert m.ram.read_ram_u8(dst + 2u32) == 3u8 && m.ram.read_ram_u8(dst + 5u32) == 0x5Eu8
+        for pair in [[20u32, 3u32], [22u32, 1u32], [23u32, 3u32], [33u32, 2u32], [24u32, 2u32]] {
+            let id = submit_cmd(mut m, pair[0], [2u32, 2u32])?
+            assert syscall(mut m, 0xBCu32, 1u32, id, BUF)? == COMPLETE
+            assert syscall(mut m, 0xBCu32, 4u32, dst)? == 0u32 && get(m.ram, dst) == pair[1]
+        }
+        for cmd in [21u32, 27u32] {
+            let id = submit_cmd(mut m, cmd, [45169u32])?
+            assert syscall(mut m, 0xBCu32, 1u32, id, BUF)? == COMPLETE
+        }
+        let sub = submit_cmd(mut m, 34u32, [1u32, 14u32, dst])?
+        assert syscall(mut m, 0xBCu32, 1u32, sub, BUF)? == COMPLETE
+        assert m.ram.read_ram_u8(dst + 5u32) == 4u8 && m.ram.read_ram_u8(dst + 13u32) == 0x71u8
+        for cmd in [36u32, 40u32] {
+            let id = submit_cmd(mut m, cmd, [dst, 0u32])?
+            assert syscall(mut m, 0xBCu32, 1u32, id, BUF)? == COMPLETE
+            assert std.bytes.eq(m.ram.data[0x20080..0x2008B], b"GDC Version")
+        }
+    }
+}
+
+test "GDC rejects invalid transfers, keeps PIO callback across DMA ack and supports cancellation" {
+    provide { std.sys.MemFs } {
+        synthetic_gdi()?
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.load_bytes("guest.bin", [9u8, 0u8])?
+        m.attach_gdi("/test.gdi")?
+        let dst = BUF + 128u32
+        assert write_words(mut m.ram, BUF, [0u32, 8192u32, 1024u32, 2352u32]) == 0u32
+        assert syscall(mut m, 0xBCu32, 10u32, BUF)? == BIOS_ERROR
+        put(mut m.ram, BUF + 12u32, 2048u32)
+        assert syscall(mut m, 0xBCu32, 10u32, BUF)? == 0u32
+        put(mut m.ram, BUF, 1u32)
+        assert syscall(mut m, 0xBCu32, 10u32, BUF)? == 0u32 && get(m.ram, BUF) == 0u32
+        let stream = submit_cmd(mut m, 28u32, [45169u32, 2u32, 0u32])?
+        assert syscall(mut m, 0xBCu32, 0u32, 24u32)? == 0u32
+        assert write_words(mut m.ram, BUF, [dst, 4097u32]) == 0u32
+        assert syscall(mut m, 0xBCu32, 12u32, stream, BUF)? == BIOS_ERROR
+        let callback = BUF + 32u32
+        put(mut m.ram, callback, 0x0009_000Bu32)
+        assert syscall(mut m, 0xBCu32, 11u32, callback, 42u32)? == 0u32
+        assert syscall(mut m, 0xBCu32, 5u32)? == 0u32
+        put(mut m.ram, BUF + 4u32, 1024u32)
+        assert syscall(mut m, 0xBCu32, 12u32, stream, BUF)? == 0u32 && m.cpu.r[4] == 42u32
+        for check in [7u32, 13u32] {
+            assert syscall(mut m, 0xBCu32, check, stream, BUF)? == 0u32 && get(m.ram, BUF) == 3072u32
+        }
+        assert syscall(mut m, 0xBCu32, 8u32, stream)? == 0u32
+        assert syscall(mut m, 0xBCu32, 1u32, stream, BUF)? == BIOS_ERROR
+        assert get(m.ram, BUF) == 11u32
+        assert syscall(mut m, 0xBCu32, 9u32)? == 0u32
+        assert syscall(mut m, 0xBCu32, 1u32, stream, BUF)? == 0u32
+    }
+}

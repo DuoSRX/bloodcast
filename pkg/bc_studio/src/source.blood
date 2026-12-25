@@ -18,40 +18,30 @@ pub fn OpenError.text(err: OpenError) -> str {
 
 pub fn base_name(path: str) -> str { std.path.file_name(path) ?? path.clone() }
 
-priv const DATA_TRACK_CTRL: u32 = 4u32
-
 priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { OpenError } {
     std.sys.Fs.read(path) catch { _ => fail .Unreadable { path: path.clone() } }
 }
 
-// The boot file sits in the high-density area: the first data track that
-// starts at or after LBA 45000. Its first sector carries IP.BIN.
-priv fn open_gdi(path: str) -> bc_core.BinaryImage needs { std.sys.Fs } fails { OpenError } {
-    let listing = read_bytes(path)?
-    let text = std.bytes.to_str(listing) ?? fail .Load { reason: .MalformedGdi }
-    let disc = bc_loader.parse_gdi(text) catch { reason => fail .Load { reason } }
-    for track in disc.tracks {
-        if track.ctrl != DATA_TRACK_CTRL || track.lba < 45000u32 { continue }
-        let bytes = read_bytes(std.path.join(std.path.parent(path) ?? ".", track.filename))?
-        if track.offset >= bytes.len() { fail .Load { reason: .TooShort } }
-        let body = bytes[track.offset..]
-        let header = if track.sector_size == 2352u32 { 16u64 } else { 0u64 }
-        if body.len() < header + 256u64 { fail .Load { reason: .TooShort } }
-        let info = bc_loader.parse_ip_bin(body[header..]) catch { reason => fail .Load { reason } }
-        let boot = bc_loader.extract_iso9660_file(body, track.sector_size, track.lba, info.boot_filename) catch {
-            reason => fail .Load { reason }
-        }
-        let title = if info.title.len() > 0u64 { info.title.clone() } else { info.boot_filename.clone() }
-        let image = bc_loader.load_raw_bin(title, boot) catch { reason => fail .Load { reason } }
-        image.format = .GdiDisc
-        return image
-    }
-    fail .Load { reason: .MissingBootBinary }
-}
-
 /// Reads a guest binary. The extension picks GDI, the contents pick ELF or raw.
 pub fn open_binary(path: str) -> bc_core.BinaryImage needs { std.sys.Fs } fails { OpenError } {
-    if std.text.ascii_lower_str(path).ends_with(".gdi") { return open_gdi(path)? }
+    let (image, _) = open_source(path)?
+    image
+}
+
+fn open_source(path: str) -> (bc_core.BinaryImage, Option<bc_runtime.GdromDisc>)
+    needs { std.sys.Fs } fails { OpenError }
+{
+    if std.text.ascii_lower_str(path).ends_with(".gdi") {
+        return try {
+            let disc = bc_runtime.GdromDisc.open(path)?
+            let image = disc.boot_image()?
+            (move image, Option.Some(move disc))
+        } catch {
+            std.sys.IoError { .. } => fail .Unreadable { path: path.clone() }
+            reason => fail .Load { reason }
+        }
+    }
     let bytes = read_bytes(path)?
-    bc_loader.load_auto(base_name(path), bytes) catch { reason => fail .Load { reason } }
+    let image = bc_loader.load_auto(base_name(path), bytes) catch { reason => fail .Load { reason } }
+    (move image, .None)
 }

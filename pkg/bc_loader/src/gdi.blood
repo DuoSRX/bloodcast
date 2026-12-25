@@ -129,20 +129,6 @@ fn iso_block(track: [u8], stride: u64, block: u64) -> [u8] from { track } fails 
     track[pos + header..pos + header + BLOCK_SIZE]
 }
 
-fn primary_volume(track: [u8], stride: u64) -> [u8] from { track } fails { LoadError } {
-    let block = 16u64
-    while block < track.len() / stride {
-        let descriptor = iso_block(track, stride, block)?
-        if !std.bytes.eq(descriptor[1..6], b"CD001") || descriptor[6] != 1u8 {
-            fail .BadMagic
-        }
-        if descriptor[0] == 1u8 { return descriptor }
-        if descriptor[0] == 255u8 { fail .MalformedHeader }
-        block = block + 1u64
-    }
-    fail .TooShort
-}
-
 @derive(Copy)
 struct Extent {
     first: u64
@@ -167,13 +153,28 @@ fn iso_name_end(name: [u8], start: u64, end: u64) -> u64 {
     if version > start && name[version - 1u64] == '.' { version - 1u64 } else { version }
 }
 
-fn root_file(track: [u8], stride: u64, root: Extent, origin: u64, filename: str)
-    -> Extent fails { LoadError }
+fn find_file(track_start_lba: u32, name: str, read: |u64| -> Vec<u8> fails E)
+    -> Extent fails { LoadError, E }
 {
+    let pvd = loop (id: u64 = 16u64) {
+        let descriptor = read(id)?
+        if !std.bytes.eq(descriptor[1..6], b"CD001") || descriptor[6] != 1u8 { fail .BadMagic }
+        if descriptor[0] == 1u8 { break move descriptor }
+        if descriptor[0] == 255u8 || id >= 255u64 { fail .MalformedHeader }
+        continue(id + 1u64)
+    }
+    if pvd[156] < 34u8 || std.bytes.load_u16_le(pvd, 128u64) != 2048u16 { fail .MalformedHeader }
+    let root_record = pvd[156..190]
+    let root_lba = std.bytes.load_u32_le(root_record, 2u64)
+    let origin = if root_lba >= track_start_lba { track_start_lba.to_u64() } else { 0u64 }
+    let root = iso_extent(root_record, origin)?
+    let filename = std.text.from_utf8_lossy(name[..iso_name_end(name, 0u64, name.len())])
+    if filename.len() == 0u64 { fail .MissingBootBinary }
+    let block: Vec<u8> = []
     let cursor = 0u64
     while cursor < root.length {
-        let block = iso_block(track, stride, root.first + cursor / BLOCK_SIZE)?
         let offset = cursor % BLOCK_SIZE
+        if offset == 0u64 { block = read(root.first + cursor / BLOCK_SIZE)? }
         let length = block[offset].to_u64()
         if length == 0u64 {
             // Zero padding ends this sector, not the entire directory.
@@ -208,16 +209,9 @@ pub fn extract_iso9660_file(track_bytes: [u8], sector_size: u32, track_start_lba
         fail .UnsupportedSectorSize { size: sector_size }
     }
     let stride = sector_size.to_u64()
-    let pvd = primary_volume(track_bytes, stride)?
-    // Extents count logical blocks, which must match the sector size.
-    if pvd[156] < 34u8 || std.bytes.load_u16_le(pvd, 128u64) != 2048u16 { fail .MalformedHeader }
-    let root_record = pvd[156..190]
-    let root_lba = std.bytes.load_u32_le(root_record, 2u64)
-    let origin = if root_lba >= track_start_lba { track_start_lba.to_u64() } else { 0u64 }
-    let root = iso_extent(root_record, origin)?
-    let wanted = std.text.from_utf8_lossy(filename[..iso_name_end(filename, 0u64, filename.len())])
-    if wanted.len() == 0u64 { fail .MissingBootBinary }
-    let file = root_file(track_bytes, stride, root, origin, wanted)?
+    let file = find_file(track_start_lba, filename, { id =>
+        std.slice.to_vec(iso_block(track_bytes, stride, id)?)
+    })?
     let blocks = (file.length + BLOCK_SIZE - 1u64) / BLOCK_SIZE
     if file.first + blocks > track_bytes.len() / stride { fail .TooShort }
     let data = std.Vec.with_capacity_u8(file.length)

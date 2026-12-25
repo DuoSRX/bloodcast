@@ -1,49 +1,11 @@
 namespace bc_cli
 
-fn load_disc(path: str, text: str, scrambled: bool) -> bc_core.BinaryImage needs { std.sys.Fs }
-    fails { bc_loader.LoadError, std.sys.IoError }
-{
-    let disc = bc_loader.parse_gdi(text)?
-    // Prefer the high-density data session (track 3 on a standard GD-ROM).
-    let selected: Option<u64> = .None
-    for i in 0u64..disc.tracks.len() {
-        let t: view bc_loader.GdiTrack = disc.tracks[i]
-        if (t.ctrl & 4u32) == 0u32 { continue }
-        if selected.is_none() || t.lba >= 45000u32 { selected = .Some(i) }
-        if t.lba >= 45000u32 { break }
-    }
-    let .Some(index) = selected else { fail bc_loader.LoadError.MissingBootBinary }
-    let t: view bc_loader.GdiTrack = disc.tracks[index]
-    let parent = std.path.parent(path) ?? "."
-    let filename = std.path.normalize(t.filename)
-    if std.path.is_abs(filename) || filename == ".." || filename.starts_with("../") {
-        fail bc_loader.LoadError.MalformedGdi
-    }
-    let raw = std.sys.Fs.read(std.path.join(parent, filename))?
-    if t.offset > raw.len() { fail bc_loader.LoadError.TooShort }
-    let track = raw[t.offset..]
-    let start = if t.sector_size == 2352u32 && track.len() >= 16u64 {
-        if track[15] == 2u8 { 24u64 } else { 16u64 }
-    } else { 0u64 }
-    let boot = if track.len() >= start + 256u64 && std.bytes.eq(track[start..start + 15u64], b"SEGA SEGAKATANA") {
-        bc_loader.parse_ip_bin(track[start..])?.boot_filename
-    } else { "1ST_READ.BIN" }
-    let bytes = bc_loader.extract_iso9660_file(track, t.sector_size, t.lba, boot)?
-    let image = if scrambled { bc_loader.load_raw_bin(boot, bytes, ENTRY, true)? }
-        else { bc_loader.load_auto(boot, bytes)? }
-    image.format = .GdiDisc
-    image
-}
-
 fn read_binary(path: str, scrambled: bool) -> bc_core.BinaryImage needs { std.sys.Fs }
     fails { bc_loader.LoadError, std.sys.IoError }
 {
-    let bytes = std.sys.Fs.read(path)?
     let lower = std.text.ascii_lower_str(path)
-    if lower.ends_with(".gdi") {
-        let text = std.bytes.to_str(bytes) ?? fail bc_loader.LoadError.MalformedGdi
-        return load_disc(path, text, scrambled)?
-    }
+    if lower.ends_with(".gdi") { return bc_loader.open_gdi(path)?.boot_image(scrambled)? }
+    let bytes = std.sys.Fs.read(path)?
     if lower.ends_with(".elf") { return bc_loader.load_elf32(path, bytes)? }
     if scrambled { return bc_loader.load_raw_bin(path, bytes, ENTRY, true)? }
     bc_loader.load_auto(path, bytes)?

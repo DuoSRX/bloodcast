@@ -52,7 +52,13 @@ priv fn render_still(o: Options, out: str, mut s: StudioState, mut m: bc_runtime
 {
     s.playing = true
     s.notice = .None
-    s.advance(mut m, o.frames)
+    if o.press_start is .Some(at) && at < o.frames {
+        s.advance(mut m, at)
+        update(mut s, mut m, Msg.PadDown(3u8))
+        if s.fault is .None { s.advance(mut m, std.num.min(4u64, o.frames - at)) }
+        update(mut s, mut m, Msg.PadUp(3u8))
+        if s.fault is .None { s.advance(mut m, o.frames - s.frame) }
+    } else { s.advance(mut m, o.frames) }
     let png = render_studio_png(mut s, o.width, o.height, o.retina) catch { err => {
         complain(err.text())
         return 1u8
@@ -61,7 +67,11 @@ priv fn render_still(o: Options, out: str, mut s: StudioState, mut m: bc_runtime
         complain("could not write $out: $err")
         return 1u8
     } }
-    say("Wrote $out, ${grouped(png.len())} bytes\n")
+    say("Wrote $out, ${grouped(png.len())} bytes. ${s.frame} frames, ${s.cpu.cycles} cycles, ${s.bios_calls} BIOS calls, ${s.sectors_read} sectors.\n")
+    if s.fault is .Some(reason) {
+        complain(reason)
+        return 1u8
+    }
     0u8
 }
 
@@ -127,13 +137,14 @@ priv fn Pace.measure(mut p: Pace, now: u64) -> Option<u64> {
     .Some(rate)
 }
 
-priv fn tick(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, mut pace: Pace) {
+priv fn tick(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, mut pace: Pace) needs { std.sys.Fs } {
     if !s.playing { return }
     let now = std.perf.now_ns()
     let count = pace.due(now, m.frame_hz())
     if count == 0u64 { return }
-    s.advance(mut m, count)
-    if pace.measure(now) is .Some(rate) { s.measured_fps = rate }
+    let frame = s.frame
+    s.tick_guest(mut m, count)
+    if s.frame != frame && pace.measure(now) is .Some(rate) { s.measured_fps = rate }
 }
 
 priv fn run_window(o: Options, mut s: StudioState, mut m: bc_runtime.DreamcastMachine)

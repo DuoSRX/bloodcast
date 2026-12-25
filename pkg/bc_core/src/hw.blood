@@ -378,8 +378,8 @@ pub fn mem_pref(mut ram: GuestRam, addr: u32)
     match classify_addr(dest) {
         AddrSpace.TaFifo { offset } => {
             // 0x1000_0000 / 0x1200_0000 is the TA polygon list FIFO;
-            // 0x1100_0000 / 0x1300_0000 is the YUV/texture DMA path -> route via Bus.sq_burst.
-            if (offset & 0x0100_0000u32) == 0u32 {
+            // route the YUV and texture windows through Bus.sq_burst.
+            if (offset & 0x0180_0000u32) == 0u32 {
                 Pvr.ta_submit_32(words)?
             } else {
                 Bus.sq_burst(dest, words)?

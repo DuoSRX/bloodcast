@@ -4,7 +4,7 @@ const HELP: str = "bloodcast inspect <binary>
 bloodcast disasm <binary> [--fn <name|hex>]
 bloodcast lift <binary> [-o <file>] [--module <namespace>]
 bloodcast run <binary> [--frames N] [--png <file>] [--pad a,right]
-    [--widescreen] [--scale 1|2|4] [--wireframe] [--fps 60|120] [--lifted|--interp]
+    [--press-start N] [--trace <file>] [--widescreen] [--scale 1|2|4] [--wireframe] [--fps 60|120] [--lifted|--interp]
 bloodcast export-native <binary> -o <dir>
 bloodcast export-wasm <binary> -o <dir>
 bloodcast make-demo -o <file>
@@ -71,13 +71,13 @@ fn disasm(graph: bc_core.ProgramGraph, name: str) -> str fails { Usage } {
 }
 
 fn run_frame(mut m: bc_runtime.DreamcastMachine, graph: bc_core.ProgramGraph, lifted: bool)
-    -> bc_core.StepExit fails { bc_core.GuestTrap }
+    -> bc_core.StepExit needs { std.sys.Fs } fails { bc_core.GuestTrap }
 {
     let budget = (199999999u64 / m.frame_hz()) + 1u64
-    if !lifted { return m.step_frame(budget)? }
+    if !lifted { return m.step_disc_frame(budget)? }
     // Retire after each instruction, including MMIO writes. Batching across
     // STARTRENDER can consume the next frame or miss an interrupt.
-    m.step_frame_with(budget, { mut cpu, mut ram, rt =>
+    m.step_disc_frame_with(budget, { mut cpu, mut ram, rt =>
         provide {
             bc_runtime.Bus.Live(rt), bc_runtime.Pvr.Live(rt),
             bc_runtime.Audio.Live(rt), bc_runtime.Input.Live(rt)
@@ -87,23 +87,54 @@ fn run_frame(mut m: bc_runtime.DreamcastMachine, graph: bc_core.ProgramGraph, li
     })?
 }
 
-fn run_image(image: bc_core.BinaryImage, options: RunOptions) -> str needs { std.sys.Fs }
-    fails { std.sys.IoError, bc_core.GuestTrap, Usage }
+fn run_image(path: str, scrambled: bool, options: RunOptions) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, bc_core.GuestTrap, Usage, bc_loader.LoadError }
 {
     let m = bc_runtime.DreamcastMachine.new(options.enhancements)
     defer m.release()
+    let image = if std.text.ascii_lower_str(path).ends_with(".gdi") {
+        let disc = bc_runtime.GdromDisc.open(path)?
+        let boot = disc.boot_image(scrambled)?
+        m.attach_disc(.Some(move disc))
+        move boot
+    } else { read_binary(path, scrambled)? }
     m.load_binary(image)?
     m.set_pad(0u8, bc_core.PadState { buttons: options.pad })
     let lifted = options.engine == "--lifted"
     let graph = if lifted { bc_lift.recover_program(image, m.ram)? }
         else { bc_core.ProgramGraph { entry_pc: image.entry_pc } }
-    for _ in 0u64..options.frames {
+    if !options.trace.is_empty() {
+        let fd = std.sys.Fs.open(options.trace, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        m.rt.enable_trace()
+        run_frames(mut m, graph, options, lifted, { text => std.sys.Fs.write_all(fd, text)? })?
+    } else {
+        run_frames(mut m, graph, options, lifted, { _text => () })?
+    }
+    save_frame(m, options.png)?
+    m.scif_output()
+}
+
+priv fn run_frames(mut m: bc_runtime.DreamcastMachine, graph: bc_core.ProgramGraph,
+    options: RunOptions, lifted: bool, log: |str| -> () fails E)
+    needs { std.sys.Fs } fails { bc_core.GuestTrap, E }
+{
+    for i in 0u64..options.frames {
+        if options.press_start is .Some(at) {
+            if i == at { m.set_pad(0u8, bc_core.PadState { buttons: options.pad & 0xFFF7u16 }) }
+            if i == at + 4u64 { m.set_pad(0u8, bc_core.PadState { buttons: options.pad }) }
+        }
+        defer {
+            if !options.trace.is_empty() {
+                let out = m.rt.take_trace()
+                out.push("frame ${i + 1u64} cycles ${m.cpu.cycles} pc ${hex(m.cpu.pc)} pr ${hex(m.cpu.pr)} vbr ${hex(m.cpu.vbr)} sr ${hex(m.cpu.sr)} bios ${m.bios_calls} sectors ${m.sectors_read}\n")
+                log(out)?
+            }
+        }
         let result = run_frame(mut m, graph, lifted)?
         let _ = m.mix_audio_frames(48000u64 / m.frame_hz())
         if result is .Trap { .. } | .Halt { break }
     }
-    save_frame(m, options.png)?
-    m.scif_output()
 }
 
 fn check_namespace(name: str) fails { Usage } {
@@ -132,7 +163,7 @@ fn execute(args: [str]) -> str needs { std.sys.Fs }
     let first = if scrambled { 3u64 } else { 2u64 }
     if cmd == "run" {
         let options = run_options(args[first..], false)?
-        return run_image(read_binary(args[1], scrambled)?, options)?
+        return run_image(args[1], scrambled, options)?
     }
     let export = cmd == "export-native" || cmd == "export-wasm"
     if !export && cmd != "lift" && cmd != "inspect" && cmd != "disasm" {

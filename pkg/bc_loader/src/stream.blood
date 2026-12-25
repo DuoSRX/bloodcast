@@ -1,0 +1,98 @@
+namespace bc_loader
+
+/// Only an opened descriptor can read files. Parsing alone leaves track
+/// names unresolved and does not validate their layout or sector sizes.
+pub struct GdiReader {
+    tracks: Vec<GdiTrack>
+}
+
+pub fn GdiReader.tracks(disc: GdiReader) -> [GdiTrack] from { disc } { disc.tracks }
+
+/// Tracks store paths relative to the descriptor's directory, resolved once
+/// at mount. No file descriptors or sector buffers survive a read request.
+pub fn open_gdi(path: str) -> GdiReader needs { std.sys.Fs } fails { LoadError, std.sys.IoError } {
+    if std.sys.Fs.stat(path)?.len > 1048576u64 { fail .MalformedGdi }
+    let listing = std.sys.Fs.read(path)?
+    let disc = parse_gdi(std.bytes.to_str(listing) ?? fail .MalformedGdi)?
+    if disc.tracks.len() > 99u64 { fail .MalformedGdi }
+    let parent = std.path.parent(path) ?? "."
+    let next = 0u32
+    for track in mut disc.tracks {
+        let name = std.path.normalize(track.filename)
+        if std.path.is_abs(name) || name == ".." || name.starts_with("../") ||
+            track.lba < next || track.lba > 0xFFFF00u32 || track.offset > 0x7FFF_FF00_0000_0000u64 {
+            fail .MalformedGdi
+        }
+        if track.sector_size != 2048u32 && track.sector_size != 2352u32 {
+            fail .UnsupportedSectorSize { size: track.sector_size }
+        }
+        track.filename = std.path.join(parent, name)
+        next = track.lba + 1u32
+    }
+    GdiReader { tracks: move disc.tracks }
+}
+
+/// Read logical blocks starting at an absolute disc LBA. A short read
+/// (including a pregap beyond EOF) is an error, never zero-filled data.
+pub fn GdiReader.read_blocks(disc: GdiReader, lba: u64, count: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { LoadError, std.sys.IoError }
+{
+    if count > bc_core.RAM_SIZE / BLOCK_SIZE || lba > 0xFFFFFFu64 { fail .InvalidSegment }
+    let result = std.Vec.with_capacity_u8(count * BLOCK_SIZE)
+    let cursor = lba
+    let raw = std.bytes.Bytes.new()
+    for i in 0u64..disc.tracks.len() {
+        if cursor == lba + count { break }
+        let track: view GdiTrack = disc.tracks[i]
+        let end = lba + count
+        if i + 1u64 < disc.tracks.len() { end = std.num.min(end, disc.tracks[i + 1u64].lba.to_u64()) }
+        if cursor >= end { continue }
+        if cursor < track.lba.to_u64() || (track.ctrl & 4u32) == 0u32 { fail .MalformedGdi }
+        let stride = track.sector_size.to_u64()
+        let fd = std.sys.Fs.open(track.filename, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        while cursor < end {
+            let batch = std.num.min(end - cursor, 64u64)
+            let start = track.offset + (cursor - track.lba.to_u64()) * stride
+            raw.clear()
+            let used = 0u64
+            while used < batch * stride {
+                let n = std.sys.Fs.read_at(fd, start + used, batch * stride - used, mut raw)?
+                if n == 0u64 { fail .TooShort }
+                used = used + n
+            }
+            for j in 0u64..batch { result.push_bytes(iso_block(raw.view_of(), stride, j)?) }
+            cursor = cursor + batch
+        }
+    }
+    if cursor != lba + count { fail .TooShort }
+    result
+}
+
+pub fn GdiReader.boot_image(disc: GdiReader, scrambled: bool = false) -> bc_core.BinaryImage
+    needs { std.sys.Fs } fails { LoadError, std.sys.IoError }
+{
+    let selected: Option<u32> = .None
+    for t in disc.tracks {
+        if (t.ctrl & 4u32) == 0u32 { continue }
+        if selected.is_none() || t.lba >= 45000u32 { selected = .Some(t.lba) }
+        if t.lba >= 45000u32 { break }
+    }
+    let .Some(start) = selected else { fail .MissingBootBinary }
+    let base = start.to_u64()
+    let ip = disc.read_blocks(base, 1u64)?
+    let boot = "1ST_READ.BIN"
+    let title = ""
+    if std.bytes.eq(ip[..15], b"SEGA SEGAKATANA") {
+        let info = parse_ip_bin(ip)?
+        boot = info.boot_filename.clone()
+        title = info.title.clone()
+    }
+    let file = find_file(start, boot, { id => disc.read_blocks(base + id, 1u64)? })?
+    let data = disc.read_blocks(base + file.first, (file.length + BLOCK_SIZE - 1u64) / BLOCK_SIZE)?
+    let image = if scrambled { load_raw_bin(boot, data[..file.length], bc_core.DC_DEFAULT_ENTRY_PC, true)? }
+        else { load_auto(boot, data[..file.length])? }
+    if !title.is_empty() { image.name = move title }
+    image.format = .GdiDisc
+    image
+}

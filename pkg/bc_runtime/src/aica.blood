@@ -137,9 +137,18 @@ pub fn Aica.mix_audio_frames(mut a: Aica, frames: u64) -> audio.Buffer {
 
 pub layer Audio.Live(rt: view Runtime): bc_core.Audio {
     fn reg_read(offset: u32) -> u32 {
-        rt.access({ mut s => s.aica.regs[((offset & 65535u32) >> 2u32).to_u64()] })
+        rt.access({ mut s =>
+            let val = s.aica.regs[((offset & 65535u32) >> 2u32).to_u64()]
+            s.log("ar", offset, val)
+            val
+        })
     }
-    fn reg_write(offset: u32, val: u32) { rt.access({ mut s => s.aica.write(offset, val) }) }
+    fn reg_write(offset: u32, val: u32) {
+        rt.access({ mut s =>
+            s.log("aw", offset, val)
+            s.aica.write(offset, val)
+        })
+    }
     fn ram_read32(offset: u32) -> u32 {
         rt.access({ mut s => std.bytes.load_u32_le(s.aica.ram, (offset & 0x1F_FFFCu32).to_u64()) })
     }

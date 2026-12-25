@@ -1,0 +1,161 @@
+namespace bc_runtime
+
+const BIOS_ERROR: u32 = 0xFFFF_FFFFu32
+const BIOS_STUB: u32 = 0x8C00_1000u32
+const VECTORS: [u32; 6] = [0xB0u32, 0xB4u32, 0xB8u32, 0xBCu32, 0xC0u32, 0xE0u32]
+priv const PART_START: [u32; 5] = [0x1A000u32, 0x18000u32, 0x1C000u32, 0x10000u32, 0u32]
+priv const PART_SIZE: [u32; 5] = [8192u32, 8192u32, 16384u32, 32768u32, 65536u32]
+
+fn guest_range(addr: u32, length: u32) -> bool {
+    bc_core.classify_addr(addr) is .MainRam { .. } &&
+        (addr & bc_core.RAM_MASK).to_u64() + length.to_u64() <= bc_core.RAM_SIZE
+}
+
+// BIOS buffers are byte-addressable, even for unaligned pointers.
+fn put(mut ram: bc_core.GuestRam, addr: u32, value: u32) {
+    std.bytes.store_u32_le_slice(mut ram.data, (addr & bc_core.RAM_MASK).to_u64(), value)
+}
+
+fn get(ram: bc_core.GuestRam, addr: u32) -> u32 {
+    std.bytes.load_u32_le(ram.data, (addr & bc_core.RAM_MASK).to_u64())
+}
+
+fn flash_crc(bytes: [u8]) -> u16 {
+    let crc = 0xFFFFu16
+    for b in bytes {
+        crc = crc ^ (b.to_u16() << 8u16)
+        for _ in 0u32..8u32 {
+            crc = (crc << 1u16) ^ if (crc & 0x8000u16) != 0u16 { 0x1021u16 } else { 0u16 }
+        }
+    }
+    crc ^ 0xFFFFu16
+}
+
+fn new_flash() -> Vec<u8> {
+    let flash = std.Vec.filled(131072u64, 255u8)
+    for i in 0x18000u64..0x1A000u64 { flash[i] = 0u8 }
+    for base in [0x1A000u64, 0x1A0A0u64] {
+        flash.copy_from_str(base, "00000Dreamcast  ", 0u64, 16u64)
+        for i in 0x50u64..0x70u64 { flash[base + i] = 0u8 }
+        flash.copy_from_str(base + 0x58u64, "BC0001", 0u64, 6u64)
+        let sum = 0u8
+        for j in 0x58u64..0x5Eu64 { sum = sum.wrapping_add(flash[base + j]) }
+        flash[base + 0x56u64] = sum ^ 255u8
+        flash[base + 0x57u64] = sum
+        let crc = flash_crc(flash[base..base + 0x5Eu64])
+        flash.put_u16_le(base + 0x5Eu64, crc)
+    }
+    for i in 2u64..5u64 {
+        let start = PART_START[i].to_u64()
+        flash.copy_from_str(start, "KATANA_FLASH____", 0u64, 16u64)
+        flash[start + 16u64] = i.to_u8()
+        flash[start + 17u64] = 0u8
+    }
+    // Logical block 5 in physical block 1, MSB-first allocation bitmap.
+    flash[0x1FFC0] = 0x7Fu8
+    flash.put_u16_le(0x1C040u64, 5u16)
+    for i in 0x1C042u64..0x1C04Cu64 { flash[i] = 0u8 }
+    flash.put_u32_le(0x1C042u64, RTC_EPOCH)
+    flash[0x1C047] = 1u8 // English
+    flash[0x1C049] = 1u8 // auto-start
+    let crc = flash_crc(flash[0x1C040..0x1C07E])
+    flash.put_u16_le(0x1C07Eu64, crc)
+    flash
+}
+
+priv fn sysinfo(mut ram: bc_core.GuestRam, flash: [u8]) {
+    ram.data.copy_from_slice(0x68u64, flash, 0x1A056u64, 8u64)
+    ram.data.copy_from_slice(0x70u64, flash, 0x1A000u64, 5u64)
+    ram.data[0x72] = '1' // North America
+    ram.data[0x73] = '1' // English
+    ram.data[0x75] = 0u8
+    ram.data[0x76] = 0u8
+    ram.data[0x77] = 0u8
+    ram.data.copy_from_slice(0x78u64, flash, 0x1C042u64, 8u64)
+}
+
+fn install_bios(mut ram: bc_core.GuestRam, flash: [u8]) {
+    sysinfo(mut ram, flash)
+    put(mut ram, 0u32, 0x0009_000Bu32)
+    put(mut ram, 0xACu32, 0x8C00_0000u32)
+    for i in 0u64..6u64 {
+        let addr = BIOS_STUB + i.to_u32() * 8u32
+        put(mut ram, VECTORS[i], addr)
+        put(mut ram, addr, 0x000B_C300u32 | VECTORS[i])
+        put(mut ram, addr + 4u32, 9u32)
+    }
+}
+
+priv fn flashrom(mut flash: Vec<u8>, mut ram: bc_core.GuestRam, op: u32, a: u32, b: u32, n: u32) -> u32 {
+    if op == 0u32 && a < 5u32 && guest_range(b, 8u32) {
+        put(mut ram, b, PART_START[a.to_u64()])
+        put(mut ram, b + 4u32, PART_SIZE[a.to_u64()])
+        return 0u32
+    }
+    if op == 3u32 {
+        for i in 1u64..5u64 {
+            if a == PART_START[i] {
+                for j in a..(a + PART_SIZE[i]) { flash[j.to_u64()] = 255u8 }
+                return 0u32
+            }
+        }
+    }
+    let end = a.to_u64() + n.to_u64()
+    if end > flash.len() || !guest_range(b, n) { return BIOS_ERROR }
+    if op == 1u32 {
+        ram.data.copy_from_slice((b & bc_core.RAM_MASK).to_u64(), flash, a.to_u64(), n.to_u64())
+        return 0u32
+    }
+    if op == 2u32 && (end <= 0x1A000u64 || a >= 0x1C000u32) {
+        for i in 0u32..n {
+            let idx = (a + i).to_u64()
+            flash[idx] = flash[idx] & ram.read_ram_u8(b + i)
+        }
+        return n
+    }
+    BIOS_ERROR
+}
+
+fn DreamcastMachine.bios_call(mut m: DreamcastMachine, code: u32,
+    read: |GdromDisc, u32, u32| -> Option<Vec<u8>>) -> bc_core.StepExit
+{
+    let op = m.cpu.r[7]
+    let a = m.cpu.r[4]
+    let b = m.cpu.r[5]
+    let n = m.cpu.r[6]
+    m.bios_calls = m.bios_calls + 1u64
+    m.cpu.pc = m.cpu.pc + 2u32
+    if m.rt.tracing() { m.rt.note("bios ${hx(code)} ${hx(op)} ${hx(a)} ${hx(b)} ${hx(n)} pr ${hx(m.cpu.pr)} @${m.cpu.cycles}") }
+    let result = match code {
+        0xB0u32 => match op {
+            0u32 => {
+                m.rt.sys_info(mut m.ram)
+                0u32
+            }
+            2u32 if a < 10u32 && guest_range(b, 704u32) => {
+                for i in 0u32..704u32 { m.ram.write_ram_u8(b + i, 0u8) }
+                704u32
+            }
+            3u32 => 0x8C00_0068u32
+            _ => BIOS_ERROR
+        }
+        0xB4u32 => if op == 0u32 { 0x0010_0000u32 } else { 0u32 }
+        0xB8u32 => m.rt.flash_call(mut m.ram, op, a, b, n)
+        0xBCu32 | 0xC0u32 => m.gdrom(read)
+        0xE0u32 if op == BIOS_ERROR => return .Halt
+        0xE0u32 if op <= 2u32 => {
+            if op == 2u32 { m.cpu.vbr = a }
+            0u32
+        }
+        _ => BIOS_ERROR
+    }
+    m.cpu.r[0] = result
+    .Continue
+}
+
+priv fn Runtime.sys_info(rt: Runtime, mut ram: bc_core.GuestRam) {
+    rt.access({ mut s => sysinfo(mut ram, s.flash) })
+}
+priv fn Runtime.flash_call(rt: Runtime, mut ram: bc_core.GuestRam, op: u32, a: u32, b: u32, n: u32) -> u32 {
+    rt.access({ mut s => flashrom(mut s.flash, mut ram, op, a, b, n) })
+}

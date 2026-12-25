@@ -97,7 +97,9 @@ priv fn texel(p: PvrState, mat: Material, tx: i32, ty: i32) -> Color {
     let x = wrap_texel(tx, w, (mat.tsp & 0x10000u32) != 0u32, (mat.tsp & 0x40000u32) != 0u32)
     let y = wrap_texel(ty, h, (mat.tsp & 0x8000u32) != 0u32, (mat.tsp & 0x20000u32) != 0u32)
     let base = (mat.tcw & 0x000F_FFFFu32) * 8u32
-    let pos = texel_index(x, y, w, h, linear)
+    let pitch = (p.reg(0xE4u32) & 31u32) * 32u32
+    let strided = linear && (mat.tcw & 0x0200_0000u32) != 0u32 && pitch != 0u32
+    let pos = texel_index(x, y, if strided { pitch } else { w }, h, linear)
     if mipmap { pos = pos + 3u32 + mip_offset(w) }
     if mat.paletted() {
         let four = format == 5u32

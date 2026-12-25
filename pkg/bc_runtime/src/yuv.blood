@@ -1,0 +1,40 @@
+namespace bc_runtime
+
+const YUV_BASE: u32 = 0x148u32
+const YUV_CTRL: u32 = 0x14Cu32
+const YUV_COUNT: u32 = 0x150u32
+
+// The video decoder streams U, V and four 8x8 luma planes per 16x16
+// macroblock. The converter writes a linear UYVY texture to video RAM.
+fn RuntimeState.yuv_block(mut s: RuntimeState) {
+    let control = s.pvr.reg(YUV_CTRL)
+    let cols = (control & 63u32) + 1u32
+    let rows = ((control >> 8u32) & 63u32) + 1u32
+    let index = s.pvr.reg(YUV_COUNT)
+    if index >= cols * rows || (control & 0x0101_0000u32) != 0u32 { return }
+    let stride = cols * 32u32
+    let start = (s.pvr.reg(YUV_BASE) & 0x007F_FFE0u32) + (index / cols) * 16u32 * stride + (index % cols) * 32u32
+    for y in 0u32..16u32 {
+        for pair in 0u32..8u32 {
+            let chroma = (y / 2u32 * 8u32 + pair).to_u64()
+            let tile = y / 8u32 * 2u32 + pair / 4u32
+            let luma = (128u32 + tile * 64u32 + (y & 7u32) * 8u32 + (pair & 3u32) * 2u32).to_u64()
+            let at = ((start + y * stride + pair * 4u32) & bc_core.VRAM_MASK).to_u64()
+            s.pvr.vram[at] = s.yuv[chroma]
+            s.pvr.vram[at + 1u64] = s.yuv[luma]
+            s.pvr.vram[at + 2u64] = s.yuv[64u64 + chroma]
+            s.pvr.vram[at + 3u64] = s.yuv[luma + 1u64]
+        }
+    }
+    s.pvr.set(YUV_COUNT, index + 1u32)
+    if index + 1u32 == cols * rows { s.raise_irq(1u32 << 6u32) }
+}
+
+fn RuntimeState.yuv_packet(mut s: RuntimeState, bytes: [u8]) {
+    let _ = std.slice.copy_bytes(mut s.yuv[s.yuv_used..s.yuv_used + 32u64], bytes)
+    s.yuv_used = s.yuv_used + 32u64
+    if s.yuv_used == 384u64 {
+        s.yuv_used = 0u64
+        s.yuv_block()
+    }
+}

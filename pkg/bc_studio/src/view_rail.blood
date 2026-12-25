@@ -90,7 +90,8 @@ priv fn registers_card(mut v: ui.View<Msg>, s: StudioState) {
         }
         v.row("c", ui.Box { gap: 6.0f32 }) { mut v =>
             register(mut v, "fpscr", "FPSCR", hex(c.fpscr), false)
-            register(mut v, "cycles", "Cycles", grouped(c.cycles), false)
+            let cycles = if c.cycles < 1000000000u64 { grouped(c.cycles) } else { "${c.cycles}" }
+            register(mut v, "cycles", "Cycles", cycles, false)
         }
     }
 }

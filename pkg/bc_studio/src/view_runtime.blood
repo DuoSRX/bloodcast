@@ -102,14 +102,20 @@ priv fn console_card(mut v: ui.View<Msg>, s: StudioState, height: f32) {
         v.row("title", ui.Box { h: fixed(34.0f32), align: .Center, pad: ui.Insets.xy(12.0f32, 0.0f32) }) { mut v =>
             write(mut v, "name", "SCIF console", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
             gap(mut v, "space")
-            write(mut v, "count", plural(s.console.len(), "line", "lines"), MUTED, sans(PT_BODY))
+            let stats = if s.bios_calls > 0u64 { "${grouped(s.bios_calls)} BIOS calls   ${grouped(s.sectors_read)} sectors" }
+                else { plural(s.console.len(), "line", "lines") }
+            write(mut v, "count", stats, MUTED, sans(PT_BODY))
         }
         horizontal_rule(mut v, "rule")
         let well = v.style(ui.Style { bg: .Some(ink(WELL)) })
         // Follows the newest line. Older output leaves through the top.
         let room = (std.f32.max(height - 52.0f32, CONSOLE_LINE) / CONSOLE_LINE).to_u64()
         v.col("log", ui.Box { style: well, h: .Fill, pad: ui.Insets.xy(12.0f32, 8.0f32) }) { mut v =>
-            if s.console.len() == 0u64 { write(mut v, "empty", "No serial output yet", FAINT, mono(PT_CODE)) }
+            if s.console.len() == 0u64 {
+                let hint = if s.program.image.format is .GdiDisc { "Click the viewport. Return = Start, Z = A" }
+                    else { "No serial output yet" }
+                write(mut v, "empty", hint, FAINT, mono(PT_CODE))
+            }
             let count = std.num.min(s.console.len(), room)
             for i in s.console.len() - count..s.console.len() {
                 let newest = i + 1u64 == s.console.len()
