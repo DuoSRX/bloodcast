@@ -138,3 +138,30 @@ fn StudioState.switch_debug(mut s: StudioState, m: bc_runtime.DreamcastMachine, 
     s.renaming = .None
     s.set_debug(m, active)
 }
+
+fn texture_dir(name: str) -> str { "textures/${namespace_for(name)}" }
+
+fn StudioState.dump_textures(mut s: StudioState, all: bool) needs { std.sys.Fs } {
+    let dir = texture_dir(s.program.image.name)
+    let count = 0u64
+    try {
+        std.sys.Fs.make_dir_all("textures")?
+        if !(std.sys.Fs.lstat("textures")?.kind is .Dir) {
+            s.notify(.Failure, "Invalid textures folder", true)
+            return
+        }
+        std.sys.Fs.make_dir_all(dir)?
+        if !pack_directory(dir) {
+            s.notify(.Failure, "Invalid texture folder $dir", true)
+            return
+        }
+        for i in 0u64..s.debug.textures.len() {
+            if !all && s.debug.texture != .Some(i) { continue }
+            if dump_texture(dir, s.debug.textures[i])? { count = count + 1u64 }
+        }
+        s.notify(.Success, "Dumped $count textures to $dir/", true)
+    } catch {
+        std.sys.IoError { .. } => s.notify(.Failure, "Dumped $count textures before a write failed in $dir/", true)
+        err => s.notify(.Failure, "Could not encode a texture ($err)", true)
+    }
+}

@@ -1,0 +1,55 @@
+name: Bloodcast CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      BLOOD_VERSION: ${{ vars.BLOOD_VERSION || '0.0.23' }}
+      BLOOD_INSTALL_URL: ${{ vars.BLOOD_INSTALL_URL || 'https://github.com/anomalyco/blood/releases/download' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install Blood and its matching standard library
+        working-directory: ${{ runner.temp }}
+        run: |
+          test "$(uname -m)" = arm64
+          base="$BLOOD_INSTALL_URL/v$BLOOD_VERSION"
+          archive="blood-$BLOOD_VERSION-macos-arm64.tar.gz"
+          curl -fsSL --retry 3 "$base/$archive" -o "$archive"
+          curl -fsSL --retry 3 "$base/SHA256SUMS.txt" -o SHA256SUMS.txt
+          awk -v name="$archive" '$2 == name { print }' SHA256SUMS.txt > archive.sha256
+          shasum -a 256 -c archive.sha256
+          mkdir blood-toolchain
+          tar -xzf "$archive" -C blood-toolchain
+          "$PWD/blood-toolchain/blood" --version
+          echo "$PWD/blood-toolchain" >> "$GITHUB_PATH"
+
+      - name: Check workspace
+        run: blood check
+      - name: Test workspace
+        run: blood test --timeout 150
+      - name: Lint all seven packages
+        run: blood lint pkg/bc_core pkg/bc_sh4 pkg/bc_loader pkg/bc_lift pkg/bc_runtime pkg/bc_cli pkg/bc_studio
+
+      - name: Verify native and WebAssembly exports
+        run: |
+          if ! command -v wasm-ld >/dev/null; then
+            brew install lld
+            export BLOOD_WASM_LD="$(brew --prefix lld)/bin/wasm-ld"
+          fi
+          ./pkg/bc_cli/verify.sh
+      - name: Package and verify Bloodcast Studio
+        run: sh scripts/package_macos_app.sh

@@ -6,7 +6,10 @@ extern service MetalHost {
     fn supported() -> u32 = "bc_metal_supported"
     fn open() -> u64 = "bc_metal_open"
     fn close(handle: u64) = "bc_metal_close"
-    fn begin(handle: u64) = "bc_metal_begin"
+    fn begin(handle: u64, revision: u64) = "bc_metal_begin"
+    fn hd_cached(handle: u64, id: u64) -> i32 = "bc_metal_hd_cached"
+    fn hd_texture(handle: u64, id: u64, w: u32, h: u32, pixels: [u8]) -> u32 = "bc_metal_hd_texture"
+    fn levels(handle: u64, index: u32) -> u32 = "bc_metal_levels"
     fn texture(handle: u64, id: u64, w: u32, h: u32, levels: u32, pixels: [u8]) -> u32 = "bc_metal_texture"
     fn mip(handle: u64, level: u32, pixels: [u8]) -> u32 = "bc_metal_mip"
     fn render(handle: u64, w: u32, h: u32, logical_w: f32, logical_h: f32, inset: f32,
@@ -94,7 +97,8 @@ fn parse_aniso(value: str) -> Option<u32> {
 // The small-polygon threshold is a live PVR register outside GpuScene.
 // Resolve it only for mode 1. Metal handles the two winding modes directly.
 fn MetalRenderer.present(g: MetalRenderer, m: bc_runtime.DreamcastMachine, mut pixels: Vec<u8>,
-    display: MetalDisplay = MetalDisplay {}, slot: u32 = 0u32, max_calls: Option<u32> = .None) -> bool needs { MetalHost } {
+    display: MetalDisplay = MetalDisplay {}, slot: u32 = 0u32, max_calls: Option<u32> = .None,
+    hd: HdTextures = HdTextures {}) -> bool needs { MetalHost, std.sys.Fs } {
     if !g.is_live() { return false }
     let scene = if max_calls is .Some(n) { m.extract_gpu_scene_limited(n) } else { m.extract_gpu_scene() }
     let threshold = 0.0f32
@@ -106,15 +110,28 @@ fn MetalRenderer.present(g: MetalRenderer, m: bc_runtime.DreamcastMachine, mut p
             break
         }
     }
-    g.render(scene, mut pixels, display, slot, threshold)
+    g.render(scene, mut pixels, display, slot, threshold, hd)
+}
+
+priv fn MetalRenderer.bind_hd(g: MetalRenderer, t: bc_runtime.GpuTexture, hd: HdTextures) -> u32
+    needs { MetalHost, std.sys.Fs }
+{
+    if !hd.enabled || t.is_bump { return 0u32 }
+    let .Some(path) = hd.paths.get_view(t.id) else { return 0u32 }
+    let levels = MetalHost.hd_cached(g.handle, t.id)
+    if levels >= 0i32 { return levels.to_u32() }
+    let .Some(pic) = hd_image(path) else {
+        return MetalHost.hd_texture(g.handle, t.id, 0u32, 0u32, [])
+    }
+    MetalHost.hd_texture(g.handle, t.id, pic.w, pic.h, pic.pixels)
 }
 
 fn MetalRenderer.render(g: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels: Vec<u8>,
-    display: MetalDisplay = MetalDisplay {}, slot: u32 = 0u32, threshold: f32 = 0.0f32)
-    -> bool needs { MetalHost }
+    display: MetalDisplay = MetalDisplay {}, slot: u32 = 0u32, threshold: f32 = 0.0f32,
+    hd: HdTextures = HdTextures {}) -> bool needs { MetalHost, std.sys.Fs }
 {
     if !g.is_live() { return false }
-    MetalHost.begin(g.handle)
+    MetalHost.begin(g.handle, if hd.enabled { hd.revision } else { 0u64 })
     let crt = display.crt
     if crt.is_empty() && slot == 0u32 && scene.direct_fb is .Some(fb) {
         pixels.clear()
@@ -122,8 +139,18 @@ fn MetalRenderer.render(g: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels
         force_opaque(mut pixels)
         return true
     }
+    // AF depends on the chain actually bound, including generated levels
+    // for replacements of guest textures that had only a base level.
+    let mipmapped: Vec<bool> = []
+    mipmapped.reserve(scene.textures.len())
     for t in scene.textures {
+        let replacement = g.bind_hd(t, hd)
+        if replacement > 0u32 {
+            mipmapped.push(replacement > 1u32)
+            continue
+        }
         let levels = t.mip_levels.len()
+        mipmapped.push(levels > 0u64)
         if levels > 10u64 { return false }
         for i in 0u64..levels {
             let w = std.num.max(t.width >> (i.to_u32() + 1u32), 1u32)
@@ -166,7 +193,7 @@ fn MetalRenderer.render(g: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels
         let bump = c.tex_index >= 0i32 && scene.textures[c.tex_index.to_u64()].is_bump
         // Select both the sampler and shader path with the same draw flag.
         let filtered = display.aniso == 16u32 && c.tex_index >= 0i32 && !bump &&
-            (c.tsp & 0x6000u32) != 0u32 && !scene.textures[c.tex_index.to_u64()].mip_levels.is_empty()
+            (c.tsp & 0x6000u32) != 0u32 && mipmapped[c.tex_index.to_u64()]
         calls.push(MetalDraw {
             stencil_mode: c.stencil_mode.to_u32(), aniso: if filtered { 16u32 } else { 1u32 },
             bump: if bump { 1u32 } else { 0u32 }, mip_adjust: c.mip_d_adjust.to_u32(),
@@ -207,7 +234,8 @@ struct Scanout {
 }
 
 fn Scanout.bind(mut out: Scanout, mut w: ui.Window, mut image: ui.ImageId, gpu: MetalRenderer,
-    m: bc_runtime.DreamcastMachine, display: MetalDisplay, max_calls: Option<u32> = .None) -> bool needs { ui.WindowHost, ui.MacUnsafeHost, MetalHost }
+    m: bc_runtime.DreamcastMachine, display: MetalDisplay, max_calls: Option<u32> = .None,
+    hd: HdTextures = HdTextures {}) -> bool needs { ui.WindowHost, ui.MacUnsafeHost, MetalHost, std.sys.Fs }
 {
     if !gpu.is_live() || !w.has_cap(ui.CAP_EXTERNAL_TEX) { return false }
     let .Some(slot) = ui.ExternalSlot.new(1u32) else { return false }
@@ -218,7 +246,7 @@ fn Scanout.bind(mut out: Scanout, mut w: ui.Window, mut image: ui.ImageId, gpu: 
         if token != 0u64 && ui.WindowHost.gpu_fence(host, token) != 0u64 { continue }
         let index = i.to_u32() + 1u32
         let empty: Vec<u8> = []
-        if !gpu.present(m, mut empty, display, index, max_calls) { return false }
+        if !gpu.present(m, mut empty, display, index, max_calls, hd) { return false }
         let texture = MetalHost.view_texture(gpu.handle, index)
         if texture == 0u64 || !w.bind_external(slot, .MetalTexture, texture, false) { return false }
         if !image.is_none() && !image.is_external() { w.release_image(image) }

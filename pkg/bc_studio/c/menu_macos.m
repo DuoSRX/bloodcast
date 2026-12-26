@@ -32,3 +32,15 @@ void bc_menu_toggle_fullscreen(void) {
     if ([NSThread isMainThread]) toggle_fullscreen();
     else dispatch_async(dispatch_get_main_queue(), ^{ toggle_fullscreen(); });
 }
+
+// Only for Studio launched by Finder, before opening a guest or window.
+uint32_t bc_menu_studio_data_dir(void) {
+    @autoreleasepool {
+        NSFileManager *files = [NSFileManager defaultManager];
+        NSString *home = NSProcessInfo.processInfo.environment[@"HOME"];
+        if (!home.length) return 0;
+        NSString *dir = [home stringByAppendingPathComponent:@"Library/Application Support/Bloodcast"];
+        return [files createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL]
+            && [files changeCurrentDirectoryPath:dir];
+    }
+}

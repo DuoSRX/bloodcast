@@ -4,6 +4,7 @@ pub const USAGE: str = "Usage: bc_studio [binary] [options]
 
 Opens an .elf, .bin, .gdi or .chd file, or the built-in demo guest when none is given.
 
+  --demo                    use the embedded guest instead of the KOS fixture
   --binary <path>           guest binary, same as the positional argument
   --headless-render <png>   render one studio frame to a PNG and exit
   --width <points>          frame width, 1240 or more, default 1440
@@ -26,6 +27,8 @@ Opens an .elf, .bin, .gdi or .chd file, or the built-in demo guest when none is 
   --crt                     enable CRT scanlines and phosphor glow (Metal only)
   --aniso <1|16>            Metal anisotropic filtering, default 16 (also off|16x)
   --no-aniso                disable anisotropic filtering
+  --hd-textures             load Metal texture replacements (default)
+  --no-hd-textures          use original VRAM textures
   --wireframe               start with wireframe geometry
   --scale <1|2|4>           guest render scale, default 1, or 2 when headless
   --fps <60|120>            guest frame rate cap
@@ -35,6 +38,7 @@ Opens an .elf, .bin, .gdi or .chd file, or the built-in demo guest when none is 
 "
 
 pub struct Options {
+    pub demo: bool = false
     pub binary: Option<str> = .None
     pub out: Option<str> = .None
     pub width: f32 = 1440.0f32
@@ -55,6 +59,7 @@ pub struct Options {
     pub widescreen: bool = false
     pub fps60_patch: bool = false
     pub crt: bool = false
+    pub hd_textures: bool = true
     pub aniso: u32 = 16u32
     pub cpu_render: bool = false
     pub wireframe: bool = false
@@ -101,6 +106,7 @@ pub fn parse_options(args: Vec<str>) -> Options fails { UsageError } {
         at = at + 1u64
         match flag {
             "--help" | "-h" => o.help = true
+            "--demo" => o.demo = true
             "--controls" => o.controls = true
             "--theater" => o.theater = true
             "--hex" => o.memory = true
@@ -110,6 +116,8 @@ pub fn parse_options(args: Vec<str>) -> Options fails { UsageError } {
             "--widescreen" => o.widescreen = true
             "--fps60-patch" => o.fps60_patch = true
             "--crt" => o.crt = true
+            "--hd-textures" => o.hd_textures = true
+            "--no-hd-textures" => o.hd_textures = false
             "--no-aniso" => o.aniso = 1u32
             "--cpu-render" => o.cpu_render = true
             "--wireframe" => o.wireframe = true

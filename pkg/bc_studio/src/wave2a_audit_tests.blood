@@ -62,7 +62,7 @@ priv fn random_scene(mut d: Dice, autosort: bool) needs { bc_core.Pvr } fails { 
 
 
 test "Metal dual volumes match the CPU over random receivers, blends and modifier lists" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.is_live() { return }
@@ -110,7 +110,7 @@ priv fn flat_volume(list: u32, x: f32, z: f32) needs { bc_core.Pvr } fails { bc_
 }
 
 test "Metal masks each two-volume receiver only with the volumes over it" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.is_live() { return }
@@ -139,7 +139,7 @@ test "Metal masks each two-volume receiver only with the volumes over it" {
 }
 
 test "Metal replays a two-volume scene past the layer limit with stencil-tested blending" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.is_live() { return }

@@ -13,6 +13,8 @@
 /roms/
 /saves/
 /screenshots/
+/textures/
+/dist/
 
 # OS / editor noise
 .DS_Store

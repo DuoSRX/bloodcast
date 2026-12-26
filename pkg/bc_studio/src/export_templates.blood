@@ -60,6 +60,7 @@ struct Paths {
     bundled: bool
     card: str
     shots: str
+    textures: str
     state: str
 }
 
@@ -76,7 +77,11 @@ priv fn player_paths() -> Option<Paths> needs { std.sys.Process, std.sys.Fs, std
     } else { "saves" }
     std.sys.Fs.make_dir_all(saves) catch { std.sys.IoError { .. } => return .None }
     let shots = if bundled { std.path.join(saves, "screenshots") } else { "screenshots" }
-    .Some(Paths { resources, bundled, shots, card: std.path.join(saves, "@NS@.vmu"), state: std.path.join(saves, "@NS@.bcss") })
+    // Finder and Studio share writable packs outside the signed app.
+    let textures = if bundled {
+        std.path.join(std.path.parent(saves) ?? { return .None }, "textures/@NS@")
+    } else { "textures/@NS@" }
+    .Some(Paths { resources, bundled, shots, textures, card: std.path.join(saves, "@NS@.vmu"), state: std.path.join(saves, "@NS@.bcss") })
 }
 
 priv fn Paths.resource(paths: Paths, name: str) -> str needs { std.sys.Fs } {
@@ -84,7 +89,7 @@ priv fn Paths.resource(paths: Paths, name: str) -> str needs { std.sys.Fs } {
     std.path.join(paths.resources, name)
 }
 
-priv const USAGE: str = "@NS@ [guest.bin] [--widescreen] [--fps60-patch] [--scale 1|2|4] [--fps 60|120] [--crt] [--aniso 1|16] [--no-aniso] [--cpu-render] [--interpret] [--snapshot <frames> <out.png>]"
+priv const USAGE: str = "@NS@ [guest.bin] [--widescreen] [--fps60-patch] [--scale 1|2|4] [--fps 60|120] [--crt] [--aniso 1|16] [--no-aniso] [--hd-textures|--no-hd-textures] [--cpu-render] [--interpret] [--snapshot <frames> <out.png>]"
 
 struct Options {
     guest: Option<str> = .None
@@ -92,6 +97,7 @@ struct Options {
     fps60_patch: bool = false
     crt: bool = false
     aniso: u32 = 16u32
+    hd_textures: bool = true
     enh: bc_core.Enhancements = bc_core.Enhancements {}
     interpret: bool = false
     cpu_render: bool = false
@@ -107,6 +113,8 @@ priv fn options() -> Option<Options> needs { std.sys.Env } {
             "--widescreen" => o.widescreen = true
             "--fps60-patch" => o.fps60_patch = true
             "--crt" => o.crt = true
+            "--hd-textures" => o.hd_textures = true
+            "--no-hd-textures" => o.hd_textures = false
             "--no-aniso" => o.aniso = 1u32
             "--aniso" => {
                 o.aniso = parse_aniso(std.sys.Env.arg(at) ?? "") ?? { return .None }
@@ -229,14 +237,14 @@ priv fn restore(mut m: bc_runtime.DreamcastMachine, paths: Paths) -> bool needs 
     true
 }
 
-priv fn present(mut p: Player, mut w: ui.Window, m: bc_runtime.DreamcastMachine, gpu: MetalRenderer)
-    needs { std.tasks.Tasks, MetalHost, ui.WindowHost, ui.MacUnsafeHost }
+priv fn present(mut p: Player, mut w: ui.Window, m: bc_runtime.DreamcastMachine, gpu: MetalRenderer, hd: HdTextures)
+    needs { std.tasks.Tasks, MetalHost, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs }
 {
     let size = bc_runtime.frame_size(m.enhancements)
     p.size = size
     p.revision = .Some(m.video_revision())
-    if p.metal && p.scanout.bind(mut w, mut p.image, gpu, m, p.display) { return }
-    if p.metal { p.metal = gpu.present(m, mut p.pixels, p.display) }
+    if p.metal && p.scanout.bind(mut w, mut p.image, gpu, m, p.display, .None, hd) { return }
+    if p.metal { p.metal = gpu.present(m, mut p.pixels, p.display, 0u32, .None, hd) }
     if !p.metal {
         p.display.crt = Raster {}
         m.render_parallel_into(mut p.pixels)
@@ -277,7 +285,7 @@ priv fn tick(mut p: Player, mut m: bc_runtime.DreamcastMachine, interpret: bool,
     }
 }
 
-priv fn play(mut m: bc_runtime.DreamcastMachine, o: Options, binary: bc_core.BinaryImage, paths: Paths, gpu: MetalRenderer)
+priv fn play(mut m: bc_runtime.DreamcastMachine, o: Options, binary: bc_core.BinaryImage, paths: Paths, gpu: MetalRenderer, hd: HdTextures)
     needs { ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, AudioHost, GamepadHost, MetalHost, MenuHost }
 {
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
@@ -394,7 +402,7 @@ priv fn play(mut m: bc_runtime.DreamcastMachine, o: Options, binary: bc_core.Bin
         }
         if p.revision != .Some(m.video_revision()) || p.display.crt != raster {
             p.display.crt = raster
-            runner.with_window(ui.app.MAIN, { mut w => present(mut p, mut w, m, gpu) })
+            runner.with_window(ui.app.MAIN, { mut w => present(mut p, mut w, m, gpu, hd) })
             runner.invalidate(ui.app.MAIN)
         }
         if p.shot_pending {
@@ -407,7 +415,7 @@ priv fn play(mut m: bc_runtime.DreamcastMachine, o: Options, binary: bc_core.Bin
     }
 }
 
-priv fn snapshot(mut m: bc_runtime.DreamcastMachine, o: Options, frames: u64, out: str, gpu: MetalRenderer) -> u8
+priv fn snapshot(mut m: bc_runtime.DreamcastMachine, o: Options, frames: u64, out: str, gpu: MetalRenderer, hd: HdTextures) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, MetalHost }
 {
     for _ in 0u64..frames {
@@ -427,7 +435,7 @@ priv fn snapshot(mut m: bc_runtime.DreamcastMachine, o: Options, frames: u64, ou
     let pixels: Vec<u8> = []
     let size = bc_runtime.frame_size(m.enhancements)
     let crt = if o.crt { Raster { w: size.width, h: size.height } } else { Raster {} }
-    if !gpu.present(m, mut pixels, MetalDisplay { crt, aniso: o.aniso }) {
+    if !gpu.present(m, mut pixels, MetalDisplay { crt, aniso: o.aniso }, 0u32, .None, hd) {
         m.render_parallel_into(mut pixels)
         force_opaque(mut pixels)
     }
@@ -479,8 +487,10 @@ pub fn main() -> u8 {
         }
         let gpu = MetalRenderer.open(o.cpu_render)
         defer gpu.close()
-        let status = if o.shot is .Some(pair) { snapshot(mut m, o, pair.0, pair.1, gpu) }
-            else { play(mut m, o, binary, paths, gpu); 0u8 }
+        let hd = HdTextures { enabled: o.hd_textures }
+        if gpu.is_live() && hd.enabled { hd.scan(paths.textures) }
+        let status = if o.shot is .Some(pair) { snapshot(mut m, o, pair.0, pair.1, gpu, hd) }
+            else { play(mut m, o, binary, paths, gpu, hd); 0u8 }
         if !flush_card(mut m, paths) { return 1u8 }
         return status
     }
@@ -658,6 +668,10 @@ Existing pictures are kept: a later one of the same frame gets a `-2` suffix.
   Quickload keeps your current aspect ratio and checks the restored RAM again.
 - Metal uses 16× anisotropic filtering by default. Use `--no-aniso` or
   `--aniso 1` to turn it off and `--aniso 16` to turn it on, including for snapshots.
+- Metal loads HD PNGs named `<16-hex-digit hash>.png` from `textures/@NS@/`
+  in the terminal player's working directory. The app shares Studio's
+  `~/Library/Application Support/Bloodcast/textures/@NS@/` folder.
+  Use `--no-hd-textures` to see the original textures, including in snapshots.
 - Use `--cpu-render` for software rendering or `--interpret` for SH-4 interpretation.
 - The lifted sources in `src/` hold the recovered SH-4 code.
 - `src/guest.blood` and `guest.bin` hold the original segments.

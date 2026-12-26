@@ -157,7 +157,7 @@ priv fn vendor(mut w: Writer, from: str, to: str) needs { std.sys.Fs } fails { E
 // Only the macOS player links host services. Studio and the exported game
 // share the exact same bridges, input mappings and guest frame clock.
 const PLAYER_BRIDGES: [str; 4] = ["audio_macos.c", "menu_macos.m", "gamepad_macos.m", "metal_pvr2.m"]
-const PLAYER_SOURCES: [str; 4] = ["sound.blood", "metal_gpu.blood", "gamepad.blood", "playback.blood"]
+const PLAYER_SOURCES: [str; 5] = ["sound.blood", "metal_gpu.blood", "hd_textures.blood", "gamepad.blood", "playback.blood"]
 
 priv fn vendor_player(mut w: Writer, toolkit: str, ns: str) needs { std.sys.Fs } fails { ExportError } {
     for file in PLAYER_BRIDGES {

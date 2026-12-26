@@ -13,15 +13,32 @@ priv fn say(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(text) catch { err => complain("could not write to standard output: $err") }
 }
 
+// Keep Open ready for browsing when the demo came from a fixture. Only
+// explicit guest paths belong in the text field.
+priv fn initial_guest(o: Options, mut m: bc_runtime.DreamcastMachine, fixture: str) -> StudioState
+    needs { std.sys.Fs } fails { OpenError }
+{
+    if !fixture.is_empty() && o.binary.is_none() && !o.demo {
+        if (try std.sys.Fs.read_regular_bounded_nofollow(fixture, 1048576u64)) is .Ok(bytes) {
+            if (try bc_loader.load_elf32("kos_demo.elf", bytes.view_of())) is .Ok(image) {
+                let state = StudioState.new(move image, mut m, o.width, o.height) catch { trap => fail .Boot { trap } }
+                if state.program.index_of("main") is .Some(index) { state.select(index, m) }
+                return state
+            }
+        }
+    }
+    StudioState.demo(mut m, o.width, o.height)?
+}
+
 // Loads the requested guest, or the demo, and applies the command line.
-fn start(o: Options, mut m: bc_runtime.DreamcastMachine) -> Option<StudioState>
+fn start(o: Options, mut m: bc_runtime.DreamcastMachine, fixture: str = "") -> Option<StudioState>
     needs { std.sys.Fs, std.sys.Stdio }
 {
     apply_display(mut m, bc_core.Enhancements {
         widescreen_16_9: o.widescreen, wireframe: o.wireframe, fps_cap: o.fps,
         res_scale: o.scale ?? if o.out is .Some(_) { 2u8 } else { 1u8 }
     })
-    let state = StudioState.demo(mut m, o.width, o.height) catch { err => {
+    let state = initial_guest(o, mut m, fixture) catch { err => {
         complain("the built-in demo guest failed to load: ${err.text()}")
         return .None
     } }
@@ -38,6 +55,7 @@ fn start(o: Options, mut m: bc_runtime.DreamcastMachine) -> Option<StudioState>
     }
     state.keymap = KeyMap.load()
     state.refresh_slots()
+    state.hd.enabled = o.hd_textures
     if o.binary is .Some(path) {
         state.open(mut m, path)
         if state.notice is .Some(notice) && notice.tone == NoticeTone.Failure {
@@ -45,6 +63,8 @@ fn start(o: Options, mut m: bc_runtime.DreamcastMachine) -> Option<StudioState>
             if o.out is .Some(_) || o.bench != 0u64 || o.export is .Some(_) { return .None }
         }
     }
+    // A successful open already indexed the replacement guest.
+    if state.hd.revision == 0u64 { state.hd.scan(texture_dir(state.program.image.name)) }
     for pc in o.breaks { let _ = state.debugger.points.insert(pc) }
     state.fps60_patch = o.fps60_patch
     m.set_fps60_patch(o.fps60_patch)
@@ -87,13 +107,13 @@ priv fn benchmark(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc_
     warm_up(o, mut s, mut m)
     let empty: Vec<u8> = []
     let display = MetalDisplay { aniso: s.aniso }
-    if !gpu.present(m, mut empty, display, 1u32) { complain("Metal warm-up failed"); return 1u8 }
+    if !gpu.present(m, mut empty, display, 1u32, .None, s.hd) { complain("Metal warm-up failed"); return 1u8 }
     let oit = 0u64
     let start = std.perf.now_ns()
     for _ in 0u64..o.bench {
         if s.fault.is_none() { s.advance(mut m, 1u64) }
         if s.fault is .Some(reason) { complain(reason); return 1u8 }
-        if !gpu.present(m, mut empty, display, 1u32) { complain("Metal render failed"); return 1u8 }
+        if !gpu.present(m, mut empty, display, 1u32, .None, s.hd) { complain("Metal render failed"); return 1u8 }
         if gpu.sorted() { oit = oit + 1u64 }
     }
     let elapsed = std.perf.now_ns() - start
@@ -179,12 +199,12 @@ fn Pace.measure(mut p: Pace, now: u64, frames: u64) -> Option<u64> {
 
 // The shell owns the renderer alongside the machine. Finish the presentation
 // after reducing a message and before handing the new revision to the window.
-fn StudioState.finish_metal(mut s: StudioState, m: bc_runtime.DreamcastMachine, gpu: MetalRenderer) needs { MetalHost } {
+fn StudioState.finish_metal(mut s: StudioState, m: bc_runtime.DreamcastMachine, gpu: MetalRenderer) needs { MetalHost, std.sys.Fs } {
     if !s.metal || !s.viewport.pending { return }
     s.viewport.pending = false
     let display = s.metal_display()
     s.viewport.drawn = display.crt
-    if gpu.present(m, mut s.viewport.rgba, display, 0u32, s.debug.max_calls) {
+    if gpu.present(m, mut s.viewport.rgba, display, 0u32, s.debug.max_calls, s.hd) {
         s.debug.sorted = gpu.sorted()
         return
     }
@@ -319,6 +339,19 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
     }
 }
 
+// A Finder launch starts at /. Keep the fixture relative to the executable
+// and use a writable directory for the usual saves, screenshots and packs.
+// A terminal invocation keeps the caller's directory and relative paths.
+priv fn demo_fixture() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, MenuHost } {
+    let dir = std.path.parent(std.sys.Process.self_path() ?? "") ?? ""
+    let bundled = dir.ends_with("/Contents/MacOS")
+    if bundled && (std.sys.Fs.resolve(".") ?? "") == "/" && MenuHost.studio_data_dir() == 0u32 {
+        complain("Could not open Application Support/Bloodcast for Studio data")
+    }
+    let fixture = "fixtures/kos_demo.elf"
+    if bundled { std.path.join(dir, "../Resources/$fixture") } else { fixture }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Live, std.tasks.PoolTasks, AudioHost, MenuHost, GamepadHost, MetalHost } {
         let options = parse_options(arguments()) catch { err => {
@@ -330,9 +363,10 @@ pub fn main() -> u8 {
             say(USAGE)
             return 0u8
         }
+        let fixture = demo_fixture()
         let m = bc_runtime.DreamcastMachine.new()
         defer m.release()
-        let Option.Some(state) = start(options, mut m) else { return 1u8 }
+        let Option.Some(state) = start(options, mut m, fixture) else { return 1u8 }
         state.export_root = options.export_dir.clone()
         if options.export is .Some(target) { return export_and_exit(target, mut state, mut m) }
         let gpu = MetalRenderer.open(options.cpu_render && options.out.is_some())

@@ -13,6 +13,7 @@ extern service AudioHost {
 }
 
 extern service MenuHost {
+    fn studio_data_dir() -> u32 = "bc_menu_studio_data_dir"
     fn toggle_fullscreen() = "bc_menu_toggle_fullscreen"
     fn free_command_m() -> u32 = "bc_menu_free_command_m"
 }

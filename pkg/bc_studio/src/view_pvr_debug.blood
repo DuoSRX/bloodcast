@@ -4,7 +4,7 @@ const DRAW_H: f32 = 29.0f32
 const TEX_H: f32 = 37.0f32
 priv const STATS_H: f32 = 60.0f32
 priv const SCRUB_H: f32 = 44.0f32
-priv const TEXTURES_HEAD_H: f32 = 34.0f32
+priv const TEXTURES_HEAD_H: f32 = 40.0f32
 priv const LIST_NAMES: [str; 4] = ["Opaque", "Punch", "Trans", "ModVol"]
 priv const LIST_COLORS: [u32; 4] = [0xA9_BBD6u32, 0xF8_B65Du32, 0xFC_7F96u32, 0xC4_A9FCu32]
 
@@ -141,17 +141,22 @@ priv fn texture_row(mut v: ui.View<Msg>, d: PvrDebug, i: u64, width: f32, height
     scroll_control(mut v, d.texture_rows, d.texture_scroll, height, { to => Msg.ScrollTextures(to) })
 }
 
-priv fn texture_browser(mut v: ui.View<Msg>, d: PvrDebug, width: f32, height: f32) {
+priv fn texture_browser(mut v: ui.View<Msg>, d: PvrDebug, width: f32, height: f32, hd: HdTextures) {
     let preview_w = std.f32.floor(width * 0.42f32)
     let list_w = width - preview_w - 1.0f32
     v.row("textures-head", ui.Box { h: fixed(TEXTURES_HEAD_H), pad: ui.Insets.xy(12.0f32, 0.0f32), gap: 10.0f32, align: .Center }) { mut v =>
         write(mut v, "title", "VRAM textures", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
         write(mut v, "count", grouped(d.textures.len()), MUTED, mono(PT_CODE))
         gap(mut v, "space")
-        if d.texture is .Some(i) {
+        if !hd.paths.is_empty() {
+            chip(mut v, "count-hd", "HD · ${hd.paths.len()}", if hd.enabled { LCD_LIGHT } else { MUTED })
+        } else if width >= 600.0f32 && d.texture is .Some(i) {
             let t: view bc_runtime.GpuTexture = d.textures[i]
             write(mut v, "selected", "#$i   ${t.width} × ${t.height}", STEEL_LIGHT, mono(PT_CODE))
         }
+        small_button(mut v, "dump-all", "Dump All", 68.0f32, Msg.DumpAll)
+        small_button(mut v, "dump-tex", "Dump Tex", 70.0f32, Msg.DumpTex)
+        small_button(mut v, "reload", "Reload HD", 76.0f32, Msg.ReloadHd, .Tinted)
     }
     horizontal_rule(mut v, "images-rule")
     let well = v.style(ui.Style { bg: .Some(ink(WELL)) })
@@ -201,5 +206,5 @@ fn pvr_inspector(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
         }
     }
     horizontal_rule(mut v, "textures-rule")
-    texture_browser(mut v, d, width, size.textures)
+    texture_browser(mut v, d, width, size.textures, s.hd)
 }

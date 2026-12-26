@@ -6,18 +6,36 @@ PVR2 runtime.
 
 ```sh
 blood build bc_studio.main --release -o /tmp/bc_studio
-/tmp/bc_studio                          # built-in demo guest
+/tmp/bc_studio                          # KOS demo when the fixture is available
+/tmp/bc_studio --demo                   # embedded swirl demo
 /tmp/bc_studio path/to/game.gdi         # or a .chd, .elf or raw 1ST_READ.BIN
 /tmp/bc_studio game.chd --widescreen --fps60-patch
 /tmp/bc_studio game.chd --frames 300 --pvr
 /tmp/bc_studio game.chd --frames 300 --relift --headless-render lifted.png
 /tmp/bc_studio --hex --headless-render ram.png
-/tmp/bc_studio --break 8C0102B8         # pause on the demo's render_swirl
+/tmp/bc_studio --demo --break 8C0102B8  # pause on render_swirl
 /tmp/bc_studio --theater               # start with the full-window player
 /tmp/bc_studio --headless-render studio.png --widescreen --wireframe
 /tmp/bc_studio --export native          # writes exports/<name>-native
 /tmp/bc_studio --help                   # every option
 ```
+
+## Building the macOS app
+
+Run `sh scripts/package_macos_app.sh` from the checkout with Blood 0.0.23
+and the macOS command-line tools installed. The script builds both ThinLTO
+release executables, renders the SVG icon at 1× and 2×, signs the app
+locally and verifies its signature. Double-click `dist/Bloodcast Studio.app`
+to start Studio. The companion CLI is in `Contents/MacOS/bloodcast`.
+
+Studio starts with `fixtures/kos_demo.elf` in a checkout or the copy in
+`Contents/Resources/fixtures/` in the app. A loose executable without the
+fixture falls back to the embedded guest. Pass `--demo` to request that
+guest directly. An explicit game path takes priority.
+
+When Finder starts the app from `/`, Studio keeps its writable folders in
+`~/Library/Application Support/Bloodcast/`. Terminal launches keep their
+working directory. Exporting source projects still requires a checkout.
 
 ## Keys
 
@@ -166,6 +184,38 @@ base level. Stepping a frame refreshes the inspector when new video arrives.
 **Code** restores full rendering and stays paused. Play and Theater leave
 the inspector.
 
+## HD texture packs
+
+1. Press ⌘ D to pause in **PVR2**. Select a row under **VRAM textures**
+   and click **Dump Tex**, or choose **Dump All** for the whole frame.
+   Scrubbing to an earlier draw leaves the full list available. The status
+   bar reports how many new PNGs were written.
+2. Edit or upscale `textures/<game>/<HASH16>.png`. The folder uses the
+   same game name as saves and screenshots. The 16 uppercase hexadecimal
+   digits match the original texture ID shown in the inspector. Keep the
+   filename and alpha channel. Dumping skips existing files and bump maps.
+3. Choose **Reload HD** to rescan and redraw the paused viewport. The list
+   and preview still show the original VRAM data. The HD count shows how
+   many files passed the index checks. Click **HD Tex** in the viewport
+   header or use the Theater switch to compare with the originals.
+
+Metal enables replacements by default and scans on game load. Use
+`--no-hd-textures` to start with them off or `--hd-textures` to enable
+them. The preference survives rewind and quickload. CPU rendering and
+direct framebuffer scanout always show the original guest image.
+
+Studio checks up to 8,192 candidate PNGs per game. Each file must be at
+most 16 MiB, with both dimensions between 1 and 4096 pixels. Images decode
+to RGBA8 on first use. Metal generates the full mip chain at upload so
+filtered draws can use 16× AF. Invalid images and replacements beyond the
+256 MiB per-scene GPU budget fall back to the original texture.
+
+Exported native players accept the same flags, including for snapshots.
+The terminal player reads `textures/<game>/` in its working directory.
+The exported app reads `~/Library/Application Support/Bloodcast/textures/<game>/`,
+the same folder used by Studio from Finder. Restart an exported player
+after editing the pack. Texture files stay outside the signed bundle.
+
 ## Rendering and saves
 
 On Apple Silicon, Studio uses Metal by default. The viewport badge shows
@@ -198,7 +248,7 @@ checks the restored RAM before applying the projection change.
 Metal defaults to **Aniso 16×**. It keeps floors and roads sharp at shallow
 angles by filtering along the longer axis of each pixel's texture footprint.
 Only bilinear and trilinear draws with mipmaps use this filter. Point-sampled
-sprites, single-level textures and bump maps keep their original sampling.
+sprites, textures without a mip chain and bump maps keep their original sampling.
 Choose **Off** in Studio or Theater, or press ⌘ Y in either player. The
 change redraws a paused frame and survives rewind. CPU mode remembers the
 setting until you switch back to Metal.
