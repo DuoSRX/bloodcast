@@ -136,16 +136,31 @@ pub fn PvrState.new() -> PvrState {
 fn PvrState.changed(mut p: PvrState) { p.revision = p.revision.wrapping_add(1u64) }
 
 fn PvrState.set(mut p: PvrState, offset: u32, val: u32) { p.regs[((offset & 8191u32) >> 2u32).to_u64()] = val }
+priv fn PvrState.vram_word(p: PvrState, at: u32) -> u32 { std.bytes.load_u32_le(p.vram, (at & 0x7F_FFFCu32).to_u64()) }
 fn PvrState.reg(p: PvrState, offset: u32) -> u32 { p.regs[((offset & 8191u32) >> 2u32).to_u64()] }
 
-// Type 2 region arrays override ISP_FEED_CFG with the first region's
-// presort bit. Latch this alongside the prepared order at STARTRENDER.
+// Type 2 region arrays override ISP_FEED_CFG with a presort bit per tile.
+// Take it from the first region with a translucent list. KOS starts with an
+// empty region whose bit is always clear, even when it presorts the others.
+// Latch this alongside the prepared order at STARTRENDER.
 fn PvrState.autosort_enabled(p: PvrState) -> bool {
     if (p.reg(PVR_FPU_PARAM_CFG) & 0x0020_0000u32) != 0u32 {
-        let base = (p.reg(PVR_REGION_BASE) & 0x7F_FFFCu32).to_u64()
-        return (std.bytes.load_u32_le(p.vram, base) & 0x2000_0000u32) == 0u32
+        let base = p.reg(PVR_REGION_BASE)
+        for i in 0u32..4096u32 {
+            let at = base + i * 24u32
+            let tile = p.vram_word(at)
+            if (p.vram_word(at + 12u32) & 0x8000_0000u32) == 0u32 { return (tile & 0x2000_0000u32) == 0u32 }
+            if (tile & 0x8000_0000u32) != 0u32 { break }
+        }
+        return (p.vram_word(base) & 0x2000_0000u32) == 0u32
     }
     (p.reg(PVR_ISP_FEED_CFG) & 1u32) == 0u32
+}
+
+// The ISP orders punch-through and autosorted translucent pixels itself and
+// always compares them with greater or equal, whatever the material says.
+fn PvrState.depth_mode(p: PvrState, m: Material) -> u32 {
+    if m.list == 4u32 || (m.list == 2u32 && p.translucent_autosort) { 6u32 } else { m.isp >> 29u32 }
 }
 
 // Sort once per scene, before handing immutable triangles to the workers.

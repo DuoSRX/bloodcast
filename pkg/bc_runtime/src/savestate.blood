@@ -211,14 +211,11 @@ priv fn StateIo.triangles(mut io: StateIo, mut items: Vec<Triangle>) {
 priv fn StateIo.pvr(mut io: StateIo, mut p: PvrState) {
     io.raw(mut p.vram)
     // Reuse the reserved revision slot so v1 saves keep their layout.
-    // Older saves wrote zero and can reconstruct the mode from the regs.
-    let order = if p.translucent_autosort == p.autosort_enabled() { 0u64 }
-        else if p.translucent_autosort { 1u64 } else { 2u64 }
+    // Older saves wrote zero there.
+    let order = if p.translucent_autosort { 1u64 } else { 2u64 }
     io.wide(mut order)
+    if order > 2u64 { io.bad = true }
     io.words(mut p.regs)
-    if io.reading {
-        p.translucent_autosort = if order == 0u64 { p.autosort_enabled() } else { order == 1u64 }
-    }
     io.word(mut p.line)
     io.material(mut p.ta.mat)
     io.color(mut p.ta.face)
@@ -243,6 +240,15 @@ priv fn StateIo.pvr(mut io: StateIo, mut p: PvrState) {
         if io.reading { p.translucent.push(0u64) }
         io.wide(mut p.translucent[i])
         if (p.translucent[i] & 0xFFFF_FFFFu64) >= p.scene.len() { io.bad = true }
+    }
+    if io.reading {
+        p.translucent_autosort = order == 1u64
+        // The registers may already describe the next scene. An order which
+        // is not by depth proves that this one was presorted.
+        if order == 0u64 && p.autosort_enabled() {
+            p.translucent_autosort = true
+            for i in 1u64..n { if p.translucent[i - 1u64] > p.translucent[i] { p.translucent_autosort = false } }
+        }
     }
     io.flag(mut p.accumulation)
     io.flag(mut p.rendered)

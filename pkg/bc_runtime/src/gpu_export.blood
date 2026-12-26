@@ -37,6 +37,8 @@ pub struct GpuTexture {
 /// closes a volume, included in or excluded from the shadow. Calls never merge
 /// two such volumes. PCW bit 6 tells closed volumes, which toggle parity, from
 /// open ones, which set coverage. TCW only identifies the volume.
+/// ISP bits 31:29 of other calls are the depth comparison in effect. TSP bits
+/// 14:13 are the filter in effect, trilinear (2 and 3) only with mipmaps.
 @derive(Copy)
 pub struct GpuDrawCall {
     pub first_vertex: u32
@@ -97,8 +99,7 @@ priv fn Sampler.content_id(tex: Sampler, p: PvrState, key: u64) -> u64 {
     let span = tex.width * tex.height
     let bytes = (span + tex.level) * 2u32
     let seed = key | (tex.pitch.to_u64() << 40u64)
-    if tex.vq { bytes = 2048u32 + tex.level + span / 4u32 }
-    else if tex.paletted {
+    if tex.paletted {
         bytes = tex.level + span
         let four = tex.format == 5u32
         if four { bytes = (bytes + 1u32) / 2u32 }
@@ -109,6 +110,7 @@ priv fn Sampler.content_id(tex: Sampler, p: PvrState, key: u64) -> u64 {
             seed = std.hash.mix64(seed ^ p.reg(0x1000u32 + i * 4u32).to_u64())
         }
     } else if tex.pitch != 0u32 { bytes = ((tex.height - 1u32) * tex.pitch + tex.width) * 2u32 }
+    if tex.vq != 0u32 { bytes = 2048u32 + ((tex.level + span - 1u32) >> tex.vq) + 1u32 }
     let at = tex.base.to_u64()
     let end = at + bytes.to_u64()
     if end <= p.vram.len() { return std.hash.xxh64(p.vram[at..end], seed) }
@@ -142,7 +144,7 @@ fn video_pair(pair: u32) -> u64 {
 
 priv fn Sampler.decode_level(tex: Sampler, p: PvrState) -> Vec<u8> {
     let pixels = std.Vec.with_capacity_u8((tex.width * tex.height * 4u32).to_u64())
-    if tex.format == 3u32 && tex.pitch != 0u32 && !tex.vq {
+    if tex.format == 3u32 && tex.pitch != 0u32 && tex.vq == 0u32 {
         for y in 0u32..tex.height {
             let row = tex.base + y * tex.pitch * 2u32
             for x in 0u32..(tex.width / 2u32) {
@@ -236,7 +238,8 @@ priv fn DrawBuilder.add(mut b: DrawBuilder, mut frame: GpuScene, s: RuntimeState
     let index = b.texture(mut frame, s, m)
     frame.calls.push(GpuDrawCall {
         first_vertex: first, vertex_count: 3u32, list_type: m.list.to_u8(),
-        pcw: m.pcw, isp: m.isp, tsp: m.tsp, tcw: m.tcw, tex_index: index,
+        pcw: m.pcw, isp: (m.isp & 0x1FFF_FFFFu32) | (s.pvr.depth_mode(m) << 29u32),
+        tsp: (m.tsp & 0xFFFF_9FFFu32) | (m.filter() << 13u32), tcw: m.tcw, tex_index: index,
         clip_x0: m.clip[0] * 32u32, clip_y0: m.clip[1] * 32u32,
         clip_x1: (m.clip[2] + 1u32) * 32u32, clip_y1: (m.clip[3] + 1u32) * 32u32,
         has_clip: (m.pcw & 0x20000u32) != 0u32, pt_alpha_ref: s.pvr.reg(PVR_PT_ALPHA_REF).to_u8(),

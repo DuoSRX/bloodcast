@@ -40,11 +40,18 @@ fn decode16(value: u32, format: u32) -> Color {
     Color { a: (value >> 15u32).to_f32(), r: rgb5(value >> 10u32), g: rgb5(value >> 5u32), b: rgb5(value) }
 }
 
-// The offset word supplies K1, K2, K3, Q in ARGB order. Elevation
-// reaches pi/2 and the 256 azimuth bins cover one revolution.
+// Angles count in steps of 1/256, but the hardware reads 255 as 256.
+// Interpolate the last step, so filtered angles stay continuous.
+priv fn bump_angle(value: f32) -> f32 {
+    let steps = value * 255.0f32
+    (steps + std.f32.max(0.0f32, steps - 254.0f32)) / 256.0f32
+}
+
+// The offset word supplies K1, K2, K3, Q in ARGB order. S reaches pi/2.
+// R and Q share one encoding, so equal bytes cancel exactly.
 fn bump_color(sr: Color, offset: Color) -> Color {
-    let (sin_s, cos_s) = std.f32.sin_cos(sr.r * std.f32.HALF_PI)
-    let delta = (sr.g * (255.0f32 / 256.0f32) - offset.b) * std.f32.TAU
+    let (sin_s, cos_s) = std.f32.sin_cos(bump_angle(sr.r) * std.f32.HALF_PI)
+    let delta = (bump_angle(sr.g) - bump_angle(offset.b)) * std.f32.TAU
     let i = offset.a + offset.r * sin_s + offset.g * cos_s * std.f32.cos(delta)
     Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: std.f32.clamp(i, 0.0f32, 1.0f32) }
 }
@@ -82,12 +89,9 @@ priv fn palette(p: PvrState, index: u32) -> Color {
 }
 
 // Sega System Architecture §3.6.2, Fig. 3-48 and the tables on p. 148.
-// Three padding texels, then 1 + 4 + ... smaller texels. VQ stores one
-// index per four texels, including index zero for the padded 1x1 block.
-fn mip_offset(side: u32, vq: bool) -> u32 {
-    let texels = 3u32 + (side * side - 1u32) / 3u32
-    if vq { texels >> 2u32 } else { texels }
-}
+// Three padding texels, then 1 + 4 + ... smaller texels. A VQ index covers
+// a whole block of these, so the 1x1 level is texel three of block zero.
+fn mip_offset(side: u32) -> u32 { 3u32 + (side * side - 1u32) / 3u32 }
 
 // Paletted textures are always twiddled and reuse bit 26 as a selector.
 priv fn Material.paletted(mat: Material) -> bool {
@@ -95,10 +99,19 @@ priv fn Material.paletted(mat: Material) -> bool {
     format == 5u32 || format == 6u32
 }
 
-priv fn Material.linear(mat: Material) -> bool { !mat.paletted() && (mat.tcw & 0x0400_0000u32) != 0u32 }
+// Mipmaps override scan order in VQ textures (Star Wars: Demolition).
+// In all other formats scan order wins and there is a single level.
+priv fn Material.linear(mat: Material) -> bool {
+    !mat.paletted() && (mat.tcw & 0x0400_0000u32) != 0u32 && (mat.tcw & 0xC000_0000u32) != 0xC000_0000u32
+}
 fn Material.bump(mat: Material) -> bool { (mat.pcw & 8u32) != 0u32 && ((mat.tcw >> 27u32) & 7u32) == 4u32 }
 fn Material.d_adjust(mat: Material) -> u32 { (mat.tsp >> 8u32) & 15u32 }
 priv fn Material.mipmapped(mat: Material) -> bool { !mat.linear() && (mat.tcw & 0x8000_0000u32) != 0u32 }
+// The trilinear modes fall back to point sampling without mipmaps.
+fn Material.filter(mat: Material) -> u32 {
+    let mode = (mat.tsp >> 13u32) & 3u32
+    if mode >= 2u32 && !mat.mipmapped() { 0u32 } else { mode }
+}
 priv fn Material.width(mat: Material) -> u32 { 8u32 << ((mat.tsp >> 3u32) & 7u32) }
 
 // Mipmapped textures are square whatever the V size field says.
@@ -120,8 +133,10 @@ struct Sampler {
     side: u32
     level: u32
     max_mip: u32
-    vq: bool
+    // Log2 of the texels in one 64-bit codebook entry, or zero without VQ.
+    vq: u32
     paletted: bool
+    filtered: bool
 }
 
 fn sampler(p: PvrState, mat: Material) -> Sampler {
@@ -132,12 +147,14 @@ fn sampler(p: PvrState, mat: Material) -> Sampler {
         pitch = (p.reg(0xE4u32) & 31u32) * 32u32
         if (mat.tcw & 0x0200_0000u32) == 0u32 || pitch == 0u32 { pitch = width }
     }
-    let vq = !mat.paletted() && (mat.tcw & 0x4000_0000u32) != 0u32
+    let format = (mat.tcw >> 27u32) & 7u32
+    let vq = if (mat.tcw & 0x4000_0000u32) == 0u32 { 0u32 }
+        else { match format { 5u32 => 4u32, 6u32 => 3u32, _ => 2u32 } }
     let max_mip = if mat.mipmapped() { 3u32 + ((mat.tsp >> 3u32) & 7u32) } else { 0u32 }
-    let level = if max_mip != 0u32 { mip_offset(width, vq) } else { 0u32 }
+    let level = if max_mip != 0u32 { mip_offset(width) } else { 0u32 }
     Sampler { tsp: mat.tsp, tcw: mat.tcw, base: (mat.tcw & 0x000F_FFFFu32) * 8u32,
-        format: (mat.tcw >> 27u32) & 7u32, width, height, pitch, side: std.num.min(width, height),
-        level, max_mip, vq, paletted: mat.paletted() }
+        format, width, height, pitch, side: std.num.min(width, height),
+        level, max_mip, vq, paletted: mat.paletted(), filtered: mat.filter() != 0u32 }
 }
 
 // Select a level relative to this sampler, clamped at the last texel.
@@ -150,7 +167,7 @@ fn Sampler.at_mip(s: Sampler, mip: u32) -> Sampler {
     sub.side = s.width >> shift
     sub.width = sub.side
     sub.height = sub.side
-    sub.level = mip_offset(sub.side, s.vq)
+    sub.level = mip_offset(sub.side)
     sub
 }
 
@@ -158,7 +175,7 @@ fn Sampler.at_mip(s: Sampler, mip: u32) -> Sampler {
 // a Morton address within that square. Bilinear taps share each axis.
 fn Sampler.column(s: Sampler, p: PvrState, tx: i32) -> u32 {
     let x = wrap_texel(tx, s.width, (s.tsp & 0x10000u32) != 0u32, (s.tsp & 0x40000u32) != 0u32)
-    if s.pitch != 0u32 { return if s.vq { x * 2u32 } else { x } }
+    if s.pitch != 0u32 { return if s.vq != 0u32 { x * 2u32 } else { x } }
     let low = x & (s.side - 1u32)
     (x - low) * s.side + (p.morton[low.to_u64()] << 1u32)
 }
@@ -167,7 +184,7 @@ fn Sampler.row(s: Sampler, p: PvrState, ty: i32) -> u32 {
     let y = wrap_texel(ty, s.height, (s.tsp & 0x8000u32) != 0u32, (s.tsp & 0x20000u32) != 0u32)
     if s.pitch != 0u32 {
         // Linear VQ uses the texture width, regardless of stride selection.
-        if s.vq { return (y >> 1u32) * s.width * 2u32 + (y & 1u32) }
+        if s.vq != 0u32 { return (y >> 1u32) * s.width * 2u32 + (y & 1u32) }
         return y * s.pitch
     }
     let low = y & (s.side - 1u32)
@@ -175,9 +192,14 @@ fn Sampler.row(s: Sampler, p: PvrState, ty: i32) -> u32 {
 }
 
 fn Sampler.tap(s: Sampler, p: PvrState, col: u32, row: u32) -> Color {
-    let pos = col + row
+    let pos = col + row + s.level
+    if s.vq != 0u32 {
+        // In Morton order the low bits select a texel in the codebook entry.
+        let index = s.base + 2048u32 + (pos >> s.vq)
+        let code = p.vram[(index & bc_core.VRAM_MASK).to_u64()].to_u32()
+        pos = (code << s.vq) | (pos & ((1u32 << s.vq) - 1u32))
+    }
     if s.paletted {
-        pos = pos + s.level
         let four = s.format == 5u32
         let at = s.base + if four { pos >> 1u32 } else { pos }
         let code = p.vram[(at & bc_core.VRAM_MASK).to_u64()].to_u32()
@@ -185,17 +207,11 @@ fn Sampler.tap(s: Sampler, p: PvrState, col: u32, row: u32) -> Color {
         else { code = code | (((s.tcw >> 25u32) & 3u32) << 8u32) }
         return palette(p, code)
     }
-    if s.vq {
-        // In Morton order the two low bits are the codebook sub-texel.
-        let index = s.base + 2048u32 + s.level + (pos >> 2u32)
-        let code = p.vram[(index & bc_core.VRAM_MASK).to_u64()]
-        pos = code.to_u32() * 4u32 + if s.side == 1u32 { 3u32 } else { pos & 3u32 }
-    } else { pos = pos + s.level }
     let at = s.base + pos * 2u32
     if s.format == 3u32 {
         // The last mip has no chroma partner and is stored in RGB565.
         if s.side == 1u32 { return decode16(tex16(p.vram, at), 1u32) }
-        if s.pitch != 0u32 && !s.vq {
+        if s.pitch != 0u32 && s.vq == 0u32 {
             let pair = std.bytes.load_u32_le(p.vram, (at & 0x7F_FFFCu32).to_u64())
             return yuv422(pair & 65535u32, pair >> 16u32, (col & 1u32) != 0u32)
         }
@@ -223,7 +239,7 @@ fn sample_texture(p: PvrState, mat: Material, u: f32, v: f32, mip: u32 = 0u32) -
 fn Sampler.sample(s: Sampler, p: PvrState, u: f32, v: f32) -> Color {
     let x = tex_coord(u) * s.width.to_f32()
     let y = tex_coord(v) * s.height.to_f32()
-    if (s.tsp & 0x6000u32) == 0u32 {
+    if !s.filtered {
         return s.tap(p, s.column(p, std.f32.floor(x).to_i32()), s.row(p, std.f32.floor(y).to_i32()))
     }
     let left = std.f32.floor(x - 0.5f32)

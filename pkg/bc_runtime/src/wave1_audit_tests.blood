@@ -335,7 +335,9 @@ test "GPU draw calls merge only triangles which share every material setting" {
             next = next + call.vertex_count
             for i in call.first_vertex..next {
                 let mat = wanted[frame.vertices[i.to_u64()].x.to_u64()]
-                assert call.pcw == mat.pcw && call.isp == mat.isp && call.tsp == mat.tsp && call.tcw == mat.tcw
+                // Punch-through ignores the material's depth comparison.
+                let isp = if mat.list == 4u32 { 0xC000_0000u32 } else { mat.isp }
+                assert call.pcw == mat.pcw && call.isp == isp && call.tsp == mat.tsp && call.tcw == mat.tcw
                 assert call.list_type.to_u32() == mat.list && call.has_clip == ((mat.pcw & 0x20000u32) != 0u32)
                 assert call.clip_x0 == mat.clip[0] * 32u32 && call.clip_y1 == mat.clip[3] * 32u32 + 32u32
                 assert (call.tex_index >= 0i32) == ((mat.pcw & 8u32) != 0u32)
