@@ -512,6 +512,8 @@ test "export writes a complete project for each target" {
                 assert main.contains("apply_display(mut m, enh)")
                 assert main.contains("std.sys.Process.self_path()") && main.contains("../Resources")
                 assert main.contains("Library/Application Support/Bloodcast/bloodcast_demo")
+                assert main.contains("textures/bloodcast_demo") && main.contains("hd.scan(paths.textures)")
+                assert main.contains("--no-hd-textures") && main.contains("--hd-textures")
             } else {
                 assert source == lifted && !std.sys.Fs.exists("${done.dir}/c")?
             }
@@ -1453,6 +1455,8 @@ test "player shortcuts and CRT controls work with viewport focus at minimum size
         let rev = rig.state.viewport.rev
         click(mut scene, mut w, mut rig, mut m, row.child("crt").child("track").child("On"))
         assert rig.state.crt && !rig.state.metal && rig.state.viewport.rev == rev
+        click(mut scene, mut w, mut rig, mut m, rail.child("viewport").child("title").child("hd"))
+        assert !rig.state.hd.enabled && rig.state.viewport.rev == rev
         let aniso = rail.child("enhancements").child("a").child("aniso").child("track")
         assert rig.state.aniso == 16u32
         click(mut scene, mut w, mut rig, mut m, aniso.child("Off"))
@@ -1702,6 +1706,8 @@ test "Theater hides the workbench and keeps slot and speed controls with keyboar
         assert box.y + box.h + THEATER_BAR_H == 760.0f32
         let bar = page.child("bar")
         let actions = bar.child("saves").child("state").child("actions")
+        click(mut scene, mut w, mut rig, mut m, bar.child("hd").child("track").child("Off"))
+        assert !rig.state.hd.enabled
         click(mut scene, mut w, mut rig, mut m, bar.child("aniso").child("track").child("Off"))
         assert rig.state.aniso == 1u32
         click(mut scene, mut w, mut rig, mut m, actions.child("slots").child("5"))
@@ -2389,8 +2395,9 @@ test "rewind keeps the display settings the player chose since the snapshot" {
         update(mut s, mut m, Msg.SetWidescreen(true))
         update(mut s, mut m, Msg.SetScale(2u8))
         update(mut s, mut m, Msg.SetAniso(1u32))
+        update(mut s, mut m, Msg.SetHdTextures(false))
         update(mut s, mut m, Msg.Rewind(.Key, true))
-        assert s.aniso == 1u32
+        assert s.aniso == 1u32 && !s.hd.enabled
         assert s.frame == 15u64 && s.enhancements.widescreen_16_9 && s.enhancements.res_scale == 2u8
         assert m.enhancements == s.enhancements && s.viewport.w == 1708u32
         assert s.viewport.rgba == m.framebuffer_rgba()
@@ -3390,5 +3397,112 @@ test "native export detects a disc that enables translation partway through its 
         assert main.contains("m.step_disc_frame_lifted_mmu(") && !main.contains("m.step_disc_frame_lifted(")
         assert std.sys.Fs.read("${done.dir}/guest.bin")? == boot
         assert !m.ram.mmu.enabled() && m.cpu.cycles == 0u64
+    }
+}
+
+test "HD texture dumps preserve original RGBA and never overwrite an artist's PNG" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("bc-tex", { dir =>
+            let m = bc_runtime.DreamcastMachine.new()
+            defer m.release()
+            inspect_frame(m)?
+            let scene = m.extract_gpu_scene()
+            let t: view bc_runtime.GpuTexture = scene.textures[0]
+            let path = std.path.join(dir, "${std.text.fmt_hex_u64_upper(t.id, 16u64)}.png")
+            assert dump_texture(dir, t)?
+            let pic = image.png_decode(std.sys.Fs.read(path)?, image.Caps {}, .Libpng)?
+            assert pic.w == t.width && pic.h == t.height && pic.pixels == t.rgba
+            assert !dump_texture(dir, t)?
+            std.sys.Fs.write(path, [1u8, 2u8])?
+            assert !dump_texture(dir, t)? && std.sys.Fs.read(path)? == [1u8, 2u8]
+        })?
+    }
+}
+
+test "HD texture paths reject traversal and index only bounded regular PNGs" {
+    assert parse_options([])?.hd_textures
+    assert !parse_options(["--no-hd-textures"])?.hd_textures
+    assert parse_options(["--no-hd-textures", "--hd-textures"])?.hd_textures
+    assert texture_dir("../A/..\nB\t.CHD") == "textures/a_b"
+    assert texture_dir("..//\n") == "textures/guest"
+    assert texture_hash("00112233aAbBcCdD.png") == .Some(0x0011_2233_AABB_CCDDu64)
+    for name in ["a.png", "123456789abcdefg.png", "FFFFFFFFFFFFFFFFF.png", "0011223344556677.jpg", "../0000000000001.png", "0123456789ABCDE+.png"] {
+        assert texture_hash(name).is_none()
+    }
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("bc-pack", { dir =>
+            let png = image.png_encode(image.Image { w: 1u32, h: 1u32, pixels: [1u8, 2u8, 3u8, 4u8] })?
+            let path = "$dir/0000000000000001.png"
+            std.sys.Fs.write(path, png)?
+            std.sys.Fs.write("$dir/0000000000000002.png", [1u8, 2u8])?
+            std.sys.Fs.symlink(path, "$dir/0000000000000003.png")?
+            std.sys.Fs.write("$dir/wrong.png", png)?
+            let huge = "$dir/0000000000000004.png"
+            std.sys.Fs.write(huge, png)?
+            let fd = std.sys.Fs.open(huge, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, 16777217u64)?
+            let long = image.png_encode(image.Image { w: 1u32, h: 4097u32, pixels: std.Vec.zeroed_u8(4097u64 * 4u64) })?
+            std.sys.Fs.write("$dir/0000000000000005.png", long)?
+            let pack = HdTextures {}
+            pack.scan(dir)
+            assert pack.paths.len() == 1u64 && pack.paths.lookup(1u64) == .Some(path.clone())
+            assert hd_image(path) is .Some(pic) && pic.pixels == [1u8, 2u8, 3u8, 4u8]
+            assert hd_image(huge).is_none()
+            std.sys.Fs.write(path, long)?
+            assert hd_image(path).is_none()
+            pack.scan(dir)
+            assert pack.paths.is_empty()
+        })?
+    }
+}
+
+test "HD texture inspector dumps the selection or full frame while scrubbing" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = StudioState.demo(mut m)?
+        inspect_frame(m)?
+        update(mut s, mut m, Msg.SetDebug(true))
+        update(mut s, mut m, Msg.Scrub(.Some(1u32)))
+        update(mut s, mut m, Msg.SelectTexture(2u64))
+        let dir = "textures/bloodcast_demo"
+        let path = "$dir/${std.text.fmt_hex_u64_upper(s.debug.textures[2].id, 16u64)}.png"
+        update(mut s, mut m, Msg.DumpTex)
+        assert std.sys.Fs.exists(path)? && std.sys.Fs.list(dir)?.len() == 1u64
+        assert s.notice is .Some(n) && n.in_status_bar && n.text == "Dumped 1 textures to $dir/"
+        s.debug.textures[0].is_bump = true
+        s.debug.textures[1].id = 0xABCDu64
+        update(mut s, mut m, Msg.DumpAll)
+        assert std.sys.Fs.exists("$dir/000000000000ABCD.png")?
+        assert !std.sys.Fs.exists("$dir/${std.text.fmt_hex_u64_upper(s.debug.textures[0].id, 16u64)}.png")?
+        update(mut s, mut m, Msg.DumpAll)
+        assert s.notice is .Some(n) && n.text == "Dumped 0 textures to $dir/"
+        update(mut s, mut m, Msg.ReloadHd)
+        assert s.hd.paths.contains(0xABCDu64)
+        assert s.debug.max_calls == .Some(1u32) && s.debug.texture == .Some(2u64)
+        std.sys.Fs.write("/new.elf", demo_elf())?
+        s.open(mut m, "/new.elf")
+        assert s.hd.paths.is_empty()
+        std.sys.Fs.write("/bloodcast_demo.elf", demo_elf())?
+        s.open(mut m, "/bloodcast_demo.elf")
+        assert s.hd.paths.contains(0xABCDu64)
+    }
+}
+
+test "Studio resolves a bundled fixture without occupying the Open field and falls back to its embedded demo" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let path = "/App/Contents/Resources/fixtures/kos_demo.elf"
+        std.sys.Fs.make_dir_all("/App/Contents/Resources/fixtures")?
+        std.sys.Fs.write(path, demo_elf())?
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let .Some(kos) = start(Options {}, mut m, path) else { assert false; return }
+        assert kos.program.image.name == "kos_demo.elf" && kos.path.is_empty()
+        let .Some(embedded) = start(parse_options(["--demo"])?, mut m, path) else { assert false; return }
+        assert embedded.program.image.name == DEMO_NAME
+        std.sys.Fs.remove(path)?
+        let .Some(missing) = start(Options {}, mut m, path) else { assert false; return }
+        assert missing.program.image.name == DEMO_NAME
     }
 }

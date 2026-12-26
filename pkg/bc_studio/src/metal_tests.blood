@@ -28,7 +28,7 @@ priv fn MetalRenderer.live(g: MetalRenderer) -> bool needs { std.test.Asserts, M
 
 priv fn check_pixels(m: bc_runtime.DreamcastMachine, gpu: MetalRenderer, mut pixels: Vec<u8>,
     display: MetalDisplay = MetalDisplay {})
-    needs { std.test.Asserts, MetalHost, bc_core.Pvr } fails { bc_core.GuestTrap }
+    needs { std.test.Asserts, MetalHost, bc_core.Pvr, std.sys.Fs } fails { bc_core.GuestTrap }
 {
     bc_core.Pvr.reg_write(bc_runtime.PVR_STARTRENDER, 1u32)?
     let scene = m.extract_gpu_scene()
@@ -46,7 +46,7 @@ priv fn check_pixels(m: bc_runtime.DreamcastMachine, gpu: MetalRenderer, mut pix
 }
 
 test "Metal matches CPU culling, user clips, reciprocal depth, texture cache and direct scanout" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -74,7 +74,7 @@ test "Metal matches CPU culling, user clips, reciprocal depth, texture cache and
 }
 
 test "Metal table fog uses raw reciprocal W and mode 3 supplies color and alpha before texturing" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -112,7 +112,7 @@ test "Metal table fog uses raw reciprocal W and mode 3 supplies color and alpha 
 }
 
 test "Metal vertex fog perspective-corrects offset alpha only when enabled on textured offset polygons" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -136,7 +136,7 @@ test "Metal vertex fog perspective-corrects offset alpha only when enabled on te
 }
 
 test "Metal clamps ARGB after offset and before fog and punch-through" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -163,7 +163,7 @@ test "Metal clamps ARGB after offset and before fog and punch-through" {
 }
 
 test "Metal modulate replaces alpha and modulate-alpha multiplies it" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -185,7 +185,7 @@ test "Metal modulate replaces alpha and modulate-alpha multiplies it" {
 }
 
 test "Metal preserves accumulation alpha, punch-through and modifier volume parity" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -241,7 +241,7 @@ test "Metal preserves accumulation alpha, punch-through and modifier volume pari
 }
 
 test "Metal skips broken triangles like the CPU instead of rejecting the frame" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -261,7 +261,7 @@ test "Metal skips broken triangles like the CPU instead of rejecting the frame" 
 }
 
 test "Metal wireframe outlines the shaded picture like the CPU, whatever the blend mode" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -288,7 +288,7 @@ test "Metal wireframe outlines the shaded picture like the CPU, whatever the ble
 }
 
 test "CRT follows guest rows, keeps scanout opaque and turns off without changing a byte" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -323,7 +323,7 @@ test "CRT follows guest rows, keeps scanout opaque and turns off without changin
 }
 
 test "CRT scanlines stay even at the picture's pixel size, whatever the guest scale" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -359,7 +359,7 @@ test "CRT scanlines stay even at the picture's pixel size, whatever the guest sc
 }
 
 test "changing the output size frees every idle Metal target of the old size" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -456,7 +456,7 @@ test "Metal external scanout matches RGBA uploads, supports resize and returns t
 }
 
 test "Metal autosort resolves intersecting translucent triangles per pixel and preserves submission ties" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -500,7 +500,7 @@ test "Metal autosort resolves intersecting translucent triangles per pixel and p
 }
 
 test "Metal autosort rejects hidden layers and applies each fragment's blend factors" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -525,7 +525,7 @@ test "Metal autosort rejects hidden layers and applies each fragment's blend fac
 }
 
 test "Metal bump angles and K1 K2 K3 Q agree with the CPU and consume the offset" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -547,7 +547,7 @@ test "Metal bump angles and K1 K2 K3 Q agree with the CPU and consume the offset
 }
 
 test "Metal samples every uploaded mip level with D adjustment and reuses the chain" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -576,7 +576,7 @@ test "Metal samples every uploaded mip level with D adjustment and reuses the ch
 }
 
 test "Metal bump angles close the circle like the CPU for every S, R and Q extreme" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -605,7 +605,7 @@ test "Metal bump angles close the circle like the CPU for every S, R and Q extre
 }
 
 test "Metal picks one mip level and weighs both trilinear passes like the CPU" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -681,7 +681,7 @@ priv fn stripe_plane(step_v: f32) -> bc_runtime.GpuScene {
 }
 
 test "Metal AF resolves stripes across a 16 to 1 footprint while averaging along it" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -707,7 +707,7 @@ test "Metal AF resolves stripes across a 16 to 1 footprint while averaging along
 }
 
 priv fn check_af_bypass(gpu: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels: Vec<u8>)
-    needs { MetalHost, std.test.Asserts }
+    needs { MetalHost, std.test.Asserts, std.sys.Fs }
 {
     let off: Vec<u8> = []
     assert gpu.render(scene, mut off, MetalDisplay { aniso: 1u32 })
@@ -715,7 +715,7 @@ priv fn check_af_bypass(gpu: MetalRenderer, scene: bc_runtime.GpuScene, mut pixe
 }
 
 test "Metal AF keeps point HUDs, single-level textures and bump angles byte identical" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -744,7 +744,7 @@ test "Metal AF keeps point HUDs, single-level textures and bump angles byte iden
 }
 
 test "Metal AF has no mip seams across repeat, mirror and clamp boundaries" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -781,7 +781,7 @@ priv fn flat_levels(mut tex: bc_runtime.GpuTexture, width: u32, height: u32) {
 }
 
 test "Metal AF footprint is exact at every pixel, even where a derivative quad crosses the horizon" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -816,7 +816,7 @@ test "Metal AF footprint is exact at every pixel, even where a derivative quad c
 }
 
 test "Metal AF measures non-square chains in texels along each axis" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -871,7 +871,7 @@ test "Metal AF redraws the paused PVR2 draw prefix without advancing the guest" 
 }
 
 test "Metal AF trilinear A and B preserve their weights and sum to one filtered pass" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -898,7 +898,7 @@ test "Metal AF trilinear A and B preserve their weights and sum to one filtered 
 }
 
 test "Metal keeps submission order between flat translucent layers of different shapes" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -931,7 +931,7 @@ test "Metal keeps submission order between flat translucent layers of different 
 }
 
 test "Metal frees the transparency spill pool when the picture changes size" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -980,7 +980,7 @@ priv fn dual_modifier(list: u32, mode: u32, depth: f32) needs { bc_core.Pvr } fa
 }
 
 test "Metal dual volumes select exactly one material before alpha, depth and blending" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -1021,7 +1021,7 @@ test "Metal dual volumes select exactly one material before alpha, depth and ble
 }
 
 test "Metal dual volumes compare sloped and overlapping translucent receivers at their own depth" {
-    provide { MetalHost } {
+    provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
         if !gpu.live() { return }
@@ -1073,5 +1073,85 @@ test "Metal screenshot reads the bound opaque CRT texture without rerendering or
         let shot = image.png_decode(std.sys.Fs.read(path)?, image.Caps {}, .Libpng)?
         assert shot.w == s.viewport.raster.w && shot.h == s.viewport.raster.h
         assert shot.pixels == expected && s.viewport.rev == rev && s.viewport.rgba.is_empty()
+    }
+}
+
+test "HD textures replace a paused Metal frame, regenerate mipmaps and revert on toggle" {
+    provide { MetalHost, std.sys.MemFs } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = StudioState.demo(mut m)?
+        provide { bc_runtime.Pvr.Live(m.rt) } {
+            for i in 0u32..128u32 { bc_core.Pvr.vram_write32(i * 4u32, 0xF800_F800u32)? }
+            surface(8u32, 0xE000_0000u32, 0x0080_2409u32, 0u32)?
+            surface(0u32, 0xE000_0000u32, 0x0080_0000u32, 0xFFFF_FFFFu32)?
+            bc_core.Pvr.reg_write(bc_runtime.PVR_STARTRENDER, 1u32)?
+        }
+        update(mut s, mut m, Msg.SetMetal(true))
+        update(mut s, mut m, Msg.SetDebug(true))
+        update(mut s, mut m, Msg.Scrub(.Some(1u32)))
+        s.finish_metal(m, gpu)
+        assert s.debug.textures[0].width == 16u32 && s.debug.textures[0].height == 16u32
+        let original = s.viewport.rgba.clone()
+        assert original[0] == 255u8 && original[1] == 0u8
+        update(mut s, mut m, Msg.DumpTex)
+        let path = "textures/bloodcast_demo/${std.text.fmt_hex_u64_upper(s.debug.textures[0].id, 16u64)}.png"
+        for channel in [1u64, 2u64] {
+            let pic = image.Image { w: 64u32, h: 64u32, pixels: std.Vec.zeroed_u8(16384u64) }
+            for i in 0u64..4096u64 {
+                pic.pixels[i * 4u64 + channel] = 255u8
+                pic.pixels[i * 4u64 + 3u64] = 255u8
+            }
+            std.sys.Fs.write(path, image.png_encode(pic)?)?
+            update(mut s, mut m, Msg.ReloadHd)
+            assert s.viewport.pending && s.hd.paths.len() == 1u64
+            s.finish_metal(m, gpu)
+            assert s.metal && s.viewport.rgba[channel] == 255u8 && s.viewport.rgba[0] == 0u8
+            assert MetalHost.levels(gpu.handle, 0u32) == 7u32 && gpu.uploads() == 1u32
+            s.refresh(m)
+            s.finish_metal(m, gpu)
+            assert gpu.uploads() == 0u32 && s.viewport.rgba[channel] == 255u8
+        }
+        for on in [false, true, false, true] {
+            update(mut s, mut m, Msg.SetHdTextures(on))
+            assert s.viewport.pending && s.debug.max_calls == .Some(1u32)
+            s.finish_metal(m, gpu)
+            assert s.frame == 0u64 && !s.playing && s.metal && gpu.uploads() == 1u32
+            assert (s.viewport.rgba == original) == !on
+            assert MetalHost.levels(gpu.handle, 0u32) == (if on { 7u32 } else { 1u32 })
+        }
+        let broken = std.sys.Fs.read(path)?
+        broken[45] = broken[45] ^ 255u8
+        std.sys.Fs.write(path, broken)?
+        update(mut s, mut m, Msg.ReloadHd)
+        s.finish_metal(m, gpu)
+        assert s.metal && s.viewport.rgba == original
+    }
+}
+
+test "HD texture GPU mip chain averages minified texels and bypasses bump maps" {
+    provide { MetalHost, std.sys.MemFs } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let scene = stripe_plane(16.0f32)
+        scene.textures[0].mip_levels.clear()
+        let dir = "textures/test"
+        std.sys.Fs.make_dir_all(dir)?
+        assert dump_texture(dir, scene.textures[0])?
+        let hd = HdTextures {}
+        hd.scan(dir)
+        let pixels: Vec<u8> = []
+        assert gpu.render(scene, mut pixels, MetalDisplay { aniso: 1u32 }, 0u32, 0.0f32, hd)
+        assert MetalHost.levels(gpu.handle, 0u32) == 7u32
+        assert pixels[0] == 128u8 && pixels[1] == 128u8 && pixels[2] == 160u8
+        assert gpu.render(scene, mut pixels, MetalDisplay {}, 0u32, 0.0f32, hd)
+        assert pixels[0] < 30u8 && pixels[1] > 100u8 && pixels[1] < 155u8
+        scene.textures[0].is_bump = true
+        assert gpu.render(scene, mut pixels, MetalDisplay {}, 0u32, 0.0f32, hd)
+        assert MetalHost.levels(gpu.handle, 0u32) == 1u32
     }
 }

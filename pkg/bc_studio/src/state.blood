@@ -46,6 +46,10 @@ pub enum Msg {
     SetMetal(bool)
     SetCrt(bool)
     SetAniso(u32)
+    SetHdTextures(bool)
+    DumpAll
+    DumpTex
+    ReloadHd
     ToggleFullscreen
     ToggleMute
     Rename
@@ -169,6 +173,7 @@ pub struct StudioState {
     saved_frames: [Option<(u64, u64)>; 5] = [.None; 5]
     pub metal: bool = false
     pub crt: bool = false
+    hd: HdTextures = HdTextures {}
     pub aniso: u32 = 16u32
     pub bios_calls: u64 = 0u64
     pub sectors_read: u64 = 0u64
@@ -558,6 +563,7 @@ pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, 
     s.boot_traced = false
     s.program = move program
     s.program.load_symbols()
+    s.hd.scan(texture_dir(s.program.image.name))
     s.nav = Navigation {}
     s.debugger = Debugger {}
     s.memory = HexEditor {}
@@ -679,6 +685,18 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
         .SetAniso(level) => if s.aniso != level && (level == 1u32 || level == 16u32) {
             s.aniso = level
             if s.metal { s.refresh(m) }
+        }
+        .SetHdTextures(on) => if s.hd.enabled != on {
+            s.hd.enabled = on
+            if s.metal { s.refresh(m) }
+        }
+        .DumpAll => if s.debug.active { s.dump_textures(true) }
+        .DumpTex => if s.debug.active { s.dump_textures(false) }
+        .ReloadHd => {
+            let dir = texture_dir(s.program.image.name)
+            s.hd.scan(dir)
+            if s.metal { s.refresh(m) }
+            s.notify(.Info, "Indexed ${plural(s.hd.paths.len(), "texture", "textures")} in $dir/", true)
         }
         .SetMetal(on) => {
             s.metal = on

@@ -23,14 +23,22 @@ priv fn display(mut v: ui.View<Msg>, s: StudioState, width: f32, height: f32) {
 
 priv fn player_title(mut v: ui.View<Msg>, s: StudioState, width: f32) {
     v.row("title", ui.Box { h: fixed(CONTROL_H), align: .Center, gap: 8.0f32 }) { mut v =>
-        let title = if !s.theater { if width < 485.0f32 { "PVR2" } else { "PVR2 viewport" } }
+        let title = if !s.theater { if width < 540.0f32 { "PVR2" } else { "PVR2 viewport" } }
             else if s.tray_open { "Tray open" } else if !s.disc_title.is_empty() { s.disc_title } else { s.program.image.name }
         let font = sans(PT_TITLE, ui.FACE_SEMIBOLD)
         let label = fit_label(mut v, title, std.f32.max(width - 1020.0f32, 110.0f32), font)
         write(mut v, "name", label, TEXT, font)
+        if !s.theater {
+            let hd = if s.hd.enabled { "HD Tex On" } else { "HD Tex Off" }
+            let count = s.hd.paths.len()
+            let show_count = count > 0u64 && width >= 500.0f32
+            small_button(mut v, "hd", if show_count { "$hd · $count" } else { hd },
+                if show_count { 110.0f32 } else { 74.0f32 }, Msg.SetHdTextures(!s.hd.enabled),
+                if s.metal && s.hd.enabled { .Tinted } else { .Quiet })
+        }
         gap(mut v, "space")
         // The narrowest card would wrap the badge once it also shows the speed.
-        let wide = width >= 580.0f32
+        let wide = width >= 692.0f32
         let rate = if s.playing && s.measured_fps > 0u64 { "${s.measured_fps} ${if wide { "guest fps" } else { "fps" }}" } else { "${s.enhancements.fps_cap} fps cap" }
         let renderer = if s.metal { "Metal" } else { "CPU" }
         let size = if wide { "${s.viewport.w} × ${s.viewport.h}  ·  " } else { "" }
@@ -40,6 +48,11 @@ priv fn player_title(mut v: ui.View<Msg>, s: StudioState, width: f32) {
             write(mut v, "badge", if s.rewind.history.is_empty() { "History start" } else { "Rewinding" }, RUBY, sans(PT_BODY))
         }
         else if s.theater && s.fault is .Some(reason) { write(mut v, "badge", reason, AMBER, sans(PT_BODY)) }
+        else if width < 450.0f32 {
+            let hz = if s.playing && s.measured_fps > 0u64 { s.measured_fps } else { s.enhancements.fps_cap.to_u64() }
+            let label = if s.speed > 1u8 { "$renderer  ${s.speed}×  $hz" } else { "$renderer  $hz fps" }
+            write(mut v, "badge", label, MUTED, sans(PT_SMALL))
+        }
         else { write(mut v, "badge", "$renderer  ·  $size$speed$rate", if s.speed > 1u8 { TEXT } else { MUTED }, sans(PT_BODY)) }
         if s.theater {
             if !s.disc_path.is_empty() { disc_controls(mut v, s) }
@@ -47,7 +60,7 @@ priv fn player_title(mut v: ui.View<Msg>, s: StudioState, width: f32) {
                 if s.fps60_patch { .Tinted } else { .Quiet }, Msg.SetFps60(!s.fps60_patch))
             if s.fps60_active { write(mut v, "active", "● Active", LCD_LIGHT, sans(PT_SMALL)) }
         }
-        let full = width >= 694.0f32
+        let full = width >= 776.0f32
         action_button(mut v, "shot", "camera.fill", "", 34.0f32, .Quiet, Msg.Screenshot)
         action_button(mut v, "controls", "gamecontroller.fill", if full { "Controls  ⌘K" } else { "" },
             if full { 118.0f32 } else { 34.0f32 }, .Quiet, Msg.ToggleControls)
@@ -104,6 +117,15 @@ priv fn player_settings(mut v: ui.View<Msg>, s: StudioState) {
             segment(mut v, "${speed}×", s.speed == speed, Msg.SetSpeed(speed))
         }
     })
+}
+
+priv fn hd_control(mut v: ui.View<Msg>, s: StudioState) {
+    let count = s.hd.paths.len()
+    let label = if count > 0u64 { "HD Tex · $count" } else { "HD Tex" }
+    control(mut v, "hd", label, { mut v =>
+        segment(mut v, "Off", !s.hd.enabled, Msg.SetHdTextures(false))
+        segment(mut v, "On", s.hd.enabled, Msg.SetHdTextures(true))
+    }, s.metal && s.hd.enabled && count > 0u64)
 }
 
 priv fn crt_control(mut v: ui.View<Msg>, s: StudioState) {
@@ -196,7 +218,7 @@ fn theater_view(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
     display(mut v, s, at.stage_w, at.stage_h)
     // Reserve the preview even before the first write so buttons stay put.
     let roomy = at.inner_w >= 1380.0f32
-    let gap = if roomy { 14.0f32 } else { 8.0f32 }
+    let gap = if roomy { 8.0f32 } else { 6.0f32 }
     v.row("bar", ui.Box { style: bar, h: fixed(THEATER_BAR_H), align: .Center, gap, pad: ui.Insets.xy(16.0f32, 0.0f32) }) { mut v =>
         // A label over the transport puts every key in the bar on one line.
         v.col("playback", ui.Box { w: fixed(368.0f32), gap: 3.0f32 }) { mut v =>
@@ -206,8 +228,9 @@ fn theater_view(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
         vertical_rule(mut v, "transport-rule", 42.0f32)
         player_settings(mut v, s)
         crt_control(mut v, s)
+        hd_control(mut v, s)
         vertical_rule(mut v, "save-rule", 42.0f32)
-        let saves_w = std.f32.min(460.0f32, at.inner_w * (if roomy { 0.25f32 } else { 0.27f32 }))
+        let saves_w = std.f32.min(460.0f32, at.inner_w * 0.238f32)
         v.row("saves", ui.Box { w: fixed(saves_w), gap: 10.0f32, align: .Center }) { mut v =>
             save_controls(mut v, s, saves_w)
         }

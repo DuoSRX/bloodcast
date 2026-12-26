@@ -382,7 +382,9 @@ typedef struct {
     id<MTLTexture> output[5], view[5], beam, depth, accum, white, receiver;
     id<MTLRenderPipelineState> crt;
     NSMutableDictionary *pipelines, *previous, *current;
-    NSMutableArray *textures;
+    NSMutableArray *textures, *generate;
+    uint64_t packRevision;
+    NSUInteger hdBytes;
     id<MTLSamplerState> samplers[SamplerCount];
     id<MTLDepthStencilState> depths[DepthCount];
     uint32_t uploads, folds;
@@ -407,6 +409,7 @@ void bc_metal_close(uint64_t handle) {
         [r->previous release];
         [r->current release];
         [r->textures release];
+        [r->generate release];
         [r->white release];
         [r->receiver release];
         for (int i = 0; i < 5; i++) {
@@ -456,13 +459,21 @@ uint64_t bc_metal_open(void) {
         r->previous = [NSMutableDictionary new];
         r->current = [NSMutableDictionary new];
         r->textures = [NSMutableArray new];
+        r->generate = [NSMutableArray new];
         return (uintptr_t)r;
     }
 }
 
-void bc_metal_begin(uint64_t handle) {
+void bc_metal_begin(uint64_t handle, uint64_t revision) {
     Renderer *r = (Renderer *)(uintptr_t)handle;
-    // Keep at most two scenes (each bounded by the runtime at 128 MiB).
+    // Keep two scenes. Never reuse a previous pack or a chain whose
+    // generation was interrupted by an aborted render.
+    if (revision != r->packRevision || r->generate.count) {
+        [r->current removeAllObjects];
+        [r->generate removeAllObjects];
+        r->packRevision = revision;
+    }
+    r->hdBytes = 0;
     [r->textures removeAllObjects];
     [r->previous removeAllObjects];
     NSMutableDictionary *empty = r->previous;
@@ -514,6 +525,75 @@ uint32_t bc_metal_texture(uint64_t handle, uint64_t hash, uint32_t w, uint32_t h
         [r->textures addObject:t];
         return upload ? 2 : 1;
     }
+}
+
+// Original textures use NSNumber keys. Keep replacements distinct even
+// when an artist supplies a texture with the guest's exact dimensions.
+static NSData *hdKey(uint64_t hash) {
+    return [NSData dataWithBytes:&hash length:sizeof(hash)];
+}
+
+// Return -1 for a miss, 0 for a rejected override, or the number of
+// levels bound. Remember bad PNGs so a paused or live frame can fall
+// back without repeatedly opening the same corrupt file.
+enum { MaxHDBytes = 256 << 20 };
+
+int32_t bc_metal_hd_cached(uint64_t handle, uint64_t hash) {
+    @autoreleasepool {
+        Renderer *r = (Renderer *)(uintptr_t)handle;
+        NSData *key = hdKey(hash);
+        id value = r->current[key] ?: r->previous[key];
+        if (!value) return r->hdBytes >= MaxHDBytes ? 0 : -1;
+        if (value == [NSNull null]) {
+            r->current[key] = value;
+            return 0;
+        }
+        id<MTLTexture> t = value;
+        if (!r->current[key]) {
+            if (r->hdBytes + t.allocatedSize > MaxHDBytes) return 0;
+            r->hdBytes += t.allocatedSize;
+            r->current[key] = t;
+        }
+        [r->textures addObject:t];
+        return (int32_t)t.mipmapLevelCount;
+    }
+}
+
+uint32_t bc_metal_hd_texture(uint64_t handle, uint64_t hash, uint32_t w, uint32_t h,
+                             const uint8_t *pixels, size_t length) {
+    @autoreleasepool {
+        Renderer *r = (Renderer *)(uintptr_t)handle;
+        NSData *key = hdKey(hash);
+        if (!w || !h || w > 4096 || h > 4096 || length != w * h * 4) {
+            r->current[key] = [NSNull null];
+            return 0;
+        }
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+            width:w height:h mipmapped:YES];
+        d.storageMode = MTLStorageModeShared;
+        d.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> t = [[r->device newTextureWithDescriptor:d] autorelease];
+        if (!t || r->hdBytes + t.allocatedSize > MaxHDBytes) {
+            // Stop decoding new files for this scene. Otherwise a large
+            // pack could spend every frame decoding images that won't fit.
+            r->hdBytes = MaxHDBytes;
+            return 0;
+        }
+        [t replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:pixels bytesPerRow:w*4];
+        if (t.mipmapLevelCount > 1) [r->generate addObject:t];
+        r->hdBytes += t.allocatedSize;
+        r->current[key] = t;
+        [r->textures addObject:t];
+        r->uploads++;
+        return (uint32_t)t.mipmapLevelCount;
+    }
+}
+
+uint32_t bc_metal_levels(uint64_t handle, uint32_t index) {
+    Renderer *r = (Renderer *)(uintptr_t)handle;
+    if (index >= r->textures.count) return 0;
+    id<MTLTexture> t = r->textures[index];
+    return (uint32_t)t.mipmapLevelCount;
 }
 
 uint32_t bc_metal_mip(uint64_t handle, uint32_t level, const uint8_t *pixels, size_t length) {
@@ -1114,6 +1194,14 @@ uint32_t bc_metal_render(uint64_t handle, uint32_t w, uint32_t h, float logicalW
         id<MTLTexture> color = crt ? r->beam : r->output[slot];
         for (;;) {
             id<MTLCommandBuffer> cmd = [r->queue commandBuffer];
+            // One blit pass for all new images, ordered before the first
+            // draw on the same command buffer. OIT replay reuses the chain.
+            if (r->generate.count) {
+                id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+                if (!blit) return 0;
+                for (id<MTLTexture> t in r->generate) [blit generateMipmapsForTexture:t];
+                [blit endEncoding];
+            }
             if (directLength) {
                 [color replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:direct bytesPerRow:w*4];
             } else if (!drawScene(r, cmd, color, bg, &s, draws, count, accum && !r->sorting, stencil)) return 0;
@@ -1121,6 +1209,7 @@ uint32_t bc_metal_render(uint64_t handle, uint32_t w, uint32_t h, float logicalW
             [cmd commit];
             [cmd waitUntilCompleted];
             if (cmd.status != MTLCommandBufferStatusCompleted) return 0;
+            [r->generate removeAllObjects];
             if (!r->sorting || !((uint32_t *)r->counters.contents)[256]) break;
             // Overflow invalidates this frame only. Replay the entire original
             // stream with hardware blending before exposing any pixels to UI.

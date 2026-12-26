@@ -1,0 +1,92 @@
+namespace bc_studio
+
+// Shared by Studio and the native player. Keep only paths in the index.
+// Decoding all 8,192 possible images at launch could need 512 GiB.
+struct HdTextures {
+    enabled: bool = true
+    revision: u64 = 0u64
+    paths: Map<u64, str> = std.Map.new<u64, str>()
+}
+
+priv const HD_FILE_LIMIT: u64 = 16u64 * 1024u64 * 1024u64
+priv const HD_SIDE: u32 = 4096u32
+
+fn texture_hash(name: str) -> Option<u64> {
+    if name.len() != 20u64 { return .None }
+    for i in 0u64..16u64 {
+        if !std.text.is_ascii_hexdigit(name.byte(i)) { return .None }
+    }
+    if std.text.ascii_lower_str(name[16u64..].clone()) != ".png" { return .None }
+    .Some(std.num.parse_u64_radix(name[..16u64], 16u8) ?? return .None)
+}
+
+// Check both axes before the decoder allocates, even for a skinny PNG
+// under the pixel limit. Repeat on upload in case a file was replaced.
+priv fn hd_header(bytes: [u8]) -> bool {
+    if bytes.len() < 33u64 || std.bytes.load_u32_be(bytes, 0u64) != 0x8950_4E47u32 ||
+        std.bytes.load_u32_be(bytes, 4u64) != 0x0D0A_1A0Au32 || std.bytes.load_u32_be(bytes, 8u64) != 13u32 ||
+        std.bytes.load_u32_be(bytes, 12u64) != 0x4948_4452u32 { return false }
+    let w = std.bytes.load_u32_be(bytes, 16u64)
+    let h = std.bytes.load_u32_be(bytes, 20u64)
+    w > 0u32 && h > 0u32 && w <= HD_SIDE && h <= HD_SIDE
+}
+
+priv fn hd_candidate(path: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) ?? return false
+    if !(info.kind is .File) || info.len < 57u64 || info.len > HD_FILE_LIMIT { return false }
+    let header = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd, 0u64, 33u64, mut header) ?? return false
+    n == 33u64 && hd_header(header.view_of())
+}
+
+fn hd_image(path: str) -> Option<image.Image> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, HD_FILE_LIMIT) ?? return .None
+    if !hd_header(bytes.view_of()) { return .None }
+    let caps = image.Caps { max_pixels: HD_SIDE.to_u64() * HD_SIDE.to_u64(), max_chunks: 4096u64 }
+    let pic = image.png_decode(bytes.view_of(), caps, .Libpng) ?? return .None
+    .Some(move pic)
+}
+
+// Never follow a pack or game directory symlink. Individual files are
+// opened without following links as well.
+fn pack_directory(dir: str) -> bool needs { std.sys.Fs } {
+    let parent = std.path.parent(dir) ?? return false
+    let root = std.sys.Fs.lstat(parent) ?? return false
+    let game = std.sys.Fs.lstat(dir) ?? return false
+    root.kind is .Dir && game.kind is .Dir
+}
+
+fn HdTextures.scan(mut pack: HdTextures, dir: str) needs { std.sys.Fs } {
+    pack.paths.clear()
+    pack.revision = pack.revision + 1u64
+    if !pack_directory(dir) { return }
+    let entries = std.sys.Fs.list(dir) ?? return
+    let checked = 0u64
+    for entry in entries {
+        if checked >= 8192u64 { break }
+        if !(entry.kind is .File) { continue }
+        let .Some(hash) = texture_hash(entry.name) else { continue }
+        let path = std.path.join(dir, entry.name)
+        checked = checked + 1u64
+        if hd_candidate(path) { pack.paths.insert(hash, move path) }
+    }
+}
+
+// A PNG in this directory may already be an artist's replacement.
+// Create exclusively, even when another process is writing the same hash.
+fn dump_texture(dir: str, t: bc_runtime.GpuTexture) -> bool needs { std.sys.Fs } fails { image.Error, std.sys.IoError } {
+    if t.is_bump { return false }
+    let path = std.path.join(dir, "${std.text.fmt_hex_u64_upper(t.id, 16u64)}.png")
+    if std.sys.Fs.exists(path)? { return false }
+    let png = image.png_encode(image.Image { w: t.width, h: t.height, pixels: t.rgba.clone() })?
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, png) catch { err => {
+        // A partial file would suppress every subsequent dump.
+        std.sys.Fs.remove(path)?
+        fail err
+    } }
+    true
+}

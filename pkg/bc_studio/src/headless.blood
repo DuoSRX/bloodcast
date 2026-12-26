@@ -31,9 +31,9 @@ pub fn StudioState.sync_viewport(mut s: StudioState, mut w: ui.Window) needs { u
 // Use the same external slot for every revision, including size changes.
 // Without an external texture, fall back to the ordinary RGBA upload.
 fn StudioState.sync_window(mut s: StudioState, mut w: ui.Window, m: bc_runtime.DreamcastMachine, gpu: MetalRenderer)
-    needs { ui.WindowHost, ui.MacUnsafeHost, MetalHost }
+    needs { ui.WindowHost, ui.MacUnsafeHost, MetalHost, std.sys.Fs }
 {
-    if s.viewport.pending && s.viewport.scanout.bind(mut w, mut s.viewport.image, gpu, m, s.metal_display(), s.debug.max_calls) {
+    if s.viewport.pending && s.viewport.scanout.bind(mut w, mut s.viewport.image, gpu, m, s.metal_display(), s.debug.max_calls, s.hd) {
         s.viewport.drawn = s.metal_display().crt
         s.debug.sorted = gpu.sorted()
         s.debug.sync(mut w)
