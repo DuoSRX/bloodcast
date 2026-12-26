@@ -5,8 +5,9 @@ namespace game
 const AUDIO: u32 = 196608u32
 const FB: u32 = AUDIO + 6400u32
 const CAPACITY: u32 = FB + 3416u32 * 1920u32 * 4u32
-const HEADER: u32 = 44u32
-const STRIDE: u32 = 48u32
+const HEADER: u32 = (16u32 + 128u32) * 4u32
+const VERTEX_STRIDE: u32 = 52u32
+const DRAW_STRIDE: u32 = 48u32
 
 // Both ends of this C ABI adapter are defined here. The linker resolves the
 // symbol locally (no host imports). Only expose static bytes or player-owned
@@ -222,16 +223,18 @@ pub fn bc_wgsl(mut dst: [u8]) -> u32 {
 fn Scene.pack(mut s: Scene, move frame: bc_runtime.GpuScene) -> u32 {
     s.packed.clear()
     s.direct = []
-    s.vertices = frame.vertices.len().to_u32() * STRIDE
-    s.calls = frame.calls.len().to_u32() * STRIDE
+    s.vertices = frame.vertices.len().to_u32() * VERTEX_STRIDE
+    s.calls = frame.calls.len().to_u32() * DRAW_STRIDE
     s.packed.reserve((HEADER + s.vertices + s.calls).to_u64())
     for word in [frame.width, frame.height, std.f32.to_bits(frame.logical_w), std.f32.to_bits(frame.logical_h),
         std.f32.to_bits(frame.x_offset), frame.bg_rgba, if frame.wireframe { 1u32 } else { 0u32 },
-        frame.shadow_scale, frame.vertices.len().to_u32(), frame.calls.len().to_u32(), frame.textures.len().to_u32()] {
+        frame.shadow_scale, frame.vertices.len().to_u32(), frame.calls.len().to_u32(), frame.textures.len().to_u32(),
+        frame.fog_col_ram, frame.fog_col_vert, frame.fog_clamp_min, frame.fog_clamp_max, std.f32.to_bits(frame.fog_density)] {
         s.packed.push_u32_le(word)
     }
+    for word in frame.fog_table { s.packed.push_u32_le(word) }
     for v in frame.vertices {
-        for value in [v.x, v.y, v.inv_w, v.u, v.v, v.r, v.g, v.b, v.a, v.or, v.og, v.ob] {
+        for value in [v.x, v.y, v.inv_w, v.u, v.v, v.r, v.g, v.b, v.a, v.or, v.og, v.ob, v.oa] {
             s.packed.push_u32_le(std.f32.to_bits(value))
         }
     }

@@ -17,19 +17,21 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 function harness(D) {
   const memory = new WebAssembly.Memory({initial: 2});
   const bits = value => new Uint32Array(new Float32Array([value]).buffer)[0];
-  function abi({w = 640, h = 480, inset = 0, bg = 0xff000000, wire = 0, shadow = 0, threshold = 0, calls, textures = []}) {
+  function abi({w = 640, h = 480, inset = 0, bg = 0xff000000, wire = 0, shadow = 0, threshold = 0, calls, textures = [],
+                fogRam = 0, fogVert = 0, clampMin = 0, clampMax = 0, density = 0, fogTable = {}}) {
     const vertices = [], words = [];
     for (const c of calls) {
-      words.push(vertices.length / 12, c.v.length, c.list ?? 0, c.isp ?? 0xc0000000, c.tsp ?? 0, c.pcw ?? 0,
+      words.push(vertices.length / 13, c.v.length, c.list ?? 0, c.isp ?? 0xc0000000, c.tsp ?? 0, c.pcw ?? 0,
         c.tex ?? 0xffffffff, c.ref ?? 128, ...(c.clip ?? [0, 0, 640, 480]));
       vertices.push(...c.v.flat());
     }
     const header = [w, h, bits(640 + 2 * inset), bits(480), bits(inset), bg, wire, shadow,
-      vertices.length / 12, calls.length, textures.length];
-    const callsAt = 44 + vertices.length * 4;
+      vertices.length / 13, calls.length, textures.length, fogRam, fogVert, clampMin, clampMax, bits(density),
+      ...Array.from({length: 128}, (_, i) => fogTable[i] ?? 0)];
+    const verticesAt = header.length * 4, callsAt = verticesAt + vertices.length * 4;
     let at = callsAt + words.length * 4;
-    new Uint32Array(memory.buffer, 0, 11).set(header);
-    new Float32Array(memory.buffer, 44, vertices.length).set(vertices);
+    new Uint32Array(memory.buffer, 0, header.length).set(header);
+    new Float32Array(memory.buffer, verticesAt, vertices.length).set(vertices);
     new Uint32Array(memory.buffer, callsAt, words.length).set(words);
     const pointers = textures.map(t => {
       new Uint8Array(memory.buffer, at, t.rgba.length).set(t.rgba);
@@ -37,8 +39,8 @@ function harness(D) {
       return at - t.rgba.length;
     });
     const get = {
-      meta_ptr: () => 0, meta_len: () => 44, cull_threshold: () => threshold,
-      vertices_ptr: () => 44, vertices_len: () => vertices.length * 4,
+      meta_ptr: () => 0, meta_len: () => verticesAt, cull_threshold: () => threshold,
+      vertices_ptr: () => verticesAt, vertices_len: () => vertices.length * 4,
       calls_ptr: () => callsAt, calls_len: () => words.length * 4,
       tex_id_hi: i => textures[i].id, tex_id_lo: () => 0, tex_ptr: i => pointers[i],
       tex_len: i => textures[i].rgba.length, tex_width: i => textures[i].w, tex_height: i => textures[i].h,
@@ -65,8 +67,8 @@ function harness(D) {
     if (errors.length) throw new Error(errors[0]);
     return context.getImageData(0, 0, w, h).data;
   }
-  window.quad = (x0, y0, x1, y1, z, color, [u0, v0, u1, v1] = [0, 0, 1, 1]) => {
-    const p = (x, y, u, v) => [x, y, z, u, v, ...color, 0, 0, 0];
+  window.quad = (x0, y0, x1, y1, z, color, [u0, v0, u1, v1] = [0, 0, 1, 1], offset = [0, 0, 0, 0]) => {
+    const p = (x, y, u, v) => [x, y, z, u, v, ...color, ...offset];
     const a = p(x0, y0, u0, v0), b = p(x1, y0, u1, v0), c = p(x0, y1, u0, v1), d = p(x1, y1, u1, v1);
     return [a, b, c, b, d, c];
   };
@@ -188,6 +190,7 @@ try {
   const black = [0, 0, 0], red = [255, 0, 0], green = [0, 255, 0], blue = [0, 0, 255], crimson = [220, 20, 60];
   const [R, G, B] = ['[1,0,0,1]', '[0,1,0,1]', '[0,0,1,1]'];
   await scene('empty scene', '{calls: [], bg: 0xff102030}', [[5, 5]], [[48, 32, 16]]);
+  await scene('incomplete triangle uses software', `{calls: [{v: quad(0,0,640,480,1,${R}).slice(0,4)}]}`, [[5, 5]], null);
   await scene('greater reciprocal W is nearer', `{calls: [{v: quad(0,0,640,480,1,${R})},
     {v: quad(0,0,320,480,.5,${G})}, {v: quad(320,0,640,480,2,${B})}]}`, [[100, 100], [500, 100]], [red, blue]);
   await scene('user clip', `{calls: [{v: quad(0,0,640,480,1,${R}), pcw: 0x20000, clip: [32,32,64,64]},
@@ -203,6 +206,31 @@ try {
     [[5, 5]], [[128, 0, 127]]);
   await scene('punch-through', `{calls: [{list: 4, ref: 128, tsp: 0x100000, v: quad(0,0,320,480,1,[1,0,0,.5])},
     {list: 4, ref: 127, tsp: 0x100000, v: quad(320,0,640,480,1,[1,0,0,.5])}]}`, [[5, 5], [500, 5]], [black, red]);
+  await scene('raw reciprocal W, fog interval endpoints and saturation', `{fogRam: 0x00ffff, density: .5,
+    fogTable: {0: 0xff00, 16: 0x10f0, 127: 0x00ff}, calls: [
+      {v: quad(0,0,128,128,4,${R}).map(v => { if (v[0]) v[2] = 8; return v; })},
+      {v: quad(128,0,256,128,1,${R})}, {v: quad(256,0,384,128,1024,${R})}]}`,
+    [[0, 5], [7, 5], [150, 5], [300, 5]], [[225, 30, 30], [29, 226, 226], [0, 255, 255], [0, 255, 255]]);
+  await scene('mode 3 supplies the base before modulation', `{fogRam: 0x00ffff, density: .5, fogTable: {16: 0x8080},
+    textures: [{id: 2, w: 1, h: 1, rgba: [255,0,255,136]}],
+    calls: [{list: 2, tex: 0, pcw: 8, tsp: tsp(4,5,0xc000c0), v: quad(0,0,128,128,4,${R})}]}`,
+    [[5, 5]], [[0, 0, 68]]);
+  const white = 'textures: [{id: 3, w: 1, h: 1, rgba: [255,255,255,255]}]';
+  await scene('perspective vertex fog, disabled fog and missing offset bit', `{${white}, fogVert: 0x00ff00,
+    calls: [1,2,1].map((mode,i) => ({tex: 0, pcw: i === 2 ? 10 : 14, tsp: (mode << 22) | 0xc0,
+      v: quad(0,128*i,128,128*i+128,1,${R}).map(v => { if (v[0]) { v[2] = 4; v[12] = 1; } return v; })}))}`,
+    [[32, 5], [32, 133], [32, 261]], [[108, 147, 0], red, red]);
+  await scene('clamp after offset, before vertex fog and punch-through', `{${white}, fogVert: 0xffff00,
+    clampMin: 0x60000020, clampMax: 0xa08040ff, calls: [
+      {tex: 0, pcw: 12, tsp: 0x7000c0, v: quad(0,0,128,128,1,${R},undefined,[0,1,0,.5])},
+      {list: 4, ref: 80, tsp: 0xb00000, v: quad(128,0,256,128,1,[1,0,0,0])},
+      {list: 4, ref: 192, tsp: 0xb00000, v: quad(256,0,384,128,1,${R})}]}`,
+    [[5, 5], [150, 5], [300, 5]], [[192, 160, 16], [128, 0, 32], black]);
+  await scene('decal, modulate, decal-alpha and modulate-alpha', `{
+    textures: [{id: 4, w: 1, h: 1, rgba: [255,255,255,136]}],
+    calls: [0,1,2,3].map(i => ({list: 2, tex: 0, pcw: 8, tsp: tsp(4,5,0x800000 | (i << 6)),
+      v: quad(128*i,0,128*i+128,128,1,[1,0,0,96/255])}))}`,
+    [[5, 5], [150, 5], [300, 5], [400, 5]], [[136, 136, 136], [136, 0, 0], [96, 51, 51], [51, 0, 0]]);
   await scene('modifier volumes', `{shadow: 0x180, calls: [{v: quad(0,0,640,480,1,[1,1,1,1]), pcw: 128},
     {v: quad(320,240,640,480,2,[1,1,1,1])}, {list: 1, isp: 0, v: quad(0,0,640,240,1.5,${R})},
     {list: 1, isp: 0, v: quad(320,240,640,480,3,${R})}]}`,

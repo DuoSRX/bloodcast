@@ -181,9 +181,13 @@ reset or memory growth.
 
 | Span | Packed words in order |
 | --- | --- |
-| Header (44 bytes) | width, height, logical_w, logical_h, x_offset, bg_rgba, wireframe, shadow_scale, vertex_count, call_count, texture_count. Logical dimensions and offset are f32, the rest u32. |
-| Vertex (48 bytes) | 12 f32 values for x, y, inv_w, u, v, r, g, b, a, or, og, ob |
+| Header (576 bytes) | width, height, logical_w, logical_h, x_offset, bg_rgba, wireframe, shadow_scale, vertex_count, call_count, texture_count, fog_col_ram, fog_col_vert, fog_clamp_min, fog_clamp_max, fog_density, fog_table[128]. Logical dimensions, offset and decoded density are f32. All other words are u32. |
+| Vertex (52 bytes) | 13 f32 values for x, y, inv_w, u, v, r, g, b, a, or, og, ob, oa |
 | Draw (48 bytes) | 12 u32 values for first_vertex, vertex_count, list_type, isp, tsp, pcw, tex_index (0xffffffff for none), pt_alpha_ref, clip_x0, clip_y0, clip_x1, clip_y1 |
+
+Fog colors and clamp bounds are raw ARGB. Each fog table word stores the
+start coefficient in bits 15–8 and the end coefficient in bits 7–0. Use
+screen-linear inv_w for table lookup and perspective-correct oa for vertex fog.
 
 For each index below `bc_scene_tex_count(id)`, combine the unsigned halves
 from `bc_scene_tex_id_hi(id, i)` and `bc_scene_tex_id_lo(id, i)` into a BigInt.

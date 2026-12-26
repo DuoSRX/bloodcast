@@ -10,7 +10,8 @@ extern service MetalHost {
     fn texture(handle: u64, id: u64, w: u32, h: u32, pixels: [u8]) -> u32 = "bc_metal_texture"
     fn render(handle: u64, w: u32, h: u32, logical_w: f32, logical_h: f32, inset: f32,
         background: u32, shadow: u32, wire: u32, crt_w: u32, crt_h: u32, slot: u32, direct: [u8], vertices: [f32],
-        calls: [MetalDraw], mut pixels: [u8]) -> u32 = "bc_metal_render"
+        calls: [MetalDraw], fog_ram: u32, fog_vert: u32, clamp_min: u32, clamp_max: u32,
+        density: f32, fog_table: [u32], mut pixels: [u8]) -> u32 = "bc_metal_render"
     fn view_texture(handle: u64, slot: u32) -> u64 = "bc_metal_view"
     fn uploads(handle: u64) -> u32 = "bc_metal_uploads"
 }
@@ -95,9 +96,10 @@ fn MetalRenderer.render(g: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels
         if MetalHost.texture(g.handle, t.id, t.width, t.height, t.rgba) == 0u32 { return false }
     }
     let vertices: Vec<f32> = []
-    vertices.reserve(scene.vertices.len() * 12u64)
+    let stride = 13u64
+    vertices.reserve(scene.vertices.len() * stride)
     for v in scene.vertices {
-        vertices.append_copy([v.x, v.y, v.inv_w, v.u, v.v, v.r, v.g, v.b, v.a, v.or, v.og, v.ob])
+        vertices.append_copy([v.x, v.y, v.inv_w, v.u, v.v, v.r, v.g, v.b, v.a, v.or, v.og, v.ob, v.oa])
     }
     let calls: Vec<MetalDraw> = []
     calls.reserve(scene.calls.len())
@@ -112,8 +114,8 @@ fn MetalRenderer.render(g: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels
                 let area = (b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x)
                 if std.f32.abs(area) < threshold {
                     // Collapse the triangle without renumbering subsequent calls.
-                    vertices[i * 12u64] = b.x
-                    vertices[i * 12u64 + 1u64] = b.y
+                    vertices[i * stride] = b.x
+                    vertices[i * stride + 1u64] = b.y
                 }
             }
         }
@@ -130,7 +132,8 @@ fn MetalRenderer.render(g: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels
     }
     MetalHost.render(g.handle, scene.width, scene.height, scene.logical_w, scene.logical_h, scene.x_offset,
         scene.bg_rgba, scene.shadow_scale, if scene.wireframe { 1u32 } else { 0u32 },
-        crt.w, crt.h, slot, scene.direct_fb ?? [], vertices, calls, mut pixels) != 0u32
+        crt.w, crt.h, slot, scene.direct_fb ?? [], vertices, calls, scene.fog_col_ram, scene.fog_col_vert,
+        scene.fog_clamp_min, scene.fog_clamp_max, scene.fog_density, scene.fog_table, mut pixels) != 0u32
 }
 
 // WindowHost keeps up to three submissions in flight. Track the last UI

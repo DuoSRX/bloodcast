@@ -21,7 +21,7 @@ function scene(id, wide = false, scale = 1, wire = false) {
   assert.equal(e.bc_extract_scene(id), 1);
   const ptr = e.bc_scene_meta_ptr(id) >>> 0;
   assert.ok(ptr && ptr % 4 === 0);
-  assert.equal(e.bc_scene_meta_len(id), 44);
+  assert.equal(e.bc_scene_meta_len(id), 576);
   const header = new Uint32Array(e.memory.buffer, ptr, 11);
   const width = wide ? 854 : 640;
   assert.deepEqual([...header.slice(0, 2)], [width * scale, 480 * scale]);
@@ -30,12 +30,14 @@ function scene(id, wide = false, scale = 1, wire = false) {
   assert.equal(header[6], Number(wire));
   const [vertices, calls, textures] = header.slice(8);
   assert.deepEqual([vertices, calls, textures], [948, 3, 1]);
-  assert.equal(e.bc_scene_vertices_len(id), vertices * 48);
+  assert.equal(e.bc_scene_vertices_ptr(id) >>> 0, ptr + 576);
+  assert.equal(e.bc_scene_vertices_len(id), vertices * 52);
+  assert.equal(e.bc_scene_calls_ptr(id) >>> 0, ptr + 576 + vertices * 52);
   assert.equal(e.bc_scene_calls_len(id), calls * 48);
-  const v = new Float32Array(e.memory.buffer, e.bc_scene_vertices_ptr(id) >>> 0, vertices * 12);
+  const v = new Float32Array(e.memory.buffer, e.bc_scene_vertices_ptr(id) >>> 0, vertices * 13);
   assert.ok(v.every(Number.isFinite));
   assert.deepEqual([...v.slice(0, 5)], [-108, 75, 1, 0, 0]);
-  assert.deepEqual([...v.slice(8, 12)], [1, 0, 0, 0]);
+  assert.deepEqual([...v.slice(8, 13)], [1, 0, 0, 0, 1]);
   const c = new Uint32Array(e.memory.buffer, e.bc_scene_calls_ptr(id) >>> 0, calls * 12);
   let first = 0;
   for (let i = 0; i < c.length; i += 12) {
@@ -108,6 +110,21 @@ assert.ok(audio.every(Number.isFinite) && audio.some(x => Math.abs(x) > 0.1));
 const hash = scene(id);
 assert.ok(!first.equals(step(id)), 'the second frame should rotate');
 assert.equal(scene(id), hash, 'animation must keep the texture cache warm');
+// Include distinct ARGB bounds in register order (max, min), a signed
+// density exponent and high bits that the runtime masks off every interval.
+{
+  const ram = 0x80403020, vert = 0xff3210ee, lo = 0x10182028, hi = 0xc0e0f0ff;
+  const table = Array.from({length: 128}, (_, i) => (i << 8) | (255 - i));
+  const registers = new Uint32Array(e.memory.buffer, regs * 4);
+  registers.set([ram, vert, 0x80ff, hi, lo], 0xb0 / 4);
+  registers.set(table.map(word => word | 0xface0000), 0x200 / 4);
+  assert.equal(e.bc_extract_scene(id), 1);
+  const ptr = e.bc_scene_meta_ptr(id) >>> 0;
+  const meta = new Uint32Array(e.memory.buffer, ptr, 144);
+  assert.deepEqual([...meta.slice(11, 15)], [ram, vert, lo, hi]);
+  assert.equal(new Float32Array(e.memory.buffer, ptr + 60, 1)[0], 0.5);
+  assert.deepEqual([...meta.slice(16)], table);
+}
 assert.equal(e.bc_reset(id), 1);
 assert.equal(e.bc_scene_meta_len(id), 0);
 assert.equal(e.bc_audio_len(id), 0);
@@ -146,17 +163,17 @@ e.bc_release(id);
 
 // Vertex cleanup before upload matches the software renderer's rejects.
 {
-  const triangle = (size, z, u = 0) => [[0, 0], [size, 0], [0, size]].flatMap(([x, y]) => [x, y, z, u, 0, 1, 1, 1, 1, 0, 0, 0]);
+  const triangle = (size, z, u = 0) => [[0, 0], [size, 0], [0, size]].flatMap(([x, y]) => [x, y, z, u, 0, 1, 1, 1, 1, 0, 0, 0, 0.5]);
   const vertices = new Float32Array([triangle(10, 2), triangle(1e30, 9), triangle(10, NaN), triangle(10, -1),
     triangle(10, 1, Infinity), triangle(1, 8)].flat());
   const calls = new Uint32Array([[0, 15, 0, 0xc0000000], [15, 3, 0, 0xc8000000]].flatMap(c => [...c, ...Array(8).fill(0)]));
   const {data, maxInvW} = prepare(vertices, calls, 50);
   assert.equal(maxInvW, 2, 'rejected triangles do not affect depth normalization');
-  const kept = [0, 1, 2, 3, 4, 5].map(i => data.slice(i * 36, i * 36 + 36).some(Boolean));
+  const kept = [0, 1, 2, 3, 4, 5].map(i => data.slice(i * 39, i * 39 + 39).some(Boolean));
   assert.deepEqual(kept, [true, false, false, false, true, false]);
-  assert.deepEqual([data[4 * 36 + 3], data[4 * 36 + 12]], [0, 10], 'a bad UV keeps its triangle');
-  assert.equal(vertices[36 + 12], Math.fround(1e30), 'guest memory is read-only');
-  assert.equal(prepare(vertices.subarray(0, 36), calls.subarray(0, 0), 0).data.length, 36);
+  assert.deepEqual([data[4 * 39 + 3], data[4 * 39 + 12], data[4 * 39 + 13]], [0, 0.5, 10], 'a bad UV keeps its triangle');
+  assert.equal(vertices[39 + 13], Math.fround(1e30), 'guest memory is read-only');
+  assert.equal(prepare(vertices.subarray(0, 39), calls.subarray(0, 0), 0).data.length, 39);
 }
 
 function withPad(mask) {
