@@ -1154,19 +1154,19 @@ test "native export recovers hot loops loaded outside the boot executable" {
     provide { std.sys.MemFs } {
         let m = bc_runtime.DreamcastMachine.new()
         defer m.release()
-        let image = bc_loader.load_auto("boot.bin", [27u8, 0u8])?
+        // JMP @R2 / NOP transfers into the unpacked page.
+        let image = bc_loader.load_auto("boot.bin", [0x2Bu8, 0x42u8, 9u8, 0u8])?
         m.load_binary(image)?
-        let graph = bc_lift.recover_program_with_seeds(image, m.ram, [])?
         // A loader has copied DT R1 / BF -2 / SLEEP to a separate RAM page.
         let pc = 0x8C80_0000u32
         m.ram.write_ram_u16(pc, 0x4110u16)?
         m.ram.write_ram_u16(pc + 2u32, 0x8BFDu16)?
         m.ram.write_ram_u16(pc + 4u32, 0x001Bu16)?
-        m.cpu.pc = pc
+        m.cpu.r[2] = pc
         m.cpu.r[1] = 200000u32
-        trace_overlays(mut m, image, mut graph)?
+        let (graph, _) = trace_program(mut m, image, [])?
         assert graph.functions.len() == 2u64 && graph.functions[1].entry_pc == pc
-        assert image.segments.len() == 1u64 && image.segments[0].data.len() == 2u64
+        assert image.segments.len() == 1u64 && image.segments[0].data.len() == 4u64
     }
 }
 
@@ -1197,6 +1197,10 @@ test "native GDI export seeds indirect calls without moving the live machine or 
         assert std.sys.Fs.read_text("${done.dir}/disc.path")? == path
         assert std.sys.Fs.read_text("${done.dir}/seeds.txt")? == "0x8c01000c\n"
         assert std.sys.Fs.read_text("${done.dir}/src/lifted.blood")?.contains("fn_8c01000c")
+        let combined = export_project(s.program, m.ram, .Native, "/out", "/pkg", s.disc_path, [0x8C01_0006u32])?
+        assert std.sys.Fs.read_text("${combined.dir}/seeds.txt")? == "0x8c010006\n0x8c01000c\n"
+        assert std.sys.Fs.read_text("${combined.dir}/src/lifted.blood")?.contains("fn_8c010006")
+        assert std.sys.Fs.read("${combined.dir}/guest.bin")? == boot
         let main = std.sys.Fs.read_text("${done.dir}/src/main.blood")?
         let build = std.sys.Fs.read_text("${done.dir}/build.sh")?
         assert build.contains("TEST DISC.app") && build.contains("MacOS/test_disc")
@@ -1948,5 +1952,153 @@ test "Backspace, remapped rewind and both transport buttons rewind on press and 
             assert !rig.state.rewind.held()
             host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, 92i32, 1u32)
         }
+    }
+}
+
+test "Re-lift uses live calls and tail calls without moving the guest or changing the boot image" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let bytes = std.Vec.filled<u8>(64u64, 0u8)
+        bytes.put_u32_le(0u64, 0x0009_000Bu32)
+        let image = bc_loader.load_raw_bin("packed.bin", bytes)?
+        let rig = Rig { state: StudioState.new(move image, mut m)? }
+        assert rig.state.program.graph.functions.len() == 1u64
+        let before = rig.state.program.lifted_tenths()
+        let pc = m.cpu.pc
+        // After unpacking, JSR @R1 / NOP reaches JMP @R2 / NOP, then RTS.
+        m.ram.write_ram_u32(pc, 0x0009_410Bu32)?
+        m.ram.write_ram_u16(pc + 4u32, 0x001Bu16)?
+        m.cpu.r[1] = pc + 32u32
+        m.cpu.r[2] = pc + 48u32
+        m.ram.write_ram_u32(m.cpu.r[1], 0x0009_422Bu32)?
+        m.ram.write_ram_u32(m.cpu.r[2], 0x0009_000Bu32)?
+        let cpu = m.cpu.clone()
+        let w = ui.Window.open(1440.0f32, 900.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+        defer w.close()
+        let scene = ui.Scene.open<Msg>(4096u64, 1440.0f32, 900.0f32)
+        defer scene.close()
+        scene.prefer(.Instant)
+        for _ in 0u64..2u64 { let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) }) }
+        send(mut scene, mut w, mut rig, mut m, .Key { key: .Char { ch: 103u32 }, mods: ui.Mods { cmd: true } })
+        assert rig.state.notice is .Some(n) && n.tone == NoticeTone.Success && n.text.contains("3 functions")
+        assert rig.state.program.lifted_tenths() > before && rig.state.functions.visible.len() == 3u64
+        assert rig.state.program.function_at(cpu.r[2]) == .Some(2u64)
+        assert rig.state.traced == [cpu.r[1], cpu.r[2]]
+        assert rig.state.program.image.segments[0].data == bytes
+        assert rig.state.listing.rows[2].raw == 0x410Bu16 && rig.state.code_tops.count() == rig.state.listing.rows.len()
+        assert rig.state.program.strip.position(cpu.r[2]).is_some()
+        assert m.cpu == cpu && rig.state.frame == 0u64
+        click(mut scene, mut w, mut rig, mut m, node(["root", "page", "body", "workbench", "coverage", "head", "relift", "action"]))
+        assert rig.state.traced.len() == 2u64 && rig.state.notices == 2u64
+        std.sys.Fs.write("/other.elf", demo_elf())?
+        rig.state.open(mut m, "/other.elf")
+        assert rig.state.traced.is_empty()
+    }
+}
+
+priv fn inspect_frame(m: bc_runtime.DreamcastMachine) fails { bc_core.GuestTrap } {
+    provide { bc_runtime.Pvr.Live(m.rt) } {
+        for i in 0u32..16u32 {
+            let base = i * 128u32
+            let color = if i == 0u32 { 0xF800_F800u32 } else { 0x001F_001Fu32 }
+            for j in 0u32..32u32 { bc_core.Pvr.vram_write32(base + j * 4u32, color)? }
+            surface(8u32, 0xE000_0000u32, 0x0080_0000u32, 0u32, 1.0f32, 1.0f32,
+                [0u32; 3], 0x0800_0000u32 | (base >> 3u32))?
+        }
+        bc_core.Pvr.reg_write(bc_runtime.PVR_STARTRENDER, 1u32)?
+    }
+}
+
+test "PVR2 debugger pauses, clamps call prefixes on CPU and Metal and frees previews on exit" {
+    provide { std.sys.MemFs, ui.WindowHost, MetalHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        let s = session(mut m)?
+        let w = ui.Window.open(1440.0f32, 900.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+        defer w.close()
+        inspect_frame(m)?
+        s.playing = true
+        update(mut s, mut m, Msg.ToggleDebug)
+        assert !s.playing && s.debug.active && s.debug.calls.len() == 16u64 && s.debug.triangles == 16u64
+        assert s.debug.texture == .Some(0u64) && s.debug.textures.len() == 16u64 && s.debug.max_calls.is_none()
+        s.sync_viewport(mut w)
+        assert !s.debug.preview.is_none() && !s.debug.changed
+        let full = s.viewport.rgba.clone()
+        update(mut s, mut m, Msg.StepDraw(-10i32))
+        assert s.debug.max_calls == .Some(6u32) && s.debug.texture == .Some(5u64)
+        update(mut s, mut m, Msg.StepDraw(-10i32))
+        assert s.debug.max_calls == .Some(1u32) && s.debug.texture == .Some(0u64)
+        let first: Vec<u8> = []
+        m.render_calls_into(1u32, mut first)
+        assert s.viewport.rgba == first && full != first
+        update(mut s, mut m, Msg.SelectTexture(8u64))
+        assert s.debug.texture == .Some(8u64) && s.debug.changed && s.debug.texture_scroll > 0.0f32
+        s.sync_viewport(mut w)
+        assert !s.debug.preview.is_none() && !s.debug.changed && s.viewport.rgba == first
+        update(mut s, mut m, Msg.SelectTexture(99u64))
+        assert s.debug.texture == .Some(8u64)
+        update(mut s, mut m, Msg.Scrub(.Some(100u32)))
+        assert s.debug.max_calls == .Some(16u32) && s.debug.draw_scroll > 0.0f32
+        update(mut s, mut m, Msg.Scrub(.None))
+        assert s.viewport.rgba == full && s.debug.max_calls.is_none()
+        update(mut s, mut m, Msg.StepDraw(1i32))
+        if gpu.is_live() {
+            update(mut s, mut m, Msg.SetMetal(true))
+            s.finish_metal(m, gpu)
+            assert s.metal && s.viewport.rgba == first
+        }
+        update(mut s, mut m, Msg.SetDebug(false))
+        s.finish_metal(m, gpu)
+        s.sync_viewport(mut w)
+        assert s.viewport.rgba == full && !s.debug.active && s.debug.max_calls.is_none()
+        assert s.debug.textures.is_empty() && s.debug.preview.is_none()
+        update(mut s, mut m, Msg.SetDebug(true))
+        s.debug.sync(mut w)
+        // A pending STARTRENDER can present the same revision once.
+        update(mut s, mut m, Msg.StepFrame)
+        update(mut s, mut m, Msg.StepFrame)
+        s.debug.sync(mut w)
+        assert s.debug.active && s.debug.max_calls.is_none() && s.debug.preview.is_none()
+    }
+}
+
+test "PVR2 switch, steppers, scrollable rows and Command-D route through the window" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let rig = Rig { state: StudioState.demo(mut m, 1240.0f32, 760.0f32)? }
+        let w = ui.Window.open(1240.0f32, 760.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+        defer w.close()
+        let scene = ui.Scene.open<Msg>(4096u64, 1240.0f32, 760.0f32)
+        defer scene.close()
+        scene.prefer(.Instant)
+        inspect_frame(m)?
+        for _ in 0u64..2u64 { let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) }) }
+        let code = node(["root", "page", "body", "workbench", "columns", "code"])
+        click(mut scene, mut w, mut rig, mut m, code.child("head").child("switcher").child("view").child("PVR2"))
+        assert rig.state.debug.active
+        let controls = code.child("scrub").child("buttons").child("track")
+        click(mut scene, mut w, mut rig, mut m, controls.child("+1"))
+        assert rig.state.debug.max_calls == .Some(1u32)
+        let draws = code.child("draws").child("list")
+        let textures = code.child("textures").child("items").child("list")
+        for (id, offset) in [(draws, 48.0f32), (textures, 85.0f32)] {
+            let .Some(bounds) = scene.rect_of(id) else { assert false; return }
+            let x = bounds.x + 100.0f32
+            let y = bounds.y + offset
+            send(mut scene, mut w, mut rig, mut m, .Move { x, y })
+            send(mut scene, mut w, mut rig, mut m, .Down { x, y })
+            send(mut scene, mut w, mut rig, mut m, .Up { x, y })
+            send(mut scene, mut w, mut rig, mut m, .Wheel { x, y, dy: 60.0f32 })
+        }
+        assert rig.state.debug.max_calls == .Some(2u32) && rig.state.debug.texture == .Some(2u64)
+        assert rig.state.debug.texture_scroll == 60.0f32 && rig.state.debug.draw_scroll == 60.0f32
+        click(mut scene, mut w, mut rig, mut m, controls.child("All"))
+        assert rig.state.debug.max_calls.is_none()
+        send(mut scene, mut w, mut rig, mut m, .Key { key: .Char { ch: 100u32 }, mods: ui.Mods { cmd: true } })
+        assert !rig.state.debug.active && scene.rect_of(code.child("listing")).is_some()
     }
 }

@@ -49,6 +49,14 @@ pub enum Msg {
     SetScale(u8)
     SetFps(u16)
     SetWireframe(bool)
+    ToggleDebug
+    SetDebug(bool)
+    Scrub(Option<u32>)
+    StepDraw(i32)
+    SelectTexture(u64)
+    ScrollDraws(f32)
+    ScrollTextures(f32)
+    Relift
     ToggleGuards
     PathChanged(str)
     FilterChanged(str)
@@ -71,7 +79,7 @@ pub enum Msg {
 // Messages after which the keyboard belongs to the guest again. Their sender
 // is a finished text field or a node that this message removes.
 fn returns_to_pad(msg: Msg) -> bool {
-    msg is .ToggleControls | .EscapeControls | .FocusPad | .ToggleTheater | .OpenPath | .Browse | .GoTo(_) | .Select(_)
+    msg is .ToggleDebug | .SetDebug(_) | .ToggleControls | .EscapeControls | .FocusPad | .ToggleTheater | .OpenPath | .Browse | .GoTo(_) | .Select(_)
 }
 
 pub struct CpuSnapshot {
@@ -109,12 +117,15 @@ pub struct FunctionList {
 
 pub struct StudioState {
     pub program: Program
+    debug: PvrDebug = PvrDebug {}
     pub listing: Listing = Listing {}
     pub selected: u64 = 0u64
     pub filter: str = ""
     pub path: str = ""
     // Keep the mounted source independent of edits to the Open field.
     disc_path: str = ""
+    traced: Vec<u32> = []
+    boot_traced: bool = false
     pub show_guards: bool = false
     pub playing: bool = false
     /// Guest frames completed since reset, including skipped presentations.
@@ -252,13 +263,14 @@ pub fn StudioState.notify(mut s: StudioState, tone: NoticeTone, move text: str) 
 
 // Pulls registers, console and pixels out of the machine for display.
 fn StudioState.refresh(mut s: StudioState, m: bc_runtime.DreamcastMachine, force: bool = true) {
-    if s.needs_cpu_pixels(m, force) { m.render_into(mut s.viewport.rgba) }
+    if s.needs_cpu_pixels(m, force) { s.software_frame(m) }
 }
 
 fn StudioState.needs_cpu_pixels(mut s: StudioState, m: bc_runtime.DreamcastMachine, force: bool) -> bool {
     s.telemetry(m)
     let revision = m.video_revision()
     if !force && revision == s.viewport.source { return false }
+    if s.debug.active && revision != s.viewport.source { s.debug.capture(m) }
     s.viewport.source = revision
     let size = bc_runtime.frame_size(m.enhancements)
     s.viewport.w = size.width
@@ -422,6 +434,9 @@ pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, 
     std.mem.swap(mut m, mut next)
     s.saved_frames = [.None; 5]
     s.cut_sound()
+    if s.debug.active { s.debug = PvrDebug { preview: s.debug.preview, changed: true } }
+    s.traced = []
+    s.boot_traced = false
     s.program = move program
     s.refresh_slots()
     s.rewind = RewindRing {}
@@ -482,6 +497,7 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
             s.hover = .None
         }
         .TogglePlay => {
+            s.set_debug(m, false)
             if s.fault is .Some(_) {
                 s.notice = .None
                 s.reboot(mut m)
@@ -522,6 +538,14 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
         .SetScale(scale) => s.set_enhancements(mut m, bc_core.Enhancements { res_scale: scale, ..s.enhancements })
         .SetFps(fps) => s.set_enhancements(mut m, bc_core.Enhancements { fps_cap: fps, ..s.enhancements })
         .SetWireframe(on) => s.set_enhancements(mut m, bc_core.Enhancements { wireframe: on, ..s.enhancements })
+        .ToggleDebug => s.set_debug(m, !s.debug.active)
+        .SetDebug(active) => s.set_debug(m, active)
+        .Scrub(limit) => s.scrub(m, limit)
+        .StepDraw(by) => s.step_draw(m, by)
+        .SelectTexture(i) => s.debug.select_texture(i, Layout.of(s.width, s.height).debug_sizes().textures)
+        .ScrollDraws(top) => s.debug.draw_scroll = top
+        .ScrollTextures(top) => s.debug.texture_scroll = top
+        .Relift => s.relift(m)
         .ToggleGuards => {
             s.show_guards = !s.show_guards
             s.measure_code()
@@ -564,11 +588,68 @@ fn StudioState.export(mut s: StudioState, m: bc_runtime.DreamcastMachine, target
         s.notify(.Failure, ExportError.NoToolkit.text())
         return
     }
-    let done = export_project(s.program, m.ram, target, s.export_root, toolkit, s.disc_path) catch {
+    let done = export_project(s.program, m.ram, target, s.export_root, toolkit, s.disc_path, s.traced) catch {
         err => {
             s.notify(.Failure, err.text())
             return
         }
     }
     s.notify(.Success, "Exported ${plural(done.files, "file", "files")} to ${done.dir}. Run build.sh there to compile.")
+}
+
+// Trace a disposable copy so the button never advances the guest, mixer,
+// rewind history or VMU. Discover against the original, frozen RAM.
+fn StudioState.relift(mut s: StudioState, m: bc_runtime.DreamcastMachine) needs { std.sys.Fs } {
+    let sample = bc_runtime.DreamcastMachine.new()
+    defer sample.release()
+    if !s.disc_path.is_empty() {
+        sample.attach_disc_path(s.disc_path) catch { _ => {
+            s.notify(.Failure, ExportError.DiscTrace.text())
+            return
+        } }
+    }
+    sample.load_state(m.save_state()) catch { err => {
+        s.notify(.Failure, if err is .DiscMismatch { "The disc changed since opening" } else { "Could not snapshot the current guest for tracing" })
+        return
+    } }
+    let seeds = bc_cli.trace_disc_calls(mut sample, 8u64, .None, 16384u64) catch { trap => {
+        s.notify(.Failure, trap_text(trap))
+        return
+    } }
+    // A packed executable may have erased its boot code by now. Include
+    // early loader transfers once, so the current menu is not the only root.
+    let boot_frames = 40u64
+    let traced_boot = false
+    if !s.disc_path.is_empty() && s.frame > 0u64 && !s.boot_traced {
+        sample.load_binary(s.program.image) catch { trap => {
+            s.notify(.Failure, trap_text(trap))
+            return
+        } }
+        let boot: Option<Vec<u32>> = try bc_cli.trace_disc_calls(mut sample, std.num.min(boot_frames, s.frame), .None, 16384u64)
+        if boot is .Some(roots) {
+            seeds.append_copy(roots)
+            traced_boot = s.frame >= boot_frames
+        }
+    }
+    seeds.append_copy(s.traced)
+    seeds.sort()
+    seeds.dedup()
+    let graph = bc_lift.recover_from_ram(s.program.image, m.ram, seeds) catch { trap => {
+        s.notify(.Failure, trap_text(trap))
+        return
+    } }
+    if graph.functions.is_empty() {
+        s.notify(.Failure, ExportError.NoFunctions.text())
+        return
+    }
+    let pc = if s.selected < s.program.graph.functions.len() { s.program.graph.functions[s.selected].entry_pc } else { m.cpu.pc }
+    s.traced = move seeds
+    s.boot_traced = s.boot_traced || traced_boot
+    s.program = Program.index(s.program.image.clone(), move graph)
+    s.hover = .None
+    s.filter_functions()
+    let index = s.program.function_at(m.cpu.pc) ?? s.program.function_at(pc) ?? 0u64
+    s.select(index, m)
+    let n = s.program.lifted_tenths()
+    s.notify(.Success, "Re-lifted ${plural(s.program.graph.functions.len(), "function", "functions")} (${n / 10u64}.${n % 10u64}%) from live RAM")
 }

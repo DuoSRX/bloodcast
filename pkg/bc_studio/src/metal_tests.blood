@@ -2,7 +2,7 @@ namespace bc_studio
 
 // Drive the real TA so the reference uses the runtime's rasterizer, including
 // strip winding, half-open tile clips and ISP ordering.
-priv fn surface(pcw: u32, isp: u32, tsp: u32, color: u32, z: f32 = 1.0f32, z1: f32 = 1.0f32,
+fn surface(pcw: u32, isp: u32, tsp: u32, color: u32, z: f32 = 1.0f32, z1: f32 = 1.0f32,
     offsets: [u32; 3] = [0u32; 3], tcw: u32 = 0x0800_0000u32)
     needs { bc_core.Pvr } fails { bc_core.GuestTrap }
 {
@@ -451,5 +451,125 @@ test "Metal external scanout matches RGBA uploads, supports resize and returns t
         s.sync_window(mut w, m, gpu)
         assert !s.viewport.image.is_external() && !s.viewport.image.is_none()
         assert s.viewport.rgba == m.framebuffer_rgba()
+    }
+}
+
+test "Metal autosort resolves intersecting translucent triangles per pixel and preserves submission ties" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let pixels: Vec<u8> = []
+        provide { bc_runtime.Pvr.Live(m.rt) } {
+            // Equal minimum depth and identical material merge both into
+            // one draw. Red is nearer on the left, blue on the right.
+            surface(0x0200_0000u32, 0xC400_0000u32, 0x9490_0000u32, 0x80FF_0000u32, 3.0f32, 1.0f32)?
+            surface(0x0200_0000u32, 0xC400_0000u32, 0x9490_0000u32, 0x8000_00FFu32, 1.0f32, 3.0f32)?
+            bc_core.Pvr.reg_write(bc_runtime.PVR_STARTRENDER, 1u32)?
+            let scene = m.extract_gpu_scene()
+            assert scene.calls.len() == 1u64 && scene.translucent_autosort
+            assert gpu.render(scene, mut pixels) && gpu.sorted()
+            assert std.bytes.load_u32_le(pixels, 32u64) == 0xFF40_0080u32
+            assert std.bytes.load_u32_le(pixels, 384u64) == 0xFF80_0040u32
+            scene.translucent_autosort = false
+            assert gpu.render(scene, mut pixels) && !gpu.sorted()
+            assert std.bytes.load_u32_le(pixels, 32u64) == 0xFF80_0040u32
+            // Even with ISP Z writes enabled, autosort must retain the
+            // farther fragment until resolve, whichever was drawn first.
+            scene.translucent_autosort = true
+            scene.calls[0].isp = 0xC000_0000u32
+            assert gpu.render(scene, mut pixels) && gpu.sorted()
+            assert std.bytes.load_u32_le(pixels, 32u64) == 0xFF40_0080u32
+            assert std.bytes.load_u32_le(pixels, 384u64) == 0xFF80_0040u32
+            for n in [4u64, 17u64] {
+                // More than two equal layers exercises the spill list and
+                // its reverse links. At 17 we must replay the whole draw.
+                for i in 0u64..n {
+                    let color = if i + 1u64 == n { 0xFF00_FF00u32 } else { 0xFFFF_0000u32 }
+                    surface(0x0200_0000u32, 0xC400_0000u32, 0x2090_0000u32, color)?
+                }
+                bc_core.Pvr.reg_write(bc_runtime.PVR_STARTRENDER, 1u32)?
+                assert gpu.present(m, mut pixels) && gpu.sorted() == (n <= 16u64)
+                assert std.bytes.load_u32_le(pixels, 32u64) == 0xFF00_FF00u32
+            }
+        }
+    }
+}
+
+test "Metal autosort rejects hidden layers and applies each fragment's blend factors" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let pixels: Vec<u8> = []
+        provide { bc_runtime.Pvr.Live(m.rt) } {
+            for src in 0u32..8u32 {
+                let dst = 7u32 - src
+                let mode = (src << 29u32) | (dst << 26u32) | 0x0090_0000u32
+                // Green is behind the opaque surface. Only the last two
+                // translucent fragments contribute, each with its own TSP.
+                surface(0u32, 0xE000_0000u32, 0x0090_0000u32, 0x7C40_1080u32, 2.0f32, 2.0f32)?
+                surface(0x0200_0000u32, 0xC000_0000u32, 0x2090_0000u32, 0xFF00_FF00u32)?
+                surface(0x0200_0000u32, 0xC000_0000u32, 0x9490_0000u32, 0x80A0_2080u32, 3.0f32, 3.0f32)?
+                surface(0x0200_0000u32, 0xC000_0000u32, mode, 0x8080_4020u32, 4.0f32, 4.0f32)?
+                check_pixels(m, gpu, mut pixels)?
+                assert gpu.sorted()
+            }
+        }
+    }
+}
+
+test "Metal bump angles and K1 K2 K3 Q agree with the CPU and consume the offset" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let pixels: Vec<u8> = []
+        provide { bc_runtime.Pvr.Live(m.rt) } {
+            bc_core.Pvr.reg_write(bc_runtime.PVR_FOG_COL_VERT, 0xFFFF_0000u32)?
+            for sr in [0x0040u32, 0x5580u32, 0xFF40u32] {
+                for i in 0u32..32u32 { bc_core.Pvr.vram_write32(i * 4u32, sr | (sr << 16u32))? }
+                surface(0x0200_000Eu32, 0xC000_0000u32, 0x9458_0040u32, 0xFF00_FF00u32,
+                    1.0f32, 1.0f32, [0u32, 0u32, 0x2040_8040u32], 0x2000_0000u32)?
+                check_pixels(m, gpu, mut pixels)?
+                assert pixels[0] == 0u8 && pixels[2] == 0u8
+                if sr == 0xFF40u32 { assert pixels[1] == 96u8 }
+            }
+        }
+    }
+}
+
+test "Metal samples every uploaded mip level with D adjustment and reuses the chain" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let pixels: Vec<u8> = []
+        provide { bc_runtime.Pvr.Live(m.rt) } {
+            surface(8u32, 0xC000_0000u32, 0x0080_0400u32, 0u32, 1.0f32, 1.0f32, [0u32; 3], 0x8800_0000u32)?
+            bc_core.Pvr.reg_write(bc_runtime.PVR_STARTRENDER, 1u32)?
+        }
+        let scene = m.extract_gpu_scene()
+        assert scene.textures[0].mip_levels.len() == 3u64
+        for i in 0u64..3u64 {
+            let level = scene.textures[0].mip_levels[i].len()
+            scene.textures[0].mip_levels[i] = std.Vec.filled<u8>(level, (i.to_u8() + 1u8) * 64u8)
+        }
+        // Four texels per pixel at neutral bias, one at D=1.
+        for v in mut scene.vertices { v.u = v.u * 64.0f32; v.v = v.v * 64.0f32 }
+        for i in 0u64..4u64 {
+            scene.calls[0].mip_d_adjust = 1u8 << i.to_u8()
+            assert gpu.render(scene, mut pixels)
+            assert pixels[0] == i.to_u8() * 64u8
+            assert gpu.uploads() == (if i == 0u64 { 1u32 } else { 0u32 })
+        }
     }
 }

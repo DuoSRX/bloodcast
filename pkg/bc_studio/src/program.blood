@@ -28,6 +28,11 @@ pub fn Program.load(move image: bc_core.BinaryImage, mut m: bc_runtime.Dreamcast
 {
     m.load_binary(image)?
     let graph = bc_lift.recover_program(image, m.ram)?
+    Program.index(move image, move graph)
+}
+
+// Keep the boot image intact even when the guest has replaced its code.
+fn Program.index(move image: bc_core.BinaryImage, move graph: bc_core.ProgramGraph) -> Program {
     let names = std.Map.new<u32, str>()
     for sym in image.symbols {
         if sym.name.len() > 0u64 { names.insert(sym.addr, sym.name.clone()) }

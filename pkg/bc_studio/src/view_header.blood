@@ -23,7 +23,8 @@ priv fn binary_badge(mut v: ui.View<Msg>, s: StudioState) {
     v.col("binary", ui.Box { w: .Hug, h: .Hug, gap: 3.0f32 }) { mut v =>
         write(mut v, "name", s.program.image.name, TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
         v.row("facts", ui.Box { w: .Hug, h: .Hug, gap: 8.0f32, align: .Center }) { mut v =>
-            write(mut v, "format", s.program.format_label(), MUTED, sans(PT_SMALL))
+            let chd = std.text.ascii_lower_str(s.disc_path).ends_with(".chd")
+            write(mut v, "format", if chd { "CHD disc" } else { s.program.format_label() }, MUTED, sans(PT_SMALL))
             write(mut v, "entry", "entry ${address(s.program.image.entry_pc)}", MUTED, mono(PT_CODE))
         }
     }

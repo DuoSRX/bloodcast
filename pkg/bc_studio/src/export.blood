@@ -207,73 +207,28 @@ priv fn project_lock(toolkit: str, native: bool) -> str needs { std.sys.Fs } fai
     out.finish()
 }
 
-// Some titles load whole routines from the disc after boot. Sample slice
-// entries during an unassisted boot, including loop heads at poll probes.
-// Analyze only observed RAM pages outside the boot image. These bytes never
-// enter guest.bin: each emitted instruction still checks the live overlay.
-fn trace_overlays(mut m: bc_runtime.DreamcastMachine, image: bc_core.BinaryImage, mut graph: bc_core.ProgramGraph)
-    needs { std.sys.Fs } fails { bc_core.GuestTrap }
+// A disc can unpack code anywhere in RAM. Recover against the same
+// post-trace bytes the CPU saw. Only the initial segments enter guest.bin.
+fn trace_program(mut m: bc_runtime.DreamcastMachine, image: bc_core.BinaryImage, live: Vec<u32>)
+    -> (bc_core.ProgramGraph, Vec<u32>) needs { std.sys.Fs } fails { bc_core.GuestTrap }
 {
-    let heads = std.Set.new<u32>()
-    let pages = std.Set.new<u32>()
-    let visits = std.Vec.zeroed_u8(bc_core.RAM_SIZE / 2u64)
-    m.set_pad(0u8, bc_core.PadState {})
-    for _ in 0u64..300u64 {
-        let result: Option<bc_core.StepExit> = try m.step_disc_frame_lifted(3333334u64, { mut cpu, mut _ram, limit, _probe =>
-            let pc = cpu.pc
-            if limit >= 256u64 && heads.len() < 512u64 && bc_core.classify_addr(pc) is .MainRam { .. } {
-                // Don't let one-off startup paths exhaust the recovery budget.
-                let index = (pc & bc_core.RAM_MASK).to_u64() / 2u64
-                if visits[index] == 127u8 {
-                    let covered = for seg in image.segments {
-                        if pc.wrapping_sub(seg.vaddr).to_u64() < seg.data.len() { break true }
-                    } else { false }
-                    let page = pc & 0xFFFF_C000u32
-                    if !covered && (pages.len() < 16u64 || pages.contains(page)) {
-                        let _ = pages.insert(page)
-                        let _ = heads.insert(pc)
-                    }
-                }
-                visits[index] = visits[index].saturating_add(1u8)
-            }
-            bc_core.StepExit.FallbackInterp { pc }
-        }, true)
-        if result is .None | .Some(.Halt) | .Some(.Trap { .. }) { break }
-        let _ = m.mix_audio_frames(800u64)
-    }
-    if heads.is_empty() { return }
-    // Indirect callers can enter an overlay between two sample points.
-    // Trace a short interval there, bounded to the same sampled pages.
-    let calls: Option<Vec<u32>> = try bc_cli.trace_disc_calls(mut m, 4u64, .None, 512u64)
-    if calls is .Some(targets) {
-        for pc in targets {
-            if pages.contains(pc & 0xFFFF_C000u32) { let _ = heads.insert(pc) }
-        }
-    }
-    let overlay = bc_core.BinaryImage { name: "overlay", entry_pc: heads.items_view()[0], format: .RawBin }
-    for page in pages.items_view() {
-        let offset = (page & bc_core.RAM_MASK).to_u64()
-        overlay.segments.push(bc_core.Segment { name: "overlay", vaddr: page, mem_size: 16384u32,
-            executable: true, data: m.ram.data.slice(offset, offset + 16384u64) })
-    }
-    let extra = bc_lift.recover_program_with_seeds(overlay, m.ram, heads.items_view(), 512u64)?
-    graph.functions.append_move(move extra.functions)
+    let seeds = bc_cli.trace_disc_calls(mut m, 600u64, .Some(80u64), 16384u64)?
+    seeds.append_copy(live)
+    seeds.sort()
+    seeds.dedup()
+    let graph = bc_lift.recover_from_ram(image, m.ram, seeds)?
+    (move graph, move seeds)
 }
 
-// Trace only at export time, on a fresh machine. Reboot before lifting so
-// guards refer to the packaged executable, even if the guest rewrote RAM.
-priv fn disc_source(image: bc_core.BinaryImage, path: str, ns: str, mut w: Writer) -> str
+priv fn disc_source(image: bc_core.BinaryImage, path: str, ns: str, mut w: Writer, live: Vec<u32>) -> str
     needs { std.sys.Fs } fails { ExportError }
 {
     let m = bc_runtime.DreamcastMachine.new()
     defer m.release()
     m.load_binary(image) catch { _ => fail .DiscTrace }
-    m.attach_gdi(path) catch { _ => fail .DiscTrace }
-    let seeds = bc_cli.trace_disc_calls(mut m, 120u64, .Some(80u64), 4096u64) catch { _ => fail .DiscTrace }
-    m.load_binary(image) catch { _ => fail .DiscTrace }
-    let graph = bc_lift.recover_program_with_seeds(image, m.ram, seeds) catch { _ => fail .DiscTrace }
+    m.attach_disc_path(path) catch { _ => fail .DiscTrace }
+    let (graph, seeds) = trace_program(mut m, image, live) catch { _ => fail .DiscTrace }
     if graph.functions.is_empty() { fail .NoFunctions }
-    trace_overlays(mut m, image, mut graph) catch { _ => fail .DiscTrace }
     w.put("disc.path", path)?
     w.put("seeds.txt", bc_lift.format_seed_file(seeds))?
     bc_lift.emit_compact(graph, "$ns.lifted", true)
@@ -312,7 +267,7 @@ priv fn Writer.lifted(mut w: Writer, source: str, ns: str) needs { std.sys.Fs } 
     }
 }
 
-pub fn export_project(program: Program, ram: bc_core.GuestRam, target: ExportTarget, root: str, toolkit: str, disc_path: str = "")
+pub fn export_project(program: Program, ram: bc_core.GuestRam, target: ExportTarget, root: str, toolkit: str, disc_path: str = "", live: Vec<u32> = [])
     -> ExportResult needs { std.sys.Fs } fails { ExportError }
 {
     let disc = target == ExportTarget.Native && program.image.format is .GdiDisc
@@ -324,7 +279,7 @@ pub fn export_project(program: Program, ram: bc_core.GuestRam, target: ExportTar
     let native = target == ExportTarget.Native
     let packed: Vec<u8> = []
     let guest = guest_source(program.image, ns, title, mut packed)
-    let source = if disc { disc_source(program.image, disc_path, ns, mut w)? }
+    let source = if disc { disc_source(program.image, disc_path, ns, mut w, live)? }
         else if native { bc_lift.emit_compact(program.graph, "$ns.lifted", true) }
         else { bc_lift.emit_program(program.graph, ram, "$ns.lifted") }
     w.clear_generated()?

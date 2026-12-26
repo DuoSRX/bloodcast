@@ -125,12 +125,15 @@ priv fn code_row(mut v: ui.View<Msg>, s: StudioState, row: CodeRow, index: u64, 
 
 priv fn code_head(mut v: ui.View<Msg>, s: StudioState, func: bc_core.FunctionIr, roomy: bool) {
     v.row("head", ui.Box { h: fixed(CODE_HEAD_H), gap: 8.0f32, align: .Center, pad: ui.Insets { left: 14.0f32, right: 9.0f32 } }) { mut v =>
+        mode_switch(mut v, false)
         write(mut v, "name", func.name, TEXT, sans(14.0f32, ui.FACE_SEMIBOLD))
-        write(mut v, "entry", address(func.entry_pc), MUTED, mono(PT_CODE))
-        if func.has_indirect_jump { chip(mut v, "switch", "Jump table", AMBER) }
-        if func.has_unresolved { chip(mut v, "open", "Unresolved call", RUBY) }
+        if roomy || !(func.has_unresolved || func.has_indirect_jump) {
+            write(mut v, "entry", address(func.entry_pc), MUTED, mono(PT_CODE))
+        }
+        if func.has_indirect_jump && (roomy || !func.has_unresolved) { chip(mut v, "switch", "Jump table", AMBER) }
+        if func.has_unresolved { chip(mut v, "open", if roomy { "Unresolved call" } else { "Unresolved" }, RUBY) }
         gap(mut v, "space")
-        if roomy { write(mut v, "size", "${plural(s.listing.instructions, "instruction", "instructions")}  →  ${plural(s.listing.source_lines, "line", "lines")}", MUTED, sans(PT_SMALL)) }
+        if roomy && !func.has_indirect_jump && !func.has_unresolved { write(mut v, "size", "${plural(s.listing.instructions, "instruction", "instructions")}  →  ${plural(s.listing.source_lines, "line", "lines")}", MUTED, sans(PT_SMALL)) }
         v.row("mode", ui.Box { w: fixed(132.0f32), h: .Hug }) { mut v =>
             segmented(mut v, "guards", { mut v =>
                 segment(mut v, "Compact", !s.show_guards, Msg.ToggleGuards)
@@ -154,14 +157,16 @@ pub fn code_card(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
     let width = at.code_w - 2.0f32
     let card = v.style(panel_style())
     v.col("code", ui.Box { style: card, w: fixed(at.code_w), h: .Fill }) { mut v =>
+        if s.debug.active { pvr_inspector(mut v, s, at); return }
         if s.selected >= s.program.graph.functions.len() {
+            v.row("head", ui.Box { h: fixed(CODE_HEAD_H), align: .Center, pad: ui.Insets.xy(12.0f32, 0.0f32) }) { mut v => mode_switch(mut v, false) }
             v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0f32 }) { mut v =>
                 write(mut v, "title", "No code recovered", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
                 write(mut v, "hint", "The entry point is outside every executable segment.", MUTED, sans(PT_BODY))
             }
             return
         }
-        code_head(mut v, s, s.program.graph.functions[s.selected], width >= 640.0f32)
+        code_head(mut v, s, s.program.graph.functions[s.selected], width >= 700.0f32)
         let advance = v.measure_text("0000000000000000", mono(PT_CODE)) / 16.0f32
         let m = at.code_metrics(advance)
         horizontal_rule(mut v, "rule")

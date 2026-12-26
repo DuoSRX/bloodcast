@@ -1,0 +1,133 @@
+namespace bc_studio
+
+// Capture the complete lists once. Scrubbing never replaces them with the
+// prefix being displayed. Vertices and direct scanout pixels stay transient.
+struct PvrDebug {
+    active: bool = false
+    calls: Vec<bc_runtime.GpuDrawCall> = []
+    textures: Vec<bc_runtime.GpuTexture> = []
+    triangles: u64 = 0u64
+    counts: [u32; 4] = [0u32; 4]
+    direct: bool = false
+    autosort: bool = false
+    sorted: bool = false
+    fog: u32 = 0u32
+    vertex_fog: u32 = 0u32
+    density: f32 = 0.0f32
+    clamp_min: u32 = 0u32
+    clamp_max: u32 = 0u32
+    max_calls: Option<u32> = .None
+    texture: Option<u64> = .None
+    preview: ui.ImageId = ui.ImageId.none()
+    changed: bool = false
+    draw_rows: RowTops = RowTops {}
+    texture_rows: RowTops = RowTops {}
+    draw_scroll: f32 = 0.0f32
+    texture_scroll: f32 = 0.0f32
+}
+
+fn list_index(list: u8) -> u64 {
+    match list { 0u8 => 0u64, 4u8 => 1u64, 2u8 => 2u64, _ => 3u64 }
+}
+
+fn PvrDebug.capture(mut d: PvrDebug, m: bc_runtime.DreamcastMachine) {
+    let scene = m.extract_gpu_scene()
+    let frame = PvrDebug {
+        active: true, changed: true, preview: d.preview,
+        autosort: scene.translucent_autosort, direct: scene.direct_fb.is_some(),
+        fog: scene.fog_col_ram, vertex_fog: scene.fog_col_vert, density: scene.fog_density,
+        clamp_min: scene.fog_clamp_min, clamp_max: scene.fog_clamp_max,
+        calls: std.mem.replace(mut scene.calls, []), textures: std.mem.replace(mut scene.textures, [])
+    }
+    for c in frame.calls {
+        let i = list_index(c.list_type)
+        frame.counts[i] = frame.counts[i] + 1u32
+        frame.triangles = frame.triangles + c.vertex_count.to_u64() / 3u64
+        frame.draw_rows.push(DRAW_H)
+    }
+    for _ in frame.textures { frame.texture_rows.push(TEX_H) }
+    if !frame.textures.is_empty() { frame.texture = .Some(0u64) }
+    d = move frame
+}
+
+fn StudioState.set_debug(mut s: StudioState, m: bc_runtime.DreamcastMachine, active: bool) {
+    if active == s.debug.active { return }
+    if active {
+        s.playing = false
+        s.theater = false
+        s.measured_fps = 0u64
+        s.release_pad()
+        s.cut_sound()
+        // A new video revision is captured by refresh below.
+        s.debug.active = true
+        if m.video_revision() == s.viewport.source { s.debug.capture(m) }
+    } else {
+        // Keep the old handle until the owning window can release it.
+        s.debug = PvrDebug { preview: s.debug.preview, changed: true }
+    }
+    s.refresh(m)
+}
+
+fn PvrDebug.select_texture(mut d: PvrDebug, i: u64, height: f32) {
+    if i >= d.textures.len() { return }
+    if d.texture != .Some(i) {
+        d.texture = .Some(i)
+        d.changed = true
+    }
+    d.texture_scroll = d.texture_rows.reveal(i, d.texture_scroll, height)
+}
+
+// None renders the full frame. A selected row K includes its own geometry.
+fn StudioState.scrub(mut s: StudioState, m: bc_runtime.DreamcastMachine, limit: Option<u32>) {
+    if !s.debug.active || s.debug.calls.is_empty() { return }
+    let next: Option<u32> = .None
+    if limit is .Some(n) {
+        let count = std.num.clamp(n, 1u32, s.debug.calls.len().to_u32())
+        next = .Some(count)
+        let i = count.to_u64() - 1u64
+        let sizes = Layout.of(s.width, s.height).debug_sizes()
+        s.debug.draw_scroll = s.debug.draw_rows.reveal(i, s.debug.draw_scroll, sizes.draw)
+        let tex = s.debug.calls[i].tex_index
+        if tex >= 0i32 { s.debug.select_texture(tex.to_u64(), sizes.textures) }
+    }
+    if next == s.debug.max_calls { return }
+    s.debug.max_calls = next
+    s.refresh(m)
+}
+
+fn StudioState.step_draw(mut s: StudioState, m: bc_runtime.DreamcastMachine, by: i32) {
+    let n = s.debug.calls.len().to_u32()
+    let start = s.debug.max_calls ?? if by < 0i32 { n } else { 0u32 }
+    let limit = std.num.clamp(start.to_i64() + by.to_i64(), 0i64, n.to_i64())
+    s.scrub(m, .Some(limit.to_u32()))
+}
+
+// Window images use linear filtering. Expand tiny textures at an integer
+// ratio first so individual texels stay visible, even on a Retina display.
+priv fn upload_preview(mut w: ui.Window, id: ui.ImageId, t: bc_runtime.GpuTexture) -> ui.ImageId needs { ui.WindowHost } {
+    let side = std.num.max(t.width, t.height)
+    if side > 0u32 && side <= 128u32 {
+        let scale = 512u32 / side
+        let src = image.Image { w: t.width, h: t.height, pixels: t.rgba.clone() }
+        let bigger: Option<image.Image> = try image.resample(src, t.width * scale, t.height * scale, .Nearest)
+        if bigger is .Some(b) { return w.replace_image(id, b.pixels, b.w.to_u64(), b.h.to_u64()) }
+    }
+    w.replace_image(id, t.rgba, t.width.to_u64(), t.height.to_u64())
+}
+
+fn PvrDebug.sync(mut d: PvrDebug, mut w: ui.Window) needs { ui.WindowHost } {
+    if !d.changed { return }
+    if d.texture is .Some(i) {
+        d.preview = upload_preview(mut w, d.preview, d.textures[i])
+    } else if !d.preview.is_none() {
+        w.release_image(d.preview)
+        d.preview = ui.ImageId.none()
+    }
+    d.changed = false
+}
+
+fn StudioState.software_frame(mut s: StudioState, m: bc_runtime.DreamcastMachine) {
+    s.debug.sorted = false
+    if s.debug.max_calls is .Some(limit) { m.render_calls_into(limit, mut s.viewport.rgba) }
+    else { m.render_into(mut s.viewport.rgba) }
+}

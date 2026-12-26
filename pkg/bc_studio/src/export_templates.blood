@@ -578,7 +578,7 @@ The app saves `@NS@.vmu` and `@NS@.bcss` in
 - `src/guest.blood` and `guest.bin` hold the original segments.
 - `vendor/` holds the Bloodcast runtime this project builds against.
 - `./@NS@ --snapshot 60 frame.png` runs 60 frames without a window.
-- For GDI builds, keep the original tracks with their descriptor. Update
+- For disc builds, keep the original CHD or GDI and its tracks. Update
   `disc.path` and run `sh build.sh` again if the disc moves. The original
   tracks stay outside the app. `seeds.txt` lists the traced call targets.
 

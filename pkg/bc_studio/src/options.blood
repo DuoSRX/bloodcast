@@ -9,8 +9,11 @@ Opens an .elf, .bin, .gdi or .chd file, or the built-in demo guest when none is 
   --width <points>          frame width, 1240 or more, default 1440
   --height <points>         frame height, 760 or more, default 900
   --dpr <1|2>               pixels per point in the PNG, default 2
+  --bench-metal <count>     time this many guest frames and Metal renders after warm-up
   --frames <count>          guest frames to run before rendering, default 60
   --press-start <frame>     press Start for four frames, repeatable in headless mode
+  --pvr                     pause and inspect the PVR2 frame
+  --relift                  trace and recover from live RAM before headless rendering
   --function <name>         function to open in the split view
   --controls                show the input bindings dialog
   --theater                 fill the window with the player and controls
@@ -32,11 +35,14 @@ pub struct Options {
     pub width: f32 = 1440.0f32
     pub height: f32 = 900.0f32
     pub retina: bool = true
+    pub bench: u64 = 0u64
     pub frames: u64 = 60u64
     pub press_start: Vec<u64> = []
     pub function: Option<str> = .None
     pub controls: bool = false
     pub theater: bool = false
+    pub pvr: bool = false
+    pub relift: bool = false
     pub full: bool = false
     pub scale: Option<u8> = .None
     pub widescreen: bool = false
@@ -88,6 +94,8 @@ pub fn parse_options(args: Vec<str>) -> Options fails { UsageError } {
             "--help" | "-h" => o.help = true
             "--controls" => o.controls = true
             "--theater" => o.theater = true
+            "--pvr" => o.pvr = true
+            "--relift" => o.relift = true
             "--full" => o.full = true
             "--widescreen" => o.widescreen = true
             "--crt" => o.crt = true
@@ -112,7 +120,7 @@ pub fn parse_options(args: Vec<str>) -> Options fails { UsageError } {
 priv fn takes_value(flag: str) -> bool {
     match flag {
         "--binary" | "--headless-render" | "--width" | "--height" | "--dpr" | "--frames" | "--function" | "--scale" | "--fps"
-            | "--export" | "--export-dir" | "--press-start" => true
+            | "--bench-metal" | "--export" | "--export-dir" | "--press-start" => true
         _ => false
     }
 }
@@ -124,6 +132,7 @@ priv fn Options.set(mut o: Options, flag: str, value: str) fails { UsageError } 
         "--width" => o.width = number(flag, value, 1240u32, 4096u32)?.to_f32()
         "--height" => o.height = number(flag, value, 760u32, 4096u32)?.to_f32()
         "--dpr" => o.retina = one_of(flag, value, [1u32, 2u32])? == 2u32
+        "--bench-metal" => o.bench = number(flag, value, 1u32, 100000u32)?.to_u64()
         "--frames" => o.frames = number(flag, value, 0u32, 100000u32)?.to_u64()
         "--press-start" => o.press_start.push(number(flag, value, 0u32, 100000u32)?.to_u64())
         "--function" => o.function = .Some(value.clone())

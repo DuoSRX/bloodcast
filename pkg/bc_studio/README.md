@@ -7,7 +7,9 @@ PVR2 runtime.
 ```sh
 blood build bc_studio.main --release -o /tmp/bc_studio
 /tmp/bc_studio                          # built-in demo guest
-/tmp/bc_studio path/to/game.gdi         # or an .elf, or a raw 1ST_READ.BIN
+/tmp/bc_studio path/to/game.gdi         # or a .chd, .elf or raw 1ST_READ.BIN
+/tmp/bc_studio game.chd --frames 300 --pvr
+/tmp/bc_studio game.chd --frames 300 --relift --headless-render lifted.png
 /tmp/bc_studio --theater               # start with the full-window player
 /tmp/bc_studio --headless-render studio.png --widescreen --wireframe
 /tmp/bc_studio --export native          # writes exports/<name>-native
@@ -34,6 +36,8 @@ blood build bc_studio.main --release -o /tmp/bc_studio
 | ⌘ L or F9 | Load from the selected slot |
 | ⌘ M | Mute or unmute. Minimize moves to ⇧ ⌘ M |
 | ⌘ ↑, ⌘ ↓ | Previous or next function |
+| ⌘ G | Trace and re-lift from current RAM |
+| ⌘ D | Switch between Code and the PVR2 inspector |
 | ⌘ O | Open a file |
 | ⌘ E | Export the native project |
 
@@ -55,12 +59,41 @@ Choose **Expand** in the viewport header to hide the workbench. Theater keeps
 playback, display settings and save states in the bottom bar. Choose **Studio**
 to return. You can also use `--theater` with `--headless-render`.
 
+## Inspecting a live guest
+
+Choose **Trace & Re-lift** after a game has unpacked its code. Studio traces
+eight frames on a copy of the guest and collects direct and indirect call
+targets and possible tail calls. For discs, it also samples up to 40 boot
+frames to find early loader transfers. Repeated traces accumulate targets
+until you open another guest. Studio rebuilds the coverage map, function
+list and split view from the current RAM without advancing the live guest.
+
+Choose **PVR2** to pause on the current frame. Select a draw to render
+through that row on either CPU or Metal. The step buttons move by one or
+ten draws. **All** restores the whole frame. The texture list always covers
+the entire frame, even while scrubbing. Select a texture to see its decoded
+base level. Stepping a frame refreshes the inspector when new video arrives.
+**Code** restores full rendering and stays paused. Play leaves the inspector.
+
 ## Rendering and saves
 
 On Apple Silicon, Studio uses Metal by default. The viewport badge shows
 the active renderer. Choose CPU or Metal in the right rail, or start with
 `--cpu-render`. Direct framebuffer display uses the runtime's scanout pixels.
 Studio switches to software rendering if Metal is unavailable.
+
+Metal samples the guest's mip levels with the per-draw LOD bias and shades
+bump textures using the polygon's offset color. In autosort mode, Metal
+sorts translucent fragments by reciprocal W at each pixel, preserving scene
+order for equal depths. It keeps two layers in tile memory and spills up to
+16 layers total per pixel into a pool capped at 128 MiB. Overflow replays
+the frame with direct blending. Active translucent modifier volumes,
+presorted scenes and wireframes also use the direct path.
+
+Use `--scale 4 --widescreen --frames 700 --bench-metal 180` to time
+180 guest frames after a 700-frame warm-up. The rate includes emulation,
+scene extraction, uploads and GPU completion. It excludes UI compositing,
+display pacing and pixel readback. The output counts frames using OIT.
 
 Choose **CRT** or start with `--crt` for a subtle RGB aperture grille, warm
 highlights and darker corners. The effect is drawn at the picture's size in
@@ -104,9 +137,9 @@ resetting or opening another binary drops whatever is queued. A guest that runs
 below full speed leaves gaps, which fade to silence. `--headless-render`, the
 exports and the tests never open an audio device.
 
-## Playing a GDI disc
+## Playing a GDI or CHD disc
 
-Open the descriptor with its track files in place. Studio reads the boot
+Open the CHD or the GDI descriptor with its track files in place. Studio reads the boot
 executable and streams later sectors on demand. Use Play to resume a paused
 guest. During startup, watch the SH-4 cycle count and the BIOS and sector
 counters above the serial log. Play after a fault restarts the guest.
@@ -133,10 +166,11 @@ The executable uses `./saves/` in the working directory. The app uses
 `~/Library/Application Support/Bloodcast/<name>/`. The build signs locally
 with an ad-hoc identity when `codesign` is available.
 
-For a native GDI export, Studio traces the first 120 frames on a separate
-machine at export time, pressing Start at frame 80. The recorded targets
-in `seeds.txt` guide control-flow recovery. The generated player reads the
-original descriptor path from `disc.path` and streams the original tracks.
+For a native disc export, Studio traces the first 600 frames on a separate
+machine, pressing Start at frame 80. It merges these targets with live traces
+in `seeds.txt` and recovers functions from the unpacked RAM. The player
+boots the original segments, reads the disc path from `disc.path` and
+streams the original disc.
 If you move the disc, update that file and rerun the build to refresh the app.
 Large lifts are split across multiple source files.
 
