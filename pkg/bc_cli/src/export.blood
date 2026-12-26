@@ -1,24 +1,40 @@
 namespace bc_cli
 
-// Embed only file-backed segment payloads. Fresh RAM supplies zeroed BSS.
+// Embed only file-backed segment payloads. The machine zeroes BSS and
+// installs the same BIOS vectors and boot registers as `run` and `trace`.
 // The generated host needs no input files and never re-runs CFG analysis.
 fn boot_source(image: bc_core.BinaryImage) -> str {
     let body = std.text.Builder.new()
     body.push_line("namespace game\n")
     body.push_line("fn boot(mut m: bc_runtime.DreamcastMachine) fails { bc_core.GuestTrap, std.Malformed } {")
-    body.push_line("    m.cpu = bc_core.CpuState.new(0x${hex(image.entry_pc)}u32)")
+    body.push_line("    let image = ${image_literal(image, "guest")}")
     for seg in image.segments {
+        body.push_line("    image.segments.push(${segment_literal(seg)})")
         let offset = 0u64
         while offset < seg.data.len() {
             let end = std.num.min(offset + 16384u64, seg.data.len())
-            let addr = hex(seg.vaddr + offset.to_u32())
             let encoded = std.enc.hex_str(seg.data[offset..end])
-            body.push_line("    m.ram.load_segment(0x${addr}u32, std.enc.hex_decode_vec(\"$encoded\")?)?")
+            body.push_line("    image.segments[image.segments.len() - 1u64].data.append_copy(std.enc.hex_decode_vec(\"$encoded\")?)")
             offset = end
         }
     }
+    body.push_line("    m.load_binary(image)?")
     body.push_line("}")
     body.finish()
+}
+
+fn image_literal(image: bc_core.BinaryImage, name: str) -> str {
+    let format = match image.format {
+        .GdiDisc => ".GdiDisc"
+        .Elf32Sh4 => ".Elf32Sh4"
+        .RawBin => ".RawBin"
+    }
+    "bc_core.BinaryImage { name: \"$name\", format: $format, entry_pc: 0x${hex(image.entry_pc)}u32 }"
+}
+
+// Guest section names are untrusted, so never splice them into source.
+fn segment_literal(seg: bc_core.Segment, data: str = "") -> str {
+    "bc_core.Segment { name: \"segment\", vaddr: 0x${hex(seg.vaddr)}u32, mem_size: ${seg.mem_size}u32, executable: ${seg.executable}, writable: ${seg.writable}$data }"
 }
 
 fn workspace_root() -> str needs { std.sys.Fs } fails { std.sys.IoError, Usage } {
@@ -92,13 +108,17 @@ fn copy_runtime(root: str, dir: str) needs { std.sys.Fs } fails { std.sys.IoErro
     copy_file("$root/$license", "$dir/$license")?
 }
 
+fn check_empty(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, Usage } {
+    if std.sys.Fs.exists(dir)? && !std.sys.Fs.list(dir)?.is_empty() {
+        fail Usage { message: "Export requires an empty directory to avoid overwriting existing files" }
+    }
+}
+
 fn export_package(dir: str, image: bc_core.BinaryImage, source: str, wasm: bool, disc: str)
     needs { std.sys.Fs } fails { std.sys.IoError, Usage }
 {
     let root = workspace_root()?
-    if std.sys.Fs.exists(dir)? && !std.sys.Fs.list(dir)?.is_empty() {
-        fail Usage { message: "Export requires an empty directory to avoid overwriting existing files" }
-    }
+    check_empty(dir)?
     let cli = "$root/pkg/bc_cli"
     let templates = "$cli/templates"
     let manifest = std.sys.Fs.read_text("$templates/package.blood") ?? fail Usage { message: "Cannot load package template" }
@@ -134,22 +154,14 @@ fn write_disc_guest(dir: str, image: bc_core.BinaryImage, disc: str) needs { std
     let body = std.text.Builder.new()
     body.push_line("namespace game\n")
     body.push_line("fn guest(data: [u8]) -> bc_core.BinaryImage fails { Usage } {")
-    let format = match image.format {
-        .GdiDisc => ".GdiDisc"
-        .Elf32Sh4 => ".Elf32Sh4"
-        .RawBin => ".RawBin"
-    }
     for seg in image.segments { data.append_copy(seg.data) }
     body.push_line("    if data.len() != ${data.len()}u64 { fail Usage { message: \"Wrong guest.bin size\" } }")
-    body.push_line("    let image = bc_core.BinaryImage { name: \"guest.bin\", format: $format, entry_pc: 0x${hex(image.entry_pc)}u32 }")
+    body.push_line("    let image = ${image_literal(image, "guest.bin")}")
     let start = 0u64
     for seg in image.segments {
         let end = start + seg.data.len()
-        body.push_line("    image.segments.push(bc_core.Segment {")
-        body.push_line("        name: \"segment\", vaddr: 0x${hex(seg.vaddr)}u32, mem_size: ${seg.mem_size}u32,")
-        body.push_line("        executable: ${seg.executable}, writable: ${seg.writable},")
-        body.push_line("        data: std.slice.to_vec(data[${start}u64..${end}u64])")
-        body.push_line("    })")
+        let bytes = ", data: std.slice.to_vec(data[${start}u64..${end}u64])"
+        body.push_line("    image.segments.push(${segment_literal(seg, bytes)})")
         start = end
     }
     body.push_line("    image")
@@ -185,6 +197,9 @@ fn export_traced(path: str, scrambled: bool, dir: str, override_path: str,
     options: RunOptions, seeds: [u32]) -> str needs { std.sys.Fs }
     fails { std.sys.IoError, Usage, bc_core.GuestTrap, bc_loader.LoadError }
 {
+    // Do not trace for minutes only to reject the destination.
+    let _ = workspace_root()?
+    check_empty(dir)?
     let m = bc_runtime.DreamcastMachine.new()
     defer m.release()
     let image = load_machine(mut m, path, scrambled)?

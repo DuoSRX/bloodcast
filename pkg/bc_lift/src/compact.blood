@@ -260,8 +260,14 @@ priv fn emit_slices(prog: bc_core.ProgramGraph, module_name: str, mode: Dispatch
     else {
         emit_routes(mut out, groups, "dispatch_slice", counted)
         signature(mut out, "dispatch")
+        // Hand the RAM-only prefix back before stepping a refused
+        // instruction. Its cycles must reach the devices, and a BIOS stub
+        // the machine, before that instruction runs.
+        out.push_line("    let before = cpu.cycles")
         out.push_line("    let result = dispatch_slice(mut cpu, mut ram, 4096u64, 4096u64)")
-        out.push_line("    if result is .FallbackInterp { .. } { $STEP } else { result }")
+        out.push_line("    if !(result is .FallbackInterp { .. }) { result }")
+        out.push_line("    else if cpu.cycles != before { .Continue }")
+        out.push_line("    else { $STEP }")
         out.push_line("}")
     }
     out.finish()

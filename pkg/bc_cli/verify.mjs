@@ -83,13 +83,21 @@ assert.equal(e.bc_scene_vertices_len(id), 0);
 assert.equal(new Uint8Array(e.memory.buffer, e.bc_fb_ptr(id) >>> 0, e.bc_fb_len(id))[3], 255);
 assert.equal(e.bc_step_frame(id, base, size - 1), 0);
 
-// Turn on 32-bit scanout of zeroed VRAM behind the guest's back. Locate the
-// register file by the PVR ID and revision words at its start.
-const words = new Uint32Array(e.memory.buffer);
-let regs = words.indexOf(0x17fd11db);
-while (regs >= 0 && words[regs + 1] !== 0x11) regs = words.indexOf(0x17fd11db, regs + 1);
-assert.ok(regs >= 0);
-words[regs + 0x44 / 4] = 0xd;
+// Write PVR registers behind the guest's back. Locate register files by the
+// ID and revision words at their start. Booting replaces the machine's first
+// runtime state, so an unused copy may also remain on the heap.
+function poke(offset, values) {
+  const words = new Uint32Array(e.memory.buffer);
+  let found = 0;
+  for (let i = words.indexOf(0x17fd11db); i >= 0; i = words.indexOf(0x17fd11db, i + 1)) {
+    if (words[i + 1] !== 0x11) continue;
+    words.set(values, i + offset / 4);
+    found++;
+  }
+  assert.ok(found);
+}
+// Turn on 32-bit scanout of zeroed VRAM.
+poke(0x44, [0xd]);
 const opaque = () => new Uint32Array(e.memory.buffer, e.bc_fb_ptr(id) >>> 0, e.bc_fb_len(id) / 4).every(p => p === 0xff000000);
 assert.equal(e.bc_extract_scene(id), 0);
 assert.ok(opaque(), 'direct scanout ignores the X byte of XRGB');
@@ -100,7 +108,7 @@ assert.ok(stale >= base && stale + e.bc_fb_len(id) <= base + size, 'framebuffer 
 e.bc_set_enhancements(id, 0, 1, 60, 0);
 e.bc_render_frame(id, base, size);
 assert.ok(opaque(), 'software scanout ignores the X byte of XRGB');
-new Uint32Array(e.memory.buffer)[regs + 0x44 / 4] = 0;
+poke(0x44, [0]);
 const first = step(id);
 const center = (240 * 640 + 320) * 4;
 assert.ok(first[center] > 100 && first[0] < 32 && first[center + 3] === 255);
@@ -115,9 +123,8 @@ assert.equal(scene(id), hash, 'animation must keep the texture cache warm');
 {
   const ram = 0x80403020, vert = 0xff3210ee, lo = 0x10182028, hi = 0xc0e0f0ff;
   const table = Array.from({length: 128}, (_, i) => (i << 8) | (255 - i));
-  const registers = new Uint32Array(e.memory.buffer, regs * 4);
-  registers.set([ram, vert, 0x80ff, hi, lo], 0xb0 / 4);
-  registers.set(table.map(word => word | 0xface0000), 0x200 / 4);
+  poke(0xb0, [ram, vert, 0x80ff, hi, lo]);
+  poke(0x200, table.map(word => word | 0xface0000));
   assert.equal(e.bc_extract_scene(id), 1);
   const ptr = e.bc_scene_meta_ptr(id) >>> 0;
   const meta = new Uint32Array(e.memory.buffer, ptr, 144);

@@ -248,6 +248,8 @@ fn recover_table(mem: CodeView, block: bc_core.BasicBlock,
     read_table(mem, mut body, mut discovery, pc, relative, entry, bound)?
 }
 
+// A table and its case bodies often use different aliases, typically P2
+// data with P1 targets. Only their physical order says where a table ends.
 @overflow(wrap)
 fn read_table(mem: CodeView, mut body: Body, mut discovery: Discovery,
     pc: u32, relative: bool, entry: Entry, bound: Option<Bound>)
@@ -267,20 +269,24 @@ fn read_table(mem: CodeView, mut body: Body, mut discovery: Discovery,
         cases = .Some(limit)
     }
     for sym in mem.image.symbols {
-        if sym.addr == addr && sym.kind == bc_core.SymbolKind.Object && sym.size >= size {
+        if sym.kind == bc_core.SymbolKind.Object && sym.size >= size && bc_core.is_main_ram(sym.addr) &&
+            bc_core.is_main_ram(addr) && ((sym.addr ^ addr) & bc_core.RAM_MASK) == 0u32 {
             let count = sym.size / size
             limit = std.num.min(cases ?? count, count)
             break
         }
     }
     let end = addr
+    let start = addr & bc_core.RAM_MASK
     let ceiling = 0xFFFF_FFFFu32
     for _ in 0u32..std.num.min(limit, MAX_TARGETS) {
-        if end >= ceiling || !mapped(mem, end, size) { break }
+        if start + (end - addr) >= ceiling || !mapped(mem, end, size) { break }
         let target = base + entry.target(table_word(mem.ram, end, size)?)
-        if !executable(mem, target) || (target >= addr && target < end + size) { break }
+        if !executable(mem, target) { break }
+        let body_at = target & bc_core.RAM_MASK
+        if body_at >= start && body_at < start + (end - addr) + size { break }
         if decode_static(mem.ram.read_ram_u16(target)?) is .Unknown { .. } { break }
-        if target > addr { ceiling = std.num.min(ceiling, target) }
+        if body_at > start { ceiling = std.num.min(ceiling, body_at) }
         table.targets.push(target)
         end = end + size
     }

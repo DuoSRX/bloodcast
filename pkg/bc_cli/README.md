@@ -52,7 +52,8 @@ The `trace` command records the destinations of BSR, BSRF, JSR and JMP.
 It writes up to 4,096 distinct aligned RAM addresses in numerical order,
 one hexadecimal PC per line. BIOS stubs and BRAF switch cases are excluded.
 The trace can include overlays loaded after boot. With only `--seeds`,
-recovery uses PCs backed by executable bytes in the original image.
+recovery uses PCs backed by executable bytes in the original image, at the
+addresses where it was linked. P0, P2 and P3 aliases need `--trace-frames`.
 
 ```sh
 disc="path/to/game.gdi"
@@ -104,7 +105,8 @@ RAM. Earlier or later overlays at the same address use interpreter fallback
 while their bytes differ. The disc host defaults to lifted execution and
 reports frames, presentations, lifted block entries, lifted cycles and disc
 activity on stderr. A refused block that retires no instructions counts as
-zero entries.
+zero entries. After a guest trap or fault the host still prints the serial
+log and these counts, saves the PNG and then exits with an error.
 
 ## Standalone builds
 
@@ -119,10 +121,11 @@ Native GDI and CHD exports store the executable segments in `guest.bin` and the
 absolute disc path in `disc.path`. Run the game from the export directory
 and keep the CHD or original GDI tracks available for streaming. Pass
 `--gdi <path>` at export time to supply a different path, or edit `disc.path`
-after moving the disc. The override is used verbatim, so relative paths
+after moving the disc. A final newline is ignored. The override is used verbatim, so relative paths
 start at the game's working directory. Large exports split the lifted
 source across several files in the same namespace. ELF and raw exports
-without a disc embed their segments. Wasm exports do not mount tracks.
+without a disc embed their segments and boot with the same registers and
+BIOS vectors as `run`. Wasm exports do not mount tracks.
 
 ```sh
 out=$(mktemp -d)
