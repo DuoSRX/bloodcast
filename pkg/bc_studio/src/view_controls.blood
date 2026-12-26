@@ -1,0 +1,64 @@
+namespace bc_studio
+
+priv fn control_row(mut v: ui.View<Msg>, s: StudioState, i: u64) {
+    let armed = s.controls.target == .Some(i)
+    let source = s.keymap.pad[i]
+    let style = v.style(ui.Style {
+        bg: .Some(ink(if armed { 0x39_111Du32 } else { RAISED })),
+        border: .Some(ink(if armed { CRIMSON } else { HAIRLINE })),
+        hover_bg: .Some(ink(if armed { 0x39_111Du32 } else { 0x22_202Bu32 })),
+        hover_border: .Some(ink(if armed { RUBY } else { 0x43_3C4Cu32 })),
+        border_w: 1.0f32, radius: 6.0f32
+    })
+    v.row(INPUT_NAMES[i], ui.Box { style, align: .Center, h: fixed(33.0f32), pad: ui.Insets.xy(14.0f32, 0.0f32) }) { mut v =>
+        v.on_click(Msg.Listen(i))
+        v.text_box("action", INPUT_LABELS[i], fixed(160.0f32), .Hug, v.style(text_style(TEXT, sans(PT_TITLE, ui.FACE_MEDIUM))))
+        if armed {
+            write(mut v, "prompt", "Press a key or controller button…", 0xFF_91A3u32, sans(PT_BODY, ui.FACE_SEMIBOLD))
+        } else {
+            v.text_box("key", s.keymap.binding(i), fixed(154.0f32), .Hug, v.style(text_style(STEEL_LIGHT, mono(PT_BODY))))
+            write(mut v, "pad", if source == 11u64 { "Unassigned" } else { INPUT_LABELS[source] }, MUTED, sans(PT_BODY))
+        }
+    }
+    studio_control(mut v)
+}
+
+fn controls_dialog(mut v: ui.View<Msg>, s: StudioState) {
+    let shade = v.style(ui.Style { bg: .Some(tint(0x03_0307u32, 0.78f32)) })
+    let panel = v.style(ui.Style {
+        bg: .Some(ink(PANEL)), border: .Some(ink(0x59_2937u32)), border_w: 1.0f32,
+        radius: 14.0f32, shadow_blur: 36.0f32, shadow_alpha: 0.65f32, shadow_dy: 10.0f32
+    })
+    v.col("controls", ui.Box { style: shade, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("dialog", ui.Box { style: panel, w: fixed(524.0f32), pad: ui.Insets.all(22.0f32), gap: 14.0f32 }) { mut v =>
+            v.row("heading", ui.Box { align: .Center, gap: 10.0f32 }) { mut v =>
+                v.system_symbol("pad", "gamecontroller.fill", 26.0f32, 20.0f32, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: ink(RUBY) })
+                write(mut v, "title", "Controls", TEXT, sans(20.0f32, ui.FACE_BOLD))
+                gap(mut v, "space")
+                let status = if s.gamepad_count == 0u32 { "No controller connected" }
+                    else { "${plural(s.gamepad_count.to_u64(), "controller", "controllers")} connected" }
+                chip(mut v, "status", status, if s.gamepad_count == 0u32 { STEEL } else { 0x4A_DE80u32 })
+            }
+            write(mut v, "hint", "Select a row, then press a key or controller button. Shared bindings swap.", MUTED, sans(PT_BODY))
+            v.col("bindings", ui.Box { gap: 4.0f32 }) { mut v =>
+                v.row("labels", ui.Box { h: fixed(22.0f32), pad: ui.Insets.xy(14.0f32, 0.0f32), align: .Center }) { mut v =>
+                    let label = v.style(text_style(MUTED, sans(PT_SMALL, ui.FACE_SEMIBOLD)))
+                    v.text_box("input", "Dreamcast", fixed(160.0f32), .Hug, label)
+                    v.text_box("key", "Keyboard", fixed(154.0f32), .Hug, label)
+                    v.text_box("pad", "Controller", .Hug, .Hug, label)
+                }
+                for i in 0u64..INPUT_NAMES.len() { control_row(mut v, s, i) }
+            }
+            v.row("footer", ui.Box { align: .Center, gap: 12.0f32 }) { mut v =>
+                action_button(mut v, "defaults", "arrow.counterclockwise", "Reset Defaults", 136.0f32, .Quiet, Msg.ResetControls)
+                gap(mut v, "space")
+                let message = if s.controls.write_failed { "Could not save controls" }
+                    else if s.controls.target.is_some() { "Esc to cancel" } else { "Esc to close" }
+                write(mut v, "escape", message, if s.controls.write_failed { AMBER } else { MUTED }, sans(PT_BODY))
+                action_button(mut v, "done", "checkmark", "Done", 86.0f32, .Primary, Msg.ToggleControls)
+            }
+        }
+        v.describe_dialog()
+    }
+    studio_control(mut v)
+}

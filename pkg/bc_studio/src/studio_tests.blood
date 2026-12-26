@@ -914,10 +914,10 @@ test "mute follows the button and Command-M and outlives a reset" {
         player.follow(rig.state)
         assert !player.muted
 
-        // Four keys share the row without touching each other or its edge.
+        // Five keys share the row without touching each other or its edge.
         let Option.Some(row) = scene.rect_of(transport) else { assert false; return }
         let edge = row.x
-        for key in ["play", "step", "reset", "sound"] {
+        for key in ["play", "rewind", "step", "reset", "sound"] {
             let Option.Some(at) = scene.rect_of(transport.child(key)) else { assert false; return }
             assert at.x >= edge && at.w > 60.0f32
             edge = at.x + at.w + 8.0f32
@@ -1638,10 +1638,10 @@ test "the player header, slot lamps and Theater bar line up at every size" {
                 let rail = page.child("body").child("runtime")
                 let title = (if theater { page.child("top") } else { rail.child("viewport") }).child("title")
                 let edge = 0.0f32
-                for key in ["name", "badge", "theater"] {
+                for key in ["name", "badge", "controls", "theater"] {
                     let .Some(box) = scene.rect_of(title.child(key)) else { assert false; return }
                     // One line of text. A squeezed badge wraps instead of overflowing.
-                    assert box.x >= edge && (key == "theater" || box.h < 20.0f32)
+                    assert box.x >= edge && (key == "controls" || key == "theater" || box.h < 20.0f32)
                     edge = box.x + box.w + 8.0f32
                 }
                 let .Some(row) = scene.rect_of(title) else { assert false; return }
@@ -1655,6 +1655,10 @@ test "the player header, slot lamps and Theater bar line up at every size" {
                     assert lamp.is_some() == rig.state.slot_exists[slot.to_u64() - 1u64]
                     if lamp is .Some(dot) { assert dot.x > box.x + box.w / 2.0f32 + 3.0f32 && dot.x + dot.w <= box.x + box.w }
                 }
+                let .Some(preview) = scene.rect_of(saves.child("preview")) else { assert false; return }
+                let .Some(load) = scene.rect_of(saves.child("state").child("actions").child("load")) else { assert false; return }
+                let .Some(group) = scene.rect_of(saves) else { assert false; return }
+                assert preview.x >= load.x + load.w && preview.x + preview.w <= group.x + group.w + 0.01f32
                 if !theater { continue }
                 // Every key in the bar shares one centre line, whatever its height.
                 let bar = page.child("bar")
@@ -1676,6 +1680,273 @@ test "the player header, slot lamps and Theater bar line up at every size" {
             scene.invalidate()
             let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) })
             assert scene.rect_of(node(["root", "page", "top", "title", "badge"])) is .Some(_)
+        }
+    }
+}
+
+test "rewind evicts oldest moments by count and allocated bytes" {
+    let ring = RewindRing {}
+    for i in 0u64..125u64 { ring.push(i, [1u8, 2u8]) }
+    assert ring.history.len() == 120u64
+    for i in 0u64..120u64 {
+        let .Some(last) = ring.pop() else { assert false; return }
+        assert last.frame == 124u64 - i
+    }
+    assert ring.bytes == 0u64 && ring.pop() is .None
+    let unit = std.Vec.with_capacity_u8(1024u64).cap()
+    for i in 0u64..4u64 { ring.push(i, std.Vec.with_capacity_u8(1024u64), unit * 2u64) }
+    ring.push(4u64, std.Vec.with_capacity_u8(4096u64), unit * 2u64)
+    assert ring.bytes == unit * 2u64 && ring.history.len() == 2u64
+    assert ring.pop() is .Some(a) && a.frame == 3u64
+    assert ring.pop() is .Some(b) && b.frame == 2u64
+    assert ring.bytes == 0u64
+}
+
+test "live rewind restores frames and sound boundaries while preserving the current VMU" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        s.playing = true
+        s.tick_guest(mut m, 14u64)
+        assert s.rewind.history.is_empty()
+        s.tick_guest(mut m, 1u64)
+        assert s.rewind.history.len() == 1u64
+        let picture = s.viewport.rgba.clone()
+        let cpu = m.cpu.clone()
+        let interval = s.rewind.interval
+        s.tick_guest(mut m, interval + 2u64)
+        assert s.rewind.history.len() == 2u64 && s.sound.frames() > 0u64
+        let cuts = s.sound_cuts
+        dirty_card(mut m, 97u32)?
+        update(mut s, mut m, Msg.Rewind(.Pointer, true))
+        assert s.rewind.held() && s.frame == 15u64 + interval && s.sound.samples.is_empty() && s.sound_cuts > cuts
+        update(mut s, mut m, Msg.Rewind(.Pointer, true))
+        s.tick_guest(mut m, 5u64)
+        assert s.frame == 15u64 + interval
+        update(mut s, mut m, Msg.RewindTick)
+        assert s.frame == 15u64 && m.cpu == cpu && s.viewport.rgba == picture
+        assert m.vmu_bytes()[3584] == 97u8 && !m.vmu_dirty()
+        assert std.sys.Fs.read("saves/bloodcast_demo.vmu")? == m.vmu_bytes()
+        update(mut s, mut m, Msg.RewindTick)
+        assert s.frame == 15u64 && s.rewind.bytes == 0u64
+        update(mut s, mut m, Msg.Rewind(.Pointer, false))
+        s.tick_guest(mut m, s.rewind.interval)
+        assert s.playing && s.rewind.history.len() == 1u64
+        update(mut s, mut m, Msg.QuickSave)
+        update(mut s, mut m, Msg.QuickLoad)
+        assert s.rewind.bytes == 0u64 && s.rewind.history.is_empty()
+        s.tick_guest(mut m, 15u64)
+        assert s.rewind.history.len() == 1u64
+        update(mut s, mut m, Msg.Reset)
+        assert s.rewind.history.is_empty() && s.rewind.bytes == 0u64
+        update(mut s, mut m, Msg.TogglePlay)
+        for _ in 0u64..16u64 { update(mut s, mut m, Msg.StepFrame) }
+        assert s.rewind.history.is_empty()
+        s.playing = true
+        s.tick_guest(mut m, 15u64)
+        assert s.rewind.bytes > 0u64
+        std.sys.Fs.write("/other.elf", demo_elf())?
+        s.open(mut m, "/other.elf")
+        assert s.rewind.bytes == 0u64 && !s.rewind.held()
+    }
+}
+
+test "slot previews survive startup and replacement, reject broken PNGs and release on game switch" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, ui.WindowHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        s.advance(mut m, 5u64)
+        update(mut s, mut m, Msg.SetSlot(3u8))
+        update(mut s, mut m, Msg.QuickSave)
+        let path = "saves/bloodcast_demo.slot3.png"
+        let saved = image.decode(std.sys.Fs.read(path)?, image.Caps {})?
+        assert saved.w == 128u32 && saved.h == 96u32
+        assert s.previews[2].picture is .Some(pic) && pic.pixels == saved.pixels
+        let .Some(opened) = start(Options {}, mut m) else { assert false; return }
+        assert opened.previews[2].picture is .Some(pic) && pic.pixels == saved.pixels
+        let w = ui.Window.open(1240.0f32, 760.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+        defer w.close()
+        opened.sync_viewport(mut w)
+        assert !opened.previews[2].texture.is_none() && !opened.previews_changed()
+        update(mut opened, mut m, Msg.SetSlot(3u8))
+        update(mut opened, mut m, Msg.SetWidescreen(true))
+        update(mut opened, mut m, Msg.SetMetal(true))
+        opened.viewport.rgba = []
+        opened.advance(mut m, 9u64)
+        update(mut opened, mut m, Msg.QuickSave)
+        assert opened.previews_changed() && opened.viewport.rgba.is_empty()
+        opened.sync_previews(mut w)
+        let wide = image.decode(std.sys.Fs.read(path)?, image.Caps {})?
+        assert wide.w == 128u32 && wide.h == 72u32 && !opened.previews[2].texture.is_none()
+        std.sys.write_text(path, "broken PNG")?
+        opened.refresh_slots()
+        opened.sync_previews(mut w)
+        assert opened.slot_exists[2] && opened.previews[2].picture is .None && opened.previews[2].texture.is_none()
+        update(mut opened, mut m, Msg.QuickSave)
+        opened.sync_previews(mut w)
+        assert !opened.previews[2].texture.is_none()
+        std.sys.Fs.write("/other.elf", demo_elf())?
+        opened.open(mut m, "/other.elf")
+        assert opened.previews[2].picture is .None && opened.previews_changed()
+        opened.sync_previews(mut w)
+        assert opened.previews[2].texture.is_none() && !opened.previews_changed()
+    }
+}
+
+test "controls parse partial files, swap collisions and reject hostile values" {
+    let defaults = KeyMap {}
+    assert KeyMap.parse(defaults.serialize()) == defaults
+    let map = KeyMap.parse("a=c\n B = Z\nStart=space\nUp=w\nL=Home\nRewind=f2\npad.A=X\npad.Rewind=Y\n")
+    assert map.keys[4] == "C" && map.keys[5] == "Z" && map.keys[8] == "Space"
+    assert map.keys[0] == "W" && map.keys[9] == "Home" && map.keys[11] == "F2"
+    assert map.action("I") is .None && map.action("J") == .Some(2u64)
+    assert map.pad[4] == 6u64 && map.pad[6] == 4u64 && map.pad[7] == 11u64 && map.pad[11] == 7u64
+    assert KeyMap.parse(map.serialize()) == map
+    let malformed = "=\nno separator\nunknown=z\nA=\nB=F500\nStart=Escape\nL=F9\nR=é\nUp=Z=X\nRewind=F5\npad.X=-1\npad.A=Rewind\n"
+    assert KeyMap.parse(malformed) == defaults
+    provide { std.sys.MemFs } {
+        let path = "saves/controls.txt"
+        assert KeyMap.load() == defaults
+        std.sys.Fs.make_dir_all("saves")?
+        std.sys.Fs.write(path, [0xFFu8, 0xC0u8, 0xFEu8])?
+        assert KeyMap.load() == defaults
+        std.sys.Fs.write(path, std.Vec.filled<u8>(8193u64, 65u8))?
+        assert KeyMap.load() == defaults
+        std.sys.write_text(path, "${malformed}A=c\n")?
+        assert KeyMap.load().keys[4] == "C"
+    }
+}
+
+test "gamepad remapping captures edges, swaps buttons, preserves analog values and drives rewind" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        let pressed = bc_core.PadState { buttons: 0xFFFDu16, r_trigger: 43u8, joy_x: 193u8 }
+        update(mut s, mut m, Msg.ToggleControls)
+        update(mut s, mut m, Msg.Listen(4u64))
+        s.poll_pad(mut m, .Some(pressed))
+        assert s.controls.target is .None && KeyMap.load().pad[4] == 5u64
+        assert s.keymap.map_pad(pressed) == bc_core.PadState { buttons: 0xFFFBu16, r_trigger: 43u8, joy_x: 193u8 }
+        update(mut s, mut m, Msg.Listen(11u64))
+        s.poll_pad(mut m, .Some(pressed))
+        assert s.controls.target == .Some(11u64)
+        s.poll_pad(mut m, .None)
+        s.poll_pad(mut m, .Some(pressed))
+        assert s.controls.target is .None && KeyMap.load().pad[11] == 5u64
+        update(mut s, mut m, Msg.ToggleControls)
+        s.poll_pad(mut m, .None)
+        s.poll_pad(mut m, .Some(pressed))
+        assert s.rewind.held() && s.keymap.map_pad(pressed).buttons == 0xFFFFu16
+        s.poll_pad(mut m, .None)
+        assert !s.rewind.held()
+    }
+}
+
+test "Controls modal captures AppKit text and named keys, restores gameplay and resets persisted bindings" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let rig = Rig { state: StudioState.demo(mut m, 1240.0f32, 760.0f32)? }
+        rig.state.playing = true
+        let w = ui.Window.open(1240.0f32, 760.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+        defer w.close()
+        let scene = ui.Scene.open<Msg>(4096u64, 1240.0f32, 760.0f32)
+        defer scene.close()
+        scene.prefer(.Instant)
+        for _ in 0u64..2u64 { let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) }) }
+        send(mut scene, mut w, mut rig, mut m, .Focus { id: ui.key("root") })
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_TEXT, 122i32)
+        assert rig.state.buttons == 0xFFFBu16
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, 107i32, 1u32)
+        assert rig.state.controls.open && !rig.state.playing && rig.state.buttons == 0xFFFFu16
+        // No interactive elements underneath the dialog should receive focus.
+        let field = node(["root", "page", "header", "path"])
+        click(mut scene, mut w, mut rig, mut m, field)
+        assert scene.focused() != field
+        let dialog = node(["root", "controls", "dialog"])
+        let rows = dialog.child("bindings")
+        click(mut scene, mut w, mut rig, mut m, rows.child("A"))
+        assert rig.state.controls.target == .Some(4u64)
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_TEXT, 99i32)
+        assert rig.state.controls.target is .None && rig.state.keymap.keys[4] == "C"
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY_UP, 99i32)
+        click(mut scene, mut w, mut rig, mut m, rows.child("R"))
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, ui.engine.HOST_KEY_LEFT)
+        assert rig.state.keymap.keys[10] == "Left" && rig.state.r_trigger == 0u8 && rig.state.buttons == 0xFFFFu16
+        assert KeyMap.load() == rig.state.keymap
+        click(mut scene, mut w, mut rig, mut m, rows.child("B"))
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, ui.engine.HOST_KEY_ESCAPE)
+        assert rig.state.controls.open && rig.state.controls.target is .None
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, 115i32, 1u32)
+        assert !rig.state.slot_exists[0]
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, ui.engine.HOST_KEY_ESCAPE)
+        assert !rig.state.controls.open && rig.state.playing
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_TEXT, 122i32)
+        assert rig.state.buttons == 0xFFFFu16
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_TEXT, 67i32)
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, ui.engine.HOST_KEY_LEFT)
+        assert rig.state.buttons == 0xFFFBu16 && rig.state.r_trigger == 255u8
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY_UP, 99i32, 1u32)
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY_UP, ui.engine.HOST_KEY_LEFT)
+        assert rig.state.buttons == 0xFFFFu16 && rig.state.r_trigger == 0u8
+        let title = node(["root", "page", "body", "runtime", "viewport", "title"])
+        click(mut scene, mut w, mut rig, mut m, title.child("controls").child("action"))
+        assert rig.state.controls.open
+        click(mut scene, mut w, mut rig, mut m, dialog.child("footer").child("defaults").child("action"))
+        assert rig.state.keymap == KeyMap {} && KeyMap.load() == KeyMap {}
+        click(mut scene, mut w, mut rig, mut m, dialog.child("footer").child("done").child("action"))
+        assert !rig.state.controls.open && rig.state.playing
+    }
+}
+
+test "Backspace, remapped rewind and both transport buttons rewind on press and stop on release" {
+    provide { std.sys.MemFs, ui.WindowHost, std.tasks.PoolTasks } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let rig = Rig { state: session(mut m)? }
+        rig.state.playing = true
+        let w = ui.Window.open(1440.0f32, 900.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+        defer w.close()
+        let scene = ui.Scene.open<Msg>(4096u64, 1440.0f32, 900.0f32)
+        defer scene.close()
+        scene.prefer(.Instant)
+        for _ in 0u64..2u64 { let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) }) }
+        send(mut scene, mut w, mut rig, mut m, .Focus { id: ui.key("root") })
+        rig.state.tick_guest(mut m, 17u64)
+        let back = ui.engine.HOST_KEY_BACKSPACE
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, back)
+        assert rig.state.rewind.held() && rig.state.frame == 15u64
+        update(mut rig.state, mut m, Msg.Rewind(.Pointer, false))
+        assert rig.state.rewind.held()
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY_UP, back)
+        assert !rig.state.rewind.held()
+        rig.state.keymap.bind(11u64, "V")
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, back, 1u32)
+        assert rig.state.rewind.held()
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY_UP, back)
+        assert !rig.state.rewind.held()
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, back, 1u32)
+        let .Send(release) = studio_input(.Mods, ui.Mods {}) else { assert false; return }
+        update(mut rig.state, mut m, move release)
+        assert !rig.state.rewind.held()
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_TEXT, 118i32)
+        assert rig.state.rewind.held()
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY_UP, 118i32)
+        assert !rig.state.rewind.held()
+        for bar in [node(["root", "page", "body", "runtime", "viewport"]), node(["root", "page", "bar", "playback"])] {
+            let id = bar.child("transport").child("rewind").child("action")
+            let .Some(box) = scene.rect_of(id) else { assert false; return }
+            let x = box.x + box.w / 2.0f32
+            let y = box.y + box.h / 2.0f32
+            send(mut scene, mut w, mut rig, mut m, .Move { x, y })
+            send(mut scene, mut w, mut rig, mut m, .Down { x, y })
+            assert rig.state.rewind.held()
+            send(mut scene, mut w, mut rig, mut m, .Up { x, y })
+            assert !rig.state.rewind.held()
+            host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, 92i32, 1u32)
         }
     }
 }

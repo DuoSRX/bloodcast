@@ -107,7 +107,7 @@ pub fn coverage_card(mut v: ui.View<Msg>, s: StudioState, width: f32) {
                     .Move => ui.Reply.Send(Msg.Hover(addr))
                     .Leave => ui.Reply.Send(Msg.Hover(.None))
                     .Down { .. } => if addr is .Some(at) { ui.Reply.Send(Msg.GoTo(at)) } else { ui.Reply.Take }
-                    _ => pad_input(event.kind, event.mods)
+                    _ => studio_input(event.kind, event.mods)
                 }
             })
             v.stack("marks", ui.Box { h: fixed(20.0f32) }) { mut v => paint_marks(mut v, s, scale) }

@@ -31,6 +31,7 @@ fn start(o: Options, mut m: bc_runtime.DreamcastMachine) -> Option<StudioState>
         complain("Could not read the demo VMU")
         return .None
     } }
+    state.keymap = KeyMap.load()
     state.refresh_slots()
     if o.binary is .Some(path) {
         state.open(mut m, path)
@@ -66,6 +67,7 @@ priv fn render_still(gpu: MetalRenderer, o: Options, out: str, mut s: StudioStat
         update(mut s, mut m, Msg.PadUp(3u8))
     }
     if s.fault is .None && o.frames > s.frame { s.advance(mut m, o.frames - s.frame) }
+    if o.controls { s.toggle_controls() }
     s.follow_window(if o.retina { 2.0f32 } else { 1.0f32 })
     let frame = render_with(mut s, o.width, o.height, o.retina, { mut state, mut w => state.sync_window(mut w, m, gpu) }) catch { err => {
         complain(err.text())
@@ -147,7 +149,7 @@ fn AudioPlayer.follow(mut p: AudioPlayer, s: StudioState) needs { AudioHost } {
 priv fn tick(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, mut pace: Pace, player: AudioPlayer)
     needs { std.sys.Fs, std.tasks.Tasks, AudioHost }
 {
-    if !s.playing { return }
+    if !s.playing || s.rewind.held() { return }
     let now = std.perf.now_ns()
     let hz = m.frame_hz()
     let count = pace.due(now, hz, s.speed)
@@ -182,11 +184,14 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
     let initial_focus = true
     let pace = Pace {}
     s.playing = true
+    if o.controls { s.toggle_controls() }
     while runner.next(mut s,
         { state, mut shell =>
             shell.window(ui.app.MAIN, "Bloodcast Recompiler Studio", o.width, o.height)
             let hz = if state.enhancements.fps_cap == 120u16 { 120u64 } else { 60u64 }
-            if state.playing { shell.every("frame", std.time.nanos(1000000000u64 / hz), Msg.Tick) }
+            if state.controls.open { shell.every("controls", std.time.nanos(33333333u64), Msg.Tick) }
+            else if state.rewind.held() { shell.every("rewind", std.time.nanos(66666667u64), Msg.RewindTick) }
+            else if state.playing { shell.every("frame", std.time.nanos(1000000000u64 / hz), Msg.Tick) }
             shell.on_change({ info => Msg.Resized(info.w, info.h) })
             if state.notice is .Some(_) { shell.every("notice ${state.notices}", std.time.seconds(5i64), Msg.DismissNotice) }
         },
@@ -196,37 +201,40 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
                 cmds.focus(ui.key("root"))
                 initial_focus = false
             }
+            let was_rewinding = state.rewind.held()
+            if msg is .Tick | .RewindTick | .StepFrame {
+                state.gamepad_count = pad.count()
+                state.poll_pad(mut m, pad.poll(0u8))
+            }
             match msg {
-                .Tick => {
-                    state.gamepad_count = pad.count()
-                    state.hw_pad = pad.poll(0u8)
-                    tick(mut state, mut m, mut pace, player)
-                }
+                .Tick => tick(mut state, mut m, mut pace, player)
                 .ToggleFullscreen => MenuHost.toggle_fullscreen()
-                .Browse => {
+                .Browse => if !state.controls.open {
                     update(mut state, mut m, Msg.Browse)
                     browse(mut state, mut m)
                     pace = Pace {}
                 }
                 other => {
-                    if other is .TogglePlay | .Reset | .QuickSave | .QuickLoad | .SetFps(_) | .SetSpeed(_) | .OpenPath | .Export(_) {
+                    if other is .ToggleControls | .EscapeControls | .TogglePlay | .Reset | .QuickSave | .QuickLoad | .SetFps(_) | .SetSpeed(_) | .OpenPath | .Export(_) {
                         pace = Pace {}
                         state.measured_fps = 0u64
                     }
                     update(mut state, mut m, move other)
                 }
             }
+            if was_rewinding != state.rewind.held() { pace = Pace {} }
             player.follow(state)
         })
     {
         if !menu_ready { menu_ready = MenuHost.free_command_m() != 0u32 }
-        s.gamepad_count = pad.count()
-        s.hw_pad = pad.poll(0u8)
         if runner.window(ui.app.MAIN) is .Some(info) {
-            if !info.focused { update(mut s, mut m, Msg.PadRelease) }
+            if !info.focused {
+                if s.rewind.held() { pace = Pace {} }
+                update(mut s, mut m, Msg.PadRelease)
+            }
             s.follow_window(info.scale)
         }
-        if s.viewport.rev != s.viewport.uploaded {
+        if s.viewport.rev != s.viewport.uploaded || s.previews_changed() {
             runner.with_window(ui.app.MAIN, { mut w => s.sync_window(mut w, m, gpu) })
             runner.invalidate(ui.app.MAIN)
         }

@@ -23,6 +23,13 @@ pub struct Notice {
 
 pub enum Msg {
     Tick
+    Rewind(RewindSource, bool)
+    RewindTick
+    ToggleControls
+    EscapeControls
+    Listen(u64)
+    ResetControls
+    HostKey(str, bool)
     TogglePlay
     StepFrame
     Reset
@@ -64,7 +71,7 @@ pub enum Msg {
 // Messages after which the keyboard belongs to the guest again. Their sender
 // is a finished text field or a node that this message removes.
 fn returns_to_pad(msg: Msg) -> bool {
-    msg is .FocusPad | .ToggleTheater | .OpenPath | .Browse | .GoTo(_) | .Select(_)
+    msg is .ToggleControls | .EscapeControls | .FocusPad | .ToggleTheater | .OpenPath | .Browse | .GoTo(_) | .Select(_)
 }
 
 pub struct CpuSnapshot {
@@ -112,10 +119,14 @@ pub struct StudioState {
     pub playing: bool = false
     /// Guest frames completed since reset, including skipped presentations.
     pub frame: u64 = 0u64
+    keymap: KeyMap = KeyMap {}
+    controls: Controls = Controls {}
+    rewind: RewindRing = RewindRing {}
     pub speed: u8 = 1u8
     pub theater: bool = false
     pub save_slot: u8 = 1u8
     pub slot_exists: [bool; 5] = [false; 5]
+    previews: [SlotPreview; 5] = [SlotPreview {}, SlotPreview {}, SlotPreview {}, SlotPreview {}, SlotPreview {}]
     saved_frames: [Option<(u64, u64)>; 5] = [.None; 5]
     pub metal: bool = false
     pub crt: bool = false
@@ -222,7 +233,13 @@ fn StudioState.reveal_selection(mut s: StudioState) {
     let view_h = Layout.of(s.width, s.height).function_list_h
     for row in 0u64..s.functions.visible.len() {
         if s.functions.visible[row] == s.selected {
-            s.functions.scroll = s.functions.tops.reveal(row + 1u64, s.functions.scroll, view_h)
+            let offset = s.functions.tops.reveal(row + 1u64, s.functions.scroll, view_h)
+            // Automatic centering should never slice through the first label.
+            // Leave manual wheel offsets and the very last row alone.
+            let aligned = std.f32.floor(offset / FUNCTION_ROW_H) * FUNCTION_ROW_H
+            if offset != s.functions.scroll && (row + 1u64).to_f32() * FUNCTION_ROW_H + LIST_PAD <= aligned + view_h {
+                s.functions.scroll = aligned
+            } else { s.functions.scroll = offset }
             return
         }
     }
@@ -286,8 +303,9 @@ fn StudioState.tick_guest(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
     yield_at: u64 = 0xFFFF_FFFF_FFFF_FFFFu64)
     needs { std.sys.Fs, std.tasks.Tasks }
 {
+    if s.rewind.held() { return }
     s.sound.samples.clear()
-    if s.run_frames(mut m, count, s.speed == 1u8, yield_at) {
+    if s.run_frames(mut m, count, s.speed == 1u8, s.playing, yield_at) {
         if s.needs_cpu_pixels(m, false) { m.render_parallel_into(mut s.viewport.rgba) }
     } else { s.telemetry(m) }
 }
@@ -299,12 +317,12 @@ pub fn StudioState.advance(mut s: StudioState, mut m: bc_runtime.DreamcastMachin
 
 // Every completed frame advances the mixer by its own period, heard or not,
 // so voices end on time and a note that lives for one frame is not lost.
-fn StudioState.run_frames(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, count: u64, audible: bool,
-    yield_at: u64 = 0xFFFF_FFFF_FFFF_FFFFu64) -> bool needs { std.sys.Fs }
+priv fn StudioState.run_frames(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, count: u64, audible: bool,
+    live: bool = false, yield_at: u64 = 0xFFFF_FFFF_FFFF_FFFFu64) -> bool needs { std.sys.Fs }
 {
     let kb = studio_pad_with_triggers(s.buttons, s.l_trigger, s.r_trigger)
     let pad = match s.hw_pad {
-        .Some(hw) => merge_pad(kb, hw)
+        .Some(hw) => merge_pad(kb, s.keymap.map_pad(hw))
         .None => kb
     }
     m.set_pad(0u8, pad)
@@ -328,6 +346,7 @@ fn StudioState.run_frames(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
                 let sound = m.mix_audio_frames(audio.SR.to_u64() / m.frame_hz())
                 if audible { s.sound.samples.append_copy(sound.samples) }
                 if !s.flush_vmu(mut m) { return presented }
+                if live { s.rewind.capture(m, s.frame) }
                 continue
             }
         }
@@ -359,6 +378,7 @@ fn StudioState.set_enhancements(mut s: StudioState, mut m: bc_runtime.DreamcastM
 
 fn StudioState.reboot(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) needs { std.sys.Fs } {
     if !s.flush_vmu(mut m) { return }
+    s.rewind = RewindRing {}
     s.frame = 0u64
     s.measured_fps = 0u64
     s.fault = .None
@@ -404,6 +424,7 @@ pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, 
     s.cut_sound()
     s.program = move program
     s.refresh_slots()
+    s.rewind = RewindRing {}
     s.frame = 0u64
     s.measured_fps = 0u64
     s.fault = .None
@@ -421,6 +442,7 @@ pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, 
 }
 
 fn StudioState.release_pad(mut s: StudioState) {
+    s.rewind.holds = RewindHolds {}
     s.buttons = 0xFFFFu16
     s.l_trigger = 0u8
     s.r_trigger = 0u8
@@ -433,8 +455,22 @@ fn neighbor(selected: u64, by: i64, count: u64) -> u64 {
 
 /// Applies one message. `Browse` needs a native dialog and is the shell's job.
 pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: Msg) needs { std.sys.Fs } {
+    if s.controls.open && !(msg is .ToggleControls | .EscapeControls | .Listen(_) | .ResetControls | .HostKey(_, _) | .Resized(_, _) | .DismissNotice | .PadRelease) { return }
     match msg {
-        .Tick => if s.playing { s.advance(mut m, s.speed.to_u64()) }
+        .ToggleControls => s.toggle_controls()
+        .EscapeControls => if s.controls.target.is_some() { s.controls.target = .None }
+            else if s.controls.open { s.toggle_controls() }
+        .Listen(i) => if s.controls.open && i < INPUT_NAMES.len() { s.controls.target = .Some(i) }
+        .ResetControls => if s.controls.open {
+            s.keymap = KeyMap {}
+            s.save_controls()
+        }
+        .HostKey(name, up) => s.host_key(mut m, name, up)
+        .Rewind(source, held) => s.hold_rewind(mut m, source, held)
+        .RewindTick => s.rewind_step(mut m)
+        .Tick => if s.playing && !s.rewind.held() {
+            if s.run_frames(mut m, s.speed.to_u64(), false, true) { s.refresh(m, false) } else { s.telemetry(m) }
+        }
         .SetSpeed(speed) => if speed != s.speed && (speed == 1u8 || speed == 2u8 || speed == 4u8) {
             s.speed = speed
             s.measured_fps = 0u64
@@ -455,6 +491,7 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
             if !s.playing { s.cut_sound() }
         }
         .StepFrame => {
+            s.rewind.holds = RewindHolds {}
             s.playing = false
             s.cut_sound()
             if s.fault is .None { s.advance(mut m, 1u64) }

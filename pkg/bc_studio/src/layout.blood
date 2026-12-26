@@ -156,7 +156,7 @@ fn scroll_control(mut v: ui.View<Msg>, rows: RowTops, at: f32, view_h: f32, send
                 let next = rows.clamp(offset + dy, view_h)
                 if next == offset { ui.Reply.Take } else { ui.Reply.Send(send(next)) }
             }
-            _ => pad_input(event.kind, event.mods)
+            _ => studio_input(event.kind, event.mods)
         }
     })
 }
