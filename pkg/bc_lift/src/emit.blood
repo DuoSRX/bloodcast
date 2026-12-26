@@ -95,11 +95,11 @@ fn emit_linear(mut out: FunctionSource, slot: bc_core.InsnSlot) {
 }
 
 priv fn mapped_load(ptr: str, size: u32, dst: str) -> str {
-    "$dst = bc_lift.rt.mmu_read(mut ram, $ptr, ${size}u32, cpu.md_flag()) ?? { $REFUSE }"
+    "$dst = _mode.read(mut ram, $ptr, ${size}u32) ?? { $REFUSE }"
 }
 
 priv fn mapped_store(ptr: str, size: u32, value: str) -> str {
-    "if !bc_lift.rt.mmu_write(mut ram, $ptr, ${size}u32, $value, cpu.md_flag()) { $REFUSE }"
+    "if !_mode.write(mut ram, $ptr, ${size}u32, $value) { $REFUSE }"
 }
 
 // False ends the slice at a statically unsupported instruction.
@@ -130,7 +130,15 @@ priv fn emit_with_pr(mut out: FunctionSource, slot: bc_core.InsnSlot, pr: str) -
                 .Word => "bc_core.mem_read_u16(ram, $ptr)?.to_i16().to_i32().to_u32()"
                 .Long => "bc_core.mem_read_u32(ram, $ptr)?"
             }
-            let load = if out.mmu { mapped_load(ptr, width_bytes(width), "cpu.r[$n]") } else if out.sliced {
+            let load = if out.mmu && addr is .Pc(disp) && (pc_address(slot.pc, disp, width) & PAGE_MASK) == (slot.pc & PAGE_MASK) {
+                let literal_pc = pc_address(slot.pc, disp, width)
+                let at = if direct_page(slot.pc) { "${literal_pc & bc_core.RAM_MASK}u64" }
+                    else { "_base + ${literal_pc & 1023u32}u64" }
+                line(mut out, "if ram.data.len() < $at + ${width_bytes(width)}u64 { $REFUSE }")
+                if !direct_page(slot.pc) { line(mut out, "_mode.retire_literal(mut ram.mmu)") }
+                if width is .Word { "cpu.r[$n] = std.bytes.load_u16_le(ram.data, $at).to_i16().to_i32().to_u32()" }
+                else { "cpu.r[$n] = std.bytes.load_u32_le(ram.data, $at)" }
+            } else if out.mmu { mapped_load(ptr, width_bytes(width), "cpu.r[$n]") } else if out.sliced {
                 "if !bc_sh4.try_load(mut cpu, ram, $ptr, ${width_bytes(width)}u32, ${n}u64) { $REFUSE }"
             } else { "cpu.r[$n] = $read" }
             if addr is .PostInc(m) && m != n {
@@ -153,18 +161,17 @@ priv fn emit_with_pr(mut out: FunctionSource, slot: bc_core.InsnSlot, pr: str) -
             } else { store }
         }
         .Fload { addr, dst: .Fr(n) } if out.mmu => {
-            line(mut out, "if cpu.fd_flag() || cpu.fpscr_sz() { $REFUSE }")
             let ptr = address_text(slot.pc, .Long, addr)
-            let load = mapped_load(ptr, 4u32, "cpu.fr[$n]")
+            let load = "if !_mode.load_float(mut cpu, mut ram, $ptr, ${n}u64) { $REFUSE }"
             if addr is .PostInc(_) {
                 line(mut out, load)
-                "$ptr = $ptr + 4u32"
+                "$ptr = $ptr + if cpu.fpscr_sz() { 8u32 } else { 4u32 }"
             } else { load }
         }
         .Fstore { addr, src: .Fr(m) } if out.mmu => {
-            line(mut out, "if cpu.fd_flag() || cpu.fpscr_sz() { $REFUSE }")
-            let ptr = address_text(slot.pc, .Long, addr)
-            let store = mapped_store(ptr, 4u32, "cpu.fr[$m]")
+            let ptr = if addr is .PreDec(r) { "cpu.r[$r] - (if cpu.fpscr_sz() { 8u32 } else { 4u32 })" }
+                else { address_text(slot.pc, .Long, addr) }
+            let store = "if !_mode.store_float(cpu, mut ram, $ptr, ${m}u64) { $REFUSE }"
             if addr is .PreDec(n) {
                 line(mut out, store)
                 "cpu.r[$n] = $ptr"
@@ -174,8 +181,29 @@ priv fn emit_with_pr(mut out: FunctionSource, slot: bc_core.InsnSlot, pr: str) -
         .Alu { op: .ExtuW, m, n } if out.sliced => "cpu.r[$n] = cpu.r[$m] & 65535u32"
         .Alu { op: .ExtsB, m, n } if out.sliced => "cpu.r[$n] = cpu.r[$m].to_i8().to_i32().to_u32()"
         .Alu { op: .ExtsW, m, n } if out.sliced => "cpu.r[$n] = cpu.r[$m].to_i16().to_i32().to_u32()"
+        .Alu { op: .SwapB, m, n } if out.mmu =>
+            "cpu.r[$n] = (cpu.r[$m] & 0xFFFF_0000u32) | ((cpu.r[$m] & 255u32) << 8u32) | ((cpu.r[$m] >> 8u32) & 255u32)"
+        .Alu { op: .SwapW, m, n } if out.mmu => "cpu.r[$n] = (cpu.r[$m] << 16u32) | (cpu.r[$m] >> 16u32)"
+        .Alu { op: .Negc, m, n } if out.mmu => {
+            // Snapshot both inputs before writing Rn (often the same as Rm).
+            let src = "neg_${hex_pc(slot.pc)}"
+            line(mut out, "let $src = cpu.r[$m].to_u64() + (cpu.sr & 1u32).to_u64()")
+            line(mut out, "cpu.r[$n] = 0u32 - ${src}.to_u32()")
+            "cpu.set_t($src != 0u64)"
+        }
         .Alu { op, m, n } => alu_text(op, m, n)
         .Unary { op, n } => match op {
+            .Rotcr | .Rotcl if out.mmu => {
+                let old = "rotate_${hex_pc(slot.pc)}"
+                line(mut out, "let $old = cpu.r[$n]")
+                if op is .Rotcr {
+                    line(mut out, "cpu.r[$n] = ($old >> 1u32) | (cpu.sr << 31u32)")
+                    "cpu.set_t(($old & 1u32) != 0u32)"
+                } else {
+                    line(mut out, "cpu.r[$n] = ($old << 1u32) | (cpu.sr & 1u32)")
+                    "cpu.set_t(($old >> 31u32) != 0u32)"
+                }
+            }
             .Shar | .Shlr if out.sliced => {
                 line(mut out, "cpu.set_t((cpu.r[$n] & 1u32) != 0u32)")
                 if op is .Shar { "cpu.r[$n] = (cpu.r[$n].to_i32() >> 1i32).to_u32()" }
@@ -201,6 +229,12 @@ priv fn emit_with_pr(mut out: FunctionSource, slot: bc_core.InsnSlot, pr: str) -
         .Clrt => "cpu.set_t(false)"
         .Sets => "cpu.set_s(true)"
         .Clrs => "cpu.set_s(false)"
+        .Ldc { reg: .Gbr, m, memory: false } if out.mmu => "cpu.gbr = cpu.r[$m]"
+        .Stc { reg: .Gbr, n, memory: false } if out.mmu => "cpu.r[$n] = cpu.gbr"
+        .Stc { reg: .Sr, n, memory: false } if out.mmu => {
+            line(mut out, "if !cpu.md_flag() { $REFUSE }")
+            "cpu.r[$n] = cpu.sr"
+        }
         .Sts { reg: .Macl, n, memory: false } if out.sliced => "cpu.r[$n] = cpu.macl"
         .Sts { reg: .Mach, n, memory: false } if out.sliced => "cpu.r[$n] = cpu.mach"
         .Sts { reg: .Fpul, n, memory: false } if out.sliced => {

@@ -205,39 +205,82 @@ pub fn fpu_step(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, raw: u16)
     cpu.pc = cpu.pc + 2u32
 }
 
+// AT, MD, SV, ASID and the UTLB are invariant until a slice leaves
+// RAM-only dispatch. A fresh dispatch (including an interpreter retry)
+// always constructs a new mode.
+@derive(Copy)
+pub struct SliceMode {
+    enabled: bool
+    md: bool
+}
+
+@inline(always)
+pub fn slice_mode(cpu: bc_core.CpuState, ram: bc_core.GuestRam) -> SliceMode {
+    SliceMode { enabled: ram.mmu.enabled(), md: cpu.md_flag() }
+}
+
+@inline(always)
+pub fn SliceMode.direct(mode: SliceMode) -> bool { !mode.enabled || mode.md }
+
+@inline(always)
+pub fn mmu_fetch(cpu: bc_core.CpuState, ram: bc_core.GuestRam, pc: u32, stable: bool) -> bc_core.CachedFetch {
+    mmu_fetch_in_mode(slice_mode(cpu, ram), ram, pc, stable)
+}
+
 // A slice probes one 1 KiB page at a time. If its first instruction is
 // a branch spanning two pages, the branch must not evict the slot's way
 // between probe and retirement. poll_fetch accepts only a no-op touch.
 @inline(always)
-pub fn mmu_fetch(cpu: bc_core.CpuState, ram: bc_core.GuestRam, pc: u32, stable: bool) -> bc_core.CachedFetch {
-    if !ram.mmu.enabled() {
+pub fn mmu_fetch_in_mode(mode: SliceMode, ram: bc_core.GuestRam, pc: u32, stable: bool) -> bc_core.CachedFetch {
+    if !mode.enabled {
         if !bc_core.is_main_ram(pc) || (pc & 1u32) != 0u32 { return bc_core.CachedFetch {} }
         return bc_core.CachedFetch { phys: pc }
     }
-    if stable { return bc_core.CachedFetch { phys: ram.mmu.poll_fetch(pc, cpu.md_flag()) } }
-    ram.mmu.cached_fetch(pc, cpu.md_flag())
+    if stable { return bc_core.CachedFetch { phys: ram.mmu.poll_fetch(pc, mode.md) } }
+    ram.mmu.cached_fetch(pc, mode.md)
 }
 
-// A nonzero cached_data result already proves alignment, access rights
-// and main RAM. Check short host buffers before charging URC, too.
+// Same URC/URB transition as Mmu.advance, shared by software data
+// hits and literals with an already verified UTLB mapping. Neither a
+// failed probe nor a short backing buffer can reach this point.
 @inline(always)
-priv fn data_phys(mut ram: bc_core.GuestRam, addr: u32, size: u32, access: bc_core.Access, md: bool) -> u32 {
-    if !ram.mmu.enabled() {
-        if !bc_core.is_main_ram(addr) || (addr & (size - 1u32)) != 0u32 ||
-            (addr & bc_core.RAM_MASK).to_u64() + size.to_u64() > ram.data.len() { return 0u32 }
-        return addr
+priv fn advance_urc(mut mmu: bc_core.Mmu) {
+    let next = ((mmu.mmucr >> 10u32) + 1u32) & 63u32
+    let boundary = (mmu.mmucr >> 18u32) & 63u32
+    mmu.mmucr = (mmu.mmucr & 0xFFFF_03FFu32) | if next == boundary { 0u32 } else { next << 10u32 }
+}
+
+// An accepted code tag proves a unique matching UTLB entry with
+// read permission, even for a guest-populated ITLB. Only translated
+// literals need a data lookup charge. Direct P1/P2 literals skip this.
+@inline(always)
+pub fn SliceMode.retire_literal(mode: SliceMode, mut mmu: bc_core.Mmu) {
+    if mode.enabled { advance_urc(mut mmu) }
+}
+
+@inline(always)
+priv fn SliceMode.data_phys(mode: SliceMode, mut ram: bc_core.GuestRam, addr: u32, size: u32, access: bc_core.Access) -> u32 {
+    let phys = if mode.enabled {
+        ram.mmu.probe_data(addr, size, access, mode.md)
+    } else {
+        if !bc_core.is_main_ram(addr) || (addr & (size - 1u32)) != 0u32 { return 0u32 }
+        addr
     }
-    if ram.data.len() < bc_core.RAM_SIZE {
-        let phys = ram.mmu.probe_data(addr, size, access, md)
-        if phys == 0u32 || (phys & bc_core.RAM_MASK).to_u64() + size.to_u64() > ram.data.len() { return 0u32 }
-    }
-    ram.mmu.cached_data(addr, size, access, md)
+    if phys == 0u32 || (phys & bc_core.RAM_MASK).to_u64() + size.to_u64() > ram.data.len() { return 0u32 }
+    if mode.enabled && phys < 0x8000_0000u32 { advance_urc(mut ram.mmu) }
+    phys
 }
 
 @inline(always)
 pub fn mmu_read(mut ram: bc_core.GuestRam, addr: u32, size: u32, md: bool) -> Option<u32> {
+    let mode = SliceMode { enabled: ram.mmu.enabled(), md }
+    mode.read(mut ram, addr, size)
+}
+
+@inline(always)
+pub fn SliceMode.read(mode: SliceMode, mut ram: bc_core.GuestRam, addr: u32, size: u32) -> Option<u32> {
     if !(size is 1u32 | 2u32 | 4u32) { return .None }
-    let phys = data_phys(mut ram, addr, size, .Read, md)
+    let phys = mode.data_phys(mut ram, addr, size, .Read)
     if phys == 0u32 { return .None }
     let at = (phys & bc_core.RAM_MASK).to_u64()
     .Some(match size {
@@ -249,7 +292,64 @@ pub fn mmu_read(mut ram: bc_core.GuestRam, addr: u32, size: u32, md: bool) -> Op
 
 @inline(always)
 pub fn mmu_write(mut ram: bc_core.GuestRam, addr: u32, size: u32, value: u32, md: bool) -> bool {
+    let mode = SliceMode { enabled: ram.mmu.enabled(), md }
+    mode.write(mut ram, addr, size, value)
+}
+
+@inline(always)
+pub fn SliceMode.write(mode: SliceMode, mut ram: bc_core.GuestRam, addr: u32, size: u32, value: u32) -> bool {
     if !(size is 1u32 | 2u32 | 4u32) { return false }
-    let phys = data_phys(mut ram, addr, size, .Write, md)
-    phys != 0u32 && bc_sh4.try_store(mut ram, phys, size, value)
+    let phys = mode.data_phys(mut ram, addr, size, .Write)
+    if phys == 0u32 { return false }
+    let at = (phys & bc_core.RAM_MASK).to_u64()
+    match size {
+        1u32 => ram.data[at] = value.to_u8()
+        2u32 => std.bytes.store_u16_le_slice(mut ram.data, at, value.to_u16())
+        _ => std.bytes.store_u32_le_slice(mut ram.data, at, value)
+    }
+    true
+}
+
+// A wide FMOV is one aligned translation, including its URC charge.
+// Even register numbers select DR, odd numbers select XD. In either
+// bank the first register goes at the lower address, including for NaNs.
+@inline(always)
+pub fn SliceMode.load_float(mode: SliceMode, mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam,
+    addr: u32, reg: u64) -> bool {
+    if cpu.fd_flag() || reg >= 16u64 { return false }
+    let wide = cpu.fpscr_sz()
+    let phys = mode.data_phys(mut ram, addr, if wide { 8u32 } else { 4u32 }, .Read)
+    if phys == 0u32 { return false }
+    let at = (phys & bc_core.RAM_MASK).to_u64()
+    let first = std.bytes.load_u32_le(ram.data, at)
+    if !wide { cpu.fr[reg] = first }
+    else {
+        let second = std.bytes.load_u32_le(ram.data, at + 4u64)
+        if (reg & 1u64) == 0u64 {
+            cpu.fr[reg] = first
+            cpu.fr[reg + 1u64] = second
+        } else {
+            cpu.xf[reg - 1u64] = first
+            cpu.xf[reg] = second
+        }
+    }
+    true
+}
+
+@inline(always)
+pub fn SliceMode.store_float(mode: SliceMode, cpu: bc_core.CpuState, mut ram: bc_core.GuestRam,
+    addr: u32, reg: u64) -> bool {
+    if cpu.fd_flag() || reg >= 16u64 { return false }
+    let wide = cpu.fpscr_sz()
+    let phys = mode.data_phys(mut ram, addr, if wide { 8u32 } else { 4u32 }, .Write)
+    if phys == 0u32 { return false }
+    let at = (phys & bc_core.RAM_MASK).to_u64()
+    if wide && (reg & 1u64) != 0u64 {
+        std.bytes.store_u32_le_slice(mut ram.data, at, cpu.xf[reg - 1u64])
+        std.bytes.store_u32_le_slice(mut ram.data, at + 4u64, cpu.xf[reg])
+    } else {
+        std.bytes.store_u32_le_slice(mut ram.data, at, cpu.fr[reg])
+        if wide { std.bytes.store_u32_le_slice(mut ram.data, at + 4u64, cpu.fr[reg + 1u64]) }
+    }
+    true
 }
