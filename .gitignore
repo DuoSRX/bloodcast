@@ -12,6 +12,7 @@
 /exports/
 /roms/
 /saves/
+/screenshots/
 
 # OS / editor noise
 .DS_Store

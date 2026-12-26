@@ -69,6 +69,8 @@ test "dreamcast_address_classification" {
     assert classify_addr(0x1000_0000u32) == AddrSpace.TaFifo { offset: 0u32 }
     assert classify_addr(0xE000_0020u32) == AddrSpace.StoreQueue { offset: 0x20u32 }
     assert classify_addr(0xA05F_8000u32) == AddrSpace.MmioHolly { offset: 0x005F_8000u32 }
+    assert classify_addr(0xA060_0004u32) == AddrSpace.MmioHolly { offset: 0x0060_0004u32 }
+    assert classify_addr(0xA100_0400u32) == AddrSpace.MmioHolly { offset: 0x0100_0400u32 }
     assert classify_addr(0xA070_2800u32) == AddrSpace.MmioAicaReg { offset: 0x2800u32 }
     assert classify_addr(0xA080_0100u32) == AddrSpace.MmioAicaRam { offset: 0x0100u32 }
     assert classify_addr(0xFF00_0038u32) == AddrSpace.MmioSh4 { offset: 0x38u32 }

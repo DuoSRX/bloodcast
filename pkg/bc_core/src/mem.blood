@@ -101,6 +101,10 @@ priv fn classify_device(addr: u32) -> AddrSpace {
     if phys >= 0x005F_6800u32 && phys <= 0x005F_9FFFu32 {
         return AddrSpace.MmioHolly { offset: phys }
     }
+    // G2 Modem and LAN/Broadband Adapter detection windows: 0x0060_0000..0x0060_07FF, 0x0100_0400..0x0100_FFFF
+    if (phys >= 0x0060_0000u32 && phys <= 0x0060_07FFu32) || (phys >= 0x0100_0400u32 && phys <= 0x0100_FFFFu32) {
+        return AddrSpace.MmioHolly { offset: phys }
+    }
     // Battery-backed AICA RTC is on the G2 bus beyond the sound registers.
     if phys >= 0x0071_0000u32 && phys < 0x0071_000Cu32 {
         return AddrSpace.MmioHolly { offset: phys }
