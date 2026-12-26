@@ -2,6 +2,8 @@ namespace bc_loader
 
 const CHD_UNIT: u64 = 2448u64
 priv const MAX_FRAMES: u64 = 700000u64
+// Lead-out, lead-in and pregap between the first two sessions of a CD.
+priv const SESSION_GAP: u64 = 11400u64
 
 struct ChdFile {
     path: str
@@ -18,6 +20,7 @@ struct ChdTrack {
     first: u64
     length: u64
     header: u64
+    pregap: u64
 }
 
 struct CachedHunk {
@@ -166,7 +169,7 @@ priv fn chd_tracks(file: ChdFile) -> (GdiReader, Vec<ChdTrack>, bool)
         tracks.push(GdiTrack { track_num: t.number.to_u32(), lba: lba.to_u32(),
             ctrl: if audio { 0u32 } else { 4u32 }, sector_size: if t.format == "MODE1" { 2048u32 } else { 2352u32 },
             filename: file.path.clone(), offset: (physical + skip) * CHD_UNIT })
-        layout.push(ChdTrack { first: physical + skip, length: t.frames - t.pad - skip, header })
+        layout.push(ChdTrack { first: physical + skip, length: t.frames - t.pad - skip, header, pregap: t.pre })
         physical = physical + (t.frames + 3u64) / 4u64 * 4u64
         lba = lba + t.frames - skip + t.post
     }
@@ -197,7 +200,28 @@ pub fn open_chd_stream(path: str, parent_path: str = "") -> DiscStream
     }
     let (reader, layout, cd) = chd_tracks(file)?
     files.push(move file)
-    DiscStream { reader, files: move files, layout, cd }
+    let d = DiscStream { reader, files: move files, layout, cd }
+    if cd { d.place_session() }
+    d
+}
+
+// CHD track metadata leaves out the gap before a CD's second session, but
+// the ISO of a MIL-CD is mastered with it. Without the gap, every extent
+// points past the end of the track. Trust an ISO which already fits.
+priv fn DiscStream.place_session(mut d: DiscStream) needs { std.sys.Fs } {
+    let last = d.reader.tracks.len() - 1u64
+    let lba = d.reader.tracks[last].lba.to_u64()
+    if last == 0u64 || d.reader.tracks[last].ctrl == 0u32 { return }
+    let sector: Option<Vec<u8>> = try d.chd_read(lba + 16u64, 1u64, false)
+    let .Some(pvd) = sector else { return }
+    if pvd[0] != 1u8 || !std.bytes.eq(pvd[1..6], b"CD001") { return }
+    let root = std.bytes.load_u32_le(pvd, 158u64).to_u64()
+    let length = d.layout[last].length
+    // A pregap in the metadata already covers part of the distance.
+    let gap = SESSION_GAP - std.num.min(d.layout[last].pregap, 150u64)
+    if root >= lba + length && root >= lba + gap && root < lba + gap + length {
+        d.reader.tracks[last].lba = (lba + gap).to_u32()
+    }
 }
 
 priv fn ChdFile.unpack(file: ChdFile, entry: ChdEntry) -> Vec<u8>
@@ -270,8 +294,17 @@ fn DiscStream.chd_read(mut d: DiscStream, lba: u64, count: u64, audio: bool) -> 
         while cursor < end {
             let frame = layout.first + cursor - start
             fetch_hunk(d.files, mut d.cache, frame / per)?
-            let offset = frame % per * CHD_UNIT + layout.header
-            let data = d.cache[0].bytes[offset..offset + stride]
+            let at = frame % per * CHD_UNIT
+            // chdman labels every raw GDI data track MODE1_RAW. As in the GDI
+            // reader, the mode byte of each sector locates its user data.
+            let header = if layout.header == 0u64 { 0u64 } else {
+                match d.cache[0].bytes[at + 15u64] {
+                    1u8 => 16u64
+                    2u8 => 24u64
+                    _ => layout.header
+                }
+            }
+            let data = d.cache[0].bytes[at + header..at + header + stride]
             if audio {
                 // All CHGD/CHT2 CD-DA frames are big-endian in the CHD,
                 // independent of which codec was best for this hunk.

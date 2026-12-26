@@ -513,3 +513,49 @@ test "CHD mount uses logical TOC, DMA and little-endian CDDA across save and res
         } catch { SavestateError.DiscMismatch => true, _ => ? }
     }
 }
+
+test "CHD MIL-CD reports a CD, one TOC area and a second data session" {
+    provide { std.sys.MemFs } {
+        // One hour of virtual audio pregap moves the data past LBA 45000.
+        for pregap in [0u32, 60000u32] {
+            let bytes = std.Vec.filled(3u64 * 9792u64, 0u8)
+            bytes.copy_from_str(0u64, "MComprHD", 0u64, 8u64)
+            bytes.put_u32_be(8u64, 124u32)
+            bytes.put_u32_be(12u64, 5u32)
+            bytes.put_u64_be(32u64, 8u64 * 2448u64)
+            bytes.put_u64_be(40u64, 124u64)
+            bytes.put_u64_be(48u64, 132u64)
+            bytes.put_u32_be(56u64, 9792u32)
+            bytes.put_u32_be(60u64, 2448u32)
+            bytes.put_u32_be(124u64, 1u32)
+            bytes.put_u32_be(128u64, 2u32)
+            let rows = ["TRACK:1 TYPE:AUDIO FRAMES:4 PREGAP:${pregap}", "TRACK:2 TYPE:MODE2_RAW FRAMES:4 PREGAP:0"]
+            let pos = 132u64
+            for i in 0u64..2u64 {
+                bytes.copy_from_str(pos, "CHT2", 0u64, 4u64)
+                bytes.put_u32_be(pos + 4u64, rows[i].len().to_u32())
+                let next = pos + 16u64 + rows[i].len()
+                if i == 0u64 { bytes.put_u64_be(pos + 8u64, next) }
+                bytes.copy_from_str(pos + 16u64, rows[i], 0u64, rows[i].len())
+                pos = next
+            }
+            std.sys.Fs.write("/mil.chd", bytes)?
+            let m = DreamcastMachine.new()
+            defer m.release()
+            m.load_bytes("guest.bin", [9u8, 0u8])?
+            m.attach_disc_path("/mil.chd")?
+            assert syscall(mut m, 0xBCu32, 4u32, BUF)? == 0u32
+            assert get(m.ram, BUF + 4u32) == 32u32
+            let dst = BUF + 128u32
+            cdda_cmd(mut m, 19u32, [0u32, dst])?
+            assert get(m.ram, dst + 4u32) == (0x4100_0000u32 | (pregap + 154u32))
+            assert get(m.ram, dst + 400u32) == 0x4102_0000u32
+            assert get(m.ram, dst + 404u32) == (0x4100_0000u32 | (pregap + 158u32))
+            cdda_cmd(mut m, 35u32, [2u32, 6u32, dst])?
+            assert m.ram.read_ram_u8(dst + 2u32) == 2u8
+            assert m.ram.read_ram_u8(dst + 5u32) == (pregap + 154u32).to_u8()
+            let id = submit_cmd(mut m, 19u32, [1u32, dst])?
+            assert syscall(mut m, 0xBCu32, 1u32, id, BUF)? == BIOS_ERROR
+        }
+    }
+}

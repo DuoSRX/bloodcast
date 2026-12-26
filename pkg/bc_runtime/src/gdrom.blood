@@ -30,7 +30,7 @@ pub fn GdromDisc.from_stream(move disc: bc_loader.DiscStream) -> GdromDisc needs
     let end = leadout(disc, tracks[tracks.len() - 1u64])?
     let cd_leadout = end
     for i in 1u64..tracks.len() {
-        if tracks[i].lba >= 45000u32 {
+        if !disc.is_cd() && tracks[i].lba >= 45000u32 {
             // An omitted audio track need not block booting the data area.
             cd_leadout = leadout(disc, tracks[i - 1u64]) ?? (tracks[i].lba + 150u32)
             break
@@ -89,12 +89,27 @@ priv fn toc_word(t: bc_loader.GdiTrack, address: u32) -> u32 {
     ((t.ctrl & 15u32) << 28u32) | 0x0100_0000u32 | address
 }
 
+// Only GD-ROMs split into two areas. An ordinary CD can run past LBA 45000.
+priv fn GdromDisc.high_density(d: GdromDisc, t: bc_loader.GdiTrack) -> bool {
+    !d.disc.is_cd() && t.lba >= 45000u32
+}
+
+// The first track of the second session, or zero. Without session metadata,
+// treat a CD that ends in a data track after others as a MIL-CD.
+priv fn GdromDisc.second_session(d: GdromDisc) -> u32 {
+    let tracks = d.disc.tracks()
+    let last: view bc_loader.GdiTrack = tracks[tracks.len() - 1u64]
+    if d.disc.is_cd() { return if last.ctrl != 0u32 { last.track_num } else { 0u32 } }
+    for t in tracks { if d.high_density(t) { return t.track_num } }
+    0u32
+}
+
 priv fn GdromDisc.toc(d: GdromDisc, mut ram: bc_core.GuestRam, area: u32, dst: u32) -> bool {
     if !guest_range(dst, 408u32) || area > 1u32 { return false }
     for i in 0u32..102u32 { put(mut ram, dst + 4u32 * i, BIOS_ERROR) }
     let found = false
     for t in d.disc.tracks() {
-        if (t.lba >= 45000u32) != (area != 0u32) { continue }
+        if d.high_density(t) != (area != 0u32) { continue }
         let track = toc_word(t, t.track_num << 16u32)
         if !found { put(mut ram, dst + 396u32, track) }
         found = true
@@ -123,13 +138,7 @@ priv fn store_fad(mut ram: bc_core.GuestRam, dst: u32, fad: u32) {
 
 priv fn GdromDisc.session(d: GdromDisc, mut ram: bc_core.GuestRam, session: u32, dst: u32) -> bool {
     if !guest_range(dst, 6u32) || session > 2u32 { return false }
-    let first = 0u32
-    for t in d.disc.tracks() {
-        if t.lba >= 45000u32 {
-            first = t.track_num
-            break
-        }
-    }
+    let first = d.second_session()
     let count = if first > 1u32 { 2u32 } else { 1u32 }
     if session > count { return false }
     let track = if session == 2u32 { first } else { 1u32 }
@@ -334,7 +343,9 @@ fn DreamcastMachine.gdrom(mut m: DreamcastMachine,
     let a = m.cpu.r[4]
     let b = m.cpu.r[5]
     let _ = m.sync_playhead()
-    let drive = if m.disc.is_some() { [m.gdc.drive, 128u32] } else { [7u32, 0u32] }
+    // Disc type 0x80 is a GD-ROM, 0x20 a CD-ROM XA. Guests choose the TOC by it.
+    let drive = [7u32, 0u32]
+    if m.disc is .Some(d) { drive = [m.gdc.drive, if d.disc.is_cd() { 32u32 } else { 128u32 }] }
     if m.cpu.r[6] == BIOS_ERROR {
         return match op {
             0u32 => {
@@ -431,7 +442,7 @@ struct Cdda {
 priv fn GdromDisc.track_limit(d: GdromDisc, track: u32) -> u32 {
     let tracks = d.disc.tracks()
     let t: view bc_loader.GdiTrack = tracks[track.to_u64() - 1u64]
-    let limit = if t.lba < 45000u32 { d.cd_leadout } else { d.leadout }
+    let limit = if d.high_density(t) { d.leadout } else { d.cd_leadout }
     if track.to_u64() < tracks.len() { limit = std.num.min(limit, tracks[track.to_u64()].lba + 150u32) }
     limit
 }

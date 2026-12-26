@@ -322,6 +322,12 @@ priv fn TileAccelerator.packet(mut ta: TileAccelerator, w: [u32; 8]) -> u32 {
             ta.count = 0u64
             let list = ta.enter(list)
             ta.mat = Material { pcw, list, isp: w[1], tsp: w[2], tcw: w[3], clip: ta.clip }
+            // Volumes have no texture. A header with an inclusion or
+            // exclusion instruction ends one, so number it instead: two
+            // identical headers in a row still bound separate volumes.
+            if (list & 1u32) != 0u32 {
+                ta.mat.tcw = if (w[1] >> 29u32) == 0u32 { 0u32 } else { ta.triangles.len().to_u32() + 1u32 }
+            }
             if kind == 5u32 {
                 ta.face = argb(w[4])
                 ta.offset = if (pcw & 12u32) == 12u32 { argb(w[5]) } else { Color {} }

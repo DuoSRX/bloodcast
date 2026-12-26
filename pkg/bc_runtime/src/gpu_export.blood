@@ -28,6 +28,10 @@ pub struct GpuTexture {
 /// Triangle list. Clip bounds are half-open, in guest pixels before inset.
 /// PCW bits 17:16 distinguish inside (2) and outside (3) user clipping.
 /// Bit 7 enables shadow reception. A negative tex_index means no texture.
+/// In modifier lists (1 and 3), ISP bits 31:29 of 1 or 2 mean that the call
+/// closes a volume, included in or excluded from the shadow. Calls never merge
+/// two such volumes. PCW bit 6 tells closed volumes, which toggle parity, from
+/// open ones, which set coverage. TCW only identifies the volume.
 @derive(Copy)
 pub struct GpuDrawCall {
     pub first_vertex: u32
@@ -153,7 +157,7 @@ priv struct DrawBuilder {
 }
 
 priv fn DrawBuilder.texture(mut b: DrawBuilder, mut frame: GpuScene, s: RuntimeState, mat: Material) -> i32 {
-    if (mat.pcw & 8u32) == 0u32 { return -1i32 }
+    if (mat.pcw & 8u32) == 0u32 || (mat.list & 1u32) != 0u32 { return -1i32 }
     let key = mat.tcw.to_u64() | ((mat.tsp & 63u32).to_u64() << 32u64)
     if b.indices.lookup(key) is .Some(index) { return index }
     let tex = sampler(s.pvr, mat)
