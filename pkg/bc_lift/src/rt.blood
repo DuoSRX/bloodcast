@@ -204,3 +204,52 @@ pub fn fpu_step(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, raw: u16)
     cpu.cycles = cpu.cycles + 1u64
     cpu.pc = cpu.pc + 2u32
 }
+
+// A slice probes one 1 KiB page at a time. If its first instruction is
+// a branch spanning two pages, the branch must not evict the slot's way
+// between probe and retirement. poll_fetch accepts only a no-op touch.
+@inline(always)
+pub fn mmu_fetch(cpu: bc_core.CpuState, ram: bc_core.GuestRam, pc: u32, stable: bool) -> bc_core.CachedFetch {
+    if !ram.mmu.enabled() {
+        if !bc_core.is_main_ram(pc) || (pc & 1u32) != 0u32 { return bc_core.CachedFetch {} }
+        return bc_core.CachedFetch { phys: pc }
+    }
+    if stable { return bc_core.CachedFetch { phys: ram.mmu.poll_fetch(pc, cpu.md_flag()) } }
+    ram.mmu.cached_fetch(pc, cpu.md_flag())
+}
+
+// A nonzero cached_data result already proves alignment, access rights
+// and main RAM. Check short host buffers before charging URC, too.
+@inline(always)
+priv fn data_phys(mut ram: bc_core.GuestRam, addr: u32, size: u32, access: bc_core.Access, md: bool) -> u32 {
+    if !ram.mmu.enabled() {
+        if !bc_core.is_main_ram(addr) || (addr & (size - 1u32)) != 0u32 ||
+            (addr & bc_core.RAM_MASK).to_u64() + size.to_u64() > ram.data.len() { return 0u32 }
+        return addr
+    }
+    if ram.data.len() < bc_core.RAM_SIZE {
+        let phys = ram.mmu.probe_data(addr, size, access, md)
+        if phys == 0u32 || (phys & bc_core.RAM_MASK).to_u64() + size.to_u64() > ram.data.len() { return 0u32 }
+    }
+    ram.mmu.cached_data(addr, size, access, md)
+}
+
+@inline(always)
+pub fn mmu_read(mut ram: bc_core.GuestRam, addr: u32, size: u32, md: bool) -> Option<u32> {
+    if !(size is 1u32 | 2u32 | 4u32) { return .None }
+    let phys = data_phys(mut ram, addr, size, .Read, md)
+    if phys == 0u32 { return .None }
+    let at = (phys & bc_core.RAM_MASK).to_u64()
+    .Some(match size {
+        1u32 => ram.data[at].to_i8().to_i32().to_u32()
+        2u32 => std.bytes.load_u16_le(ram.data, at).to_i16().to_i32().to_u32()
+        _ => std.bytes.load_u32_le(ram.data, at)
+    })
+}
+
+@inline(always)
+pub fn mmu_write(mut ram: bc_core.GuestRam, addr: u32, size: u32, value: u32, md: bool) -> bool {
+    if !(size is 1u32 | 2u32 | 4u32) { return false }
+    let phys = data_phys(mut ram, addr, size, .Write, md)
+    phys != 0u32 && bc_sh4.try_store(mut ram, phys, size, value)
+}

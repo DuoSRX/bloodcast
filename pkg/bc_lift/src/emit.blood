@@ -13,6 +13,7 @@ struct FunctionSource {
     body: std.text.Builder
     wraps: bool = false
     sliced: bool = false
+    mmu: bool = false
     local: Set<u32>
 }
 
@@ -90,14 +91,23 @@ fn alu_text(op: bc_sh4.Alu, m: u8, n: u8) -> str {
 }
 
 fn emit_linear(mut out: FunctionSource, slot: bc_core.InsnSlot) {
-    emit_with_pr(mut out, slot, "cpu.pr")
+    let _ = emit_with_pr(mut out, slot, "cpu.pr")
 }
 
+priv fn mapped_load(ptr: str, size: u32, dst: str) -> str {
+    "$dst = bc_lift.rt.mmu_read(mut ram, $ptr, ${size}u32, cpu.md_flag()) ?? { $REFUSE }"
+}
+
+priv fn mapped_store(ptr: str, size: u32, value: str) -> str {
+    "if !bc_lift.rt.mmu_write(mut ram, $ptr, ${size}u32, $value, cpu.md_flag()) { $REFUSE }"
+}
+
+// False ends the slice at a statically unsupported instruction.
 @overflow(wrap)
-priv fn emit_with_pr(mut out: FunctionSource, slot: bc_core.InsnSlot, pr: str) {
+priv fn emit_with_pr(mut out: FunctionSource, slot: bc_core.InsnSlot, pr: str) -> bool {
     if !out.sliced && slot.raw >= 0xF000u16 {
         line(mut out, "bc_lift.rt.fpu_step(mut cpu, mut ram, ${opcode(slot.raw)})?")
-        return
+        return true
     }
     let inst = bc_sh4.decode_default(slot.raw)
     let text = match inst {
@@ -120,7 +130,7 @@ priv fn emit_with_pr(mut out: FunctionSource, slot: bc_core.InsnSlot, pr: str) {
                 .Word => "bc_core.mem_read_u16(ram, $ptr)?.to_i16().to_i32().to_u32()"
                 .Long => "bc_core.mem_read_u32(ram, $ptr)?"
             }
-            let load = if out.sliced {
+            let load = if out.mmu { mapped_load(ptr, width_bytes(width), "cpu.r[$n]") } else if out.sliced {
                 "if !bc_sh4.try_load(mut cpu, ram, $ptr, ${width_bytes(width)}u32, ${n}u64) { $REFUSE }"
             } else { "cpu.r[$n] = $read" }
             if addr is .PostInc(m) && m != n {
@@ -130,13 +140,31 @@ priv fn emit_with_pr(mut out: FunctionSource, slot: bc_core.InsnSlot, pr: str) {
         }
         .Store { width, addr, m } => {
             let ptr = address_text(slot.pc, width, addr)
-            let store = if out.sliced {
+            let store = if out.mmu { mapped_store(ptr, width_bytes(width), "cpu.r[$m]") } else if out.sliced {
                 "if !bc_sh4.try_store(mut ram, $ptr, ${width_bytes(width)}u32, cpu.r[$m]) { $REFUSE }"
             } else { match width {
                 .Byte => "bc_core.mem_write_u8(mut ram, $ptr, cpu.r[$m].to_u8())?"
                 .Word => "bc_core.mem_write_u16(mut ram, $ptr, cpu.r[$m].to_u16())?"
                 .Long => "bc_core.mem_write_u32(mut ram, $ptr, cpu.r[$m])?"
             } }
+            if addr is .PreDec(n) {
+                line(mut out, store)
+                "cpu.r[$n] = $ptr"
+            } else { store }
+        }
+        .Fload { addr, dst: .Fr(n) } if out.mmu => {
+            line(mut out, "if cpu.fd_flag() || cpu.fpscr_sz() { $REFUSE }")
+            let ptr = address_text(slot.pc, .Long, addr)
+            let load = mapped_load(ptr, 4u32, "cpu.fr[$n]")
+            if addr is .PostInc(_) {
+                line(mut out, load)
+                "$ptr = $ptr + 4u32"
+            } else { load }
+        }
+        .Fstore { addr, src: .Fr(m) } if out.mmu => {
+            line(mut out, "if cpu.fd_flag() || cpu.fpscr_sz() { $REFUSE }")
+            let ptr = address_text(slot.pc, .Long, addr)
+            let store = mapped_store(ptr, 4u32, "cpu.fr[$m]")
             if addr is .PreDec(n) {
                 line(mut out, store)
                 "cpu.r[$n] = $ptr"
@@ -185,12 +213,16 @@ priv fn emit_with_pr(mut out: FunctionSource, slot: bc_core.InsnSlot, pr: str) {
         }
         .Sts { reg: .Pr, n, memory: false } => "cpu.r[$n] = $pr"
         .Sts { reg: .Pr, n, memory: true } if out.sliced => {
-            line(mut out, "if !bc_sh4.try_store(mut ram, cpu.r[$n] - 4u32, 4u32, $pr) { $REFUSE }")
+            if out.mmu { line(mut out, mapped_store("cpu.r[$n] - 4u32", 4u32, pr)) }
+            else { line(mut out, "if !bc_sh4.try_store(mut ram, cpu.r[$n] - 4u32, 4u32, $pr) { $REFUSE }") }
             "cpu.r[$n] = cpu.r[$n] - 4u32"
         }
         .Lds { reg: .Pr, m, memory: true } if out.sliced => {
-            line(mut out, "if !bc_core.is_main_ram(cpu.r[$m]) || (cpu.r[$m] & 3u32) != 0u32 { $REFUSE }")
-            line(mut out, "cpu.pr = std.bytes.load_u32_le(ram.data, (cpu.r[$m] & bc_core.RAM_MASK).to_u64())")
+            if out.mmu { line(mut out, mapped_load("cpu.r[$m]", 4u32, "cpu.pr")) }
+            else {
+                line(mut out, "if !bc_core.is_main_ram(cpu.r[$m]) || (cpu.r[$m] & 3u32) != 0u32 { $REFUSE }")
+                line(mut out, "cpu.pr = std.bytes.load_u32_le(ram.data, (cpu.r[$m] & bc_core.RAM_MASK).to_u64())")
+            }
             "cpu.r[$m] = cpu.r[$m] + 4u32"
         }
         .Lds { reg: .Pr, m, memory: false } => "cpu.pr = cpu.r[$m]"
@@ -205,20 +237,23 @@ priv fn emit_with_pr(mut out: FunctionSource, slot: bc_core.InsnSlot, pr: str) {
         let op = slot.raw & 15u16
         if slot.raw >= 0xF000u16 && op is 0u16 | 1u16 | 2u16 | 14u16 {
             line(mut out, "if !bc_sh4.try_float_alu(mut cpu, ${opcode(slot.raw)}) { $REFUSE }")
-        } else if inst is .Fload { .. } | .Fstore { .. } | .Fmov { .. } {
+        } else if inst is .Fmov { .. } || (!out.mmu && inst is .Fload { .. } | .Fstore { .. }) {
             line(mut out, "if !bc_sh4.try_float_move(mut cpu, mut ram, ${opcode(slot.raw)}) { $REFUSE }")
         } else if slot.raw >= 0xF000u16 && op == 13u16 {
             line(mut out, "if !bc_sh4.try_float_misc(mut cpu, ${opcode(slot.raw)}) { $REFUSE }")
         } else if !(inst is .Nop) {
+            // try_linear fetches and accesses memory through flat aliases.
+            if out.mmu { line(mut out, REFUSE); return false }
             line(mut out, "if !bc_sh4.try_linear(mut cpu, mut ram, ${literal(slot.pc)}) { $REFUSE }")
         }
     } else if !(inst is .Nop) {
         line(mut out, "bc_lift.rt.step_linear(mut cpu, mut ram)?")
-        return
+        return true
     }
-    if out.sliced && slot.is_delay_slot { return }
+    if out.sliced && slot.is_delay_slot { return true }
     retire(mut out)
     if !slot.is_delay_slot { line(mut out, "cpu.pc = ${literal(slot.pc + 2u32)}") }
+    true
 }
 
 // Traps, halts and transfers that cannot complete their slot leave the

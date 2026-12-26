@@ -88,10 +88,29 @@ fn emit_routes(mut out: std.text.Builder, groups: [Group], name: str, counted: b
     emit_routes(mut out, upper, name, counted, level + 1u64)
 }
 
+// Each slice contains at most two 1 KiB pages. Use the virtual page
+// number to name the speculative hit and the physical guard base.
+priv fn fetch_page(mut out: FunctionSource, pc: u32, stable: bool) {
+    let page = hex_pc(pc & PAGE_MASK)
+    line(mut out, "let hit_$page = bc_lift.rt.mmu_fetch(cpu, ram, ${literal(pc)}, $stable)")
+    line(mut out, "if hit_${page}.phys == 0u32 { $REFUSE }")
+    line(mut out, "let page_$page = (hit_${page}.phys & 0x00FF_FC00u32).to_u64()")
+}
+
+priv fn commit_page(mut out: FunctionSource, pc: u32, indent: str = "") {
+    line(mut out, "${indent}ram.mmu.retire_fetch(${literal(pc)}, hit_${hex_pc(pc & PAGE_MASK)})")
+}
+
+priv fn mapped_guard(mut out: FunctionSource, pc: u32, size: u64, expected: str) {
+    let at = "page_${hex_pc(pc & PAGE_MASK)} + ${pc & 1023u32}u64"
+    line(mut out, "if ram.data.len() < $at + ${size / 8u64}u64 || std.bytes.load_u${size}_le(ram.data, $at) != $expected { $REFUSE }")
+}
+
 // The caller can retire the preceding RAM-only prefix and retry a refused
 // instruction under live services. Even a delayed transfer refuses at the
 // branch PC, before changing PR, T, or the cycle count.
 fn guard(mut out: FunctionSource, slot: bc_core.InsnSlot) {
+    if out.mmu { mapped_guard(mut out, slot.pc, 16u64, opcode(slot.raw)); return }
     let at = (slot.pc & bc_core.RAM_MASK).to_u64()
     line(mut out, "if std.bytes.load_u16_le(ram.data, ${at}u64) != ${opcode(slot.raw)} { $REFUSE }")
 }
@@ -113,6 +132,7 @@ priv fn guard_run(mut out: FunctionSource, block: bc_core.BasicBlock, first: u64
             _ => break
         }
         let next = block.insns[first + count]
+        if out.mmu && (next.pc & PAGE_MASK) != (slot.pc & PAGE_MASK) { break }
         if (next.pc & bc_core.RAM_MASK).to_u64() != at + count * 2u64 { break }
         count = count + 1u64
     }
@@ -124,6 +144,10 @@ priv fn guard_run(mut out: FunctionSource, block: bc_core.BasicBlock, first: u64
     }
     let size = count * 16u64
     let expected = std.text.fmt_hex_u64(bits, count * 4u64)
+    if out.mmu {
+        mapped_guard(mut out, slot.pc, size, "0x${expected}u$size")
+        return first + count
+    }
     line(mut out, "if ram.data.len() < ${at + count * 2u64}u64 || std.bytes.load_u${size}_le(ram.data, ${at}u64) != 0x${expected}u$size { $REFUSE }")
     first + count
 }
@@ -199,13 +223,18 @@ priv fn emit_linked_slice(mut out: FunctionSource, block: bc_core.BasicBlock, at
         let inst = decode_static(slot.raw)
         comment(mut out, slot, 0u32)
         if slot.pc.wrapping_sub(0x8C00_1000u32) < 48u32 || interpreted(block, i) ||
+            (out.mmu && inst is .Ldc { reg: .Sr, .. } | .Rte | .Ldtlb) ||
             (inst.has_delay_slot() && i + 1u64 >= at.end) {
             line(mut out, REFUSE)
             return
         }
+        let fresh = out.mmu && (i == at.first || (slot.pc & 1023u32) == 0u32)
+        let crossing = out.mmu && inst.has_delay_slot() && (slot.pc & 1023u32) == 1022u32
+        if fresh { fetch_page(mut out, slot.pc, crossing) }
         if i == guarded { guarded = guard_run(mut out, block, i, at.end) }
         if !inst.is_branch_or_jump() {
-            emit_linear(mut out, slot)
+            if !emit_with_pr(mut out, slot, "cpu.pr") { return }
+            if fresh { commit_page(mut out, slot.pc) }
             entered(mut out, links, i == at.first)
             continue
         }
@@ -218,7 +247,11 @@ priv fn emit_linked_slice(mut out: FunctionSource, block: bc_core.BasicBlock, at
                 let condition = if inst is .Bt { .. } | .BtS { .. } { "cpu.t_flag()" } else { "!cpu.t_flag()" }
                 line(mut out, "let taken = $condition")
             }
-            .Braf { m } | .Bsrf { m } => line(mut out, "let dest = $link + cpu.r[$m]")
+            .Braf { m } | .Bsrf { m } => {
+                // A statically refused slot can end emission before retire().
+                out.wraps = true
+                line(mut out, "let dest = $link + cpu.r[$m]")
+            }
             .Jmp { m } | .Jsr { m } => line(mut out, "let dest = cpu.r[$m]")
             .Rts => line(mut out, "let dest = cpu.pr")
             .Bra { .. } | .Bsr { .. } => {}
@@ -226,17 +259,31 @@ priv fn emit_linked_slice(mut out: FunctionSource, block: bc_core.BasicBlock, at
         }
         if inst.has_delay_slot() {
             let delay = block.insns[i + 1u64]
+            // An untaken /S retires alone. A fault on the next page
+            // then restarts at the ordinary instruction, not the branch.
+            if out.mmu && inst is .BtS { .. } | .BfS { .. } {
+                line(mut out, "if !taken {")
+                if fresh { commit_page(mut out, slot.pc, "    ") }
+                if links.counted && i == at.first { line(mut out, "    entries = entries.wrapping_add(1u64)") }
+                line(mut out, "    cpu.cycles = cpu.cycles.wrapping_add(1u64)")
+                line(mut out, "    cpu.pc = ${literal(delay.pc)}")
+                line(mut out, "    return .Continue")
+                line(mut out, "}")
+            }
             comment(mut out, delay, 0u32)
+            if crossing { fetch_page(mut out, delay.pc, false) }
             guard(mut out, delay)
             // Forward the link to both STS forms. Commit it only after the
             // slot succeeds, unless LDS itself supplied the final PR.
-            emit_with_pr(mut out, delay, if call { link } else { "cpu.pr" })
+            if !emit_with_pr(mut out, delay, if call { link } else { "cpu.pr" }) { return }
             if call && !(decode_static(delay.raw) is .Lds { reg: .Pr, .. }) {
                 line(mut out, "cpu.pr = $link")
             }
             retire(mut out)
         }
         retire(mut out)
+        if fresh { commit_page(mut out, slot.pc) }
+        if crossing { commit_page(mut out, slot.pc + 2u32) }
         entered(mut out, links, i == at.first)
         match inst {
             .Bsr { disp } => {
@@ -261,7 +308,7 @@ priv fn emit_linked_slice(mut out: FunctionSource, block: bc_core.BasicBlock, at
                 line(mut out, "return .${kind} { target: dest }")
             }
             .Bra { disp } | .Bt { disp } | .Bf { disp } | .BtS { disp } | .BfS { disp } => {
-                if !(inst is .Bra { .. }) {
+                if !(inst is .Bra { .. }) && !(out.mmu && inst.has_delay_slot()) {
                     line(mut out, "if !taken {")
                     follow(mut out, links, block.end_pc, false, false, "    ")
                     line(mut out, "}")
@@ -292,7 +339,17 @@ pub fn emit_counted_disc(prog: bc_core.ProgramGraph, module_name: str) -> str {
     emit_slices(prog, module_name, .CountedDisc)
 }
 
-priv fn emit_slices(prog: bc_core.ProgramGraph, module_name: str, mode: DispatchMode) -> str {
+/// Use live translation for WinCE, including the initial flat boot phase.
+pub fn emit_compact_mmu(prog: bc_core.ProgramGraph, module_name: str, disc: bool = false) -> str {
+    emit_slices(prog, module_name, if disc { .Disc } else { .Standalone }, true)
+}
+
+/// MMU-aware disc dispatch with the same retired-entry counter as emit_counted_disc.
+pub fn emit_counted_disc_mmu(prog: bc_core.ProgramGraph, module_name: str) -> str {
+    emit_slices(prog, module_name, .CountedDisc, true)
+}
+
+priv fn emit_slices(prog: bc_core.ProgramGraph, module_name: str, mode: DispatchMode, mmu: bool = false) -> str {
     let counted = mode is .CountedDisc
     let entries = std.Set.new<u32>()
     let seen = std.Set.new<u32>()
@@ -338,9 +395,10 @@ priv fn emit_slices(prog: bc_core.ProgramGraph, module_name: str, mode: Dispatch
     i = 0u64
     for group in groups {
         let end = group.end
-        let chunk = FunctionSource { body: std.text.Builder.new(), sliced: true, local: std.Set.new<u32>() }
+        let chunk = FunctionSource { body: std.text.Builder.new(), sliced: true, mmu, local: std.Set.new<u32>() }
         for at in leaders[i..end] { let _ = chunk.local.insert(at.pc) }
         write_signature(mut chunk.body, group.name, counted, true)
+        if mmu { chunk.body.push_line("    if cpu.in_delay_slot || cpu.delay_target != 0u32 { $REFUSE }") }
         chunk.body.push_line("    let start = cpu.cycles")
         // At top level the runtime probes on backward branches. Within a
         // native chain, even forward blocks must fit before the probe.

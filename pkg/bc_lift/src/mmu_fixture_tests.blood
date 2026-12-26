@@ -1,0 +1,776 @@
+namespace bc_lift.mmu_fixture
+
+@overflow(wrap)
+pub fn fn_01000000(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget: u64, probe: u64, mut entries: u64, _depth: u32 = 0u32) -> bc_core.StepExit {
+    if cpu.in_delay_slot || cpu.delay_target != 0u32 { return .FallbackInterp { pc: cpu.pc } }
+    let start = cpu.cycles
+    let limit = if _depth == 0u32 { budget } else { std.num.min(budget, probe) }
+    loop (_hops: u32 = 0u32) {
+        match cpu.pc {
+            0x01000000u32 => {
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 5u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
+                // 01000000: mov.w @(0xc,pc), r1
+                let hit_01000000 = bc_lift.rt.mmu_fetch(cpu, ram, 0x01000000u32, false)
+                if hit_01000000.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_01000000 = (hit_01000000.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_01000000 + 0u64 + 4u64 || std.bytes.load_u32_le(ram.data, page_01000000 + 0u64) != 0xd2049106u32 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[1] = bc_lift.rt.mmu_read(mut ram, 0x01000010u32, 2u32, cpu.md_flag()) ?? { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x01000002u32
+                ram.mmu.retire_fetch(0x01000000u32, hit_01000000)
+                entries = entries.wrapping_add(1u64)
+                // 01000002: mov.l @(0x10,pc), r2
+                cpu.r[2] = bc_lift.rt.mmu_read(mut ram, 0x01000014u32, 4u32, cpu.md_flag()) ?? { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x01000004u32
+                // 01000004: sts.l pr, @-r15
+                if ram.data.len() < page_01000000 + 4u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 4u64) != 0x4f22u16 { return .FallbackInterp { pc: cpu.pc } }
+                if !bc_lift.rt.mmu_write(mut ram, cpu.r[15] - 4u32, 4u32, cpu.pr, cpu.md_flag()) { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[15] = cpu.r[15] - 4u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x01000006u32
+                // 01000006: bsr 0x01000420
+                if ram.data.len() < page_01000000 + 6u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 6u64) != 0xb20bu16 { return .FallbackInterp { pc: cpu.pc } }
+                // 01000008: sts pr, r8  [delay slot]
+                if ram.data.len() < page_01000000 + 8u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 8u64) != 0x082au16 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[8] = 0x0100000au32
+                cpu.pr = 0x0100000au32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x01000420u32
+                let elapsed = cpu.cycles.wrapping_sub(start)
+                if _depth >= 32u32 || elapsed >= budget || elapsed >= probe { return .Call { target: 0x01000420u32, ret_pc: 0x0100000au32 } }
+                let result = fn_01000420(mut cpu, mut ram, budget.saturating_sub(elapsed), probe.saturating_sub(elapsed), mut entries, _depth + 1u32)
+                if result is .Return { target } && target == 0x0100000au32 && _hops < 63u32 {
+                    limit = std.num.min(budget, probe)
+                    if cpu.cycles.wrapping_sub(start) < limit { continue(_hops + 1u32) }
+                }
+                return result
+            }
+            0x0100000au32 => {
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 3u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
+                // 0100000a: lds.l @r15+, pr
+                let hit_01000000 = bc_lift.rt.mmu_fetch(cpu, ram, 0x0100000au32, false)
+                if hit_01000000.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_01000000 = (hit_01000000.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_01000000 + 10u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 10u64) != 0x4f26u16 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.pr = bc_lift.rt.mmu_read(mut ram, cpu.r[15], 4u32, cpu.md_flag()) ?? { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[15] = cpu.r[15] + 4u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x0100000cu32
+                ram.mmu.retire_fetch(0x0100000au32, hit_01000000)
+                entries = entries.wrapping_add(1u64)
+                // 0100000c: rts
+                if ram.data.len() < page_01000000 + 12u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 12u64) != 0x000bu16 { return .FallbackInterp { pc: cpu.pc } }
+                let dest = cpu.pr
+                // 0100000e: add #4, r0  [delay slot]
+                if ram.data.len() < page_01000000 + 14u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 14u64) != 0x7004u16 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[0] = cpu.r[0] + 4u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = dest
+                return .Return { target: dest }
+            }
+            _ => return .FallbackInterp { pc: cpu.pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_01000020(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget: u64, probe: u64, mut entries: u64, _depth: u32 = 0u32) -> bc_core.StepExit {
+    if cpu.in_delay_slot || cpu.delay_target != 0u32 { return .FallbackInterp { pc: cpu.pc } }
+    let start = cpu.cycles
+    let limit = if _depth == 0u32 { budget } else { std.num.min(budget, probe) }
+    loop (_hops: u32 = 0u32) {
+        match cpu.pc {
+            0x01000020u32 => {
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 10u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
+                // 01000020: mov.b r2, @r4
+                let hit_01000000 = bc_lift.rt.mmu_fetch(cpu, ram, 0x01000020u32, false)
+                if hit_01000000.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_01000000 = (hit_01000000.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_01000000 + 32u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 32u64) != 0x2420u16 { return .FallbackInterp { pc: cpu.pc } }
+                if !bc_lift.rt.mmu_write(mut ram, cpu.r[4], 1u32, cpu.r[2], cpu.md_flag()) { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x01000022u32
+                ram.mmu.retire_fetch(0x01000020u32, hit_01000000)
+                entries = entries.wrapping_add(1u64)
+                // 01000022: mov.b @r4, r1
+                if ram.data.len() < page_01000000 + 34u64 + 4u64 || std.bytes.load_u32_le(ram.data, page_01000000 + 34u64) != 0x24216140u32 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[1] = bc_lift.rt.mmu_read(mut ram, cpu.r[4], 1u32, cpu.md_flag()) ?? { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x01000024u32
+                // 01000024: mov.w r2, @r4
+                if !bc_lift.rt.mmu_write(mut ram, cpu.r[4], 2u32, cpu.r[2], cpu.md_flag()) { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x01000026u32
+                // 01000026: mov.w @r4, r3
+                if ram.data.len() < page_01000000 + 38u64 + 4u64 || std.bytes.load_u32_le(ram.data, page_01000000 + 38u64) != 0x24226341u32 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[3] = bc_lift.rt.mmu_read(mut ram, cpu.r[4], 2u32, cpu.md_flag()) ?? { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x01000028u32
+                // 01000028: mov.l r2, @r4
+                if !bc_lift.rt.mmu_write(mut ram, cpu.r[4], 4u32, cpu.r[2], cpu.md_flag()) { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x0100002au32
+                // 0100002a: mov.l @r4, r5
+                if ram.data.len() < page_01000000 + 42u64 + 4u64 || std.bytes.load_u32_le(ram.data, page_01000000 + 42u64) != 0xf46b6542u32 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[5] = bc_lift.rt.mmu_read(mut ram, cpu.r[4], 4u32, cpu.md_flag()) ?? { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x0100002cu32
+                // 0100002c: fmov.s fr6, @-r4
+                if cpu.fd_flag() || cpu.fpscr_sz() { return .FallbackInterp { pc: cpu.pc } }
+                if !bc_lift.rt.mmu_write(mut ram, cpu.r[4] - 4u32, 4u32, cpu.fr[6], cpu.md_flag()) { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[4] = cpu.r[4] - 4u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x0100002eu32
+                // 0100002e: fmov.s @r4+, fr7
+                if ram.data.len() < page_01000000 + 46u64 + 4u64 || std.bytes.load_u32_le(ram.data, page_01000000 + 46u64) != 0x000bf749u32 { return .FallbackInterp { pc: cpu.pc } }
+                if cpu.fd_flag() || cpu.fpscr_sz() { return .FallbackInterp { pc: cpu.pc } }
+                cpu.fr[7] = bc_lift.rt.mmu_read(mut ram, cpu.r[4], 4u32, cpu.md_flag()) ?? { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[4] = cpu.r[4] + 4u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x01000030u32
+                // 01000030: rts
+                let dest = cpu.pr
+                // 01000032: nop  [delay slot]
+                if ram.data.len() < page_01000000 + 50u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 50u64) != 0x0009u16 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = dest
+                return .Return { target: dest }
+            }
+            _ => return .FallbackInterp { pc: cpu.pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_01000040(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget: u64, probe: u64, mut entries: u64, _depth: u32 = 0u32) -> bc_core.StepExit {
+    if cpu.in_delay_slot || cpu.delay_target != 0u32 { return .FallbackInterp { pc: cpu.pc } }
+    let start = cpu.cycles
+    let limit = if _depth == 0u32 { budget } else { std.num.min(budget, probe) }
+    loop (_hops: u32 = 0u32) {
+        match cpu.pc {
+            0x01000040u32 => {
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 4u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
+                // 01000040: mov.l r2, @r4
+                let hit_01000000 = bc_lift.rt.mmu_fetch(cpu, ram, 0x01000040u32, false)
+                if hit_01000000.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_01000000 = (hit_01000000.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_01000000 + 64u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 64u64) != 0x2422u16 { return .FallbackInterp { pc: cpu.pc } }
+                if !bc_lift.rt.mmu_write(mut ram, cpu.r[4], 4u32, cpu.r[2], cpu.md_flag()) { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x01000042u32
+                ram.mmu.retire_fetch(0x01000040u32, hit_01000000)
+                entries = entries.wrapping_add(1u64)
+                // 01000042: add #1, r0
+                if ram.data.len() < page_01000000 + 66u64 + 4u64 || std.bytes.load_u32_le(ram.data, page_01000000 + 66u64) != 0x000b7001u32 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[0] = cpu.r[0] + 1u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x01000044u32
+                // 01000044: rts
+                let dest = cpu.pr
+                // 01000046: nop  [delay slot]
+                if ram.data.len() < page_01000000 + 70u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 70u64) != 0x0009u16 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = dest
+                return .Return { target: dest }
+            }
+            _ => return .FallbackInterp { pc: cpu.pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_01000050(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget: u64, probe: u64, mut entries: u64, _depth: u32 = 0u32) -> bc_core.StepExit {
+    if cpu.in_delay_slot || cpu.delay_target != 0u32 { return .FallbackInterp { pc: cpu.pc } }
+    let start = cpu.cycles
+    let limit = if _depth == 0u32 { budget } else { std.num.min(budget, probe) }
+    loop (_hops: u32 = 0u32) {
+        match cpu.pc {
+            0x01000050u32 => {
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 3u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
+                // 01000050: mov.l @r4+, r1
+                let hit_01000000 = bc_lift.rt.mmu_fetch(cpu, ram, 0x01000050u32, false)
+                if hit_01000000.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_01000000 = (hit_01000000.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_01000000 + 80u64 + 4u64 || std.bytes.load_u32_le(ram.data, page_01000000 + 80u64) != 0x000b6146u32 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[1] = bc_lift.rt.mmu_read(mut ram, cpu.r[4], 4u32, cpu.md_flag()) ?? { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[4] = cpu.r[4] + 4u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x01000052u32
+                ram.mmu.retire_fetch(0x01000050u32, hit_01000000)
+                entries = entries.wrapping_add(1u64)
+                // 01000052: rts
+                let dest = cpu.pr
+                // 01000054: nop  [delay slot]
+                if ram.data.len() < page_01000000 + 84u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 84u64) != 0x0009u16 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = dest
+                return .Return { target: dest }
+            }
+            _ => return .FallbackInterp { pc: cpu.pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_01000060(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget: u64, probe: u64, mut entries: u64, _depth: u32 = 0u32) -> bc_core.StepExit {
+    if cpu.in_delay_slot || cpu.delay_target != 0u32 { return .FallbackInterp { pc: cpu.pc } }
+    let start = cpu.cycles
+    let limit = if _depth == 0u32 { budget } else { std.num.min(budget, probe) }
+    loop (_hops: u32 = 0u32) {
+        match cpu.pc {
+            0x01000060u32 => {
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
+                // 01000060: bsr 0x01000420
+                let hit_01000000 = bc_lift.rt.mmu_fetch(cpu, ram, 0x01000060u32, false)
+                if hit_01000000.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_01000000 = (hit_01000000.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_01000000 + 96u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 96u64) != 0xb1deu16 { return .FallbackInterp { pc: cpu.pc } }
+                // 01000062: mov.l r2, @-r4  [delay slot]
+                if ram.data.len() < page_01000000 + 98u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 98u64) != 0x2426u16 { return .FallbackInterp { pc: cpu.pc } }
+                if !bc_lift.rt.mmu_write(mut ram, cpu.r[4] - 4u32, 4u32, cpu.r[2], cpu.md_flag()) { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[4] = cpu.r[4] - 4u32
+                cpu.pr = 0x01000064u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 1u64
+                ram.mmu.retire_fetch(0x01000060u32, hit_01000000)
+                entries = entries.wrapping_add(1u64)
+                cpu.pc = 0x01000420u32
+                let elapsed = cpu.cycles.wrapping_sub(start)
+                if _depth >= 32u32 || elapsed >= budget || elapsed >= probe { return .Call { target: 0x01000420u32, ret_pc: 0x01000064u32 } }
+                let result = fn_01000420(mut cpu, mut ram, budget.saturating_sub(elapsed), probe.saturating_sub(elapsed), mut entries, _depth + 1u32)
+                if result is .Return { target } && target == 0x01000064u32 && _hops < 63u32 {
+                    limit = std.num.min(budget, probe)
+                    if cpu.cycles.wrapping_sub(start) < limit { continue(_hops + 1u32) }
+                }
+                return result
+            }
+            0x01000064u32 => {
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 3u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
+                // 01000064: lds r5, pr
+                let hit_01000000 = bc_lift.rt.mmu_fetch(cpu, ram, 0x01000064u32, false)
+                if hit_01000000.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_01000000 = (hit_01000000.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_01000000 + 100u64 + 4u64 || std.bytes.load_u32_le(ram.data, page_01000000 + 100u64) != 0x000b452au32 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.pr = cpu.r[5]
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x01000066u32
+                ram.mmu.retire_fetch(0x01000064u32, hit_01000000)
+                entries = entries.wrapping_add(1u64)
+                // 01000066: rts
+                let dest = cpu.pr
+                // 01000068: nop  [delay slot]
+                if ram.data.len() < page_01000000 + 104u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 104u64) != 0x0009u16 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = dest
+                return .Return { target: dest }
+            }
+            _ => return .FallbackInterp { pc: cpu.pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_01000070(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget: u64, probe: u64, mut entries: u64, _depth: u32 = 0u32) -> bc_core.StepExit {
+    if cpu.in_delay_slot || cpu.delay_target != 0u32 { return .FallbackInterp { pc: cpu.pc } }
+    let start = cpu.cycles
+    let limit = if _depth == 0u32 { budget } else { std.num.min(budget, probe) }
+    loop (_hops: u32 = 0u32) {
+        match cpu.pc {
+            0x01000070u32 => {
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 3u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
+                // 01000070: mov.l @(0x8,pc), r8
+                let hit_01000000 = bc_lift.rt.mmu_fetch(cpu, ram, 0x01000070u32, false)
+                if hit_01000000.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_01000000 = (hit_01000000.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_01000000 + 112u64 + 4u64 || std.bytes.load_u32_le(ram.data, page_01000000 + 112u64) != 0x480bd802u32 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[8] = bc_lift.rt.mmu_read(mut ram, 0x0100007cu32, 4u32, cpu.md_flag()) ?? { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x01000072u32
+                ram.mmu.retire_fetch(0x01000070u32, hit_01000000)
+                entries = entries.wrapping_add(1u64)
+                // 01000072: jsr @r8
+                let dest = cpu.r[8]
+                // 01000074: sts pr, r8  [delay slot]
+                if ram.data.len() < page_01000000 + 116u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 116u64) != 0x082au16 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[8] = 0x01000076u32
+                cpu.pr = 0x01000076u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = dest
+                if dest != 0xc2000000u32 { return .IndirectCall { target: dest, ret_pc: 0x01000076u32 } }
+                let elapsed = cpu.cycles.wrapping_sub(start)
+                if _depth >= 32u32 || elapsed >= budget || elapsed >= probe { return .IndirectCall { target: dest, ret_pc: 0x01000076u32 } }
+                let result = fn_c2000000(mut cpu, mut ram, budget.saturating_sub(elapsed), probe.saturating_sub(elapsed), mut entries, _depth + 1u32)
+                if result is .Return { target } && target == 0x01000076u32 && _hops < 63u32 {
+                    limit = std.num.min(budget, probe)
+                    if cpu.cycles.wrapping_sub(start) < limit { continue(_hops + 1u32) }
+                }
+                return result
+            }
+            0x01000076u32 => {
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 3u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
+                // 01000076: lds r5, pr
+                let hit_01000000 = bc_lift.rt.mmu_fetch(cpu, ram, 0x01000076u32, false)
+                if hit_01000000.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_01000000 = (hit_01000000.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_01000000 + 118u64 + 4u64 || std.bytes.load_u32_le(ram.data, page_01000000 + 118u64) != 0x000b452au32 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.pr = cpu.r[5]
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x01000078u32
+                ram.mmu.retire_fetch(0x01000076u32, hit_01000000)
+                entries = entries.wrapping_add(1u64)
+                // 01000078: rts
+                let dest = cpu.pr
+                // 0100007a: nop  [delay slot]
+                if ram.data.len() < page_01000000 + 122u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 122u64) != 0x0009u16 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = dest
+                return .Return { target: dest }
+            }
+            _ => return .FallbackInterp { pc: cpu.pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_01000080(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget: u64, probe: u64, mut entries: u64, _depth: u32 = 0u32) -> bc_core.StepExit {
+    if cpu.in_delay_slot || cpu.delay_target != 0u32 { return .FallbackInterp { pc: cpu.pc } }
+    let start = cpu.cycles
+    let limit = if _depth == 0u32 { budget } else { std.num.min(budget, probe) }
+    loop (_hops: u32 = 0u32) {
+        match cpu.pc {
+            0x01000080u32 => {
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 3u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
+                // 01000080: mov #26, r8
+                let hit_01000000 = bc_lift.rt.mmu_fetch(cpu, ram, 0x01000080u32, false)
+                if hit_01000000.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_01000000 = (hit_01000000.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_01000000 + 128u64 + 4u64 || std.bytes.load_u32_le(ram.data, page_01000000 + 128u64) != 0x0803e81au32 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[8] = 0x0000001au32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x01000082u32
+                ram.mmu.retire_fetch(0x01000080u32, hit_01000000)
+                entries = entries.wrapping_add(1u64)
+                // 01000082: bsrf r8
+                let dest = 0x01000086u32 + cpu.r[8]
+                // 01000084: sts pr, r8  [delay slot]
+                if ram.data.len() < page_01000000 + 132u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 132u64) != 0x082au16 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[8] = 0x01000086u32
+                cpu.pr = 0x01000086u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = dest
+                if dest != 0x010000a0u32 { return .IndirectCall { target: dest, ret_pc: 0x01000086u32 } }
+                let elapsed = cpu.cycles.wrapping_sub(start)
+                if _depth >= 32u32 || elapsed >= budget || elapsed >= probe { return .IndirectCall { target: dest, ret_pc: 0x01000086u32 } }
+                let result = fn_010000a0(mut cpu, mut ram, budget.saturating_sub(elapsed), probe.saturating_sub(elapsed), mut entries, _depth + 1u32)
+                if result is .Return { target } && target == 0x01000086u32 && _hops < 63u32 {
+                    limit = std.num.min(budget, probe)
+                    if cpu.cycles.wrapping_sub(start) < limit { continue(_hops + 1u32) }
+                }
+                return result
+            }
+            0x01000086u32 => {
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 3u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
+                // 01000086: lds r5, pr
+                let hit_01000000 = bc_lift.rt.mmu_fetch(cpu, ram, 0x01000086u32, false)
+                if hit_01000000.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_01000000 = (hit_01000000.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_01000000 + 134u64 + 4u64 || std.bytes.load_u32_le(ram.data, page_01000000 + 134u64) != 0x000b452au32 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.pr = cpu.r[5]
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x01000088u32
+                ram.mmu.retire_fetch(0x01000086u32, hit_01000000)
+                entries = entries.wrapping_add(1u64)
+                // 01000088: rts
+                let dest = cpu.pr
+                // 0100008a: nop  [delay slot]
+                if ram.data.len() < page_01000000 + 138u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 138u64) != 0x0009u16 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = dest
+                return .Return { target: dest }
+            }
+            _ => return .FallbackInterp { pc: cpu.pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_010000a0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget: u64, probe: u64, mut entries: u64, _depth: u32 = 0u32) -> bc_core.StepExit {
+    if cpu.in_delay_slot || cpu.delay_target != 0u32 { return .FallbackInterp { pc: cpu.pc } }
+    let start = cpu.cycles
+    let limit = if _depth == 0u32 { budget } else { std.num.min(budget, probe) }
+    loop (_hops: u32 = 0u32) {
+        match cpu.pc {
+            0x010000a0u32 => {
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
+                // 010000a0: bra 0x01000420
+                let hit_01000000 = bc_lift.rt.mmu_fetch(cpu, ram, 0x010000a0u32, false)
+                if hit_01000000.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_01000000 = (hit_01000000.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_01000000 + 160u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 160u64) != 0xa1beu16 { return .FallbackInterp { pc: cpu.pc } }
+                // 010000a2: nop  [delay slot]
+                if ram.data.len() < page_01000000 + 162u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 162u64) != 0x0009u16 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 1u64
+                ram.mmu.retire_fetch(0x010000a0u32, hit_01000000)
+                entries = entries.wrapping_add(1u64)
+                cpu.pc = 0x01000420u32
+                let elapsed = cpu.cycles.wrapping_sub(start)
+                if _depth >= 32u32 || elapsed >= budget || elapsed >= probe { return .Branch { target: 0x01000420u32 } }
+                return fn_01000420(mut cpu, mut ram, budget.saturating_sub(elapsed), probe.saturating_sub(elapsed), mut entries, _depth + 1u32)
+            }
+            _ => return .FallbackInterp { pc: cpu.pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_010000b0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget: u64, probe: u64, mut entries: u64, _depth: u32 = 0u32) -> bc_core.StepExit {
+    if cpu.in_delay_slot || cpu.delay_target != 0u32 { return .FallbackInterp { pc: cpu.pc } }
+    let start = cpu.cycles
+    let limit = if _depth == 0u32 { budget } else { std.num.min(budget, probe) }
+    loop (_hops: u32 = 0u32) {
+        match cpu.pc {
+            0x010000b0u32 => {
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
+                // 010000b0: bt/s 0x010000b6
+                let hit_01000000 = bc_lift.rt.mmu_fetch(cpu, ram, 0x010000b0u32, false)
+                if hit_01000000.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_01000000 = (hit_01000000.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_01000000 + 176u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 176u64) != 0x8d01u16 { return .FallbackInterp { pc: cpu.pc } }
+                let taken = cpu.t_flag()
+                if !taken {
+                    ram.mmu.retire_fetch(0x010000b0u32, hit_01000000)
+                    entries = entries.wrapping_add(1u64)
+                    cpu.cycles = cpu.cycles.wrapping_add(1u64)
+                    cpu.pc = 0x010000b2u32
+                    return .Continue
+                }
+                // 010000b2: mov.l @r4+, r1  [delay slot]
+                if ram.data.len() < page_01000000 + 178u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 178u64) != 0x6146u16 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[1] = bc_lift.rt.mmu_read(mut ram, cpu.r[4], 4u32, cpu.md_flag()) ?? { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[4] = cpu.r[4] + 4u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 1u64
+                ram.mmu.retire_fetch(0x010000b0u32, hit_01000000)
+                entries = entries.wrapping_add(1u64)
+                cpu.pc = 0x010000b6u32
+                if _hops == 63u32 { return .Branch { target: 0x010000b6u32 } }
+                continue(_hops + 1u32)
+            }
+            0x010000b4u32 => {
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 1u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
+                // 010000b4: nop
+                let hit_01000000 = bc_lift.rt.mmu_fetch(cpu, ram, 0x010000b4u32, false)
+                if hit_01000000.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_01000000 = (hit_01000000.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_01000000 + 180u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 180u64) != 0x0009u16 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x010000b6u32
+                ram.mmu.retire_fetch(0x010000b4u32, hit_01000000)
+                entries = entries.wrapping_add(1u64)
+                cpu.pc = 0x010000b6u32
+                if _hops == 63u32 { return .Continue }
+                continue(_hops + 1u32)
+            }
+            0x010000b6u32 => {
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
+                // 010000b6: rts
+                let hit_01000000 = bc_lift.rt.mmu_fetch(cpu, ram, 0x010000b6u32, false)
+                if hit_01000000.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_01000000 = (hit_01000000.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_01000000 + 182u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 182u64) != 0x000bu16 { return .FallbackInterp { pc: cpu.pc } }
+                let dest = cpu.pr
+                // 010000b8: nop  [delay slot]
+                if ram.data.len() < page_01000000 + 184u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 184u64) != 0x0009u16 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 1u64
+                ram.mmu.retire_fetch(0x010000b6u32, hit_01000000)
+                entries = entries.wrapping_add(1u64)
+                cpu.pc = dest
+                return .Return { target: dest }
+            }
+            _ => return .FallbackInterp { pc: cpu.pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_010003fe(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget: u64, probe: u64, mut entries: u64, _depth: u32 = 0u32) -> bc_core.StepExit {
+    if cpu.in_delay_slot || cpu.delay_target != 0u32 { return .FallbackInterp { pc: cpu.pc } }
+    let start = cpu.cycles
+    let limit = if _depth == 0u32 { budget } else { std.num.min(budget, probe) }
+    loop (_hops: u32 = 0u32) {
+        match cpu.pc {
+            0x010003feu32 => {
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
+                // 010003fe: bsr 0x01000420
+                let hit_01000000 = bc_lift.rt.mmu_fetch(cpu, ram, 0x010003feu32, true)
+                if hit_01000000.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_01000000 = (hit_01000000.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_01000000 + 1022u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000000 + 1022u64) != 0xb00fu16 { return .FallbackInterp { pc: cpu.pc } }
+                // 01000400: sts pr, r8  [delay slot]
+                let hit_01000400 = bc_lift.rt.mmu_fetch(cpu, ram, 0x01000400u32, false)
+                if hit_01000400.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_01000400 = (hit_01000400.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_01000400 + 0u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000400 + 0u64) != 0x082au16 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[8] = 0x01000402u32
+                cpu.pr = 0x01000402u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 1u64
+                ram.mmu.retire_fetch(0x010003feu32, hit_01000000)
+                ram.mmu.retire_fetch(0x01000400u32, hit_01000400)
+                entries = entries.wrapping_add(1u64)
+                cpu.pc = 0x01000420u32
+                let elapsed = cpu.cycles.wrapping_sub(start)
+                if _depth >= 32u32 || elapsed >= budget || elapsed >= probe { return .Call { target: 0x01000420u32, ret_pc: 0x01000402u32 } }
+                let result = fn_01000420(mut cpu, mut ram, budget.saturating_sub(elapsed), probe.saturating_sub(elapsed), mut entries, _depth + 1u32)
+                if result is .Return { target } && target == 0x01000402u32 && _hops < 63u32 {
+                    limit = std.num.min(budget, probe)
+                    if cpu.cycles.wrapping_sub(start) < limit { continue(_hops + 1u32) }
+                }
+                return result
+            }
+            0x01000402u32 => {
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 3u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
+                // 01000402: lds r5, pr
+                let hit_01000400 = bc_lift.rt.mmu_fetch(cpu, ram, 0x01000402u32, false)
+                if hit_01000400.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_01000400 = (hit_01000400.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_01000400 + 2u64 + 4u64 || std.bytes.load_u32_le(ram.data, page_01000400 + 2u64) != 0x000b452au32 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.pr = cpu.r[5]
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x01000404u32
+                ram.mmu.retire_fetch(0x01000402u32, hit_01000400)
+                entries = entries.wrapping_add(1u64)
+                // 01000404: rts
+                let dest = cpu.pr
+                // 01000406: nop  [delay slot]
+                if ram.data.len() < page_01000400 + 6u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000400 + 6u64) != 0x0009u16 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = dest
+                return .Return { target: dest }
+            }
+            _ => return .FallbackInterp { pc: cpu.pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_01000420(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget: u64, probe: u64, mut entries: u64, _depth: u32 = 0u32) -> bc_core.StepExit {
+    if cpu.in_delay_slot || cpu.delay_target != 0u32 { return .FallbackInterp { pc: cpu.pc } }
+    let start = cpu.cycles
+    let limit = if _depth == 0u32 { budget } else { std.num.min(budget, probe) }
+    loop (_hops: u32 = 0u32) {
+        match cpu.pc {
+            0x01000420u32 => {
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 3u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
+                // 01000420: add #1, r0
+                let hit_01000400 = bc_lift.rt.mmu_fetch(cpu, ram, 0x01000420u32, false)
+                if hit_01000400.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_01000400 = (hit_01000400.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_01000400 + 32u64 + 4u64 || std.bytes.load_u32_le(ram.data, page_01000400 + 32u64) != 0x000b7001u32 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[0] = cpu.r[0] + 1u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x01000422u32
+                ram.mmu.retire_fetch(0x01000420u32, hit_01000400)
+                entries = entries.wrapping_add(1u64)
+                // 01000422: rts
+                let dest = cpu.pr
+                // 01000424: add #2, r0  [delay slot]
+                if ram.data.len() < page_01000400 + 36u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_01000400 + 36u64) != 0x7002u16 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[0] = cpu.r[0] + 2u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = dest
+                return .Return { target: dest }
+            }
+            _ => return .FallbackInterp { pc: cpu.pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_8c001800(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget: u64, probe: u64, mut entries: u64, _depth: u32 = 0u32) -> bc_core.StepExit {
+    if cpu.in_delay_slot || cpu.delay_target != 0u32 { return .FallbackInterp { pc: cpu.pc } }
+    let start = cpu.cycles
+    let limit = if _depth == 0u32 { budget } else { std.num.min(budget, probe) }
+    loop (_hops: u32 = 0u32) {
+        match cpu.pc {
+            0x8c001800u32 => {
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 3u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
+                // 8c001800: mov.l r2, @r4
+                let hit_8c001800 = bc_lift.rt.mmu_fetch(cpu, ram, 0x8c001800u32, false)
+                if hit_8c001800.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_8c001800 = (hit_8c001800.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_8c001800 + 0u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_8c001800 + 0u64) != 0x2422u16 { return .FallbackInterp { pc: cpu.pc } }
+                if !bc_lift.rt.mmu_write(mut ram, cpu.r[4], 4u32, cpu.r[2], cpu.md_flag()) { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c001802u32
+                ram.mmu.retire_fetch(0x8c001800u32, hit_8c001800)
+                entries = entries.wrapping_add(1u64)
+                // 8c001802: rts
+                if ram.data.len() < page_8c001800 + 2u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_8c001800 + 2u64) != 0x000bu16 { return .FallbackInterp { pc: cpu.pc } }
+                let dest = cpu.pr
+                // 8c001804: mov.l @r4, r1  [delay slot]
+                if ram.data.len() < page_8c001800 + 4u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_8c001800 + 4u64) != 0x6142u16 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[1] = bc_lift.rt.mmu_read(mut ram, cpu.r[4], 4u32, cpu.md_flag()) ?? { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = dest
+                return .Return { target: dest }
+            }
+            _ => return .FallbackInterp { pc: cpu.pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_c2000000(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget: u64, probe: u64, mut entries: u64, _depth: u32 = 0u32) -> bc_core.StepExit {
+    if cpu.in_delay_slot || cpu.delay_target != 0u32 { return .FallbackInterp { pc: cpu.pc } }
+    let start = cpu.cycles
+    let limit = if _depth == 0u32 { budget } else { std.num.min(budget, probe) }
+    loop (_hops: u32 = 0u32) {
+        match cpu.pc {
+            0xc2000000u32 => {
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
+                // c2000000: rts
+                let hit_c2000000 = bc_lift.rt.mmu_fetch(cpu, ram, 0xc2000000u32, false)
+                if hit_c2000000.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_c2000000 = (hit_c2000000.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_c2000000 + 0u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_c2000000 + 0u64) != 0x000bu16 { return .FallbackInterp { pc: cpu.pc } }
+                let dest = cpu.pr
+                // c2000002: add #8, r0  [delay slot]
+                if ram.data.len() < page_c2000000 + 2u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_c2000000 + 2u64) != 0x7008u16 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[0] = cpu.r[0] + 8u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 1u64
+                ram.mmu.retire_fetch(0xc2000000u32, hit_c2000000)
+                entries = entries.wrapping_add(1u64)
+                cpu.pc = dest
+                return .Return { target: dest }
+            }
+            _ => return .FallbackInterp { pc: cpu.pc }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fn_c20003fc(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget: u64, probe: u64, mut entries: u64, _depth: u32 = 0u32) -> bc_core.StepExit {
+    if cpu.in_delay_slot || cpu.delay_target != 0u32 { return .FallbackInterp { pc: cpu.pc } }
+    let start = cpu.cycles
+    let limit = if _depth == 0u32 { budget } else { std.num.min(budget, probe) }
+    loop (_hops: u32 = 0u32) {
+        match cpu.pc {
+            0xc20003fcu32 => {
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 7u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
+                // c20003fc: add #1, r0
+                let hit_c2000000 = bc_lift.rt.mmu_fetch(cpu, ram, 0xc20003fcu32, false)
+                if hit_c2000000.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_c2000000 = (hit_c2000000.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_c2000000 + 1020u64 + 4u64 || std.bytes.load_u32_le(ram.data, page_c2000000 + 1020u64) != 0x70027001u32 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[0] = cpu.r[0] + 1u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0xc20003feu32
+                ram.mmu.retire_fetch(0xc20003fcu32, hit_c2000000)
+                entries = entries.wrapping_add(1u64)
+                // c20003fe: add #2, r0
+                cpu.r[0] = cpu.r[0] + 2u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0xc2000400u32
+                // c2000400: add #4, r0
+                let hit_c2000400 = bc_lift.rt.mmu_fetch(cpu, ram, 0xc2000400u32, false)
+                if hit_c2000400.phys == 0u32 { return .FallbackInterp { pc: cpu.pc } }
+                let page_c2000400 = (hit_c2000400.phys & 0x00FF_FC00u32).to_u64()
+                if ram.data.len() < page_c2000400 + 0u64 + 8u64 || std.bytes.load_u64_le(ram.data, page_c2000400 + 0u64) != 0x000b000970087004u64 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.r[0] = cpu.r[0] + 4u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0xc2000402u32
+                ram.mmu.retire_fetch(0xc2000400u32, hit_c2000400)
+                // c2000402: add #8, r0
+                cpu.r[0] = cpu.r[0] + 8u32
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0xc2000404u32
+                // c2000404: nop
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0xc2000406u32
+                // c2000406: rts
+                let dest = cpu.pr
+                // c2000408: nop  [delay slot]
+                if ram.data.len() < page_c2000400 + 8u64 + 2u64 || std.bytes.load_u16_le(ram.data, page_c2000400 + 8u64) != 0x0009u16 { return .FallbackInterp { pc: cpu.pc } }
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = dest
+                return .Return { target: dest }
+            }
+            _ => return .FallbackInterp { pc: cpu.pc }
+        }
+    }
+}
+
+pub fn dispatch(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget: u64, probe: u64, mut entries: u64) -> bc_core.StepExit {
+    if cpu.pc < 0x010000a0u32 {
+        if cpu.pc < 0x01000050u32 {
+            if cpu.pc < 0x01000020u32 {
+                fn_01000000(mut cpu, mut ram, budget, probe, mut entries)
+            } else {
+                if cpu.pc < 0x01000040u32 {
+                    fn_01000020(mut cpu, mut ram, budget, probe, mut entries)
+                } else {
+                    fn_01000040(mut cpu, mut ram, budget, probe, mut entries)
+                }
+            }
+        } else {
+            if cpu.pc < 0x01000070u32 {
+                if cpu.pc < 0x01000060u32 {
+                    fn_01000050(mut cpu, mut ram, budget, probe, mut entries)
+                } else {
+                    fn_01000060(mut cpu, mut ram, budget, probe, mut entries)
+                }
+            } else {
+                if cpu.pc < 0x01000080u32 {
+                    fn_01000070(mut cpu, mut ram, budget, probe, mut entries)
+                } else {
+                    fn_01000080(mut cpu, mut ram, budget, probe, mut entries)
+                }
+            }
+        }
+    } else {
+        if cpu.pc < 0x01000420u32 {
+            if cpu.pc < 0x010000b0u32 {
+                fn_010000a0(mut cpu, mut ram, budget, probe, mut entries)
+            } else {
+                if cpu.pc < 0x010003feu32 {
+                    fn_010000b0(mut cpu, mut ram, budget, probe, mut entries)
+                } else {
+                    fn_010003fe(mut cpu, mut ram, budget, probe, mut entries)
+                }
+            }
+        } else {
+            if cpu.pc < 0xc2000000u32 {
+                if cpu.pc < 0x8c001800u32 {
+                    fn_01000420(mut cpu, mut ram, budget, probe, mut entries)
+                } else {
+                    fn_8c001800(mut cpu, mut ram, budget, probe, mut entries)
+                }
+            } else {
+                if cpu.pc < 0xc20003fcu32 {
+                    fn_c2000000(mut cpu, mut ram, budget, probe, mut entries)
+                } else {
+                    fn_c20003fc(mut cpu, mut ram, budget, probe, mut entries)
+                }
+            }
+        }
+    }
+}

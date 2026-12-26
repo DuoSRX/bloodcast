@@ -44,11 +44,57 @@ early still lists its valid targets but counts as unresolved. A plain
 PC-relative literal without an index or table symbol supplies one destination.
 Execution always computes the target from live registers and memory.
 
-Images are untrusted. Code and tables outside main RAM are unresolved, and
-segment sizes are clamped to the address space. Each function owns a copy of
-any tail it shares, so recovery stops after 65,536 slots plus 16 per word of
-executable data, capped at 1,048,576 slots. Entries past that point count as unresolved and run in the
-interpreter.
+Images are untrusted. Flat recovery leaves code and tables outside main RAM
+unresolved and clamps segment sizes to the address space. Each function
+owns a copy of any tail it shares, so image recovery stops after 65,536
+slots plus 16 per word of executable data, capped at 1,048,576 slots.
+Entries past that point count as unresolved and run in the interpreter.
+
+## WinCE virtual code
+
+With `MMUCR.AT` set, `recover_from_ram` resolves U0/P0 and P3 addresses
+through the current UTLB. It uses a private MMU with the current ASID and
+privileged access, leaving guest TLBs, caches and counters untouched.
+If SV makes a U0 lookup ambiguous in kernel mode, recovery also tries the
+current user ASID. P1/P2 main RAM remains directly accessible. Missing,
+ambiguous and device mappings end discovery. This path sees only mappings
+present at inspection time.
+
+To retain functions across UTLB replacements, capture main RAM bytes at
+their guest virtual addresses during tracing. Include literal pools and
+jump tables, even if the trace never executes those pages. A region may
+cover part of a page or span several pages. Supply virtual entry PCs as
+seeds. The optional boot image contributes its segments, entry and symbols.
+
+```blood
+let pages = [bc_lift.MappedCodeRegion { vaddr: page_pc, bytes: page_bytes }]
+let graph = bc_lift.recover_from_mapped_code(pages, entry_pc, seeds, .Some(image))?
+let source = bc_lift.emit_counted_disc_mmu(graph, "game.lifted")
+```
+
+Later captures override earlier bytes at the same virtual addresses.
+Separate address spaces with different code at one PC need separate
+snapshots for full coverage. Guards check the live mapping and opcodes
+before execution. The graph retains virtual addresses for dispatch, call
+targets, PC-relative loads and coverage.
+
+Choose the emitter when exporting. The existing `emit_compact` and
+`emit_counted_disc` stay flat. Use `emit_compact_mmu(graph, module_name)`
+for standalone dispatch, pass `true` as the third argument for disc
+dispatch, or use `emit_counted_disc_mmu(graph, module_name)` for disc
+dispatch with an entry counter. These modules work both during flat boot
+and after translation starts. The host must select MMU-aware dispatch
+while AT is set and honor `FallbackInterp` at the returned guest PC.
+
+The emitter probes each 1 KiB instruction page once per slice and retires
+the fetch on the first successful instruction. A store ends the current
+opcode guard. A branch and its slot commit together. If a slice begins
+with a branch across a page boundary, the branch fetch must leave the
+ITLB unchanged so the speculative slot translation stays valid. Untaken
+BT/S and BF/S retire alone. Cold software tags, permission faults, device
+accesses, wide FMOV memory operations, SR loads and TLB writes go
+through the interpreter. Guest execution warms the software tags. RAM
+hits preserve the hardware URC and ITLB replacement state.
 
 ## Running lifted code
 
@@ -89,10 +135,11 @@ interpreter.
 ## Compiled fixtures
 
 The tests compile and execute `src/fixture_tests.blood`,
-`src/audit_fixture_tests.blood`, `src/compact_fixture_tests.blood` and
-`src/direct_fixture_tests.blood`, checking each against fresh emitter
-output. The last exercises nested calls, return continuations, guard
-refusals and entry counts. After an intentional emitter change regenerate
+`src/audit_fixture_tests.blood`, `src/compact_fixture_tests.blood`,
+`src/direct_fixture_tests.blood` and `src/mmu_fixture_tests.blood`,
+checking each against fresh emitter output. The MMU tests replay retired
+prefixes with `bc_sh4.step`, comparing the CPU, RAM, entry counts and
+architectural TLB state. After an intentional emitter change regenerate
 the fixtures from the workspace root and rerun the tests.
 
 ```sh

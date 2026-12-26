@@ -1,0 +1,101 @@
+namespace bc_lift
+
+/// Bytes observed at a virtual address during tracing, including any
+/// literal pools and switch tables used by the captured code.
+pub struct MappedCodeRegion {
+    pub vaddr: u32
+    pub bytes: Vec<u8>
+}
+
+const PAGE_MASK: u32 = 0xFFFF_FC00u32
+
+// Each 1 KiB bucket lists only the segments that intersect it. Look up
+// individual bytes so an overlay or a capture can end inside a word.
+priv fn segment_index(image: bc_core.BinaryImage) -> Map<u32, Vec<u64>> {
+    let index = std.Map.new<u32, Vec<u64>>()
+    for i in 0u64..image.segments.len() {
+        let seg: view bc_core.Segment = image.segments[i]
+        let end = std.num.min(seg.vaddr.to_u64() + seg.data.len(), 0xE000_0000u64)
+        let page = (seg.vaddr & PAGE_MASK).to_u64()
+        while page < end {
+            index.push_entry(page.to_u32(), i)
+            page = page + 1024u64
+        }
+    }
+    index
+}
+
+fn captured_word(image: bc_core.BinaryImage, index: Map<u32, Vec<u64>>, addr: u32, size: u32,
+    code: bool) -> Option<u32>
+{
+    let .Some(bucket) = index.get_view(addr & PAGE_MASK) else { return .None }
+    let bits = 0u32
+    for i in 0u32..size {
+        let at = addr + i
+        let byte = loop (j: u64 = bucket.len()) {
+            if j == 0u64 { return .None }
+            let seg: view bc_core.Segment = image.segments[bucket[j - 1u64]]
+            if contains_bytes(seg, at, 1u32) {
+                if code && !seg.executable { return .None }
+                break seg.data[(at - seg.vaddr).to_u64()]
+            }
+            continue(j - 1u64)
+        }
+        bits = bits | (byte.to_u32() << (i * 8u32))
+    }
+    .Some(bits)
+}
+
+/// Recover a sparse virtual image. Later snapshots override earlier bytes,
+/// including the original boot image. Keep both entry points as roots.
+pub fn recover_from_mapped_code(pages: [MappedCodeRegion], entry_pc: u32, seeds: [u32],
+    fallback_image: Option<bc_core.BinaryImage> = .None) -> bc_core.ProgramGraph fails { bc_core.GuestTrap }
+{
+    let image = fallback_image ?? bc_core.BinaryImage { name: "mapped", format: .RawBin, entry_pc }
+    let boot = image.entry_pc
+    image.entry_pc = entry_pc
+    for page in pages {
+        image.segments.push(bc_core.Segment { name: ".mapped", vaddr: page.vaddr,
+            executable: true, mem_size: page.bytes.len().to_u32(), data: page.bytes.clone() })
+    }
+    let index = segment_index(image)
+    let roots: Vec<u32> = [boot]
+    for pc in seeds { roots.push(pc) }
+    recover(CodeView { image, source: .Snapshot(index) }, roots, MAX_WORK, MAX_WORK)?
+}
+
+// Build an immutable index from the current UTLB, independent of which
+// software tags happen to be warm. Translate on a private MMU so inspection
+// cannot advance the guest's URC or disturb the ITLB. Read and fetch use
+// the same UTLB permissions. Discovery includes privileged kernel code.
+fn live_pages(mmu: bc_core.Mmu) -> Map<u32, u32> {
+    let pages = std.Map.new<u32, u32>()
+    if !mmu.enabled() { return pages }
+    let probe = bc_core.Mmu { mmucr: mmu.mmucr, pteh: mmu.pteh, utlb: mmu.utlb }
+    for entry in mmu.utlb {
+        if (entry.ptel & 0x100u32) == 0u32 { continue }
+        let size = match entry.ptel & 0x90u32 {
+            0u32 => 1024u32
+            16u32 => 4096u32
+            128u32 => 65536u32
+            _ => 1048576u32
+        }
+        let base = entry.pteh & 0u32.wrapping_sub(size)
+        if !translated_page(base) { continue }
+        for i in 0u32..(size / 1024u32) {
+            let addr = base + i * 1024u32
+            // SV can make two ASIDs collide only in kernel mode. In U0
+            // the active user mapping can still be unambiguous.
+            let phys = probe.translate(addr, 1u32, .Read, true) ?? {
+                if addr >= 0x8000_0000u32 || (mmu.mmucr & 256u32) == 0u32 { continue }
+                probe.translate(addr, 1u32, .Read, false) ?? { continue }
+            }
+            if bc_core.is_main_ram(phys) { pages.insert(addr, phys) }
+        }
+    }
+    pages
+}
+
+fn translated_page(addr: u32) -> bool {
+    addr < 0x7C00_0000u32 || (addr >= 0xC000_0000u32 && addr < 0xE000_0000u32)
+}

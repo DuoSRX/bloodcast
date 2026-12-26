@@ -7,32 +7,56 @@ fn hex_pc(pc: u32) -> str {
 // Keep the virtual PC for branches, PC-relative loads and dispatch. Only the
 // RAM access itself folds aliases onto the physical backing buffer.
 @derive(Copy)
-struct CodeView {
-    image: view bc_core.BinaryImage
-    ram: view bc_core.GuestRam
-    live: bool
+enum CodeSource {
+    Static(view bc_core.GuestRam)
+    Live { ram: view bc_core.GuestRam, pages: view Map<u32, u32> }
+    Snapshot(view Map<u32, Vec<u64>>)
 }
 
-// Static recovery cannot speculate across segments or into BSS.
+@derive(Copy)
+struct CodeView {
+    image: view bc_core.BinaryImage
+    source: CodeSource
+}
+
 fn contains_bytes(seg: bc_core.Segment, addr: u32, size: u32) -> bool {
     addr >= seg.vaddr && (addr - seg.vaddr).to_u64() + size.to_u64() <= seg.data.len()
 }
 
-// Segment headers are untrusted. Anything outside the main RAM window or
-// past the end of the backing buffer is unresolved, not a recovery failure.
-fn readable(mem: CodeView, addr: u32, size: u32, code: bool) -> bool {
-    if (addr & (size - 1u32)) != 0u32 { return false }
-    let .MainRam { offset } = bc_core.classify_addr(addr) else { return false }
-    if offset.to_u64() + size.to_u64() > mem.ram.data.len() { return false }
-    if mem.live { return true }
-    for seg in mem.image.segments {
-        if (seg.executable || !code) && contains_bytes(seg, addr, size) { return true }
+// All reads are naturally aligned and therefore stay in one 1 KiB page.
+// Missing bytes, including short host buffers and image BSS, end discovery.
+fn read_word(mem: CodeView, addr: u32, size: u32, code: bool) -> Option<u32> fails { bc_core.GuestTrap } {
+    if (addr & (size - 1u32)) != 0u32 { return .None }
+    let phys = addr
+    let ram: view bc_core.GuestRam = match mem.source {
+        .Snapshot(index) => return captured_word(mem.image, index, addr, size, code)
+        .Live { ram, pages } => {
+            if ram.mmu.enabled() && translated_page(addr) {
+                let .Some(base) = pages.lookup(addr & PAGE_MASK) else { return .None }
+                phys = base | (addr & 1023u32)
+            }
+            ram
+        }
+        .Static(ram) => {
+            let found = for seg in mem.image.segments {
+                if (seg.executable || !code) && contains_bytes(seg, addr, size) { break true }
+            } else { false }
+            if !found { return .None }
+            ram
+        }
     }
-    false
+    if !bc_core.is_main_ram(phys) { return .None }
+    let at = (phys & bc_core.RAM_MASK).to_u64()
+    if at + size.to_u64() > ram.data.len() { return .None }
+    .Some(match size {
+        1u32 => ram.read_ram_u8(phys).to_u32()
+        2u32 => ram.read_ram_u16(phys)?.to_u32()
+        _ => ram.read_ram_u32(phys)?
+    })
 }
 
 fn executable(mem: CodeView, pc: u32) -> bool {
-    readable(mem, pc, 2u32, true)
+    (read_word(mem, pc, 2u32, true) ?? .None) is .Some(_)
 }
 
 // Bound both long straight-line runs and dense graphs of tiny blocks.
@@ -78,7 +102,8 @@ fn scan(mut body: Body, mut discovery: Discovery, mem: CodeView,
 {
     let block = bc_core.BasicBlock { id: 0u32, start_pc: start, end_pc: start }
     loop (pc: u32 = start) {
-        if block.insns.len() >= discovery.budget || !executable(mem, pc) {
+        let word: Option<u32> = if block.insns.len() >= discovery.budget { .None } else { read_word(mem, pc, 2u32, true)? }
+        let .Some(bits) = word else {
             block.term = .Unresolved { pc }
             body.unresolved = body.unresolved + 1u64
             break
@@ -88,7 +113,7 @@ fn scan(mut body: Body, mut discovery: Discovery, mem: CodeView,
             break
         }
         let _ = body.visited.insert(pc)
-        let raw = mem.ram.read_ram_u16(pc)?
+        let raw = bits.to_u16()
         let inst = decode_static(raw)
         block.insns.push(bc_core.InsnSlot { pc, raw })
         let delayed = inst.has_delay_slot()
@@ -97,13 +122,12 @@ fn scan(mut body: Body, mut discovery: Discovery, mem: CodeView,
         block.end_pc = next
         let can_take = true
         if delayed {
-            let present = executable(mem, next)
-            let word = if present { mem.ram.read_ram_u16(next)? } else { 0u16 }
-            if present && !decode_static(word).is_illegal_in_delay_slot() {
-                block.insns.push(bc_core.InsnSlot { pc: next, raw: word, is_delay_slot: true })
+            let delay = read_word(mem, next, 2u32, true)?
+            if delay is .Some(slot) && !decode_static(slot.to_u16()).is_illegal_in_delay_slot() {
+                block.insns.push(bc_core.InsnSlot { pc: next, raw: slot.to_u16(), is_delay_slot: true })
                 next = pc + 4u32
                 block.end_pc = next
-            } else if conditional && present {
+            } else if conditional && delay is .Some(_) {
                 // Taking this branch faults. An untaken /S has no slot, so the
                 // next word is an ordinary instruction, often another branch.
                 can_take = false
@@ -243,7 +267,7 @@ pub fn recover_program_with_seeds(image: bc_core.BinaryImage, ram: bc_core.Guest
     let words = 0u64
     for seg in image.segments { if seg.executable { words = words + seg.data.len() / 2u64 } }
     let budget = std.num.min(65536u64 + words * 16u64, MAX_WORK)
-    recover(CodeView { image, ram, live: false }, extra_seeds, budget, max_functions)?
+    recover(CodeView { image, source: .Static(ram) }, extra_seeds, budget, max_functions)?
 }
 
 /// Discover code and literal pools anywhere in a post-boot RAM snapshot.
@@ -252,7 +276,8 @@ pub fn recover_program_with_seeds(image: bc_core.BinaryImage, ram: bc_core.Guest
 pub fn recover_from_ram(image: bc_core.BinaryImage, ram: bc_core.GuestRam,
     seeds: [u32], budget: u64 = MAX_WORK) -> bc_core.ProgramGraph fails { bc_core.GuestTrap }
 {
-    recover(CodeView { image, ram, live: true }, seeds, std.num.min(budget, MAX_WORK), MAX_WORK)?
+    let pages = live_pages(ram.mmu)
+    recover(CodeView { image, source: .Live { ram, pages } }, seeds, std.num.min(budget, MAX_WORK), MAX_WORK)?
 }
 
 fn recover(mem: CodeView, extra_seeds: [u32], budget: u64, max_functions: u64)

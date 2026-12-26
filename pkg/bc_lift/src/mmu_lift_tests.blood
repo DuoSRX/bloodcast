@@ -1,0 +1,558 @@
+namespace bc_lift
+
+priv const USER: u32 = 0x0100_0000u32
+priv const KERNEL: u32 = 0xC200_0000u32
+priv const HEAP: u32 = 0x0240_0000u32
+priv const BOOT: u32 = BASE + 0x1800u32
+priv const CALLEE: u32 = USER + 0x420u32
+
+priv fn capture(pc: u32, words: [u16]) -> MappedCodeRegion {
+    let image = test_image(words)
+    MappedCodeRegion { vaddr: pc, bytes: image.segments[0].data.clone() }
+}
+
+priv fn boot_image() -> bc_core.BinaryImage {
+    let image = test_image([0x2422u16, RTS, 0x6142u16])
+    image.entry_pc = BOOT
+    image.segments[0].vaddr = BOOT
+    image
+}
+
+priv fn captures() -> Vec<MappedCodeRegion> {
+    // Two literals, a stack spill, BSR to a different 1 KiB page, then
+    // a return continuation restoring the original PR from the stack.
+    let words = std.Vec.filled<u16>(512u64, 0u16)
+    put_words(mut words, 0u64, [0x9106u16, 0xD204u16, 0x4F22u16, 0xB20Bu16, 0x082Au16, 0x4F26u16, RTS, 0x7004u16,
+        0xFF80u16, 0u16, 0xABCDu16, 0x89ABu16])
+    put_words(mut words, 0x20u64, [0x2420u16, 0x6140u16, 0x2421u16, 0x6341u16, 0x2422u16, 0x6542u16,
+        0xF46Bu16, 0xF749u16, RTS, NOP])
+    put_words(mut words, 0x40u64, [0x2422u16, 0x7001u16, RTS, NOP])
+    put_words(mut words, 0x50u64, [0x6146u16, RTS, NOP])
+    put_words(mut words, 0x60u64, [0xB1DEu16, 0x2426u16, 0x452Au16, RTS, NOP])
+    put_words(mut words, 0x70u64, [0xD802u16, 0x480Bu16, 0x082Au16, 0x452Au16, RTS, NOP, 0u16, 0xC200u16])
+    put_words(mut words, 0x80u64, [0xE81Au16, 0x0803u16, 0x082Au16, 0x452Au16, RTS, NOP])
+    put_words(mut words, 0xA0u64, [0xA1BEu16, NOP])
+    put_words(mut words, 0xB0u64, [0x8D01u16, 0x6146u16, NOP, RTS, NOP])
+    put_words(mut words, 0x3FEu64, [0xB00Fu16])
+    let tail = std.Vec.filled<u16>(20u64, 0u16)
+    put_words(mut tail, 0u64, [0x082Au16, 0x452Au16, RTS, NOP])
+    put_words(mut tail, 0x20u64, [0x7001u16, RTS, 0x7002u16])
+    [capture(USER, words), capture(USER + 1024u32, tail), capture(KERNEL, [RTS, 0x7008u16]),
+        capture(KERNEL + 1020u32, [0x7001u16, 0x7002u16, 0x7004u16, 0x7008u16, NOP, RTS, NOP])]
+}
+
+priv fn roots() -> Vec<u32> {
+    [USER + 0x20u32, USER + 0x40u32, USER + 0x50u32, USER + 0x60u32, USER + 0x70u32,
+        USER + 0x80u32, USER + 0xB0u32, USER + 0x3FEu32, KERNEL + 1020u32]
+}
+
+test "MMU fixture is exactly the emitted counted disc program" {
+    let graph = recover_from_mapped_code(captures(), USER, roots(), .Some(boot_image()))?
+    assert graph.coverage.unresolved_count == 0u64
+    let source = emit_counted_disc_mmu(graph, "bc_lift.mmu_fixture")
+    assert !source.contains("try_linear") && !source.contains("try_load") && !source.contains("try_store")
+    assert source.contains("load_u64_le") && source.contains("load_u32_le")
+    provide { std.sys.Host } { assert fixture_current("mmu_fixture_tests.blood", source.strip_suffix("\n") ?? source)? }
+}
+
+priv fn mapping(virt: u32, offset: u32, flags: u32 = 0x164u32) -> bc_core.TlbEntry {
+    bc_core.TlbEntry { pteh: virt | 7u32, ptel: 0x0C00_0000u32 | offset | flags }
+}
+
+// Split the two small pages across noncontiguous physical buffers. Larger
+// entries cover both 1 KiB software tags with a single hardware entry.
+priv fn mmu_ram(sz: u32 = 0u32) -> bc_core.GuestRam {
+    let ram = bc_core.GuestRam { data: std.Vec.zeroed_u8(8192u64) }
+    let tail = if sz == 0u32 { 4096u32 } else { 1024u32 }
+    let pages = captures()
+    ram.data.copy_from_slice(0u64, pages[0].bytes, 0u64, 1024u64)
+    ram.data.copy_from_slice(tail.to_u64(), pages[1].bytes, 0u64, pages[1].bytes.len())
+    ram.data.copy_from_slice(2048u64, pages[2].bytes, 0u64, 4u64)
+    ram.data.copy_from_slice(3068u64, pages[3].bytes, 0u64, 4u64)
+    ram.data.copy_from_slice(5120u64, pages[3].bytes, 4u64, 10u64)
+    ram.data.copy_from_slice(6144u64, boot_image().segments[0].data, 0u64, 6u64)
+    ram.mmu.mmucr = 1u32
+    ram.mmu.pteh = 7u32
+    ram.mmu.utlb[0] = mapping(USER, 0u32, 0x164u32 | sz)
+    if sz == 0u32 { ram.mmu.utlb[1] = mapping(USER + 1024u32, tail) }
+    ram.mmu.utlb[2] = mapping(KERNEL, 2048u32)
+    ram.mmu.utlb[3] = mapping(HEAP, 3072u32)
+    ram.mmu.utlb[4] = mapping(KERNEL + 1024u32, 5120u32)
+    for i in 0u32..5u32 {
+        ram.mmu.utlb[5u64 + i.to_u64()] = mapping(0x0300_0000u32 + i * 0x100000u32, 7168u32)
+    }
+    ram
+}
+
+priv fn mmu_cpu(pc: u32) -> bc_core.CpuState {
+    let c = bc_core.CpuState.new(pc)
+    c.r[2] = 0x1234_FF80u32
+    c.r[4] = HEAP + 32u32
+    c.pr = USER + 512u32
+    c.r[5] = c.pr
+    c.r[15] = HEAP + 256u32
+    c.fr[6] = 0xFEDC_BA98u32
+    c
+}
+
+priv fn warm(mut ram: bc_core.GuestRam, md: bool = true) fails { bc_core.MmuFault } {
+    if md {
+        let _ = ram.mmu.translate(KERNEL + 1024u32, 2u32, .Fetch, md)?
+        let _ = ram.mmu.translate(KERNEL, 2u32, .Fetch, md)?
+    }
+    let _ = ram.mmu.translate(CALLEE, 2u32, .Fetch, md)?
+    let _ = ram.mmu.translate(USER, 2u32, .Fetch, md)?
+    let _ = ram.mmu.translate(USER, 4u32, .Read, md)?
+    let _ = ram.mmu.translate(HEAP, 4u32, .Read, md)?
+}
+
+priv fn evict(mut ram: bc_core.GuestRam, md: bool = true) fails { bc_core.MmuFault } {
+    for i in 0u32..5u32 {
+        let _ = ram.mmu.translate(0x0300_0000u32 + i * 0x100000u32, 2u32, .Fetch, md)?
+    }
+}
+
+priv fn same_mmu(a: bc_core.Mmu, b: bc_core.Mmu) -> bool {
+    a.mmucr == b.mmucr && a.itlb == b.itlb && a.utlb == b.utlb && a.pteh == b.pteh &&
+        a.ptel == b.ptel && a.ptea == b.ptea && a.tea == b.tea && a.ttb == b.ttb &&
+        a.tra == b.tra && a.expevt == b.expevt
+}
+
+test "MMU recovery preserves boot and sparse virtual code with distinct low-bit aliases" {
+    let pages = captures()
+    let boot = boot_image()
+    boot.symbols.push(bc_core.Symbol { name: "start", addr: BOOT, size: 6u32 })
+    boot.segments.push(bc_core.Segment { name: "P2", vaddr: 0xAC00_0000u32,
+        mem_size: 4u32, data: [11u8, 0u8, 9u8, 0u8], executable: true })
+    let seeds = roots()
+    seeds.push(0xAC00_0000u32)
+    seeds.push(USER + 1u32)
+    seeds.push(USER + 2048u32)
+    let graph = recover_from_mapped_code(pages, USER, seeds, .Some(boot))?
+    assert graph.entry_pc == USER && graph.functions[1].name == "start"
+    assert graph.functions[0].calls == [CALLEE] && graph.functions[0].blocks[0].insns[0].raw == 0x9106u16
+    let source = emit_compact_mmu(graph, "game.lifted")
+    assert source.contains("pub fn dispatch_slice(") && source.contains("pub fn fn_ac000000(")
+    assert source.contains("let result = fn_c2000000(") && source.contains("let result = fn_010000a0(")
+    assert !source.contains("fn_01000800") && !source.contains("fn_01000001")
+    assert !emit_compact_mmu(graph, "game.lifted", true).contains("dispatch_slice")
+    // The last observation can replace even part of an instruction.
+    pages.push(MappedCodeRegion { vaddr: USER, bytes: [11u8, 0u8, 9u8] })
+    pages.push(MappedCodeRegion { vaddr: USER + 3u32, bytes: [0u8] })
+    let overlaid = recover_from_mapped_code(pages, USER, [])?
+    assert overlaid.functions.len() == 1u64 && overlaid.functions[0].blocks[0].term is .Return
+}
+
+test "MMU live recovery translates all UTLB page sizes without warming or mutating the guest" {
+    for sz in [0u32, 16u32, 128u32, 144u32] {
+        let ram = mmu_ram(sz)
+        let before = ram.mmu.clone()
+        let seeds = roots()
+        seeds.push(USER)
+        seeds.push(0x0C00_0000u32)
+        let graph = recover_from_ram(boot_image(), ram, seeds)?
+        assert graph.functions.len() == 14u64 && graph.coverage.unresolved_count == 0u64
+        let source = emit_counted_disc_mmu(graph, "bc_lift.mmu_fixture")
+        let snapshots = recover_from_mapped_code(captures(), USER, roots(), .Some(boot_image()))?
+        assert source == emit_counted_disc_mmu(snapshots, "bc_lift.mmu_fixture")
+        assert same_mmu(before, ram.mmu) && ram.mmu.cached_fetch(USER, true).phys == 0u32
+        assert recover_from_ram(boot_image(), ram, seeds, 0u64)?.functions.is_empty()
+        ram.mmu.pteh = 8u32
+        assert recover_from_ram(boot_image(), ram, seeds)?.functions.len() == 1u64
+        ram.mmu.pteh = 7u32
+        ram.mmu.utlb[10] = mapping(USER, 2048u32)
+        assert recover_from_ram(boot_image(), ram, [USER])?.functions.len() == 1u64
+    }
+}
+
+test "MMU jump tables read through a virtual literal into P3 and return to U0 cases" {
+    let code = capture(USER, [0xD103u16, 0x4208u16, 0x312Cu16, 0x6312u16, 0x432Bu16, NOP, 0u16, 0u16,
+        28u16, 0xC200u16, 0u16, 0u16, 0u16, 0u16, RTS, NOP, RTS, NOP])
+    let table = capture(KERNEL + 28u32, [28u16, 0x0100u16, 32u16, 0x0100u16])
+    let ram = mmu_ram()
+    ram.data.copy_from_slice(0u64, code.bytes, 0u64, code.bytes.len())
+    ram.data.copy_from_slice(2076u64, table.bytes, 0u64, table.bytes.len())
+    let image = bc_core.BinaryImage { name: "switch", format: .RawBin, entry_pc: USER }
+    for live in [false, true] {
+        let graph = if live { recover_from_ram(image, ram, [])? }
+            else { recover_from_mapped_code([code.clone(), table.clone()], USER, [])? }
+        assert graph.functions[0].blocks[0].term is .IndirectJump { table: .Some(t), .. } &&
+            t.table_addr == KERNEL + 28u32 && t.targets == [USER + 28u32, USER + 32u32]
+        assert graph.functions[0].blocks.len() == 3u64 && graph.coverage.unresolved_count == 0u64
+    }
+}
+
+// Replay exactly the retired prefix, including any slowdown at a guard,
+// and check both the architectural MMU and the complete backing buffer.
+priv fn replay(cpu: bc_core.CpuState, ram: bc_core.GuestRam, mut c: bc_core.CpuState,
+    mut r: bc_core.GuestRam) -> bool fails { bc_core.GuestTrap }
+{
+    let start = c.cycles
+    let elapsed = cpu.cycles.wrapping_sub(start)
+    if elapsed > 64u64 { return false }
+    provide { bc_core.StubHw } {
+        while c.cycles.wrapping_sub(start) < elapsed {
+            let _ = bc_sh4.step(mut c, mut r)?
+        }
+    }
+    c == cpu && same_mmu(r.mmu, ram.mmu) && r.data == ram.data && r.sq0 == ram.sq0 && r.sq1 == ram.sq1
+}
+
+test "MMU BSR returns to lifted code with exact URC, LRUI, stack and entry counts" {
+    for sz in [0u32, 16u32, 128u32, 144u32] {
+        for md in [false, true] {
+            for cold in [false, true] {
+                let ram = mmu_ram(sz)
+                warm(mut ram, md)?
+                if cold { evict(mut ram, md)? }
+                // Force a URC boundary in the middle of this dispatch.
+                ram.mmu.mmucr = (ram.mmu.mmucr & 0xFC00_0001u32) | (4u32 << 18u32) | (2u32 << 10u32)
+                let cpu = mmu_cpu(USER)
+                if !md { cpu.set_sr(0u32) }
+                let c = cpu.clone()
+                let r = ram.clone()
+                let entries = 0u64
+                let exit = bc_lift.mmu_fixture.dispatch(mut cpu, mut ram, 11u64, 11u64, mut entries)
+                assert exit == bc_core.StepExit.Return { target: c.pr } && entries == 3u64
+                assert cpu.cycles == 11u64 && cpu.r[0] == 7u32 && cpu.r[8] == USER + 10u32
+                assert cpu.r[1] == 0xFFFF_FF80u32 && cpu.r[2] == 0x89AB_ABCDu32
+                assert replay(cpu, ram, mut c, mut r)?
+            }
+        }
+    }
+}
+
+test "MMU translated FMOV.S, integer widths, predecrement slots, JSR, BSRF and cross-page guards" {
+    for pc in [USER + 0x20u32, USER + 0x60u32, USER + 0x70u32, USER + 0x80u32,
+        USER + 0x3FEu32, KERNEL + 1020u32] {
+        let ram = mmu_ram()
+        warm(mut ram)?
+        let cpu = mmu_cpu(pc)
+        let r = ram.clone()
+        let c = cpu.clone()
+        let entries = 0u64
+        let exit = bc_lift.mmu_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+        assert exit == bc_core.StepExit.Return { target: c.pr }
+        assert replay(cpu, ram, mut c, mut r)?
+        match pc.wrapping_sub(USER) {
+            0x20u32 => {
+                assert entries == 1u64 && cpu.fr[7] == cpu.fr[6] && cpu.r[4] == HEAP + 32u32
+                assert cpu.r[1] == 0xFFFF_FF80u32 && cpu.r[3] == cpu.r[1] && cpu.r[5] == cpu.r[2]
+            }
+            0x60u32 => { assert entries == 3u64 && cpu.r[4] == HEAP + 28u32 }
+            0x70u32 => { assert entries == 3u64 && cpu.r[0] == 8u32 }
+            0x80u32 => { assert entries == 4u64 && cpu.r[0] == 3u32 }
+            0x3FEu32 => { assert entries == 3u64 && cpu.r[8] == USER + 0x402u32 }
+            _ => { assert entries == 1u64 && cpu.r[0] == 15u32 }
+        }
+    }
+}
+
+test "MMU budget and probe stop nested calls and matched return continuations at exact boundaries" {
+    for clock in [true, false] {
+        for limit in 0u64..13u64 {
+            let ram = mmu_ram()
+            warm(mut ram)?
+            let cpu = mmu_cpu(USER)
+            cpu.cycles = 0xFFFF_FFFF_FFFF_FFFCu64
+            let start = cpu.cycles
+            let r = ram.clone()
+            let c = cpu.clone()
+            let entries = 0xFFFF_FFFF_FFFF_FFFFu64
+            let budget = if clock { limit } else { 64u64 }
+            let probe = if clock { 64u64 } else { limit }
+            let exit = bc_lift.mmu_fixture.dispatch(mut cpu, mut ram, budget, probe, mut entries)
+            let stops = [0u64, 5u64, 8u64, 11u64]
+            // Top-level probe checks begin at the first native edge.
+            let expected = if clock && limit < 5u64 { 0u64 } else if limit < 8u64 { 1u64 }
+                else if limit < 11u64 { 2u64 } else { 3u64 }
+            assert entries.wrapping_add(1u64) == expected && cpu.cycles.wrapping_sub(start) == stops[expected]
+            if !clock { assert !(exit is .FallbackInterp { .. }) }
+            assert replay(cpu, ram, mut c, mut r)?
+        }
+    }
+}
+
+priv fn refused(cpu: bc_core.CpuState, ram: bc_core.GuestRam) -> bool {
+    let c = cpu.clone()
+    let r = ram.clone()
+    let entries = 0u64
+    let exit = bc_lift.mmu_fixture.dispatch(mut c, mut r, 64u64, 64u64, mut entries)
+    exit == bc_core.StepExit.FallbackInterp { pc: cpu.pc } && entries == 0u64 && c == cpu &&
+        same_mmu(r.mmu, ram.mmu) && r.data == ram.data && r.sq0 == ram.sq0 && r.sq1 == ram.sq1
+}
+
+test "MMU missing page for a BSR slot refuses before changing PR, SPC or the ITLB" {
+    let ram = mmu_ram()
+    ram.mmu.utlb[1] = bc_core.TlbEntry {}
+    let cpu = mmu_cpu(USER + 0x3FEu32)
+    let _ = ram.mmu.translate(cpu.pc, 2u32, .Fetch, true)?
+    assert refused(cpu, ram)
+    let saved = cpu.pr
+    provide { bc_core.StubHw } { let _ = bc_sh4.step(mut cpu, mut ram)? }
+    assert ram.mmu.tea == USER + 1024u32 && ram.mmu.expevt == 0x40u32
+    assert cpu.spc == USER + 0x3FEu32 && cpu.pr == saved && cpu.cycles == 1u64
+}
+
+test "MMU data permissions and D bit refuse before a fetch refill or a slot write" {
+    for event in [0x80u32, 0xA0u32, 0xC0u32] {
+        let ram = mmu_ram()
+        let flags = if event == 0x80u32 { 0x160u32 } else if event == 0xA0u32 { 0x124u32 } else { 0x144u32 }
+        ram.mmu.utlb[3] = mapping(HEAP, 3072u32, flags)
+        let pc = USER + if event == 0xA0u32 { 0x50u32 } else { 0x60u32 }
+        let cpu = mmu_cpu(pc)
+        cpu.set_sr(0u32)
+        let saved = cpu.pr
+        let _ = ram.mmu.translate(HEAP, 4u32, .Read, event == 0xA0u32)?
+        let _ = ram.mmu.translate(pc, 2u32, .Fetch, false)?
+        evict(mut ram, false)?
+        assert ram.mmu.cached_fetch(pc, false).phys != 0u32 && refused(cpu, ram)
+        provide { bc_core.StubHw } { let _ = bc_sh4.step(mut cpu, mut ram)? }
+        assert ram.mmu.expevt == event && cpu.spc == pc && cpu.pr == saved && cpu.cycles == 1u64
+        assert ram.mmu.tea == HEAP + if event == 0xA0u32 { 32u32 } else { 28u32 }
+        assert cpu.r_bank[4] == HEAP + 32u32
+    }
+}
+
+test "MMU ASID, MD and remapping invalidate both opcode and data assumptions" {
+    let ram = mmu_ram()
+    let cpu = mmu_cpu(USER + 0x50u32)
+    assert refused(cpu, ram)
+    warm(mut ram)?
+    assert !refused(cpu, ram)
+    ram.mmu.pteh = 8u32
+    assert refused(cpu, ram)
+    ram.mmu.pteh = 7u32
+    cpu.set_sr(0u32)
+    assert refused(cpu, ram)
+    let _ = ram.mmu.translate(cpu.pc, 2u32, .Fetch, false)?
+    assert refused(cpu, ram)
+    let _ = ram.mmu.translate(HEAP, 4u32, .Read, false)?
+    assert !refused(cpu, ram)
+    ram.mmu.utlb[0] = mapping(USER, 7168u32)
+    ram.mmu.invalidate_cache()
+    ram.mmu.itlb = [bc_core.TlbEntry {}; 4]
+    assert ram.mmu.translate(cpu.pc, 2u32, .Fetch, false)? == 0x0C00_1C50u32
+    assert refused(cpu, ram)
+    cpu.pc = KERNEL
+    assert refused(cpu, ram)
+    provide { bc_core.StubHw } { let _ = bc_sh4.step(mut cpu, mut ram)? }
+    assert ram.mmu.expevt == 0xE0u32 && cpu.spc == KERNEL
+}
+
+test "MMU self-modification invalidates the next guard and only the store retires" {
+    let ram = mmu_ram()
+    warm(mut ram)?
+    evict(mut ram)?
+    let cpu = mmu_cpu(USER + 0x40u32)
+    cpu.r[4] = USER + 0x44u32
+    cpu.r[2] = 0x0009_7002u32
+    let c = cpu.clone()
+    let r = ram.clone()
+    let entries = 0u64
+    let exit = bc_lift.mmu_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+    assert exit == bc_core.StepExit.FallbackInterp { pc: USER + 0x42u32 }
+    assert entries == 1u64 && cpu.cycles == 1u64 && ram.read_ram_u32(BASE + 0x44u32)? == cpu.r[2]
+    assert replay(cpu, ram, mut c, mut r)?
+    ram.write_ram_u16(BASE + 0x42u32, NOP)?
+    cpu.pc = USER + 0x60u32
+    ram.write_ram_u16(BASE + 0x62u32, NOP)?
+    assert refused(cpu, ram)
+}
+
+test "MMU export runs flat boot, rejects non-RAM devices and rechecks MD on P1" {
+    for at in [0u32, 1u32] {
+        let ram = mmu_ram()
+        ram.mmu.mmucr = at
+        let cpu = mmu_cpu(BOOT)
+        for ptr in [0xA05F_810Cu32, 0xA400_0000u32, 0x7C00_0000u32, 0xE000_0000u32, BASE + 1u32] {
+            cpu.r[4] = ptr
+            assert refused(cpu, ram)
+        }
+        cpu.r[4] = 0xAC00_0300u32
+        if at == 1u32 {
+            cpu.set_sr(0u32)
+            assert refused(cpu, ram)
+            cpu.set_sr(bc_core.SR_MD)
+        } else { assert refused(mmu_cpu(USER), ram) }
+        let c = cpu.clone()
+        let r = ram.clone()
+        let entries = 0u64
+        let exit = bc_lift.mmu_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+        assert exit is .Return { .. } && entries == 1u64 && cpu.r[1] == cpu.r[2]
+        assert replay(cpu, ram, mut c, mut r)?
+    }
+}
+
+test "MMU control transitions and unsupported memory operations terminate lowering" {
+    for raw in [0x410Eu16, 0x4107u16, 0x002Bu16, 0x0038u16, 0x001Bu16, 0xC321u16, 0x0183u16] {
+        let graph = recover_from_mapped_code([capture(USER, [raw, NOP, RTS, NOP])], USER, [])?
+        let source = emit_compact_mmu(graph, "game.lifted", true)
+        let first = source.split("0x01000000u32 => {")[1].split("            }")[0]
+        assert first.contains("return .FallbackInterp") && !first.contains("retire_fetch") &&
+            !first.contains("cpu.cycles =") && !first.contains("try_linear")
+    }
+}
+
+test "MMU cold data, truncated RAM and cross-page prefix refusals leave precise state" {
+    let ram = mmu_ram()
+    let _ = ram.mmu.translate(USER, 2u32, .Fetch, true)?
+    evict(mut ram)?
+    assert refused(mmu_cpu(USER), ram)
+    let _ = ram.mmu.translate(KERNEL, 2u32, .Fetch, true)?
+    let cpu = mmu_cpu(KERNEL + 1020u32)
+    let c = cpu.clone()
+    let r = ram.clone()
+    let entries = 0u64
+    let exit = bc_lift.mmu_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+    assert exit == bc_core.StepExit.FallbackInterp { pc: KERNEL + 1024u32 }
+    assert entries == 1u64 && cpu.cycles == 2u64 && replay(cpu, ram, mut c, mut r)?
+    warm(mut ram)?
+    ram.data.truncate(3072u64)
+    assert refused(mmu_cpu(USER + 0x50u32), ram)
+    assert refused(mmu_cpu(CALLEE), ram)
+}
+
+@derive(Copy, Show)
+priv struct MmuTrial {
+    pc: u32
+    sz: u32
+    seed: u32
+    budget: u64
+    probe: u64
+    ptr: u32
+}
+
+priv fn mmu_trial(mut t: std.Tape) -> MmuTrial {
+    let starts = [USER, USER, USER + 32u32, USER + 64u32, USER + 80u32, USER + 96u32, USER + 112u32,
+        USER + 128u32, USER + 176u32, USER + 1022u32, KERNEL + 1020u32, CALLEE, BOOT]
+    let pages = [0u32, 16u32, 128u32, 144u32]
+    let ptrs = [HEAP + 32u32, HEAP + 32u32, HEAP + 4u32, USER + 68u32, HEAP + 2u32,
+        BASE + 512u32, 0x7C00_0000u32, 0xE000_0000u32, 0xA05F_810Cu32]
+    MmuTrial { pc: starts[t.pick(starts.len())], sz: pages[t.pick(4u64)],
+        seed: t.pick(0x1_0000_0000u64).to_u32(), budget: t.pick(21u64), probe: t.pick(21u64),
+        ptr: ptrs[t.pick(ptrs.len())] }
+}
+
+@derive(Eq)
+priv struct MmuTrace {
+    cpu: bc_core.CpuState
+    bytes: Vec<u8>
+    itlb: [bc_core.TlbEntry; 4]
+    utlb: [bc_core.TlbEntry; 64]
+    control: u32
+    entries: u64
+    valid: bool
+}
+
+impl std.Show for MmuTrace {
+    fn show(trace: MmuTrace, mut out: str) {
+        out.push("pc=${trace.cpu.pc} cycles=${trace.cpu.cycles} mmucr=${trace.control} entries=${trace.entries} valid=${trace.valid}")
+    }
+}
+
+priv fn mmu_trace(t: MmuTrial, stop: Option<u64>) -> MmuTrace {
+    let ram = mmu_ram(t.sz)
+    let cpu = mmu_cpu(t.pc)
+    let md = (t.seed & 1u32) != 0u32
+    if !md { cpu.set_sr(0u32) }
+    cpu.set_t((t.seed & 2u32) != 0u32)
+    if (t.seed & 4u32) != 0u32 { cpu.fpscr = bc_core.FPSCR_SZ }
+    if (t.seed & 8u32) != 0u32 { cpu.sr = cpu.sr | bc_core.SR_FD }
+    cpu.r[0] = t.seed
+    cpu.r[2] = t.seed
+    cpu.r[4] = t.ptr
+    cpu.fr[6] = t.seed
+    let start = 0xFFFF_FFFF_FFFF_FFFBu64
+    cpu.cycles = start
+    let valid = (try warm(mut ram, md)) is .Ok(_)
+    if (t.seed & 16u32) != 0u32 { valid = valid && (try evict(mut ram, md)) is .Ok(_) }
+    ram.mmu.mmucr = (ram.mmu.mmucr & 0xFC00_0001u32) | (t.seed & 0x00FC_FC00u32)
+    if (t.seed & 32u32) != 0u32 {
+        let at = (t.pc & 1023u32).to_u64() + ((t.seed >> 8u32) & 14u32).to_u64()
+        std.bytes.store_u16_le_slice(mut ram.data, at, t.seed.to_u16())
+    }
+    let entries = 0u64
+    if stop is .Some(end) {
+        // Count leaders independently of dispatch. Only the retired prefix
+        // belongs to this comparison, not the faulting instruction after it.
+        provide { bc_core.StubHw } {
+            while cpu.cycles.wrapping_sub(start) < end.wrapping_sub(start) && cpu.cycles.wrapping_sub(start) < 32u64 {
+                match cpu.pc.wrapping_sub(USER) {
+                    0u32 | 10u32 | 32u32 | 64u32 | 80u32 | 96u32 | 100u32 | 112u32 | 118u32 |
+                    128u32 | 134u32 | 160u32 | 176u32 | 180u32 | 182u32 | 1022u32 | 1026u32 |
+                    1056u32 => entries = entries + 1u64
+                    _ => if cpu.pc == KERNEL || cpu.pc == KERNEL + 1020u32 || cpu.pc == BOOT {
+                        entries = entries + 1u64
+                    }
+                }
+                let _ = bc_sh4.step(mut cpu, mut ram) ?? { valid = false; break }
+            }
+        }
+    } else {
+        let exit = bc_lift.mmu_fixture.dispatch(mut cpu, mut ram, t.budget, t.probe, mut entries)
+        if exit is .FallbackInterp { pc } && pc != cpu.pc { valid = false }
+        if cpu.cycles.wrapping_sub(start) > t.budget { valid = false }
+    }
+    MmuTrace { cpu, bytes: ram.data, itlb: ram.mmu.itlb, utlb: ram.mmu.utlb,
+        control: ram.mmu.mmucr, entries, valid }
+}
+
+test "MMU compiled prefixes agree with single stepping through randomized tags, guards and deadlines" {
+    verify.compare(
+        verify.TrialOptions { seed: 917u64, trials: 2048u64 },
+        { mut t => mmu_trial(mut t) },
+        { t => mmu_trace(t, .None) },
+        { t =>
+            let lifted = mmu_trace(t, .None)
+            mmu_trace(t, .Some(lifted.cpu.cycles))
+        },
+    )
+}
+
+test "MMU live U0 recovery uses the unique user mapping when SV ignores kernel ASIDs" {
+    let ram = mmu_ram()
+    ram.mmu.mmucr = 257u32
+    ram.mmu.utlb[10] = mapping(USER, 2048u32)
+    ram.mmu.utlb[10].pteh = USER | 8u32
+    let graph = recover_from_ram(boot_image(), ram, [USER])?
+    assert graph.functions.len() == 3u64 && graph.functions[1].calls == [CALLEE]
+    ram.mmu.pteh = 8u32
+    let other = recover_from_ram(boot_image(), ram, [USER])?
+    assert other.functions.len() == 2u64 && other.functions[1].blocks[0].insns[0].raw == RTS
+}
+
+test "MMU untaken BT/S retires alone while a taken slot miss refuses the entire branch" {
+    let ram = mmu_ram()
+    let pc = USER + 0xB0u32
+    let cpu = mmu_cpu(pc)
+    let _ = ram.mmu.translate(pc, 2u32, .Fetch, true)?
+    evict(mut ram)?
+    cpu.set_t(true)
+    assert refused(cpu, ram)
+    cpu.set_t(false)
+    let c = cpu.clone()
+    let r = ram.clone()
+    let entries = 0u64
+    let exit = bc_lift.mmu_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+    assert exit is .Continue && entries == 1u64 && cpu.pc == pc + 2u32 && cpu.cycles == 1u64
+    assert replay(cpu, ram, mut c, mut r)?
+}
+
+test "MMU full RAM interpreter warmup enables a native retry with precise URC" {
+    let ram = mmu_ram()
+    let data = std.Vec.zeroed_u8(bc_core.RAM_SIZE)
+    data.copy_from_slice(0u64, ram.data, 0u64, ram.data.len())
+    ram.data = data
+    let pc = USER + 0x20u32
+    let cpu = mmu_cpu(pc)
+    assert refused(cpu, ram)
+    provide { bc_core.StubHw } { let _ = bc_sh4.step(mut cpu, mut ram)? }
+    cpu.pc = pc
+    let c = cpu.clone()
+    let r = ram.clone()
+    let entries = 0u64
+    let exit = bc_lift.mmu_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+    assert exit is .Return { .. } && entries == 1u64 && cpu.cycles == 11u64
+    assert replay(cpu, ram, mut c, mut r)?
+}

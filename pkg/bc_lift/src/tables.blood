@@ -10,15 +10,22 @@ fn pc_address(pc: u32, disp: u32, width: bc_sh4.Width) -> u32 {
     if width == bc_sh4.Width.Word { base + disp } else { (base & 0xFFFF_FFFCu32) + disp }
 }
 
-fn mapped(mem: CodeView, addr: u32, size: u32) -> bool {
-    readable(mem, addr, size, false)
+fn table_word(mem: CodeView, addr: u32, size: u32) -> Option<u32> fails { bc_core.GuestTrap } {
+    let .Some(bits) = read_word(mem, addr, size, false)? else { return .None }
+    .Some(match size {
+        1u32 => bits.to_i8().to_i32().to_u32()
+        2u32 => bits.to_i16().to_i32().to_u32()
+        _ => bits
+    })
 }
 
-fn table_word(ram: bc_core.GuestRam, addr: u32, size: u32) -> u32 fails { bc_core.GuestTrap } {
-    match size {
-        1u32 => ram.read_ram_u8(addr).to_i8().to_i32().to_u32()
-        2u32 => ram.read_ram_u16(addr)?.to_i16().to_i32().to_u32()
-        _ => ram.read_ram_u32(addr)?
+// Only flat RAM mirrors share a backing offset. Unrelated virtual pages
+// may have identical low bits, even within a single switch.
+fn table_address(mem: CodeView, addr: u32) -> u32 {
+    match mem.source {
+        .Snapshot(_) => addr
+        .Live { ram, .. } if ram.mmu.enabled() && translated_page(addr) => addr
+        _ => if bc_core.is_main_ram(addr) { 0x8C00_0000u32 | (addr & bc_core.RAM_MASK) } else { addr }
     }
 }
 
@@ -124,7 +131,7 @@ fn define(mut regs: [Value; 16], mem: CodeView, slot: bc_core.InsnSlot)
             let value = Value.Unknown
             if addr is .Pc(disp) {
                 let ptr = pc_address(slot.pc, disp, width)
-                if mapped(mem, ptr, size) { value = .Literal { ptr, size, value: table_word(mem.ram, ptr, size)? } }
+                if table_word(mem, ptr, size)? is .Some(bits) { value = .Literal { ptr, size, value: bits } }
             } else {
                 let ptr = match addr {
                     .Indexed(m) => combine(regs[0], regs[m.to_u64()])
@@ -269,23 +276,24 @@ fn read_table(mem: CodeView, mut body: Body, mut discovery: Discovery,
         cases = .Some(limit)
     }
     for sym in mem.image.symbols {
-        if sym.kind == bc_core.SymbolKind.Object && sym.size >= size && bc_core.is_main_ram(sym.addr) &&
-            bc_core.is_main_ram(addr) && ((sym.addr ^ addr) & bc_core.RAM_MASK) == 0u32 {
+        if sym.kind == bc_core.SymbolKind.Object && sym.size >= size &&
+            table_address(mem, sym.addr) == table_address(mem, addr) {
             let count = sym.size / size
             limit = std.num.min(cases ?? count, count)
             break
         }
     }
     let end = addr
-    let start = addr & bc_core.RAM_MASK
+    let start = table_address(mem, addr)
     let ceiling = 0xFFFF_FFFFu32
     for _ in 0u32..std.num.min(limit, MAX_TARGETS) {
-        if start + (end - addr) >= ceiling || !mapped(mem, end, size) { break }
-        let target = base + entry.target(table_word(mem.ram, end, size)?)
-        if !executable(mem, target) { break }
-        let body_at = target & bc_core.RAM_MASK
+        if start + (end - addr) >= ceiling { break }
+        let .Some(bits) = table_word(mem, end, size)? else { break }
+        let target = base + entry.target(bits)
+        let .Some(raw) = read_word(mem, target, 2u32, true)? else { break }
+        let body_at = table_address(mem, target)
         if body_at >= start && body_at < start + (end - addr) + size { break }
-        if decode_static(mem.ram.read_ram_u16(target)?) is .Unknown { .. } { break }
+        if decode_static(raw.to_u16()) is .Unknown { .. } { break }
         if body_at > start { ceiling = std.num.min(ceiling, body_at) }
         table.targets.push(target)
         end = end + size
