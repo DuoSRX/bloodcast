@@ -163,7 +163,10 @@ priv fn StateIo.drive(mut io: StateIo, mut g: Gdc) {
     io.words(mut g.data_type)
     io.words(mut g.mode)
     io.words(mut g.params)
-    io.words(mut g.dma_callback)
+    // Older states stored a DMA callback here. G1_DMA_END passes it
+    // directly at completion, so never install it on a later transfer.
+    let legacy_dma_callback = [0u32; 2]
+    io.words(mut legacy_dma_callback)
     io.words(mut g.pio_callback)
     if g.drive < 1u32 || g.drive > 3u32 { io.bad = true }
     if g.bytes > std.u32.MAX - g.remaining { io.bad = true }

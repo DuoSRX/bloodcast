@@ -50,3 +50,14 @@ test "SH4 variable pages ASID SV shared and ITLB refill" {
         assert m.translate(addr, 4u32, .Read, false)? == target
     }
 }
+
+test "operand cache RAM bypasses translation without aliasing physical area seven" {
+    let mmu = Mmu { mmucr: 1u32 }
+    for addr in [0x7C00_0000u32, 0x7E00_0FFCu32, 0x7FFF_FFFCu32] {
+        assert mmu.translate(addr, 4u32, .Write, true)? == addr
+        assert classify_addr(addr) == AddrSpace.MmioSh4 { offset: addr }
+    }
+    assert (try mmu.translate(0x7BFF_FFFCu32, 4u32, .Write, true)) is .Err(_)
+    assert classify_addr(0xBC60_E73Cu32) == AddrSpace.MmioSh4 { offset: 0x1C60_E73Cu32 }
+    assert classify_addr(0x8BFF_F1C0u32) is .Unmapped { .. }
+}

@@ -622,3 +622,121 @@ test "WinCE streamed PIO survives a page fault and snapshot without replaying ea
         assert m.ram.read_ram_u8(0x40800u32) == 21u8 && m.ram.read_ram_u8(0x80000u32) == 0xABu8
     }
 }
+
+test "WinCE boots the uncached IP entry with the kernel and BIOS vectors intact" {
+    provide { std.sys.MemFs } {
+        synthetic_gdi()?
+        let track = std.sys.Fs.read("/boot.iso")?
+        track[0x3E] = '1'
+        track.copy_from_str(96u64, "0WINCEOS.BIN", 0u64, 12u64)
+        track.put_u16_le(0x300u64, 0xE12Au16) // mov #42,r1
+        track[32767] = 0x55u8
+        let root = 18u64 * 2048u64
+        track[root] = 48u8
+        track[root + 32u64] = 14u8
+        track.copy_from_str(root + 33u64, "0WINCEOS.BIN;1", 0u64, 14u64)
+        std.sys.Fs.write("/boot.iso", track)?
+        let disc = GdromDisc.open("/test.gdi")?
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.load_binary(disc.boot_image()?)?
+        assert m.bios && m.cpu.pc == 0xAC00_8300u32 && m.cpu.r[15] == 0x8D00_0000u32
+        assert get(m.ram, 0xBCu32) == BIOS_STUB + 24u32
+        assert m.ram.read_ram_u8(0x8C00_FFFFu32) == 0x55u8
+        assert m.ram.read_ram_u8(0x8C01_0000u32) == 0xABu8
+        assert m.ram.read_ram_u8(0x8CE0_1000u32) == 9u8
+        let _ = m.step_disc_frame(1u64)?
+        assert m.cpu.r[1] == 42u32 && m.cpu.pc == 0xAC00_8302u32
+    }
+}
+
+test "Katana handoff puts MSR's VBR relative table in low RAM" {
+    provide { std.sys.MemFs } {
+        synthetic_gdi()?
+        let disc = GdromDisc.open("/test.gdi")?
+        let image = disc.boot_image()?
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.load_binary(image)?
+        assert m.bios && m.boot_crc == std.hash.crc32(image.segments[0].data)
+        assert m.cpu.vbr == 0x8C00_F400u32 && m.cpu.r[15] == m.cpu.vbr
+        // STC VBR,R2 / ADD R1,R2 / MOV.L R3,@(R0,R2). With the BIOS
+        // reset VBR this store would underflow main RAM at 8BFFF1C0.
+        m.cpu.r[0] = 0x200u32
+        m.cpu.r[1] = 0xFFFF_EFC0u32
+        m.cpu.r[3] = 0xA5A5_1234u32
+        put(mut m.ram, m.cpu.pc, 0x321C_0222u32)
+        m.ram.write_ram_u16(m.cpu.pc + 4u32, 0x0236u16)?
+        let _ = m.step_disc_frame(3u64)?
+        assert get(m.ram, 0x8C00_E5C0u32) == 0xA5A5_1234u32
+        assert get(m.ram, 0xBCu32) == BIOS_STUB + 24u32
+    }
+}
+
+test "GD DMA stream ignores stale destination and dispatches the completion once" {
+    provide { std.sys.MemFs } {
+        synthetic_gdi()?
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.load_bytes("guest.bin", [9u8, 0u8])?
+        m.attach_gdi("/test.gdi")?
+        let stale = 0x8C12_0CECu32
+        let dst = BUF + 256u32
+        put(mut m.ram, stale, 0xBEEF_CAFEu32)
+        let id = submit_cmd(mut m, 28u32, [45169u32, 2u32, stale])?
+        assert get(m.ram, stale) == 0xBEEF_CAFEu32 && m.sectors_read == 0u64
+        assert syscall(mut m, 0xBCu32, 1u32, id, BUF)? == STREAMING
+        let cb = BUF + 32u32
+        put(mut m.ram, cb, 0x0009_000Bu32) // RTS / NOP
+        for byte in [9u8, 0xABu8] {
+            assert write_words(mut m.ram, BUF, [dst, 2048u32]) == 0u32
+            assert syscall(mut m, 0xBCu32, 6u32, id, BUF)? == 0u32
+            assert m.cpu.r[4] == id && m.ram.read_ram_u8(dst) == byte
+            m.cpu.pc = get(m.ram, 0xBCu32)
+            m.cpu.r[7] = 5u32
+            m.cpu.r[4] = cb
+            m.cpu.r[5] = 42u32
+            let _ = m.step_disc_frame(1u64)?
+            assert m.cpu.pc == cb && m.cpu.r[4] == 42u32
+            assert m.step_disc_frame(2u64)? is .Return { .. }
+            assert syscall(mut m, 0xBCu32, 5u32, cb, 11u32)? == 0u32 && m.cpu.r[4] == cb
+        }
+        assert syscall(mut m, 0xBCu32, 1u32, id, BUF)? == COMPLETE
+    }
+}
+
+test "WinCE GD request retries a missing page and gathers a split DMA packet" {
+    provide { std.sys.MemFs } {
+        synthetic_gdi()?
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.load_bytes("guest.bin", [9u8, 0u8])?
+        m.attach_gdi("/test.gdi")?
+        // Sega Rally 2 puts FAD and count at the very end of one stack
+        // page and the physical DMA destination on a different page.
+        m.ram.mmu = bc_core.Mmu { mmucr: 1u32, pteh: 0x0C1B_E000u32, ptel: 0x0CE9_F174u32 }
+        m.ram.mmu.ldtlb()
+        put(mut m.ram, 0xE9FFF8u32, 45169u32)
+        put(mut m.ram, 0xE9FFFCu32, 1u32)
+        put(mut m.ram, 0xEA0000u32, 0x0C08_0000u32)
+        put(mut m.ram, 0xD3B000u32, 0x0C04_0000u32)
+        m.cpu.pc = get(m.ram, 0xBCu32)
+        m.cpu.r[7] = 0u32
+        m.cpu.r[4] = 17u32
+        m.cpu.r[5] = 0x0C1B_EFF8u32
+        let _ = m.step_disc_frame(1u64)?
+        assert m.ram.mmu.tea == 0x0C1B_F000u32 && m.ram.mmu.expevt == 0x40u32
+        assert m.bios_calls == 0u64 && m.gdc.id == 0u32 && m.sectors_read == 0u64
+        m.ram.mmu.ptel = 0x0CD3_B174u32
+        m.ram.mmu.ldtlb()
+        m.cpu.set_sr(bc_core.SR_MD)
+        let id = syscall(mut m, 0xBCu32, 0u32, 17u32, 0x0C1B_EFF8u32)?
+        assert id == 1u32 && syscall(mut m, 0xBCu32, 2u32)? == 0u32
+        assert syscall(mut m, 0xBCu32, 1u32, id, BUF)? == COMPLETE
+        assert get(m.ram, 0x40000u32) == 9u32 && get(m.ram, 0x80000u32) == 0u32
+        // A two-word stream request must never read the next page.
+        m.ram.mmu = bc_core.Mmu { mmucr: 1u32, pteh: 0x0C1B_E000u32, ptel: 0x0CE9_F174u32 }
+        m.ram.mmu.ldtlb()
+        assert syscall(mut m, 0xBCu32, 0u32, 28u32, 0x0C1B_EFF8u32)? == 2u32
+    }
+}

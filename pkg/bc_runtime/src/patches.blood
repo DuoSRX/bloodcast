@@ -41,6 +41,33 @@ fn widescreen_profile(product: str, version: str, crc: u32) -> WidePatch {
             PatchWord { addr: 0x266C28u32, expected: 0x3F80_0000u32, replacement: 0x3F40_0000u32 }
         ] }
     }
+    if product == "MK-51058" && version == "V1.005" && crc == 4191316844u32 {
+        return WidePatch { name: "Jet Grind Radio (USA v1.005)", words: [
+            PatchWord { addr: 0x32E0FCu32, expected: 0x4420_0000u32, replacement: 0x43F0_0000u32 },
+            PatchWord { addr: 0x32E12Cu32, expected: 0x3F80_0000u32, replacement: 0x3F40_0000u32 }
+        ] }
+    }
+    if product == "MK-51059" && version == "V1.003" && crc == 2590474148u32 {
+        return WidePatch { name: "Shenmue (USA v1.003)", words: [
+            PatchWord { addr: 0x230250u32, expected: 0x43A0_0000u32, replacement: 0x4380_0000u32 }
+        ] }
+    }
+    if product == "MK-51012" && version == "V1.010" && crc == 1220816347u32 {
+        return WidePatch { name: "Metropolis Street Racer (USA Rev A)", words: [
+            PatchWord { addr: 0x10A01Cu32, expected: 0x3F66_6666u32, replacement: 0x3F99_999Au32 },
+            PatchWord { addr: 0x1146FCu32, expected: 0x3FC0_0000u32, replacement: 0x3F90_0000u32 }
+        ] }
+    }
+    if product == "T1212N" && version == "V1.001" && crc == 2227613587u32 {
+        // The six fighter scales become live with the match overlay.
+        let patch = WidePatch { name: "Marvel vs. Capcom 2 (USA v1.001)", words: [
+            PatchWord { addr: 0x2D6B18u32, expected: 0x43A0_0000u32, replacement: 0x4370_0000u32 }
+        ] }
+        for addr in [0x268390u32, 0x268934u32, 0x268ED8u32, 0x26947Cu32, 0x269A20u32, 0x269FC4u32] {
+            patch.words.push(PatchWord { addr, expected: 0x3F80_0000u32, replacement: 0x3F40_0000u32 })
+        }
+        return patch
+    }
     WidePatch {}
 }
 

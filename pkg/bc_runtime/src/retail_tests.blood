@@ -12,17 +12,41 @@ test "retail VMU artwork save and widescreen profile" {
             let image = disc.boot_image()?
             m.load_binary(image)?
             m.attach_disc(.Some(move disc))
-            assert !m.game_id().is_empty() && !m.game_title().is_empty() && !m.widescreen_patch_name().is_empty()
-            m.set_widescreen(true)
+            let id = m.game_id()
+            let wince = id == "MK-51019"
+            assert !id.is_empty() && !m.game_title().is_empty()
+            assert wince || !m.widescreen_patch_name().is_empty()
+            m.set_widescreen(!wince)
             let art = false
+            let sound = false
             let rev = m.vmu_lcd_revision()
-            for i in 0u64..2100u64 {
-                let buttons = if i < 1900u64 && i % 211u64 < 9u64 { 0xFFF7u16 }
+            // The MVC2 projection signature is only complete in a match.
+            let frames = match id {
+                "T1212N" => 18000u64
+                "MK-51058" => 4200u64
+                "MK-51059" => 2400u64
+                "MK-51019" => 1100u64
+                _ => 2100u64
+            }
+            for i in 1u64..(frames + 1u64) {
+                let buttons = if i % 211u64 < 9u64 { 0xFFF7u16 }
                     else if i % 43u64 < 11u64 { 0xFFFBu16 } else { 0xFFFFu16 }
+                if id == "MK-51059" {
+                    // Choose the empty slot and confirm the save prompt.
+                    buttons = if i >= 420u64 && i < 435u64 { 0xFFF7u16 }
+                        else if i >= 510u64 && i < 520u64 { 0xFFBFu16 }
+                        else if i >= 465u64 && (i - 465u64) % 95u64 < 10u64 { 0xFFFBu16 } else { 0xFFFFu16 }
+                }
+                if wince && i >= 775u64 {
+                    buttons = if (i - 775u64) % 88u64 < 15u64 { 0xFFFBu16 } else { 0xFFFFu16 }
+                }
                 m.set_pad(0u8, bc_core.PadState { buttons })
-                let exit = m.step_disc_frame()?
+                let exit = m.step_disc_frame(3333334u64, true)?
                 assert !(exit is .Halt | .Trap { .. })
-                let _ = m.mix_audio_frames(800u64)
+                let audio = m.mix_audio_frames(800u64)
+                if !sound {
+                    for sample in audio.samples { if sample != 0.0f32 { sound = true; break } }
+                }
                 if !art && m.vmu_lcd_revision() != rev {
                     rev = m.vmu_lcd_revision()
                     let count = 0u64
@@ -30,8 +54,10 @@ test "retail VMU artwork save and widescreen profile" {
                     art = count > 0u64 && count < 1536u64
                 }
             }
-            assert art && m.vmu_lcd_active() && m.widescreen_patch_active()
-            if m.game_id() == "MK-51000" {
+            assert sound && art && m.vmu_lcd_active()
+            assert m.widescreen_patch_active() == !wince
+            if wince { assert m.ram.mmu.enabled() && m.rt.access({ mut s => s.pvr.scene.len() > 100u64 }) }
+            if id == "MK-51000" {
                 assert m.vmu_dirty() && sonic_save_valid(m.vmu_bytes())
             }
             m.set_widescreen(false)

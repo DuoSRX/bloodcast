@@ -171,6 +171,10 @@ priv fn boot_lba(tracks: [GdiTrack], cd: bool) -> u32 fails { LoadError } {
     start
 }
 
+pub const IP_BIN_BASE: u32 = 0x8C00_8000u32
+pub const IP_BIN_ENTRY: u32 = 0xAC00_8300u32
+priv const WINCE_HEADER: u32 = 0x8CE0_1000u32
+
 priv fn disc_boot(start: u32, scrambled: bool, cd: bool, read: |u64, u64| -> Vec<u8> fails E)
     -> bc_core.BinaryImage fails { LoadError, E }
 {
@@ -195,7 +199,25 @@ priv fn disc_boot(start: u32, scrambled: bool, cd: bool, read: |u64, u64| -> Vec
     // The MIL-CD bootstrap descrambles the last data session. GD-ROM
     // executables are plain, and a standalone ISO may contain a direct ELF.
     let payload = data[..file.length]
-    let image = if scrambled || (cd && has_ip && !has_elf_magic(payload)) {
+    // The last digit of IP.BIN's seven-character peripherals field is
+    // the WinCE flag. The GD bootstrap reads sector zero of 0WINCEOS.BIN
+    // into a separate buffer and loads the kernel starting at sector one.
+    let wince = has_ip && !cd && !scrambled && ip[0x3E] == '1' &&
+        std.text.ascii_lower_str(boot) == "0winceos.bin"
+    let image = if wince {
+        if file.length <= BLOCK_SIZE { fail .TooShort }
+        if file.length - BLOCK_SIZE > (WINCE_HEADER - bc_core.DC_DEFAULT_ENTRY_PC).to_u64() { fail .InvalidSegment }
+        let kernel = load_raw_bin(boot, payload[BLOCK_SIZE..])?
+        kernel.segments.push(bc_core.Segment { name: "WinCE header", vaddr: WINCE_HEADER,
+            mem_size: BLOCK_SIZE.to_u32(), writable: true, data: std.slice.to_vec(payload[..BLOCK_SIZE]) })
+        // Only WinCE executes IP.BIN. Direct Katana boot and exported
+        // guest binaries keep the executable's original segment layout.
+        let bootstrap = read(base, 16u64)?
+        kernel.segments.push(bc_core.Segment { name: "IP.BIN", vaddr: IP_BIN_BASE,
+            mem_size: 32768u32, executable: true, writable: true, data: move bootstrap })
+        kernel.entry_pc = IP_BIN_ENTRY
+        kernel
+    } else if scrambled || (cd && has_ip && !has_elf_magic(payload)) {
         load_auto(boot, descramble_1st_read(payload))?
     } else { load_auto(boot, payload)? }
     if !title.is_empty() { image.name = move title }
