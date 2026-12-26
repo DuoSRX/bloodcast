@@ -113,9 +113,20 @@ priv fn classify_device(addr: u32) -> AddrSpace {
     if phys >= 0x0080_0000u32 && phys <= 0x009F_FFFFu32 {
         return AddrSpace.MmioAicaRam { offset: phys & AICA_RAM_MASK }
     }
+    // P0 7C00_0000..7FFF_FFFF is operand-cache RAM, including the
+    // IP.BIN stack. It takes precedence over the area 7 register mirror.
+    if (addr & 0xFC00_0000u32) == 0x7C00_0000u32 {
+        return AddrSpace.MmioSh4 { offset: addr }
+    }
     // Area 7 SH-4 on-chip registers mirror: 0x1F00_0000 .. 0x1FFF_FFFF
     if phys >= 0x1F00_0000u32 {
         return AddrSpace.MmioSh4 { offset: phys & 0x00FF_FFFFu32 }
+    }
+    // The rest of physical Area 7 is reserved on the SH7750. Route it
+    // to the on-chip bus as unimplemented registers (read zero, no backing
+    // store). Keep the full offset so it cannot alias MMU, QACR or RAM.
+    if phys >= 0x1C00_0000u32 {
+        return AddrSpace.MmioSh4 { offset: phys }
     }
     // Boot ROM (2 MB) + Flash (128 KB): 0x0000_0000 .. 0x0023_FFFF
     if phys <= 0x0023_FFFFu32 {

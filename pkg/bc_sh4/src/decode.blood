@@ -269,6 +269,11 @@ fn decode_fpu(raw: u16, fpscr: u32, n: u8, m: u8, lo: u8) -> Inst {
 fn decode_float_misc(raw: u16, double: bool, n: u8, kind: u8) -> Inst {
     if kind == 0u8 { return .Fsts { n } }
     if kind == 1u8 { return .Flds { m: n } }
+    // The manual only specifies FLDI for PR=0. WinCE also builds DR2
+    // with FLDI0 FR3 / FMOV.S @R0,FR2 while PR=1. Model a one-word
+    // register load (as in MAME), before applying DR alignment checks.
+    if kind == 8u8 { return .Fldi0 { n } }
+    if kind == 9u8 { return .Fldi1 { n } }
     // On SH7091 the vector/approximation instructions still decode with PR
     // set. They check exception enables but leave registers and flags alone.
     if kind == 7u8 { return .Fsrra { n } }
@@ -287,8 +292,6 @@ fn decode_float_misc(raw: u16, double: bool, n: u8, kind: u8) -> Inst {
         4u8 => .FloatUnary { op: .Fneg, n, double }
         5u8 => .FloatUnary { op: .Fabs, n, double }
         6u8 => .FloatUnary { op: .Fsqrt, n, double }
-        8u8 => if double { .Unknown { raw } } else { .Fldi0 { n } }
-        9u8 => if double { .Unknown { raw } } else { .Fldi1 { n } }
         10u8 => if double { .Fcnvsd { n } } else { .Unknown { raw } }
         11u8 => if double { .Fcnvds { m: n } } else { .Unknown { raw } }
         _ => .Unknown { raw }

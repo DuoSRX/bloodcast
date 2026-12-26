@@ -316,3 +316,38 @@ test "GDI opening checks file bounds and paths and reads fresh sector data on de
         assert short.is_none()
     }
 }
+
+test "GD bootstrap keeps IP.BIN and splits only flagged WinCE kernels" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/w.gdi", "1\n1 45000 4 2048 game.iso 0\n")?
+        let track = sample_track(2048u64, 0u64, 45000u32)
+        track.copy_from_str(0u64, "SEGA SEGAKATANA ", 0u64, 16u64)
+        track.copy_from_str(96u64, "0WINCEOS.BIN", 0u64, 12u64)
+        let record = 20u64 * 2048u64
+        track.copy_from_str(record + 33u64, "0WINCEOS.BIN;1", 0u64, 14u64)
+        track[0x37] = '1'
+        track[0x3E] = '0'
+        track[0x7FFF] = 0x5Au8
+        std.sys.Fs.write("/game.iso", track)?
+        let reader = open_gdi("/w.gdi")?
+        let plain = reader.boot_image()?
+        assert plain.segments.len() == 1u64 && plain.entry_pc == BASE
+        assert plain.segments[0].data.len() == 2051u64
+        track[0x37] = ' '
+        track[0x3E] = '1'
+        std.sys.Fs.write("/game.iso", track)?
+        let ce = reader.boot_image()?
+        assert ce.entry_pc == 0xAC00_8300u32 && ce.segments.len() == 3u64
+        assert ce.segments[0].vaddr == BASE && std.bytes.eq(ce.segments[0].data, b"end")
+        assert ce.segments[1].vaddr == 0x8CE0_1000u32 && ce.segments[1].mem_size == 2048u32
+        assert ce.segments[1].data[0] == 9u8 && ce.segments[1].data[2047] == 11u8
+        assert ce.segments[2].vaddr == IP_BIN_BASE && ce.segments[2].executable
+        assert std.bytes.eq(ce.segments[2].data, track[..32768])
+        track.put_u32_le(record + 10u64, 2048u32)
+        std.sys.Fs.write("/game.iso", track)?
+        assert try {
+            let _ = reader.boot_image()?
+            false
+        } catch { LoadError.TooShort => true, _ => ? }
+    }
+}

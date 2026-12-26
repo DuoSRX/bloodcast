@@ -104,7 +104,8 @@ const ENCODINGS: [str; 238] = [
     "* 0100mmmm01100110 lds.l @Rm+, fpscr", "* 0100mmmm01010110 lds.l @Rm+, fpul",
     "* 0000nnnn01101010 sts fpscr, Rn", "* 0000nnnn01011010 sts fpul, Rn",
     "* 0100nnnn01100010 sts.l fpscr, @-Rn", "* 0100nnnn01010010 sts.l fpul, @-Rn",
-    "s 1111nnnn10001101 fldi0 FRn", "s 1111nnnn10011101 fldi1 FRn",
+    // SH7091 compatibility extension used in WinCE double constants.
+    "* 1111nnnn10001101 fldi0 FRn", "* 1111nnnn10011101 fldi1 FRn",
     "4 1111nnnnmmmm1100 fmov FRm, FRn", "4 1111nnnnmmmm1000 fmov.s @Rm, FRn",
     "4 1111nnnnmmmm0110 fmov.s @(r0,Rm), FRn", "4 1111nnnnmmmm1001 fmov.s @Rm+, FRn",
     "4 1111nnnnmmmm1010 fmov.s FRm, @Rn", "4 1111nnnnmmmm1011 fmov.s FRm, @-Rn",
@@ -199,7 +200,7 @@ fn expected_text(row: str, raw: u16, pc: u32) -> str {
 test "audit_every_opcode_matches_the_manual_table" {
     let rows = encodings()
     let pc = 0xFFFF_FF00u32
-    for (mode, count) in [(0u32, 59017u64), (FP_PR, 2308u64), (FP_SZ, 3774u64), (FP_PR | FP_SZ, 2308u64)] {
+    for (mode, count) in [(0u32, 59017u64), (FP_PR, 2340u64), (FP_SZ, 3774u64), (FP_PR | FP_SZ, 2340u64)] {
         let known = 0u64
         let first = if mode == 0u32 { 0u32 } else { 0xF000u32 }
         for i in first..65536u32 {

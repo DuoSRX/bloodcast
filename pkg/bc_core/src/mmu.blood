@@ -212,7 +212,8 @@ priv fn Mmu.translate_enabled(mut m: Mmu, addr: u32, size: u32, access: Access, 
         (!privileged && addr >= 0x8000_0000u32 && (!sq || (m.mmucr & 512u32) != 0u32)) {
         fail MmuFault { addr, event: if write { 0x100u32 } else { 0xE0u32 } }
     }
-    if (addr >= 0x8000_0000u32 && addr < 0xC000_0000u32) || addr >= 0xE400_0000u32 { return addr }
+    // P0 operand cache RAM is never subject to TLB translation.
+    if (addr >= 0x7C00_0000u32 && addr < 0xC000_0000u32) || addr >= 0xE400_0000u32 { return addr }
     let single = privileged && (m.mmucr & 256u32) != 0u32
     let e = m.lookup(addr, single, fetch, write)?
     if (!privileged && (e.ptel & 64u32) == 0u32) || (write && (e.ptel & 32u32) == 0u32) {

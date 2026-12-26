@@ -55,15 +55,37 @@ test "widescreen full tile clip reaches both wings and partial clips remain cent
     assert pixels[428] == 0u8 && pixels[40] == 0u8 && m.extract_gpu_scene().vertices[0].inv_w == 0.0f32
 }
 
-test "WinCE first boot sector loads separately from executable instructions" {
-    let bytes = std.Vec.filled(4096u64, 0u8)
-    bytes[1] = 23u8
-    bytes[2048] = 9u8
-    let image = bc_core.BinaryImage { name: "test", format: .GdiDisc, entry_pc: bc_core.DC_DEFAULT_ENTRY_PC,
-        segments: [bc_core.Segment { name: "kernel", vaddr: bc_core.DC_DEFAULT_ENTRY_PC, mem_size: 4096u32, data: move bytes }] }
-    split_wince_header(mut image)
-    let m = DreamcastMachine.new()
-    defer m.release()
-    m.load_binary(image)?
-    assert m.ram.read_ram_u16(m.cpu.pc)? == 9u16 && m.ram.read_ram_u8(0x8CE0_1001u32) == 23u8
+priv fn check_profile(id: str, version: str, crc: u32, signature: [[u32; 3]]) {
+    assert widescreen_profile(id, version, crc ^ 1u32).words.is_empty()
+    assert widescreen_profile(id, "V0.000", crc).words.is_empty()
+    assert widescreen_profile("", version, crc).words.is_empty()
+    let patch = widescreen_profile(id, version, crc)
+    let ram = bc_core.GuestRam.new()
+    assert patch.words.len() == signature.len()
+    for word in signature {
+        patch.sync(mut ram, true)
+        assert !patch.applied
+        put(mut ram, word[0], word[1])
+    }
+    patch.sync(mut ram, true)
+    assert patch.applied
+    for word in signature { assert get(ram, word[0]) == word[2] }
+    patch.sync(mut ram, false)
+    for word in signature { assert get(ram, word[0]) == word[1] }
+}
+
+test "verified retail projection signatures match full revisions and restore all words" {
+    check_profile("MK-51058", "V1.005", 4191316844u32, [
+        [0x32E0FCu32, 0x4420_0000u32, 0x43F0_0000u32], [0x32E12Cu32, 0x3F80_0000u32, 0x3F40_0000u32]
+    ])
+    check_profile("MK-51059", "V1.003", 2590474148u32, [[0x230250u32, 0x43A0_0000u32, 0x4380_0000u32]])
+    check_profile("MK-51012", "V1.010", 1220816347u32, [
+        [0x10A01Cu32, 0x3F66_6666u32, 0x3F99_999Au32], [0x1146FCu32, 0x3FC0_0000u32, 0x3F90_0000u32]
+    ])
+    check_profile("T1212N", "V1.001", 2227613587u32, [
+        [0x2D6B18u32, 0x43A0_0000u32, 0x4370_0000u32],
+        [0x268390u32, 0x3F80_0000u32, 0x3F40_0000u32], [0x268934u32, 0x3F80_0000u32, 0x3F40_0000u32],
+        [0x268ED8u32, 0x3F80_0000u32, 0x3F40_0000u32], [0x26947Cu32, 0x3F80_0000u32, 0x3F40_0000u32],
+        [0x269A20u32, 0x3F80_0000u32, 0x3F40_0000u32], [0x269FC4u32, 0x3F80_0000u32, 0x3F40_0000u32]
+    ])
 }

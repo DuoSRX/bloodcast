@@ -580,3 +580,23 @@ test "FIPR discards small products before large terms cancel" {
     assert cpu.fr[7] == 0u32
     assert (cpu.fpscr & 0x3F000u32) == 0x3000u32
 }
+
+test "WinCE builds a double from two word loads with FPSCR.PR set" {
+    let ram = bc_core.GuestRam.new()
+    let cpu = bc_core.CpuState.new(0x8C00_0000u32)
+    cpu.set_fpscr(bc_core.FPSCR_PR)
+    cpu.r[0] = 0x8C00_0100u32
+    cpu.fr[2] = 0xDEAD_BEEFu32
+    cpu.fr[3] = 0xFFFF_FFFFu32
+    ram.write_ram_u32(0u32, 0xF208_F38Du32)? // FLDI0 FR3 / FMOV.S @R0,FR2
+    ram.write_ram_u32(4u32, 0xF59D_A000u32)? // BRA / FLDI1 FR5
+    ram.write_ram_u32(256u32, 0x41E0_0000u32)?
+    provide { bc_core.StubHw } {
+        let _ = step(mut cpu, mut ram)?
+        assert cpu.fr[2] == 0xDEAD_BEEFu32 && cpu.fr[3] == 0u32
+        let _ = step(mut cpu, mut ram)?
+        assert cpu.get_f64(2u8) == 2147483648.0f64
+        let _ = step(mut cpu, mut ram)?
+        assert cpu.fr[5] == 0x3F80_0000u32 && cpu.fpscr_pr() && cpu.pc == 0x8C00_0008u32
+    }
+}

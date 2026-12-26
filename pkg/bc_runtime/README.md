@@ -69,8 +69,10 @@ empty strings when the information is unavailable. Use
 through `m.enhancements.widescreen_16_9` take effect at the next step.
 `m.widescreen_patch_name()` identifies a matched retail executable.
 `m.widescreen_patch_active()` becomes true once the guest initializes every
-expected word. The profiles cover US Sonic Adventure v1.005, Crazy Taxi
-v1.004, Power Stone v1.001 and Soulcalibur v1.000. These games pack the wider
+expected word. The [retail compatibility notes](RETAIL.md) list the tested
+US revisions. The profiles use targets from the
+[Flycast widescreen table](https://github.com/flyinghead/flycast/blob/master/core/cheats.cpp)
+with checks against the loaded executable and live RAM. These games pack the wider
 camera into the original viewport, so the renderer stretches that viewport
 and may also scale HUD elements. A renderer cannot reconstruct geometry a
 game omitted. Other revisions use the universal viewport expansion alone.
@@ -98,6 +100,10 @@ session, so the reader restores it when the ISO extents were mastered with
 it. CHT2 and CHTR images report a CD-ROM XA with a single TOC area. GD-ROM
 boots use the first high-density data track.
 
+Direct Katana boot starts with VBR and R15 at `0x8C00F400`. For flagged
+WinCE GD-ROMs the loader runs the disc's IP.BIN through its uncached entry
+at `0xAC008300`, with the kernel at `0x8C010000` and its header at
+`0x8CE01000`. The 32 KiB bootstrap leaves the low BIOS vectors intact.
 Images starting at or above `0x8C010000` that leave low RAM free receive
 BIOS vectors for SYSINFO, ROMFONT, FLASHROM, GD-ROM and SYSTEM. Only the
 installed trap instructions inside those stubs invoke the host services.
@@ -131,13 +137,14 @@ checks the signatures again on restore.
 Enable optional diagnostics with `m.rt.enable_trace()` and drain them with
 `m.rt.take_trace()` after each frame.
 
-To repeat the retail checks, set `BC_RETAIL_DISC` to one of the four
-supported US disc images. The test uses a new in-memory card and checks
-the Sonic Adventure main save's allocation chain and checksum.
+To repeat the retail checks, set `BC_RETAIL_DISC` to one of the nine
+tested US disc images. The test uses a new in-memory card, checks audio
+and LCD activity, and verifies the Sonic Adventure main save's allocation
+chain and checksum. Allow several minutes for WinCE or Marvel vs. Capcom 2.
 
 ```sh
 BC_RETAIL_DISC="/path/to/disc.chd" BLOOD_NO_VERDICT_CACHE=1 \
-  blood test --release --timeout 180 pkg/bc_runtime -k "retail VMU"
+  blood test --release --timeout 650 pkg/bc_runtime -k "retail VMU"
 ```
 
 ## Lifted blocks and hardware services
@@ -164,10 +171,14 @@ for translated fetches and data accesses. CPU translation faults enter the
 guest handler at VBR + 0x400 for misses or VBR + 0x100 for other faults.
 DMA and host memory helpers use physical addresses. The HLE BIOS resolves
 small, physically contiguous CPU buffers and leaves DMA addresses untouched.
+GD command and transfer packets can span discontiguous virtual memory
+mappings. The BIOS reads all required bytes before accepting the request.
 With translation enabled, streamed PIO callbacks run from EXEC_SERVER and
 can resume a transfer after the kernel fills a missing page.
 
-Maple runs inside the core memory write. Other DMA requests drain at
+Software-triggered Maple runs inside the core memory write. Hardware
+triggering polls at VBlank-out when MDTSEL and MDEN are enabled. MSYS bit
+12 holds off another poll until a write of 1 to MSHTCL. Other DMA requests drain at
 instruction retirement in the machine runner. End a lifted block after
 starting DMA or before polling it. The four auto-request SH-4 channels
 transfer up to one 16 MiB RAM traversal per request. G2 targets AICA wave
@@ -175,9 +186,11 @@ memory. Unbacked expansion addresses raise an error. Hosts stepping the CPU
 manually can use `rt.tick(ram, cycles)` for channel 2 submissions, timers
 and raster status. Transfers that write main RAM require the machine runner.
 A Maple descriptor or receive address outside main RAM stops the chain and sets
-the illegal-address bit in `SB_ISTERR`. A chain without an end marker fails with
-`GuestTrap.HostFault`. Channel 2 DMA from outside main RAM moves no data.
-The machine runner also vectors enabled Holly and TMU interrupts into the CPU.
+the illegal-address bit in `SB_ISTERR`. A chain without an end marker signals
+an error and software-triggered DMA also reports `GuestTrap.HostFault`.
+Channel 2 DMA from outside main RAM moves no data. The machine runner vectors
+enabled Holly and TMU interrupts into the CPU. Horizontal blank interrupts
+use the selected raster line in mode 0 or every line in mode 2.
 
 ## Inspecting PVR2 frames
 

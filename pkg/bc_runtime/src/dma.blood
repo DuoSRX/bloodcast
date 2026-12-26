@@ -17,6 +17,10 @@ pub const SB_PDST: u32 = 0x005F_7C18u32
 // the retiring instruction, before the CPU can poll TE or interrupt status.
 fn RuntimeState.drain_dma(mut s: RuntimeState, mut ram: bc_core.GuestRam) {
     s.dma_pending = false
+    if (s.get(bc_core.HOLLY_SB_MDST) & 1u32) != 0u32 {
+        let addr = s.get(bc_core.HOLLY_SB_MDSTAR)
+        let _ = s.maple_dma(mut ram, addr)
+    }
     for i in 0u32..4u32 {
         let base = ADSTAG + i * 32u32
         if (s.get(base + 24u32) & 1u32) != 0u32 { s.external_dma(mut ram, base, 15u32 + i) }

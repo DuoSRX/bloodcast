@@ -56,7 +56,7 @@ fn main_ram(addr: u32) -> bool { (addr & 0x1C00_0000u32) == 0x0C00_0000u32 }
 // Each normal descriptor includes a receive address, frame header and N
 // payload words. Control descriptors (NOP/reset) consist of the tag alone.
 // Report false for an address outside main RAM, before writing through it.
-priv fn maple_chain(rt: Runtime, mut ram: bc_core.GuestRam, dma_addr: u32, pads: [bc_core.PadState; 4]) -> bool
+priv fn RuntimeState.maple_chain(mut s: RuntimeState, mut ram: bc_core.GuestRam, dma_addr: u32) -> bool
     fails { bc_core.GuestTrap }
 {
     if !main_ram(dma_addr) { return false }
@@ -74,13 +74,42 @@ priv fn maple_chain(rt: Runtime, mut ram: bc_core.GuestRam, dma_addr: u32, pads:
             let port = (tag >> 16u32) & 3u32
             let rx = dst & 0x00FF_FFE0u32
             if port == 0u32 && (req & 0xC100u32) == 0x0100u32 {
-                rt.access({ mut s => s.vmu.reply(mut ram, rx, req, pos + 12u32, len, func, s.rtc) })
-            } else { maple_reply(mut ram, rx, req, func, pads[port.to_u64()], port)? }
+                s.vmu.reply(mut ram, rx, req, pos + 12u32, len, func, s.rtc)
+            } else { maple_reply(mut ram, rx, req, func, s.pads[port.to_u64()], port)? }
             pos = pos + 8u32 + len * 4u32
         }
         if (tag & 0x8000_0000u32) != 0u32 { return true }
     }
     fail .HostFault { addr: dma_addr, code: 1u32 }
+}
+
+const SB_MDTSEL: u32 = 0x005F_6C10u32
+const SB_MDEN: u32 = 0x005F_6C14u32
+const SB_MSYS: u32 = 0x005F_6C80u32
+const SB_MSHTCL: u32 = 0x005F_6C88u32
+
+// With hardware triggering selected Maple polls the descriptor chain at
+// VBlank-out. MSYS bit 12 requires an explicit MSHTCL rearm between polls.
+// The write-only register's internal latch is part of the device snapshot.
+fn RuntimeState.maple_armed(s: RuntimeState) -> bool {
+    (s.get(SB_MDEN) & s.get(SB_MDTSEL) & 1u32) != 0u32 && s.get(SB_MSHTCL) == 0u32
+}
+
+fn RuntimeState.maple_vblank(mut s: RuntimeState) {
+    if !s.maple_armed() { return }
+    if (s.get(SB_MSYS) & 0x1000u32) != 0u32 { s.store(SB_MSHTCL, 1u32) }
+    s.store(bc_core.HOLLY_SB_MDST, 1u32)
+    s.dma_pending = true
+}
+
+fn RuntimeState.maple_dma(mut s: RuntimeState, mut ram: bc_core.GuestRam, addr: u32) -> bool {
+    let result: Option<bool> = try s.maple_chain(mut ram, addr)
+    s.store(bc_core.HOLLY_SB_MDST, 0u32)
+    if result is .Some(true) { s.raise_irq(0x1000u32) } else {
+        let errors = s.get(SB_ISTERR)
+        s.store(SB_ISTERR, errors | 0x100u32) // Maple illegal address
+    }
+    result.is_some()
 }
 
 pub layer Input.Live(rt: view Runtime): bc_core.Input {
@@ -91,15 +120,9 @@ pub layer Input.Live(rt: view Runtime): bc_core.Input {
 
     fn maple_dma(mut ram: bc_core.GuestRam, dma_addr: u32) fails { bc_core.GuestTrap } {
         rt.invalidate()
-        let pads = rt.access({ mut s => s.pads })
-        defer rt.access({ mut s => s.store(bc_core.HOLLY_SB_MDST, 0u32) })
-        let done = maple_chain(rt, mut ram, dma_addr, pads)?
-        rt.access({ mut s =>
-            if done { s.raise_irq(0x1000u32) } else {
-                let errors = s.get(SB_ISTERR)
-                s.store(SB_ISTERR, errors | 0x100u32) // Maple illegal address
-            }
-        })
+        if !rt.access({ mut s => s.maple_dma(mut ram, dma_addr) }) {
+            fail .HostFault { addr: dma_addr, code: 1u32 }
+        }
     }
 }
 
