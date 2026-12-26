@@ -12,7 +12,8 @@ priv fn capture(pc: u32, words: [u16]) -> MappedCodeRegion {
 }
 
 priv fn boot_image() -> bc_core.BinaryImage {
-    let image = test_image([0x2422u16, RTS, 0x6142u16])
+    // The store, NOP, a same-page P1 literal, then RTS and its load.
+    let image = test_image([0x2422u16, NOP, 0xD701u16, RTS, 0x6142u16, NOP, 0x5678u16, 0x1234u16])
     image.entry_pc = BOOT
     image.segments[0].vaddr = BOOT
     image
@@ -81,7 +82,7 @@ priv fn mmu_ram(sz: u32 = 0u32) -> bc_core.GuestRam {
     ram.data.copy_from_slice(2048u64, pages[2].bytes, 0u64, 4u64)
     ram.data.copy_from_slice(3068u64, pages[3].bytes, 0u64, 4u64)
     ram.data.copy_from_slice(5120u64, pages[3].bytes, 4u64, 10u64)
-    ram.data.copy_from_slice(6144u64, boot_image().segments[0].data, 0u64, 6u64)
+    ram.data.copy_from_slice(6144u64, boot_image().segments[0].data, 0u64, 16u64)
     ram.mmu.mmucr = 1u32
     ram.mmu.pteh = 7u32
     ram.mmu.utlb[0] = mapping(USER, 0u32, 0x164u32 | sz)
@@ -132,7 +133,7 @@ priv fn same_mmu(a: bc_core.Mmu, b: bc_core.Mmu) -> bool {
 test "MMU recovery preserves boot and sparse virtual code with distinct low-bit aliases" {
     let pages = captures()
     let boot = boot_image()
-    boot.symbols.push(bc_core.Symbol { name: "start", addr: BOOT, size: 6u32 })
+    boot.symbols.push(bc_core.Symbol { name: "start", addr: BOOT, size: 16u32 })
     boot.segments.push(bc_core.Segment { name: "P2", vaddr: 0xAC00_0000u32,
         mem_size: 4u32, data: [11u8, 0u8, 9u8, 0u8], executable: true })
     let seeds = roots()
@@ -969,4 +970,58 @@ test "MMU large traces group neighboring roots while retaining exact dispatch en
         let group = i is 0u32 | 10u32 | 26u32 | 42u32 | 58u32
         assert source.contains("pub fn fn_${hex_pc(pc)}(") == group
     }
+}
+
+test "MMU P1 literals bypass the UTLB counter with AT set or clear" {
+    for at in [0u32, 1u32] {
+        for bits in [0u32, 0x0004_0000u32, 0x0008_0400u32, 0x00FC_F800u32] {
+            let ram = mmu_ram()
+            ram.mmu.mmucr = at | bits
+            let cpu = mmu_cpu(BOOT)
+            cpu.r[4] = BASE + 512u32
+            let before = ram.mmu.clone()
+            let c = cpu.clone()
+            let r = ram.clone()
+            let entries = 0u64
+            let exit = bc_lift.mmu_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+            assert exit is .Return { .. } && entries == 1u64 && cpu.r[7] == 0x1234_5678u32
+            assert same_mmu(before, ram.mmu) && replay(cpu, ram, mut c, mut r)?
+        }
+    }
+}
+
+test "MMU user mode cannot fetch P1 code even when its first store is permitted" {
+    let ram = mmu_ram()
+    warm(mut ram, false)?
+    let cpu = mmu_cpu(BOOT)
+    cpu.set_sr(0u32)
+    assert refused(cpu, ram)
+    // Only the live mode differs once AT is clear.
+    ram.mmu.mmucr = 0u32
+    cpu.r[4] = BASE + 512u32
+    assert !refused(cpu, ram)
+}
+
+test "MMU crossing branch refuses when its own refill would evict the resident slot page" {
+    // The slot page is the least recently used ITLB way and the branch page
+    // has only a software tag. A speculative hit on both would go stale.
+    let ram = mmu_ram()
+    let pc = USER + 0x3FEu32
+    let _ = ram.mmu.translate(pc, 2u32, .Fetch, true)?
+    let _ = ram.mmu.translate(pc + 2u32, 2u32, .Fetch, true)?
+    for i in 0u32..3u32 { let _ = ram.mmu.translate(0x0300_0000u32 + i * 0x100000u32, 2u32, .Fetch, true)? }
+    let cpu = mmu_cpu(pc)
+    assert ram.mmu.cached_fetch(pc, true).phys != 0u32 && ram.mmu.cached_fetch(pc + 2u32, true).phys != 0u32
+    assert refused(cpu, ram)
+    // Once the interpreter has loaded both ways, only a branch page that is
+    // already the most recent can run natively.
+    provide { bc_core.StubHw } { let _ = bc_sh4.step(mut cpu, mut ram)? }
+    assert refused(mmu_cpu(pc), ram)
+    let _ = ram.mmu.translate(pc, 2u32, .Fetch, true)?
+    let native = mmu_cpu(pc)
+    let c = native.clone()
+    let r = ram.clone()
+    let entries = 0u64
+    let _ = bc_lift.mmu_fixture.dispatch(mut native, mut ram, 64u64, 64u64, mut entries)
+    assert entries != 0u64 && replay(native, ram, mut c, mut r)?
 }
