@@ -53,7 +53,7 @@ Measured on **Apple M4 Max** (Blood `0.0.19`, `--release --opt 3 --lto thin`) ru
 | **Zero-copy Metal render + bind** (4× 16:9 `3416×1920`) | **0.93 ms** | Down from 3.86 ms readback (**2.05 ms** with CRT pass) |
 | **Recompiler Studio** (4× 16:9 `3416×1920`, Metal) | **91.9 FPS** | Warm frames upload **0 textures** |
 | **WebGPU `.wasm` export** (`kos_demo.elf`) | **443 KB** | **0 Wasm imports**, verified in Node + Chrome WebGPU |
-| **Workspace test &amp; lint suite** | **381 / 381** | **0 lint findings** across all 7 packages |
+| **Workspace test &amp; lint suite** | **413 / 413** | **0 lint findings** across all 7 packages |
 
 Verified booting commercial discs (user-supplied, never included) into playable gameplay with live audio and VMU saves: **Sonic Adventure**, **Crazy Taxi**, **Power Stone**, and **Soulcalibur**.
 
@@ -80,7 +80,7 @@ Requires [Blood `0.0.19`](https://blood-lang.org) on `PATH`:
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-# Verify all 7 workspace packages (typecheck, 381 tests, 0 lint findings)
+# Verify all 7 workspace packages (typecheck, 413 tests, 0 lint findings)
 blood check && blood test && blood lint pkg/bc_core pkg/bc_sh4 pkg/bc_loader pkg/bc_lift pkg/bc_runtime pkg/bc_cli pkg/bc_studio
 
 # End-to-end native ARM64 + zero-import WebGPU .wasm verification on fixtures/kos_demo.elf
@@ -104,7 +104,7 @@ blood build bc_studio.main --release --opt 3 --lto thin -o ./bc_studio
 **Studio &amp; Standalone Controls:**
 - **Gamepad:** Any USB or Bluetooth Xbox, DualSense, DualShock 4, Switch Pro, or MFi controller.
 - **Keyboard:** `↑↓←→` / `IJKL` (stick/D-pad), `Z/X/A/S` (A/B/X/Y), `Q/E` (L/R triggers), `Return` (Start).
-- **Shortcuts:** `⌘Return` Play/Pause · `⌘.` Step Frame · `⌘R` Reset · `⌘M` Mute · `⌘S` / `⌘L` (or `F5` / `F9`) Quicksave/Quickload · `⌘T` CRT · `⌘F` Fullscreen · `⌘1`/`⌘2`/`⌘4` Scale · `⌘9` 16:9 · `⌘O` Open.
+- **Shortcuts:** `⌘Return` Play/Pause · `⌘.` Step Frame · `⌘R` Reset · `⌘M` Mute · `⌘S` / `⌘L` (or `F5` / `F9`) Save/Load slot · `⌥⌘1–5` Select slot · `⌘]` Cycle 1×/2×/4× speed · `⌘\` Theater mode · `⌘T` CRT · `⌘F` Fullscreen · `⌘1`/`⌘2`/`⌘4` Scale · `⌘9` 16:9 · `⌘O` Open.
 
 ### Export Standalone Native `.app` or WebGPU `.wasm`
 

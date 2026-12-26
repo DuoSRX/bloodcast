@@ -83,7 +83,7 @@ fn fogFactor(invW: f32) -> f32 {
         default: { c *= t; }
       }
     }
-    c = vec4f(c.rgb + v.offset.rgb, c.a);
+    c = clamp(vec4f(c.rgb + v.offset.rgb, c.a), vec4f(0.0), vec4f(1.0));
     if ((d.tsp & 0x200000u) != 0u) { c = min(argb(screen.clampMax), max(argb(screen.clampMin), c)); }
     if (fog == 0u) {
       c = vec4f(mix(c.rgb, argb(screen.fogRam).rgb, fogFactor(v.invW)), c.a);
@@ -91,7 +91,10 @@ fn fogFactor(invW: f32) -> f32 {
       c = vec4f(mix(c.rgb, argb(screen.fogVert).rgb, clamp(v.offset.a, 0.0, 1.0)), c.a);
     }
   }
-  if (d.list == 4u && c.a < f32(d.cutoff) / 255.0) { discard; }
+  if (d.list == 4u) {
+    if (c.a < f32(d.cutoff) / 255.0) { discard; }
+    c.a = 1.0;
+  }
   let edge = screen.wire != 0.0 && any(v.bary * screen.pixel.x <= sqrt(dx * dx + dy * dy));
   if (outline != 0u && edge != (outline == 2u)) { discard; }
   if (edge) {

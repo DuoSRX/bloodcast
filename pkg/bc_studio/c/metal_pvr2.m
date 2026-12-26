@@ -92,11 +92,14 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
                 default: c *= t; break;
             }
         }
-        c.rgb += v.offset.rgb;
+        c = saturate(float4(c.rgb + v.offset.rgb, c.a));
         if (d.tsp & 0x200000) c = min(argb(s.clampMax), max(argb(s.clampMin), c));
         if (fog == 0) c.rgb = mix(c.rgb, argb(s.fogRam).rgb, fogFactor(v.invW, s));
         if (fog == 1 && (d.pcw & 12) == 12) c.rgb = mix(c.rgb, argb(s.fogVert).rgb, saturate(v.offset.a));
-        if (d.list == 4 && c.a < float(d.cutoff) / 255.f) discard_fragment();
+        if (d.list == 4) {
+            if (c.a < float(d.cutoff) / 255.f) discard_fragment();
+            c.a = 1.f;
+        }
         return c;
     }
     fragment float4 primary(Interpolants v [[stage_in]], constant Screen &s [[buffer(0)]],
