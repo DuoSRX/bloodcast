@@ -221,6 +221,16 @@ fn references_missing(func: bc_core.FunctionIr, missing: Set<u32>) -> bool {
 pub fn recover_program(image: bc_core.BinaryImage, ram: bc_core.GuestRam) -> bc_core.ProgramGraph
     fails { bc_core.GuestTrap }
 {
+    // Preserve the original work budget for callers without a trace.
+    recover_program_with_seeds(image, ram, [], MAX_WORK)?
+}
+
+/// Install every root before scanning so a jump to a traced entry does
+/// not also pull that function into its caller as a local block.
+pub fn recover_program_with_seeds(image: bc_core.BinaryImage, ram: bc_core.GuestRam,
+    extra_seeds: [u32], max_functions: u64 = 4096u64) -> bc_core.ProgramGraph
+    fails { bc_core.GuestTrap }
+{
     let graph = bc_core.ProgramGraph { entry_pc: image.entry_pc }
     let words = 0u64
     for seg in image.segments { if seg.executable { words = words + seg.data.len() / 2u64 } }
@@ -235,9 +245,12 @@ pub fn recover_program(image: bc_core.BinaryImage, ram: bc_core.GuestRam) -> bc_
             names.insert(sym.addr, sym.name.clone())
         }
     }
+    for pc in extra_seeds {
+        if executable(image, ram, pc) { let _ = discovery.entries.insert(pc) }
+    }
     loop (i: u64 = 0u64) {
         if i == discovery.entries.len() { break }
-        if discovery.budget == 0u64 {
+        if discovery.budget == 0u64 || i >= max_functions {
             // Execution is unaffected: dispatch interprets unlisted entries.
             let missing = std.Set.new<u32>()
             for pc in discovery.entries.items_view()[i..] { let _ = missing.insert(pc) }

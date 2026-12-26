@@ -1,0 +1,57 @@
+namespace bc_lift
+
+test "seed files canonicalize hex PCs, line endings and duplicates" {
+    let text = "0x8C010010\r\n 8c010000 \n\n0X8C010010\n0x\n-1\n100000000\nbad-pc\nffffffff"
+    let seeds = parse_seed_file(text)
+    assert seeds.len() == 3u64 && seeds[0] == 0x8C01_0000u32 && seeds[2] == 0xFFFF_FFFFu32
+    let formatted = format_seed_file([seeds[2], seeds[1], seeds[0], seeds[1]])
+    assert formatted == "0x8c010000\n0x8c010010\n0xffffffff\n"
+    assert format_seed_file(parse_seed_file(formatted)) == formatted
+    assert format_seed_file([]) == "" && format_seed_file([1u32]) == "0x00000001\n"
+}
+
+test "seeded recovery merges roots, follows callees and rejects invalid code" {
+    let image = test_image([RTS, NOP, RTS, NOP, 0xB002u16, NOP, RTS, NOP, RTS, NOP])
+    image.symbols.push(bc_core.Symbol { addr: BASE + 4u32, size: 4u32, name: "named" })
+    image.segments[0].mem_size = 32u32
+    image.segments.push(bc_core.Segment { name: ".data", vaddr: BASE + 32u32,
+        mem_size: 2u32, data: [9u8, 0u8] })
+    let ram = test_ram()
+    bc_core.load_image_into_ram(image, mut ram)?
+    assert recover_program(image, ram)?.functions.len() == 2u64
+    let seeds = [BASE, BASE + 4u32, BASE + 8u32, BASE + 8u32, BASE + 9u32,
+        BASE + 20u32, BASE + 32u32, BASE + 512u32, 0xFFFF_FFFEu32]
+    let graph = recover_program_with_seeds(image, ram, seeds)?
+    assert graph_defect(graph) == "" && graph.functions.len() == 4u64
+    assert graph.functions[1].name == "named" && graph.functions[2].entry_pc == BASE + 8u32
+    assert graph.functions[3].entry_pc == BASE + 16u32 && graph.coverage.lifted_code_bytes == 20u64
+    let limited = recover_program_with_seeds(image, ram, seeds, 3u64)?
+    assert limited.functions.len() == 3u64 && limited.functions[2].has_unresolved
+    assert limited.coverage.unresolved_count == 1u64
+    assert recover_program_with_seeds(image, ram, seeds, 0u64)?.functions.is_empty()
+}
+
+test "large programs dispatch distinct named entries and yield on long blocks" {
+    let words: Vec<u16> = []
+    let seeds: Vec<u32> = []
+    for i in 0u32..4096u32 {
+        seeds.push(BASE + 4u32 * i)
+        words.push(RTS)
+        words.push(NOP)
+    }
+    seeds.push(BASE + 16384u32)
+    for _ in 0u64..127u64 { words.push(NOP) }
+    words.push(RTS)
+    words.push(NOP)
+    let image = test_image(words)
+    let ram = bc_core.GuestRam { data: std.Vec.zeroed_u8(words.len() * 2u64) }
+    bc_core.load_image_into_ram(image, mut ram)?
+    assert recover_program_with_seeds(image, ram, seeds)?.functions.len() == 4096u64
+    let graph = recover_program_with_seeds(image, ram, seeds, 4097u64)?
+    let source = emit_program(graph, ram, "game.lifted")
+    assert source.split("pub fn fn_").len() == 4098u64
+    assert source.contains("pub fn dispatch_0_8c000000") && source.contains("pub fn dispatch_1_8c000000")
+    assert source.contains("pub fn fn_8c004000")
+    assert source.contains("0x8c004080u32 => {") && source.contains("return .Continue")
+    assert !source.contains("0x8c004100u32 => {") && !source.contains("unsafe")
+}

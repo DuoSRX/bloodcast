@@ -1,11 +1,12 @@
 namespace bc_cli
 
-const HELP: str = "bloodcast inspect <binary>
+const HELP: str = "bloodcast inspect <binary> [--seeds <file>]
+bloodcast trace <binary> [--frames N] [--press-start F] [--pad a,right] -o <file>
 bloodcast disasm <binary> [--fn <name|hex>]
-bloodcast lift <binary> [-o <file>] [--module <namespace>]
+bloodcast lift <binary> [--seeds <file>] [-o <file>] [--module <namespace>]
 bloodcast run <binary> [--frames N] [--png <file>] [--pad a,right]
     [--press-start N] [--trace <file>] [--widescreen] [--scale 1|2|4] [--wireframe] [--fps 60|120] [--lifted|--interp]
-bloodcast export-native <binary> -o <dir>
+bloodcast export-native <binary> -o <dir> [--seeds <file>] [--gdi <path>]
 bloodcast export-wasm <binary> -o <dir>
 bloodcast make-demo -o <file>
 Place --scrambled immediately after the input to descramble a raw or disc boot file.
@@ -37,16 +38,7 @@ fn inspect(image: bc_core.BinaryImage, graph: bc_core.ProgramGraph) -> str {
 
 fn matches_function(f: bc_core.FunctionIr, name: str) -> bool {
     if name.is_empty() || name == f.name { return true }
-    let s = std.text.ascii_lower_str(name)
-    let i = if s.starts_with("0x") { 2u64 } else { 0u64 }
-    if i == s.len() || s.len() - i > 8u64 { return false }
-    let pc = 0u32
-    while i < s.len() {
-        let .Some(n) = std.enc.hex_nibble(s.byte(i)) else { return false }
-        pc = pc * 16u32 + n.to_u32()
-        i = i + 1u64
-    }
-    pc == f.entry_pc
+    bc_lift.parse_pc(name) == Option.Some(f.entry_pc)
 }
 
 fn disasm(graph: bc_core.ProgramGraph, name: str) -> str fails { Usage } {
@@ -92,13 +84,7 @@ fn run_image(path: str, scrambled: bool, options: RunOptions) -> str needs { std
 {
     let m = bc_runtime.DreamcastMachine.new(options.enhancements)
     defer m.release()
-    let image = if std.text.ascii_lower_str(path).ends_with(".gdi") {
-        let disc = bc_runtime.GdromDisc.open(path)?
-        let boot = disc.boot_image(scrambled)?
-        m.attach_disc(.Some(move disc))
-        move boot
-    } else { read_binary(path, scrambled)? }
-    m.load_binary(image)?
+    let image = load_machine(mut m, path, scrambled)?
     m.set_pad(0u8, bc_core.PadState { buttons: options.pad })
     let lifted = options.engine == "--lifted"
     let graph = if lifted { bc_lift.recover_program(image, m.ram)? }
@@ -120,10 +106,7 @@ priv fn run_frames(mut m: bc_runtime.DreamcastMachine, graph: bc_core.ProgramGra
     needs { std.sys.Fs } fails { bc_core.GuestTrap, E }
 {
     for i in 0u64..options.frames {
-        if options.press_start is .Some(at) {
-            if i == at { m.set_pad(0u8, bc_core.PadState { buttons: options.pad & 0xFFF7u16 }) }
-            if i == at + 4u64 { m.set_pad(0u8, bc_core.PadState { buttons: options.pad }) }
-        }
+        update_pad(m, options, i)
         defer {
             if !options.trace.is_empty() {
                 let out = m.rt.take_trace()
@@ -161,8 +144,11 @@ fn execute(args: [str]) -> str needs { std.sys.Fs }
     if args.len() < 2u64 { fail Usage { message: HELP } }
     let scrambled = args.len() > 2u64 && args[2] == "--scrambled"
     let first = if scrambled { 3u64 } else { 2u64 }
+    if cmd == "trace" {
+        return trace_image(args[1], scrambled, run_options(args[first..], .Trace)?)?
+    }
     if cmd == "run" {
-        let options = run_options(args[first..], false)?
+        let options = run_options(args[first..], .Run)?
         return run_image(args[1], scrambled, options)?
     }
     let export = cmd == "export-native" || cmd == "export-wasm"
@@ -173,9 +159,15 @@ fn execute(args: [str]) -> str needs { std.sys.Fs }
     let module_name = if export { "game.lifted" } else { "lifted" }
     let output = ""
     let name = ""
+    let seeds_path = ""
+    let gdi = ""
     while i < args.len() {
         let opt = args[i]
         if opt == "-o" && (cmd == "lift" || export) { output = argument(args, mut i)? }
+        else if opt == "--gdi" && cmd == "export-native" { gdi = argument(args, mut i)? }
+        else if opt == "--seeds" && (cmd == "inspect" || cmd == "lift" || cmd == "export-native") {
+            seeds_path = argument(args, mut i)?
+        }
         else if opt == "--module" && cmd == "lift" { module_name = argument(args, mut i)? }
         else if opt == "--fn" && cmd == "disasm" { name = argument(args, mut i)? }
         else { fail Usage { message: "Unexpected option $opt for $cmd" } }
@@ -186,13 +178,23 @@ fn execute(args: [str]) -> str needs { std.sys.Fs }
     let image = read_binary(args[1], scrambled)?
     let ram = bc_core.GuestRam.new()
     bc_core.load_image_into_ram(image, mut ram)?
-    let graph = bc_lift.recover_program(image, ram)?
+    let graph = if seeds_path.is_empty() { bc_lift.recover_program(image, ram)? } else {
+        let text = std.sys.Fs.read_text(seeds_path) catch {
+            std.Malformed { .. } => fail Usage { message: "Seed file is not valid UTF-8" }
+            _ => ?
+        }
+        bc_lift.recover_program_with_seeds(image, ram, bc_lift.parse_seed_file(text))?
+    }
     if cmd == "inspect" { return inspect(image, graph) }
     if cmd == "disasm" { return disasm(graph, name)? }
-    let source = bc_lift.emit_program(graph, ram, module_name)
+    if cmd == "export-native" && image.format is .GdiDisc && gdi.is_empty() {
+        gdi = std.sys.Fs.resolve(args[1])?
+    }
+    let source = if !gdi.is_empty() { bc_lift.emit_compact(graph, module_name, true) }
+        else { bc_lift.emit_program(graph, ram, module_name) }
     if output.is_empty() { return source }
     if export {
-        export_package(output, image, source, cmd == "export-wasm")?
+        export_package(output, image, source, cmd == "export-wasm", gdi)?
         return ""
     }
     std.sys.write_text(output, source)?

@@ -15,7 +15,7 @@ elf=fixtures/kos_demo.elf
 ./bloodcast run "$elf" --lifted --frames 3 --pad right,a --widescreen --scale 2 --fps 120 --wireframe --png /tmp/second.png
 ```
 
-- `inspect`, `disasm`, `lift`, `run` and both exports accept SH-4 ELF32, raw
+- `inspect`, `disasm`, `lift`, `trace`, `run` and both exports accept SH-4 ELF32, raw
   binaries and GDI descriptors. For GDI, keep the tracks beside the
   descriptor. The loader reads the boot filename in IP.BIN when present,
   otherwise `1ST_READ.BIN`. It supports contiguous ISO9660 root files.
@@ -44,17 +44,57 @@ button press, such as the missing memory card warning in Sonic Adventure.
 `--trace` creates a new file with BIOS calls, drive commands, IRQs, bus,
 PVR2 and AICA register operations and per-frame CPU and disc counters.
 Repeated register accesses are counted. Each frame has a 1 MiB trace limit
-and a marker if truncated. Standalone exports embed the executable only
-and do not mount tracks.
+and a marker if truncated.
+
+## Finding functions during gameplay
+
+The `trace` command records the destinations of BSR, BSRF, JSR and JMP.
+It writes up to 4,096 distinct aligned RAM addresses in numerical order,
+one hexadecimal PC per line. BIOS stubs and BRAF switch cases are excluded.
+The trace can include overlays loaded after boot. Recovery only uses PCs
+backed by executable bytes in the original image.
+
+```sh
+disc="path/to/game.gdi"
+./bloodcast inspect "$disc"
+./bloodcast trace "$disc" --frames 300 --press-start 80 -o seeds.txt
+./bloodcast inspect "$disc" --seeds seeds.txt
+./bloodcast lift "$disc" --seeds seeds.txt -o lifted.blood
+./bloodcast export-native "$disc" --seeds seeds.txt -o native
+(cd native && blood build --release -o game && ./game --frames 300 --press-start 80 --png frame.png)
+```
+
+Use `--pad` for held buttons. Repeat `--press-start` to send several four-frame
+presses. For example, on Sonic Adventure v1.005 the following sequence
+reaches character select. Pass the same options to the native game to replay it.
+
+```sh
+./bloodcast trace "$disc" --frames 2300 --press-start 80 --press-start 300 \
+    --press-start 540 --press-start 780 --press-start 1020 --press-start 1260 \
+    --press-start 1500 --press-start 1740 --press-start 1980 --press-start 2220 -o seeds.txt
+```
+
+Concatenate seed files from several runs to combine paths. Blank lines,
+malformed addresses and duplicates are ignored. `run --trace` produces a
+separate hardware log and does not generate seeds.
 
 ## Standalone builds
 
 Run both exports from the repository into new or empty directories.
 Each contains an independent Blood workspace, local source dependencies,
-lockfile, embedded guest segments and emitted functions. The host calls
+lockfile, guest segments and emitted functions. The host calls
 `game.lifted.dispatch` directly. Standard Blood packages must be cached or
-fetchable. See [lifter notes](../bc_lift/README.md) for fallback instructions
-and the lack of a step budget inside generated functions. Use trusted inputs.
+fetchable. See [lifter notes](../bc_lift/README.md) for execution limits.
+Use trusted inputs.
+
+Native GDI exports store the executable segments in `guest.bin` and the
+absolute source descriptor path in `disc.path`. Run the game from the export
+directory and keep the original tracks available for streaming. Pass
+`--gdi <path>` at export time to supply a different path, or edit `disc.path`
+after moving the disc. The override is used verbatim, so relative paths
+start at the game's working directory. Large exports split the lifted
+source across several files in the same namespace. ELF and raw exports
+without a disc embed their segments. Wasm exports do not mount tracks.
 
 ```sh
 out=$(mktemp -d)

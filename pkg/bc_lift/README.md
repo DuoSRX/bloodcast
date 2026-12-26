@@ -7,6 +7,15 @@ total includes reached and unreached executable bytes, excluding recognized
 tables and BSS. A delay slot reached independently can belong to two blocks
 but counts only once in coverage.
 
+For trace-guided recovery, use
+`bc_lift.recover_program_with_seeds(image, ram, bc_lift.parse_seed_file(text))?`.
+The entry PC, function symbols and valid extra PCs are installed as roots
+before recursive descent. Known function boundaries prevent tail jumps from
+pulling a second function into the caller. The optional fourth argument
+limits recovered functions to 4,096 by default. Ordinary `recover_program`
+retains the original work budget. `format_seed_file` emits sorted, distinct
+hexadecimal PCs suitable for the [CLI](../bc_cli/README.md).
+
 A BT/S or BF/S whose next word is illegal in a delay slot ends its block
 without a slot. Taking it faults, and the untaken path continues at that word
 as an ordinary instruction. Other transfers with a missing or illegal slot are
@@ -24,8 +33,8 @@ Execution always computes the target from live registers and memory.
 
 Images are untrusted. Code and tables outside main RAM are unresolved, and
 segment sizes are clamped to the address space. Each function owns a copy of
-any tail it shares, so recovery stops after 65536 slots plus 16 per word of
-executable data. Entries past that point count as unresolved and run in the
+any tail it shares, so recovery stops after 65,536 slots plus 16 per word of
+executable data, capped at 1,048,576 slots. Entries past that point count as unresolved and run in the
 interpreter.
 
 ## Running lifted code
@@ -36,11 +45,15 @@ interpreter.
 - `bc_lift.emit_program(graph, ram, module_name)` accepts a Blood namespace.
   The consuming package needs dependencies on `bc_core`, `bc_sh4` and
   `bc_lift`. The FPSCR hint in `emit_function` affects only disassembly.
-- Generated `dispatch` runs local blocks until control leaves the function.
-  Call it again at the resulting PC to follow calls and returns. Unknown
-  entries, including mid-function continuations, step the interpreter.
-  Generated functions have no step budget. Use the bounded evaluator when
-  guest code might loop indefinitely.
+- Call `dispatch` again at the resulting PC to follow calls and returns.
+  Small programs run local blocks until control leaves the function and
+  have no step budget. Use the bounded evaluator for potentially infinite loops.
+- Large programs and native disc exports use a balanced dispatch tree and
+  compile each distinct block start once, including return continuations.
+  They yield to the runtime after each block or 64 instructions, keeping a
+  delayed transfer and its slot together. Unknown PCs step the interpreter.
+  The disc host handles these misses with a bounded fast slice that stops
+  at the BIOS stubs.
 - Lifted code advances `cpu.cycles` by one per retired instruction, slots
   included, exactly like `bc_sh4.step`. `cpu.pc` is always the next
   instruction on exit, or the faulting one when a trap propagates.

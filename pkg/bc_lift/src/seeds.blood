@@ -1,0 +1,34 @@
+namespace bc_lift
+
+pub fn parse_pc(text: str) -> Option<u32> {
+    let start = if text.starts_with("0x") || text.starts_with("0X") { 2u64 } else { 0u64 }
+    if text.len() == start || text.len() - start > 8u64 { return .None }
+    let pc = 0u32
+    for i in start..text.len() {
+        let .Some(n) = std.enc.hex_nibble(text.byte(i)) else { return .None }
+        pc = pc * 16u32 + n.to_u32()
+    }
+    .Some(pc)
+}
+
+/// Ignore blank or malformed lines. Executability is image-dependent and
+/// checked during CFG discovery, not when reading a trace.
+pub fn parse_seed_file(text: str) -> Vec<u32> {
+    let pcs: Vec<u32> = []
+    for line in text.lines() {
+        if parse_pc(line.trim()) is .Some(pc) { pcs.push(pc) }
+    }
+    pcs.sort()
+    pcs.dedup()
+    pcs
+}
+
+pub fn format_seed_file(seeds: [u32]) -> str {
+    let pcs: Vec<u32> = []
+    for pc in seeds { pcs.push(pc) }
+    pcs.sort()
+    pcs.dedup()
+    let out = std.text.Builder.new()
+    for pc in pcs { out.push_line("0x${hex_pc(pc)}") }
+    out.finish()
+}

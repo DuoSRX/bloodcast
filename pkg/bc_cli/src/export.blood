@@ -92,7 +92,7 @@ fn copy_runtime(root: str, dir: str) needs { std.sys.Fs } fails { std.sys.IoErro
     copy_file("$root/$license", "$dir/$license")?
 }
 
-fn export_package(dir: str, image: bc_core.BinaryImage, source: str, wasm: bool)
+fn export_package(dir: str, image: bc_core.BinaryImage, source: str, wasm: bool, gdi: str)
     needs { std.sys.Fs } fails { std.sys.IoError, Usage }
 {
     let root = workspace_root()?
@@ -106,16 +106,75 @@ fn export_package(dir: str, image: bc_core.BinaryImage, source: str, wasm: bool)
     std.sys.Fs.make_dir_all("$dir/src")?
     copy_runtime(root, dir)?
     std.sys.write_text("$dir/package.blood", manifest.replace("TARGET", target))?
-    std.sys.write_text("$dir/src/lifted.blood", source)?
-    std.sys.write_text("$dir/src/guest.blood", boot_source(image))?
-    copy_file("$templates/host.blood", "$dir/src/host.blood")?
+    write_lifted(dir, source)?
+    if gdi.is_empty() {
+        std.sys.write_text("$dir/src/guest.blood", boot_source(image))?
+        copy_file("$templates/host.blood", "$dir/src/host.blood")?
+    } else {
+        write_disc_guest(dir, image, gdi)?
+    }
     if wasm {
         copy_file("$templates/wasm_entry.blood", "$dir/src/wasm_entry.blood")?
         std.sys.Fs.make_dir_all("$dir/web")?
         for file in ["index.html", "boot.js", "display.js"] { copy_file("$cli/web/$file", "$dir/web/$file")? }
     } else {
-        copy_file("$templates/main.blood", "$dir/src/main.blood")?
+        let host = if gdi.is_empty() { "main" } else { "disc_main" }
+        copy_file("$templates/$host.blood", "$dir/src/main.blood")?
         let options = std.sys.Fs.read_text("$cli/src/options.blood") ?? fail Usage { message: "Cannot load run options" }
         std.sys.write_text("$dir/src/options.blood", options.replace("namespace bc_cli", "namespace game"))?
+    }
+}
+
+// The descriptor path is data too. A filename containing quotes, backslashes
+// or Blood interpolation syntax must never be spliced into generated source.
+fn write_disc_guest(dir: str, image: bc_core.BinaryImage, gdi: str) needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let data: Vec<u8> = []
+    let body = std.text.Builder.new()
+    body.push_line("namespace game\n")
+    body.push_line("fn guest(data: [u8]) -> bc_core.BinaryImage fails { Usage } {")
+    let format = match image.format {
+        .GdiDisc => ".GdiDisc"
+        .Elf32Sh4 => ".Elf32Sh4"
+        .RawBin => ".RawBin"
+    }
+    for seg in image.segments { data.append_copy(seg.data) }
+    body.push_line("    if data.len() != ${data.len()}u64 { fail Usage { message: \"Wrong guest.bin size\" } }")
+    body.push_line("    let image = bc_core.BinaryImage { name: \"guest.bin\", format: $format, entry_pc: 0x${hex(image.entry_pc)}u32 }")
+    let start = 0u64
+    for seg in image.segments {
+        let end = start + seg.data.len()
+        body.push_line("    image.segments.push(bc_core.Segment {")
+        body.push_line("        name: \"segment\", vaddr: 0x${hex(seg.vaddr)}u32, mem_size: ${seg.mem_size}u32,")
+        body.push_line("        executable: ${seg.executable}, writable: ${seg.writable},")
+        body.push_line("        data: std.slice.to_vec(data[${start}u64..${end}u64])")
+        body.push_line("    })")
+        start = end
+    }
+    body.push_line("    image")
+    body.push_line("}")
+    std.sys.Fs.write("$dir/guest.bin", data)?
+    std.sys.write_text("$dir/disc.path", gdi)?
+    std.sys.write_text("$dir/src/guest.blood", body.finish())?
+}
+
+// Blood's native build has a per-source input limit. Only split between
+// top-level definitions, keeping the annotation with its function.
+fn write_lifted(dir: str, source: str, size: u64 = 2_000_000u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let start = 0u64
+    let part = 0u64
+    while start < source.len() {
+        let end = source.len()
+        if end - start > size && std.text.find_sub_in(source, start + size, end, "\n\n") is .Some(at) {
+            end = at + 2u64
+        }
+        let out = std.text.Builder.new()
+        if start != 0u64 { out.push_line("namespace game.lifted\n") }
+        out.push_str_range(source, start, end - start)
+        let name = if end == source.len() { "lifted" } else { "lifted_$part" }
+        std.sys.write_text("$dir/src/$name.blood", out.finish())?
+        start = end
+        part = part + 1u64
     }
 }
