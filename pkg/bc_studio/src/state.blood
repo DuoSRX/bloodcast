@@ -18,6 +18,7 @@ pub enum NoticeTone {
 
 pub struct Notice {
     pub tone: NoticeTone
+    in_status_bar: bool = false
     pub text: str
 }
 
@@ -35,6 +36,10 @@ pub enum Msg {
     Reset
     QuickSave
     QuickLoad
+    Screenshot
+    SetFps60(bool)
+    ToggleTray
+    SwapDisc
     SetSlot(u8)
     SetSpeed(u8)
     ToggleTheater
@@ -89,7 +94,7 @@ pub enum Msg {
 // is a finished text field or a node that this message removes.
 fn returns_to_pad(msg: Msg) -> bool {
     msg is .CancelName | .Navigate(_) | .Hex(.Open) | .Hex(.Toggle) | .ToggleDebug | .SetDebug(_)
-        | .ToggleControls | .EscapeControls | .FocusPad | .ToggleTheater | .OpenPath | .Browse | .GoTo(_) | .Select(_) | .SelectBy(_)
+        | .ToggleControls | .EscapeControls | .FocusPad | .ToggleTheater | .OpenPath | .Browse | .SwapDisc | .GoTo(_) | .Select(_) | .SelectBy(_)
 }
 
 pub struct CpuSnapshot {
@@ -138,6 +143,9 @@ pub struct StudioState {
     pub path: str = ""
     // Keep the mounted source independent of edits to the Open field.
     disc_path: str = ""
+    boot_disc_path: str = ""
+    disc_title: str = ""
+    tray_open: bool = false
     traced: Vec<u32> = []
     boot_traced: bool = false
     pub show_guards: bool = false
@@ -155,6 +163,9 @@ pub struct StudioState {
     vmu_lcd_rev: u64 = 0u64
     vmu_lcd: Preview = Preview {}
     widescreen_patch_active: bool = false
+    fps60_patch: bool = false
+    fps60_active: bool = false
+    shot_pending: bool = false
     saved_frames: [Option<(u64, u64)>; 5] = [.None; 5]
     pub metal: bool = false
     pub crt: bool = false
@@ -282,8 +293,8 @@ fn StudioState.reveal_selection(mut s: StudioState) {
     }
 }
 
-pub fn StudioState.notify(mut s: StudioState, tone: NoticeTone, move text: str) {
-    s.notice = .Some(Notice { tone, text: move text })
+pub fn StudioState.notify(mut s: StudioState, tone: NoticeTone, move text: str, in_status_bar: bool = false) {
+    s.notice = .Some(Notice { tone, in_status_bar, text: move text })
     s.notices = s.notices + 1u64
 }
 
@@ -332,6 +343,8 @@ fn StudioState.telemetry(mut s: StudioState, m: bc_runtime.DreamcastMachine) {
     if s.memory.active { s.memory.capture(m.ram, Layout.of(s.width, s.height).hex_rows()) }
     s.refresh_lcd(m)
     s.widescreen_patch_active = m.widescreen_patch_active()
+    s.fps60_active = m.fps60_patch_active()
+    s.tray_open = m.disc_tray_open()
     s.bios_calls = m.bios_calls
     s.sectors_read = m.sectors_read
     s.cpu = CpuSnapshot {
@@ -456,7 +469,42 @@ fn StudioState.reboot(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) ne
             return
         }
     }
+    if s.tray_open { m.open_disc_tray() }
+    m.set_fps60_patch(s.fps60_patch)
     s.refresh(m)
+}
+
+// Keep the boot image, VMU, symbols and save slots tied to the same game.
+// A drive change invalidates rewind snapshots that require different media.
+fn StudioState.swap_disc(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, path: str) needs { std.sys.Fs } {
+    if s.disc_path.is_empty() { return }
+    // The runtime validates first and signals media change atomically.
+    // A cancelled or invalid selection must never eject a working disc.
+    m.swap_disc_path(path) catch {
+        std.sys.IoError { .. } => {
+            s.notify(.Failure, "Could not read ${base_name(path)}")
+            return
+        }
+        reason => {
+            s.notify(.Failure, load_error_text(reason))
+            return
+        }
+    }
+    s.disc_path = std.sys.Fs.resolve(path) ?? path.clone()
+    s.path = path.clone()
+    s.disc_title = m.disc_title()
+    if s.disc_title.is_empty() { s.disc_title = base_name(path) }
+    s.rewind = RewindRing {}
+    s.cut_sound()
+    s.refresh(m, false)
+    s.notify(.Success, "Swapped disc: ${s.disc_title}")
+}
+
+fn StudioState.window_title(s: StudioState) -> str {
+    let name = "Bloodcast Recompiler Studio"
+    if s.tray_open { "$name · Tray open" }
+    else if s.disc_title.is_empty() { name }
+    else { "$name · ${s.disc_title}" }
 }
 
 /// Replaces the open binary. On failure the current one stays loaded.
@@ -487,6 +535,7 @@ pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, 
     }
     next.attach_disc(move disc)
     apply_display(mut next, s.enhancements)
+    next.set_fps60_patch(s.fps60_patch)
     std.mem.swap(mut m, mut next)
     // The new machine has its own LCD revision sequence.
     s.vmu_lcd_rev = 0u64
@@ -510,6 +559,8 @@ pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, 
     s.filter = ""
     s.path = wanted.clone()
     s.disc_path = if s.program.image.format is .GdiDisc { std.sys.Fs.resolve(wanted) ?? wanted.clone() } else { "" }
+    s.boot_disc_path = s.disc_path.clone()
+    s.disc_title = m.disc_title()
     s.listing = Listing {}
     s.code_tops = RowTops {}
     s.filter_functions()
@@ -586,6 +637,29 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
             s.debugger.swap_preview(mut m.cpu)
         }
         .QuickLoad => s.quick_load(mut m)
+        .Screenshot => s.shot_pending = true
+        .SetFps60(on) => {
+            s.fps60_patch = on
+            m.set_fps60_patch(on)
+            s.telemetry(m)
+            let profile = m.fps60_patch_name()
+            if !on { s.notify(.Info, "60 FPS patch off") }
+            else if profile.is_empty() { s.notify(.Info, "60 FPS patch on · no matching game profile") }
+            else if s.fps60_active { s.notify(.Success, "60 FPS patch active · $profile") }
+            else { s.notify(.Info, "60 FPS patch waiting for gameplay · $profile") }
+        }
+        .ToggleTray => if !s.disc_path.is_empty() {
+            if m.disc_tray_open() {
+                let path = s.disc_path.clone()
+                s.swap_disc(mut m, path)
+            } else {
+                m.open_disc_tray()
+                s.rewind = RewindRing {}
+                s.cut_sound()
+                s.refresh(m, false)
+                s.notify(.Info, "Tray open · choose Swap Disc to insert a new disc")
+            }
+        }
         .ToggleFullscreen => {} // The window shell owns AppKit.
         .SetCrt(on) => if s.crt != on {
             s.crt = on
@@ -649,7 +723,7 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
             s.open(mut m, path)
         }
         // The file panel swallows the release of any key held under it.
-        .Browse => s.release_pad()
+        .Browse | .SwapDisc => s.release_pad()
         .FocusPad => {} // The window shell moves the focus.
         .Export(target) => s.export(m, target)
         .Hover(addr) => s.hover = addr
@@ -677,7 +751,7 @@ fn StudioState.export(mut s: StudioState, m: bc_runtime.DreamcastMachine, target
         s.notify(.Failure, ExportError.NoToolkit.text())
         return
     }
-    let done = export_project(s.program, m.ram, target, s.export_root, toolkit, s.disc_path, s.traced) catch {
+    let done = export_project(s.program, m.ram, target, s.export_root, toolkit, s.boot_disc_path, s.traced) catch {
         err => {
             s.notify(.Failure, err.text())
             return
@@ -698,40 +772,42 @@ fn StudioState.relift(mut s: StudioState, m: bc_runtime.DreamcastMachine) needs 
             s.notify(.Failure, trap_text(trap))
             return
         } }
-        sample.attach_disc_path(s.disc_path) catch { _ => {
-            s.notify(.Failure, ExportError.DiscTrace.text())
-            return
-        } }
+        if s.tray_open { sample.open_disc_tray() }
+        else {
+            sample.attach_disc_path(s.disc_path) catch { _ => {
+                s.notify(.Failure, ExportError.DiscTrace.text())
+                return
+            } }
+        }
     }
     sample.load_state(m.save_state()) catch { err => {
         s.notify(.Failure, if err is .DiscMismatch { "The disc changed since opening" } else { "Could not snapshot the current guest for tracing" })
         return
     } }
     // A guest that faulted, or is about to, keeps the targets found so far.
-    let seeds: Vec<u32> = []
-    for _ in 0u64..8u64 {
-        let found: Option<Vec<u32>> = try bc_cli.trace_disc_calls(mut sample, 1u64, .None, 16384u64)
-        if found is .Some(calls) { seeds.append_copy(calls) } else { break }
-    }
+    let trace = DiscTrace { pages: s.program.mapped.clone() }
+    let live = try trace.run(mut sample, 8u64)
     // A packed executable may have erased its boot code by now. Include
     // early loader transfers once, so the current menu is not the only root.
     let boot_frames = 40u64
     let traced_boot = false
-    if !s.disc_path.is_empty() && s.frame > 0u64 && !s.boot_traced {
+    if !s.boot_disc_path.is_empty() && s.frame > 0u64 && !s.boot_traced {
         sample.load_binary(s.program.image) catch { trap => {
             s.notify(.Failure, trap_text(trap))
             return
         } }
-        let boot: Option<Vec<u32>> = try bc_cli.trace_disc_calls(mut sample, std.num.min(boot_frames, s.frame), .None, 16384u64)
-        if boot is .Some(roots) {
-            seeds.append_copy(roots)
-            traced_boot = s.frame >= boot_frames
+        if s.tray_open || s.boot_disc_path != s.disc_path {
+            sample.attach_disc_path(s.boot_disc_path) catch { _ => {
+                s.notify(.Failure, ExportError.DiscTrace.text())
+                return
+            } }
         }
+        let boot = try trace.run(mut sample, std.num.min(boot_frames, s.frame))
+        traced_boot = boot is .Ok(_) && s.frame >= boot_frames
     }
-    seeds.append_copy(s.traced)
-    seeds.sort()
-    seeds.dedup()
-    let graph = bc_lift.recover_from_ram(s.program.image, m.ram, seeds) catch { trap => {
+    // The frozen guest wins over both the disposable future and boot.
+    trace.capture(m.ram, m.cpu.pc)
+    let (graph, seeds) = trace.recover(s.program.image, m.ram, s.traced) catch { trap => {
         s.notify(.Failure, trap_text(trap))
         return
     } }
@@ -743,6 +819,7 @@ fn StudioState.relift(mut s: StudioState, m: bc_runtime.DreamcastMachine) needs 
     s.traced = move seeds
     s.boot_traced = s.boot_traced || traced_boot
     let program = Program.index(s.program.image.clone(), move graph)
+    program.mapped = move trace.pages
     std.mem.swap(mut program.symbols, mut s.program.symbols)
     program.symbols_locked = s.program.symbols_locked
     s.program = move program
@@ -751,5 +828,6 @@ fn StudioState.relift(mut s: StudioState, m: bc_runtime.DreamcastMachine) needs 
     let index = s.program.function_at(m.cpu.pc) ?? s.program.function_at(pc) ?? 0u64
     s.select(index, m)
     let n = s.program.lifted_tenths()
-    s.notify(.Success, "Re-lifted ${plural(s.program.graph.functions.len(), "function", "functions")} (${n / 10u64}.${n % 10u64}%) from live RAM")
+    let status = if live is .Err(_) { " · trace stopped at guest fault" } else { "" }
+    s.notify(.Success, "Re-lifted ${plural(s.program.graph.functions.len(), "function", "functions")} (${n / 10u64}.${n % 10u64}%) from live RAM$status")
 }

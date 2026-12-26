@@ -8,9 +8,9 @@
 typedef struct {
     uint32_t first, count, list, isp, tsp, pcw;
     int32_t texture;
-    uint32_t cutoff, x0, y0, x1, y1, bump, mipAdjust, aniso;
+    uint32_t cutoff, x0, y0, x1, y1, bump, mipAdjust, aniso, stencilMode;
 } Draw;
-_Static_assert(sizeof(Draw) == 60, "MetalDraw ABI");
+_Static_assert(sizeof(Draw) == 64, "MetalDraw ABI");
 
 typedef struct {
     float logicalW, logicalH, inset, maxInvW;
@@ -38,7 +38,7 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
     struct Draw {
         uint first, count, list, isp, tsp, pcw;
         int texture;
-        uint cutoff, x0, y0, x1, y1, bump, mipAdjust, aniso;
+        uint cutoff, x0, y0, x1, y1, bump, mipAdjust, aniso, stencilMode;
     };
     struct Vertex {
         float x,y,invW,u,v,r,g,b,a,ro,go,bo,ao;
@@ -104,14 +104,28 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
         return filter == 2 ? float2(level, 1.f - part) : filter == 3 ? float2(level + 1.f, part) : float2(level, 1.f);
     }
 
-    inline float4 shade(Interpolants v, constant Screen &s, constant Draw &d,
-                        texture2d<float> tex, sampler smp) {
+    inline void clipUser(Interpolants v, constant Screen &s, constant Draw &d) {
         uint mode = (d.pcw >> 16) & 3;
         if (mode >= 2) {
             float2 p = v.pos.xy * float2(s.pixelW, s.pixelH) - float2(s.inset, 0);
             bool inside = p.x >= d.x0 && p.y >= d.y0 && p.x < d.x1 && p.y < d.y1;
             if (inside != (mode == 2)) discard_fragment();
         }
+    }
+    // The two halves share this per-sample reciprocal W, including on
+    // sloping receivers. Leave the real ISP depth untouched until shading.
+    struct ReceiverDepth { float z [[color(4)]]; };
+    fragment ReceiverDepth receiverDepth(Interpolants v [[stage_in]]) {
+        return {v.invW};
+    }
+    fragment void crossing(Interpolants v [[stage_in]], constant Screen &s [[buffer(0)]],
+                           constant Draw &d [[buffer(1)]], float receiver [[color(4)]]) {
+        clipUser(v, s, d);
+        if (v.invW < receiver) discard_fragment();
+    }
+    inline float4 shade(Interpolants v, constant Screen &s, constant Draw &d,
+                        texture2d<float> tex, sampler smp) {
+        clipUser(v, s, d);
         if (d.list & 1) return float4(0);
         float4 c = v.color;
         if (!(d.tsp & 0x100000)) c.a = 1;
@@ -348,6 +362,14 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
 
 // Four address bits for each of point, linear and anisotropic filtering.
 enum { SamplerCount = 3 * 16 };
+// Bits 0 and 2 are the single-volume receiver and attenuation mask.
+// Both passes use bit 1 for parity. Bit 3 selects the dual material.
+enum DepthKind {
+    DepthSurface = 0, DepthOutside = 32, DepthInside = 48,
+    DepthVolume = 64, DepthVolumeOpen, DepthFoldInclude, DepthFoldExclude,
+    DepthClearParity, DepthShadow, DepthReceiver, DepthCrossing, DepthCrossingOpen,
+    DepthDualInclude, DepthDualExclude, DepthCount
+};
 typedef struct {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
@@ -357,12 +379,12 @@ typedef struct {
     bool sorting;
     // Zero is reserved for snapshots. Up to three UI submissions can
     // overlap the next render. Each view shares its target's storage.
-    id<MTLTexture> output[5], view[5], beam, depth, accum, white;
+    id<MTLTexture> output[5], view[5], beam, depth, accum, white, receiver;
     id<MTLRenderPipelineState> crt;
     NSMutableDictionary *pipelines, *previous, *current;
     NSMutableArray *textures;
     id<MTLSamplerState> samplers[SamplerCount];
-    id<MTLDepthStencilState> depths[38];
+    id<MTLDepthStencilState> depths[DepthCount];
     uint32_t uploads;
 } Renderer;
 
@@ -380,12 +402,13 @@ void bc_metal_close(uint64_t handle) {
     if (!r) return;
     @autoreleasepool {
         for (int i = 0; i < SamplerCount; i++) [r->samplers[i] release];
-        for (int i = 0; i < 38; i++) [r->depths[i] release];
+        for (int i = 0; i < DepthCount; i++) [r->depths[i] release];
         [r->pipelines release];
         [r->previous release];
         [r->current release];
         [r->textures release];
         [r->white release];
+        [r->receiver release];
         for (int i = 0; i < 5; i++) {
             [r->view[i] release];
             [r->output[i] release];
@@ -523,38 +546,46 @@ static id<MTLSamplerState> sampler(Renderer *r, const Draw *draw) {
     return r->samplers[key];
 }
 
-// Bit 0 identifies shadow receivers, bit 1 holds current volume parity or
-// open coverage, and bit 2 accumulates the shadow union across volumes.
-enum Pass { Surface = 0, Volume = 1, Shadow = 2, Fold = 3, Gather = 4, Sort = 5 };
-enum DepthKind {
-    DepthSurface = 0, DepthVolume = 32, DepthVolumeOpen = 33,
-    DepthFoldInclude = 34, DepthFoldExclude = 35, DepthClearParity = 36, DepthShadow = 37
-};
+enum Pass { Surface, Volume, Shadow, Fold, Gather, Sort, Receiver, Crossing };
 static id<MTLDepthStencilState> depthState(Renderer *r, enum DepthKind kind, uint32_t isp, bool stencil) {
     unsigned mode = isp >> 29;
     bool write = !(isp & 0x04000000);
-    unsigned key = kind == DepthSurface ? mode + 8 * write + 16 * stencil : (unsigned)kind;
+    bool surface = kind == DepthSurface || kind == DepthOutside || kind == DepthInside;
+    unsigned key = kind + (surface ? mode + 8 * write + 16 * (kind == DepthSurface && stencil) : 0);
     if (!r->depths[key]) {
         MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
         // Metal's eight comparison codes have the same order as ISP.
         bool vol = kind == DepthVolume || kind == DepthVolumeOpen;
-        d.depthCompareFunction = kind == DepthSurface ? (MTLCompareFunction)mode :
+        d.depthCompareFunction = surface ? (MTLCompareFunction)mode :
             vol ? MTLCompareFunctionGreaterEqual : MTLCompareFunctionAlways;
-        d.depthWriteEnabled = kind == DepthSurface && write;
+        d.depthWriteEnabled = surface && write;
         if (stencil) {
             MTLStencilDescriptor *s = [MTLStencilDescriptor new];
             if (kind == DepthSurface) {
                 s.readMask = 7; s.writeMask = 7;
                 s.stencilCompareFunction = MTLCompareFunctionAlways;
                 s.depthStencilPassOperation = MTLStencilOperationReplace;
-            } else if (kind == DepthVolume) {
+            } else if (kind == DepthOutside || kind == DepthInside) {
+                s.readMask = 8; s.writeMask = 1;
+                s.stencilCompareFunction = kind == DepthOutside ? MTLCompareFunctionEqual : MTLCompareFunctionNotEqual;
+                // Only a surviving, shaded sample replaces a shadow receiver.
+                s.depthStencilPassOperation = MTLStencilOperationZero;
+            } else if (kind == DepthReceiver) {
+                s.writeMask = 10;
+                s.stencilCompareFunction = MTLCompareFunctionAlways;
+                s.depthStencilPassOperation = MTLStencilOperationZero;
+            } else if (kind == DepthVolume || kind == DepthCrossing) {
                 s.readMask = 7; s.writeMask = 2;
                 s.stencilCompareFunction = MTLCompareFunctionAlways;
                 s.depthStencilPassOperation = MTLStencilOperationInvert;
-            } else if (kind == DepthVolumeOpen) {
+            } else if (kind == DepthVolumeOpen || kind == DepthCrossingOpen) {
                 s.readMask = 7; s.writeMask = 2;
                 s.stencilCompareFunction = MTLCompareFunctionAlways;
                 s.depthStencilPassOperation = MTLStencilOperationReplace;
+            } else if (kind == DepthDualInclude || kind == DepthDualExclude) {
+                s.readMask = 2; s.writeMask = 8;
+                s.stencilCompareFunction = MTLCompareFunctionEqual;
+                s.depthStencilPassOperation = kind == DepthDualInclude ? MTLStencilOperationReplace : MTLStencilOperationZero;
             } else if (kind == DepthFoldInclude) {
                 s.readMask = 3; s.writeMask = 4;
                 s.stencilCompareFunction = MTLCompareFunctionEqual;
@@ -603,7 +634,7 @@ static id<MTLRenderPipelineState> pipeline(Renderer *r, enum Pass pass, bool tra
                                            uint32_t tsp, bool accum, bool stencil, bool wire) {
     wire = wire && pass == Surface;
     if (wire) translucent = false;
-    unsigned key = (r->sorting << 15) | (wire << 14) | (translucent ? (tsp >> 24) | 256 : 0) | (accum << 9) | (stencil << 10) | (pass << 11);
+    unsigned key = ((r->receiver != nil) << 16) | (r->sorting << 15) | (wire << 14) | (translucent ? (tsp >> 24) | 256 : 0) | (accum << 9) | (stencil << 10) | (pass << 11);
     id<MTLRenderPipelineState> state = r->pipelines[@(key)];
     if (state) return state;
     bool dst = translucent && (tsp & 0x01000000);
@@ -611,7 +642,8 @@ static id<MTLRenderPipelineState> pipeline(Renderer *r, enum Pass pass, bool tra
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     bool fullscreen = pass == Shadow || pass == Fold || pass == Sort;
     d.vertexFunction = [[r->library newFunctionWithName:fullscreen ? @"fullscreen" : @"project"] autorelease];
-    NSString *name = pass == Gather ? @"gather" : pass == Sort ? @"sortedColor" :
+    NSString *name = pass == Receiver ? @"receiverDepth" : pass == Crossing ? @"crossing" :
+        pass == Gather ? @"gather" : pass == Sort ? @"sortedColor" :
         fullscreen ? @"attenuate" : wire ? @"outline" : dst ? @"accumulate" : src ? @"resolve" : @"primary";
     d.fragmentFunction = [[r->library newFunctionWithName:name] autorelease];
     d.depthAttachmentPixelFormat = r->depth.pixelFormat;
@@ -624,7 +656,11 @@ static id<MTLRenderPipelineState> pipeline(Renderer *r, enum Pass pass, bool tra
             if (pass != Gather) d.colorAttachments[i].writeMask = MTLColorWriteMaskNone;
         }
     }
-    if (dst || pass == Gather || pass == Volume || pass == Fold) d.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+    if (r->receiver) {
+        d.colorAttachments[4].pixelFormat = MTLPixelFormatR32Float;
+        if (pass != Receiver) d.colorAttachments[4].writeMask = MTLColorWriteMaskNone;
+    }
+    if (dst || pass == Gather || pass == Volume || pass == Fold || pass == Receiver || pass == Crossing) d.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
     if (accum && !dst && !wire) d.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
     if (translucent) {
         MTLRenderPipelineColorAttachmentDescriptor *target = d.colorAttachments[dst ? 1 : 0];
@@ -645,7 +681,7 @@ static id<MTLRenderPipelineState> pipeline(Renderer *r, enum Pass pass, bool tra
 }
 
 static bool targets(Renderer *r, uint32_t w, uint32_t h, uint32_t outW, uint32_t outH,
-                    bool accum, bool stencil, bool crt, uint32_t slot) {
+                    bool accum, bool stencil, bool dual, bool crt, uint32_t slot) {
     MTLTextureUsage usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     // Drop every target of another size, not just this one. Idle 4x targets
     // would otherwise keep 26 MB each. The UI retains whatever it still shows.
@@ -673,6 +709,11 @@ static bool targets(Renderer *r, uint32_t w, uint32_t h, uint32_t outW, uint32_t
         [r->beam release];
         r->beam = nil;
         if (crt) r->beam = texture(r, w, h, MTLPixelFormatRGBA8Unorm, MTLStorageModeShared, usage);
+    }
+    if (!dual || r->receiver.width != w || r->receiver.height != h) {
+        [r->receiver release];
+        r->receiver = dual ? texture(r, w, h, MTLPixelFormatR32Float, MTLStorageModeMemoryless, MTLTextureUsageRenderTarget) : nil;
+        if (dual && !r->receiver) return false;
     }
     MTLPixelFormat format = stencil ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatDepth32Float;
     if (r->depth.width != w || r->depth.height != h || r->depth.pixelFormat != format) {
@@ -725,16 +766,17 @@ static bool phosphorPass(Renderer *r, id<MTLCommandBuffer> cmd, id<MTLTexture> o
     return true;
 }
 
-static bool foldVolume(Renderer *r, id<MTLCommandBuffer> cmd, id<MTLRenderCommandEncoder> enc, bool accum, bool exclude) {
-    (void)cmd;
+static bool foldVolume(Renderer *r, id<MTLRenderCommandEncoder> enc, bool accum, bool exclude, bool dual) {
     id<MTLRenderPipelineState> p = pipeline(r, Fold, false, 0, accum, true, false);
-    id<MTLDepthStencilState> fold = depthState(r, exclude ? DepthFoldExclude : DepthFoldInclude, 0, true);
+    enum DepthKind kind = dual ? (exclude ? DepthDualExclude : DepthDualInclude) :
+                                 (exclude ? DepthFoldExclude : DepthFoldInclude);
+    id<MTLDepthStencilState> fold = depthState(r, kind, 0, true);
     id<MTLDepthStencilState> clear = depthState(r, DepthClearParity, 0, true);
     if (!p || !fold || !clear) return false;
     [enc setRenderPipelineState:p];
     [enc setCullMode:MTLCullModeNone];
     [enc setDepthStencilState:fold];
-    [enc setStencilReferenceValue:exclude ? 3 : 7];
+    [enc setStencilReferenceValue:dual ? 10 : (exclude ? 3 : 7)];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc setDepthStencilState:clear];
     [enc setStencilReferenceValue:0];
@@ -754,6 +796,41 @@ static bool shadowPass(Renderer *r, id<MTLRenderCommandEncoder> enc, bool accum)
     return true;
 }
 
+static void geometry(id<MTLRenderCommandEncoder> enc, const Draw *d) {
+    unsigned cull = (d->isp >> 27) & 3;
+    [enc setCullMode:cull == 2 ? MTLCullModeBack : cull == 3 ? MTLCullModeFront : MTLCullModeNone];
+    [enc setFragmentBytes:d length:sizeof(*d) atIndex:1];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:d->first vertexCount:d->count];
+}
+
+// ISP order places each modifier list after its receivers. Replay that
+// list once per pair against tile-local receiver Z, even with Z writes off.
+// Coplanar strips can share a pair. A debugger prefix may omit the list.
+static bool dualMask(Renderer *r, id<MTLRenderCommandEncoder> enc, const Draw *receiver,
+                     const Draw *volumes, size_t count, bool accum) {
+    id<MTLRenderPipelineState> pre = pipeline(r, Receiver, false, 0, accum, true, false);
+    id<MTLDepthStencilState> reset = depthState(r, DepthReceiver, 0, true);
+    if (!pre || !reset) return false;
+    [enc setRenderPipelineState:pre];
+    [enc setDepthStencilState:reset];
+    geometry(enc, receiver);
+    id<MTLRenderPipelineState> cross = pipeline(r, Crossing, false, 0, accum, true, false);
+    if (!cross) return false;
+    for (size_t i = 0; i < count; ++i) {
+        const Draw *v = volumes + i;
+        unsigned mode = v->isp >> 29;
+        bool open = !(v->pcw & 64) && mode != 0;
+        id<MTLDepthStencilState> depth = depthState(r, open ? DepthCrossingOpen : DepthCrossing, 0, true);
+        if (!depth) return false;
+        [enc setRenderPipelineState:cross];
+        [enc setDepthStencilState:depth];
+        [enc setStencilReferenceValue:2];
+        geometry(enc, v);
+        if ((mode || i + 1 == count) && !foldVolume(r, enc, accum, mode == 2, true)) return false;
+    }
+    return true;
+}
+
 static bool encode(Renderer *r, id<MTLRenderCommandEncoder> enc, const Screen *s,
                    const Draw *draws, size_t n, bool accum, bool stencil) {
     [enc setVertexBuffer:r->vertices offset:0 atIndex:0];
@@ -765,49 +842,61 @@ static bool encode(Renderer *r, id<MTLRenderCommandEncoder> enc, const Screen *s
         [enc setFragmentBuffer:r->nodes offset:0 atIndex:2];
         [enc setFragmentBuffer:r->counters offset:0 atIndex:3];
     }
+    const Draw *volumes[2] = {NULL, NULL};
+    size_t counts[2] = {0, 0};
+    if (r->receiver) {
+        for (size_t i = 0; i < n; ++i) {
+            if (draws[i].list != 1 && draws[i].list != 3) continue;
+            unsigned slot = draws[i].list >> 1;
+            if (!counts[slot]) volumes[slot] = draws + i;
+            counts[slot]++;
+        }
+    }
     bool translucentLists = false;
     bool pendingVolume = false;
     for (size_t i = 0; i < n; i++) {
         const Draw *d = draws + i;
         if (stencil && !translucentLists && (d->list == 2 || d->list == 3)) {
             if (pendingVolume) {
-                if (!foldVolume(r, nil, enc, accum, false)) return false;
+                if (!foldVolume(r, enc, accum, false, false)) return false;
                 pendingVolume = false;
             }
             if (!shadowPass(r, enc, accum)) return false;
             translucentLists = true;
         }
         enum Pass pass = (d->list & 1) ? Volume : Surface;
-        if (pass == Volume && !stencil) continue;
+        if (pass == Volume && !(s->shadow & 256)) continue;
+        if (d->stencilMode == 1) {
+            unsigned slot = d->list == 2;
+            if (!dualMask(r, enc, d, volumes[slot], counts[slot], accum)) return false;
+        }
         unsigned volMode = d->isp >> 29;
         bool openVol = pass == Volume && !(d->pcw & 64) && volMode != 0;
         enum DepthKind dk = pass == Surface ? DepthSurface : (openVol ? DepthVolumeOpen : DepthVolume);
+        if (d->stencilMode) dk = d->stencilMode == 1 ? DepthOutside : DepthInside;
         bool gather = r->sorting && d->list == 2;
         if (gather) pass = Gather;
         id<MTLRenderPipelineState> p = pipeline(r, pass, d->list == 2 && !gather, d->tsp, accum, stencil, s->wire);
         // Compare all translucent surfaces to opaque/punch depth only.
-        id<MTLDepthStencilState> depth = depthState(r, dk, gather ? d->isp | 0x04000000 : d->isp, stencil && !gather);
+        id<MTLDepthStencilState> depth = depthState(r, dk, gather ? d->isp | 0x04000000 : d->isp, stencil && (!gather || d->stencilMode));
         id<MTLSamplerState> smp = sampler(r, d);
         if (!p || !depth || !smp) return false;
         [enc setRenderPipelineState:p];
         [enc setDepthStencilState:depth];
-        if (stencil) [enc setStencilReferenceValue:pass == Volume ? 2 : ((d->pcw >> 7) & 1)];
-        unsigned cull = (d->isp >> 27) & 3;
-        [enc setCullMode:cull == 2 ? MTLCullModeBack : cull == 3 ? MTLCullModeFront : MTLCullModeNone];
-        [enc setFragmentBytes:d length:sizeof(*d) atIndex:1];
+        if (stencil) [enc setStencilReferenceValue:d->stencilMode ? 0 : pass == Volume ? 2 : ((d->pcw >> 7) & 1)];
         [enc setFragmentTexture:d->texture < 0 ? r->white : r->textures[d->texture] atIndex:0];
         [enc setFragmentSamplerState:smp atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:d->first vertexCount:d->count];
+        geometry(enc, d);
         if (pass == Volume) {
             if (volMode != 0) {
-                if (!foldVolume(r, nil, enc, accum, volMode == 2)) return false;
+                if (!foldVolume(r, enc, accum, volMode == 2, false)) return false;
                 pendingVolume = false;
             } else {
                 pendingVolume = true;
             }
         }
     }
-    if (stencil && pendingVolume && !foldVolume(r, nil, enc, accum, false)) return false;
+    if (stencil && pendingVolume && !foldVolume(r, enc, accum, false, false)) return false;
     if (!r->sorting) return !stencil || shadowPass(r, enc, accum);
     id<MTLRenderPipelineState> sort = pipeline(r, Sort, false, 0, accum, stencil, false);
     id<MTLDepthStencilState> always = depthState(r, DepthSurface, 0xe4000000, false);
@@ -885,6 +974,11 @@ static bool drawScene(Renderer *r, id<MTLCommandBuffer> cmd, id<MTLTexture> colo
             pass.colorAttachments[2+i].clearColor = MTLClearColorMake(0,0,0,0);
         }
     }
+    if (r->receiver) {
+        pass.colorAttachments[4].texture = r->receiver;
+        pass.colorAttachments[4].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[4].storeAction = MTLStoreActionDontCare;
+    }
     pass.depthAttachment.texture = r->depth;
     pass.depthAttachment.loadAction = MTLLoadActionClear;
     pass.depthAttachment.clearDepth = 0;
@@ -908,6 +1002,21 @@ uint64_t bc_metal_view(uint64_t handle, uint32_t slot) {
     return r && slot < 5 ? (uintptr_t)r->view[slot] : 0;
 }
 
+// GPU completion is synchronous before bind_external. The UI only
+// samples this shared texture, so a shot needs no new render or blit.
+uint32_t bc_metal_readback(uint64_t handle, uint32_t slot, uint32_t w, uint32_t h,
+                           uint8_t *out, size_t length) {
+    Renderer *r = (Renderer *)(uintptr_t)handle;
+    if (!r || slot >= 5 || !w || !h || !out || length != (size_t)w * h * 4) return 0;
+    @autoreleasepool {
+        id<MTLTexture> target = r->output[slot];
+        if (target.width != w || target.height != h) return 0;
+        [target getBytes:out bytesPerRow:w*4 fromRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0];
+        for (size_t i = 3; i < length; i += 4) out[i] = 255;
+        return 1;
+    }
+}
+
 // The CRT pass runs when crtW and crtH are set, and draws at that size.
 uint32_t bc_metal_render(uint64_t handle, uint32_t w, uint32_t h, float logicalW, float logicalH,
                          float inset, uint32_t bg, uint32_t shadow, uint32_t wire, uint32_t autosort, uint32_t crtW, uint32_t crtH, uint32_t slot,
@@ -924,18 +1033,20 @@ uint32_t bc_metal_render(uint64_t handle, uint32_t w, uint32_t h, float logicalW
             (!slot && length != outW * outH * 4) || (directLength && directLength != w * h * 4) ||
             fogCount != 128 || floats % TriangleFloats || floats > 262144 * TriangleFloats || count > 262144) return 0;
         // The wireframe shader is bound to both color targets.
-        bool accum = wire, stencil = false, trans = false, transVolume = false;
+        bool accum = wire, stencil = false, dual = false, trans = false, transVolume = false;
         for (size_t i = 0; i < count; i++) {
             const Draw *d = draws + i;
             if (d->first % 3 || d->count % 3 || (size_t)d->first + d->count > floats / VertexFloats ||
                 (d->texture >= 0 && (size_t)d->texture >= r->textures.count)) return 0;
+            if (d->stencilMode > 2) return 0;
+            if (d->stencilMode) dual = stencil = true;
             if (d->list == 2) trans = true;
             if (d->list == 3 && (shadow & 256)) transVolume = true;
             if (d->list == 2 && (d->tsp & 0x03000000)) accum = true;
             if ((d->list & 1) && (shadow & 256)) stencil = true;
         }
         r->sorting = autosort && trans && !wire && !transVolume && !directLength && prepareSort(r, w, h);
-        if (!targets(r, w, h, outW, outH, accum && !r->sorting, stencil, crt, slot)) return 0;
+        if (!targets(r, w, h, outW, outH, accum && !r->sorting, stencil, dual, crt, slot)) return 0;
         Screen s = {logicalW, logicalH, inset, 1.f, logicalW / w, logicalH / h, shadow, wire,
                     fogRam, fogVert, clampMin, clampMax, fogDensity, {0}, (uint32_t)(r->nodes.length / 16)};
         memcpy(s.fogTable, fogTable, sizeof(s.fogTable));
@@ -964,12 +1075,8 @@ uint32_t bc_metal_render(uint64_t handle, uint32_t w, uint32_t h, float logicalW
             // Overflow invalidates this frame only. Replay the entire original
             // stream with hardware blending before exposing any pixels to UI.
             r->sorting = false;
-            if (!targets(r, w, h, outW, outH, accum, stencil, crt, slot)) return 0;
+            if (!targets(r, w, h, outW, outH, accum, stencil, dual, crt, slot)) return 0;
         }
-        if (!slot) {
-            [r->output[0] getBytes:out bytesPerRow:outW*4 fromRegion:MTLRegionMake2D(0,0,outW,outH) mipmapLevel:0];
-            for (size_t i = 3; i < length; i += 4) out[i] = 255;
-        }
-        return 1;
+        return slot ? 1 : bc_metal_readback(handle, 0, outW, outH, out, length);
     }
 }

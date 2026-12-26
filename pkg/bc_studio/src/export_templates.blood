@@ -27,10 +27,17 @@ priv fn run_frame(mut m: bc_runtime.DreamcastMachine, interpret: bool) -> bc_cor
 {
     let budget = 199999999u64 / m.frame_hz() + 1u64
     if interpret { m.step_disc_frame(budget, @DISC@)? } else {
-        m.step_disc_frame_lifted(budget, @NS@.lifted.dispatch, @DISC@)?
+@DISPATCH@
     }
 }
 "#
+
+priv const FLAT_DISPATCH: str = "        m.step_disc_frame_lifted(budget, @NS@.lifted.dispatch, @DISC@)?"
+
+priv const MMU_DISPATCH: str = r#"        let entries = 0u64
+        m.step_disc_frame_lifted_mmu(budget, { mut cpu, mut ram, limit, probe =>
+            @NS@.lifted.dispatch(mut cpu, mut ram, limit, probe, mut entries)
+        }, true)?"#
 
 priv const ATTACH_DISC: str = r#"        let file = paths.resource("disc.path")
         let descriptor: Option<str> = try std.sys.Fs.read_text(file)
@@ -52,6 +59,7 @@ struct Paths {
     resources: str
     bundled: bool
     card: str
+    shots: str
     state: str
 }
 
@@ -67,7 +75,8 @@ priv fn player_paths() -> Option<Paths> needs { std.sys.Process, std.sys.Fs, std
         std.path.join(home, "Library/Application Support/Bloodcast/@NS@")
     } else { "saves" }
     std.sys.Fs.make_dir_all(saves) catch { std.sys.IoError { .. } => return .None }
-    .Some(Paths { resources, bundled, card: std.path.join(saves, "@NS@.vmu"), state: std.path.join(saves, "@NS@.bcss") })
+    let shots = if bundled { std.path.join(saves, "screenshots") } else { "screenshots" }
+    .Some(Paths { resources, bundled, shots, card: std.path.join(saves, "@NS@.vmu"), state: std.path.join(saves, "@NS@.bcss") })
 }
 
 priv fn Paths.resource(paths: Paths, name: str) -> str needs { std.sys.Fs } {
@@ -75,11 +84,12 @@ priv fn Paths.resource(paths: Paths, name: str) -> str needs { std.sys.Fs } {
     std.path.join(paths.resources, name)
 }
 
-priv const USAGE: str = "@NS@ [guest.bin] [--widescreen] [--scale 1|2|4] [--fps 60|120] [--crt] [--aniso 1|16] [--no-aniso] [--cpu-render] [--interpret] [--snapshot <frames> <out.png>]"
+priv const USAGE: str = "@NS@ [guest.bin] [--widescreen] [--fps60-patch] [--scale 1|2|4] [--fps 60|120] [--crt] [--aniso 1|16] [--no-aniso] [--cpu-render] [--interpret] [--snapshot <frames> <out.png>]"
 
 struct Options {
     guest: Option<str> = .None
     widescreen: bool = false
+    fps60_patch: bool = false
     crt: bool = false
     aniso: u32 = 16u32
     enh: bc_core.Enhancements = bc_core.Enhancements {}
@@ -95,6 +105,7 @@ priv fn options() -> Option<Options> needs { std.sys.Env } {
         at = at + 1u64
         match arg {
             "--widescreen" => o.widescreen = true
+            "--fps60-patch" => o.fps60_patch = true
             "--crt" => o.crt = true
             "--no-aniso" => o.aniso = 1u32
             "--aniso" => {
@@ -147,6 +158,9 @@ enum Msg {
     ToggleFullscreen
     SetScale(u8)
     SetWidescreen(bool)
+    SetFps60(bool)
+    Screenshot
+    DismissNotice
     SetCrt(bool)
     SetAniso(u32)
     Reset
@@ -162,6 +176,12 @@ struct Player {
     buttons: u16 = 0xFFFFu16
     triggers: [u8; 2] = [0u8; 2]
     running: bool = true
+    fps60_patch: bool
+    fps60_active: bool = false
+    frame: u64 = 0u64
+    saved_frame: Option<(u64, u64)> = .None
+    shot_pending: bool = false
+    notice: str = ""
     scanout: Scanout = Scanout {}
     crt: bool
     display: MetalDisplay
@@ -181,7 +201,7 @@ priv fn draw(mut v: ui.View<Msg>, p: Player) {
         if !p.image.is_none() { v.image("frame", fit, p.image) }
     }
     pad_control(mut v)
-    playback_shortcuts(mut v, p.size.inset != 0u32, p.crt, p.display.aniso, p.speed)
+    playback_shortcuts(mut v, p.size.inset != 0u32, p.crt, p.display.aniso, p.speed, p.fps60_patch)
 }
 
 priv fn flush_card(mut m: bc_runtime.DreamcastMachine, paths: Paths) -> bool needs { std.sys.Fs, std.sys.Stdio } {
@@ -245,6 +265,7 @@ priv fn tick(mut p: Player, mut m: bc_runtime.DreamcastMachine, interpret: bool,
             p.running = false
             return
         }
+        p.frame += 1u64
         let sound = m.mix_audio_frames(audio.SR.to_u64() / p.hz)
         if p.speed == 1u8 { player.push_buffer(sound) }
         if exit is .Trap { code } { std.sys.Stdio.eprintln("Guest trap $code") }
@@ -267,11 +288,13 @@ priv fn play(mut m: bc_runtime.DreamcastMachine, o: Options, binary: bc_core.Bin
     let pace = Pace {}
     let menu_ready = false
     let size = bc_runtime.frame_size(m.enhancements)
-    let p = Player { crt: o.crt, display: MetalDisplay { aniso: o.aniso }, metal: gpu.is_live(), hz: m.frame_hz(), size }
+    let p = Player { fps60_patch: o.fps60_patch, crt: o.crt, display: MetalDisplay { aniso: o.aniso }, metal: gpu.is_live(), hz: m.frame_hz(), size }
     let focus_screen = true
     while runner.next(mut p,
         { p, mut shell =>
-            shell.window(ui.app.MAIN, "@TITLE@", 720.0f32 / p.ratio(), 720.0f32)
+            let patch = if p.fps60_active { " · 60 FPS patch" } else { "" }
+            shell.window(ui.app.MAIN, "@TITLE@$patch${p.notice}", 720.0f32 / p.ratio(), 720.0f32)
+            if !p.notice.is_empty() { shell.every(p.notice, std.time.seconds(5i64), Msg.DismissNotice) }
             if p.running { shell.every("frame", std.time.nanos(1000000000u64 / p.hz), Msg.Frame) }
         },
         { _id, p, mut v => draw(mut v, p) },
@@ -302,6 +325,15 @@ priv fn play(mut m: bc_runtime.DreamcastMachine, o: Options, binary: bc_core.Bin
                     m.enhancements.res_scale = scale
                     p.revision = .None
                 }
+                .Screenshot => p.shot_pending = true
+                .DismissNotice => p.notice = ""
+                .SetFps60(on) => {
+                    p.fps60_patch = on
+                    m.set_fps60_patch(on)
+                    p.notice = if !on { " · 60 FPS patch off" }
+                        else if m.fps60_patch_name().is_empty() { " · No matching 60 FPS profile" }
+                        else if !m.fps60_patch_active() { " · 60 FPS patch waiting for gameplay" } else { "" }
+                }
                 .SetWidescreen(on) => {
                     m.set_widescreen(on)
                     p.revision = .None
@@ -318,6 +350,8 @@ priv fn play(mut m: bc_runtime.DreamcastMachine, o: Options, binary: bc_core.Bin
                     player.clear()
                     pace = Pace {}
                     p.running = (try m.load_binary(binary)) is .Ok(_)
+                    p.frame = 0u64
+                    m.set_fps60_patch(p.fps60_patch)
                     if !p.running { std.sys.Stdio.eprintln("Cannot reset the guest") }
                     p.revision = .None
                 }
@@ -326,10 +360,16 @@ priv fn play(mut m: bc_runtime.DreamcastMachine, o: Options, binary: bc_core.Bin
                     player.set_muted(p.muted)
                 }
                 .QuickSave => {
-                    m.save_state_file(paths.state) catch { err => std.sys.Stdio.eprintln("Cannot save ${paths.state} ($err)") }
+                    try {
+                        m.save_state_file(paths.state)?
+                        p.saved_frame = .Some((m.cpu.cycles, p.frame))
+                    } catch { err => std.sys.Stdio.eprintln("Cannot save ${paths.state} ($err)") }
                     pace = Pace {}
                 }
                 .QuickLoad => if restore(mut m, paths) {
+                    m.set_fps60_patch(p.fps60_patch)
+                    p.frame = m.cpu.cycles / (199999999u64 / p.hz + 1u64)
+                    if p.saved_frame is .Some(saved) && saved.0 == m.cpu.cycles { p.frame = saved.1 }
                     player.clear()
                     pace = Pace {}
                     p.revision = .None
@@ -339,6 +379,7 @@ priv fn play(mut m: bc_runtime.DreamcastMachine, o: Options, binary: bc_core.Bin
         })
     {
         if !menu_ready { menu_ready = MenuHost.free_command_m() != 0u32 }
+        p.fps60_active = m.fps60_patch_active()
         // The CRT pass follows the window, so a resize redraws even a halted guest.
         let raster = Raster {}
         if runner.window(ui.app.MAIN) is .Some(info) {
@@ -353,6 +394,13 @@ priv fn play(mut m: bc_runtime.DreamcastMachine, o: Options, binary: bc_core.Bin
         if p.revision != .Some(m.video_revision()) || p.display.crt != raster {
             p.display.crt = raster
             runner.with_window(ui.app.MAIN, { mut w => present(mut p, mut w, m, gpu) })
+            runner.invalidate(ui.app.MAIN)
+        }
+        if p.shot_pending {
+            p.shot_pending = false
+            let out = if p.display.crt.is_empty() { Raster { w: p.size.width, h: p.size.height } } else { p.display.crt }
+            let shot = p.scanout.save_shot(gpu, p.image.is_external(), p.pixels, out, paths.shots, "@NS@", p.frame)
+            p.notice = if shot is .Some(path) { " · Saved $path" } else { " · Screenshot failed" }
             runner.invalidate(ui.app.MAIN)
         }
     }
@@ -415,6 +463,7 @@ pub fn main() -> u8 {
             return 1u8
         }
 @ATTACH@        m.set_widescreen(o.widescreen)
+        m.set_fps60_patch(o.fps60_patch)
         try {
             if std.sys.Fs.exists(paths.card)? { m.load_vmu_file(paths.card)? }
             else { m.save_vmu_file(paths.card)? }
@@ -578,6 +627,8 @@ Return presses Start.
 | --- | --- |
 | ⌘F | Enter or leave fullscreen |
 | ⌘1, ⌘2, ⌘4 | Change resolution to 1×, 2× or 4× |
+| ⌘6 | Toggle the 60 FPS gameplay patch |
+| ⌘P | Save the current game picture as PNG |
 | ⌘9 | Switch between 4:3 and 16:9 |
 | ⌘T | Toggle CRT scanlines (Metal only) |
 | ⌘Y | Toggle 16× anisotropic filtering (Metal only) |
@@ -592,6 +643,11 @@ The app saves `@NS@.vmu` and `@NS@.bcss` in
 `~/Library/Application Support/Bloodcast/@NS@/`. The terminal executable uses
 `./saves/`. Loading an older state preserves the current card.
 
+Screenshots go to `screenshots/@NS@-f<frame>.png` under the app's saves
+folder or the terminal player's working directory. The title shows the result.
+
+- Use `--fps60-patch` to enable verified gameplay timing changes. The title
+  shows when the patch is active. Reset and quickload keep your choice.
 - Choose `--widescreen`, `--scale 1|2|4`, `--crt` or `--fps 60|120` for playback.
 - In 16:9 the player adjusts the projection for verified disc revisions.
   Quickload keeps your current aspect ratio and checks the restored RAM again.
@@ -711,6 +767,7 @@ pub const NATIVE_PACKAGE: str = r#"Package {
         Dep { name: "bc_sh4", source: .Path { path: "vendor/bc_sh4" } },
         Dep { name: "bc_lift", source: .Path { path: "vendor/bc_lift" } },
         Dep { name: "bc_runtime", source: .Path { path: "vendor/bc_runtime" }, caps: [.Fs] },
+        Dep { name: "image", source: .Blood },
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
         Dep { name: "ui.app", source: .Blood, allow_ffi: true },
         Dep { name: "audio", source: .Blood, caps: [.Fs] }
@@ -746,7 +803,11 @@ pub const WORKSPACE: str = r#"Workspace {
 }
 "#
 
-pub fn fill_template(template: str, ns: str, title: str, disc: bool = false) -> str {
-    let host = template.replace("@NATIVE_FRAME@", NATIVE_FRAME).replace("@ATTACH@", if disc { ATTACH_DISC } else { "" })
+@derive(Copy)
+pub enum DiscDispatch { Flat, Mmu }
+
+pub fn fill_template(template: str, ns: str, title: str, disc: bool = false, dispatch: DiscDispatch = .Flat) -> str {
+    let frame = NATIVE_FRAME.replace("@DISPATCH@", if dispatch is .Mmu { MMU_DISPATCH } else { FLAT_DISPATCH })
+    let host = template.replace("@NATIVE_FRAME@", frame).replace("@ATTACH@", if disc { ATTACH_DISC } else { "" })
     host.replace("@FRAME@", FRAME_SOURCE).replace("@DISC@", if disc { "true" } else { "false" }).replace("@NS@", ns).replace("@ID@", ns.replace("_", "-")).replace("@TITLE@", title)
 }

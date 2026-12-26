@@ -209,29 +209,32 @@ priv fn project_lock(toolkit: str, native: bool) -> str needs { std.sys.Fs } fai
 
 // A disc can unpack code anywhere in RAM. Recover against the same
 // post-trace bytes the CPU saw. Only the initial segments enter guest.bin.
-fn trace_program(mut m: bc_runtime.DreamcastMachine, image: bc_core.BinaryImage, live: Vec<u32>)
-    -> (bc_core.ProgramGraph, Vec<u32>) needs { std.sys.Fs } fails { bc_core.GuestTrap }
+fn trace_program(mut m: bc_runtime.DreamcastMachine, image: bc_core.BinaryImage, live: Vec<u32>,
+    mapped: Map<u32, bc_lift.MappedCodeRegion> = std.Map.new<u32, bc_lift.MappedCodeRegion>()) -> (bc_core.ProgramGraph, Vec<u32>, bool)
+    needs { std.sys.Fs } fails { bc_core.GuestTrap }
 {
-    let seeds = bc_cli.trace_disc_calls(mut m, 600u64, .Some(80u64), 16384u64)?
-    seeds.append_copy(live)
-    seeds.sort()
-    seeds.dedup()
-    let graph = bc_lift.recover_from_ram(image, m.ram, seeds)?
-    (move graph, move seeds)
+    let trace = DiscTrace {}
+    trace.run(mut m, 600u64, true)?
+    for page in mapped.values_view() { trace.pages.insert(page.vaddr, page.clone()) }
+    let (graph, seeds) = trace.recover(image, m.ram, live)?
+    (move graph, move seeds, !trace.pages.is_empty())
 }
 
-priv fn disc_source(image: bc_core.BinaryImage, path: str, ns: str, mut w: Writer, live: Vec<u32>) -> str
+priv fn disc_source(image: bc_core.BinaryImage, path: str, ns: str, mut w: Writer, live: Vec<u32>,
+    mapped: Map<u32, bc_lift.MappedCodeRegion>) -> (str, bool)
     needs { std.sys.Fs } fails { ExportError }
 {
     let m = bc_runtime.DreamcastMachine.new()
     defer m.release()
     m.load_binary(image) catch { _ => fail .DiscTrace }
     m.attach_disc_path(path) catch { _ => fail .DiscTrace }
-    let (graph, seeds) = trace_program(mut m, image, live) catch { _ => fail .DiscTrace }
+    let (graph, seeds, mmu) = trace_program(mut m, image, live, mapped) catch { _ => fail .DiscTrace }
     if graph.functions.is_empty() { fail .NoFunctions }
     w.put("disc.path", path)?
     w.put("seeds.txt", bc_lift.format_seed_file(seeds))?
-    bc_lift.emit_compact(graph, "$ns.lifted", true)
+    let source = if mmu { bc_lift.emit_counted_disc_mmu(graph, "$ns.lifted") }
+        else { bc_lift.emit_compact(graph, "$ns.lifted", true) }
+    (move source, mmu)
 }
 
 // A project may be exported again over an older one. Every source file in the
@@ -279,16 +282,16 @@ pub fn export_project(program: Program, ram: bc_core.GuestRam, target: ExportTar
     let native = target == ExportTarget.Native
     let packed: Vec<u8> = []
     let guest = guest_source(program.image, ns, title, mut packed)
-    let source = if disc { disc_source(program.image, disc_path, ns, mut w, live)? }
-        else if native { bc_lift.emit_compact(program.graph, "$ns.lifted", true) }
-        else { bc_lift.emit_program(program.graph, ram, "$ns.lifted") }
+    let (source, mmu) = if disc { disc_source(program.image, disc_path, ns, mut w, live, program.mapped)? }
+        else if native { (bc_lift.emit_compact(program.graph, "$ns.lifted", true), false) }
+        else { (bc_lift.emit_program(program.graph, ram, "$ns.lifted"), false) }
     w.clear_generated()?
     w.put("workspace.blood", WORKSPACE)?
     w.put("package.lock", project_lock(toolkit, native)?)?
     w.put("package.blood", fill_template(if native { NATIVE_PACKAGE } else { WASM_PACKAGE }, ns, title))?
     w.put("README.md", fill_template(if native { NATIVE_README } else { WASM_README }, ns, title))?
     w.put("build.sh", fill_template(if native { NATIVE_BUILD } else { WASM_BUILD }, ns, title, disc))?
-    w.put("src/main.blood", fill_template(if native { NATIVE_MAIN } else { WASM_MAIN }, ns, title, disc))?
+    w.put("src/main.blood", fill_template(if native { NATIVE_MAIN } else { WASM_MAIN }, ns, title, disc, if mmu { .Mmu } else { .Flat }))?
     w.put("src/guest.blood", guest)?
     w.put("symbols.txt", symbol_text(program.symbols))?
     if !program.symbols.is_empty() { source = annotate_symbols(source, program.symbols) }

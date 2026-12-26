@@ -14,6 +14,8 @@ struct BlockSpan {
 pub struct Program {
     pub image: bc_core.BinaryImage
     pub graph: bc_core.ProgramGraph
+    /// Virtual pages behind the recovered code and its literal pools.
+    mapped: Map<u32, bc_lift.MappedCodeRegion> = std.Map.new<u32, bc_lift.MappedCodeRegion>()
     /// Function and symbol names by address.
     pub names: std.Map<u32, str>
     symbols: std.Map<u32, str> = std.Map.new<u32, str>()

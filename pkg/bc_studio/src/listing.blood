@@ -160,6 +160,17 @@ priv fn anchor(line: str) -> Option<u32> {
     parse_hex(line[BODY_INDENT + 3u64..BODY_INDENT + 11u64])
 }
 
+// A virtual literal may have left the TLB since the re-lift. Use the
+// same bytes the graph saw, even if its address aliases physical RAM.
+priv fn Program.literal(program: Program, ram: bc_core.GuestRam, at: u32) -> Option<u32> {
+    if program.mapped.get_view(at & PAGE_MASK) is .Some(page) {
+        return .Some(std.bytes.load_u32_le(page.bytes, (at - page.vaddr).to_u64()))
+    }
+    if ram.mmu.enabled() && (at < 0x8000_0000u32 || at >= 0xC000_0000u32) { return .None }
+    if !(bc_core.classify_addr(at) is .MainRam { .. }) { return .None }
+    try ram.read_ram_u32(at)
+}
+
 @overflow(wrap)
 priv fn annotate(mut row: CodeRow, inst: bc_sh4.Inst, program: Program, ram: bc_core.GuestRam) {
     match inst {
@@ -172,8 +183,7 @@ priv fn annotate(mut row: CodeRow, inst: bc_sh4.Inst, program: Program, ram: bc_
         }
         .Load { width: .Long, addr: .Pc(disp), .. } => {
             let at = ((row.pc + 4u32) & 0xFFFF_FFFCu32) + disp
-            if !(bc_core.classify_addr(at) is .MainRam { .. }) { return }
-            let value = ram.read_ram_u32(at) ?? { return }
+            let value = program.literal(ram, at) ?? { return }
             if program.symbol_at(value) is .Some(name) {
                 row.note = name
                 if program.function_at(value) is .Some(_) { row.link = .Some(value) }

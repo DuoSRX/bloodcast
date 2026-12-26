@@ -21,7 +21,10 @@ priv fn emblem(mut v: ui.View<Msg>) {
 priv fn binary_badge(mut v: ui.View<Msg>, s: StudioState) {
     let tenths = s.program.lifted_tenths()
     v.col("binary", ui.Box { w: .Hug, h: .Hug, gap: 3.0f32 }) { mut v =>
-        write(mut v, "name", s.program.image.name, TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
+        let font = sans(PT_TITLE, ui.FACE_SEMIBOLD)
+        let name = if s.tray_open { "Tray open" } else if !s.disc_title.is_empty() { s.disc_title } else { s.program.image.name }
+        let label = fit_label(mut v, name, std.f32.max(168.0f32, s.width - 1070.0f32), font)
+        write(mut v, "name", label, TEXT, font)
         v.row("facts", ui.Box { w: .Hug, h: .Hug, gap: 8.0f32, align: .Center }) { mut v =>
             let chd = std.text.ascii_lower_str(s.disc_path).ends_with(".chd")
             write(mut v, "format", if chd { "CHD disc" } else { s.program.format_label() }, MUTED, sans(PT_SMALL))
@@ -48,8 +51,9 @@ pub fn header(mut v: ui.View<Msg>, s: StudioState) {
         vertical_rule(mut v, "rule", 30.0f32)
         binary_badge(mut v, s)
         gap(mut v, "space")
+        if !s.disc_path.is_empty() { disc_controls(mut v, s) }
         let field = v.style(field_style(mono(PT_CODE), PT_CODE, s.path.len() == 0u64))
-        v.field("path", "Path to .elf, .bin, .gdi or .chd", s.path, ui.FieldSpec { w: fixed(238.0f32), h: fixed(FIELD_H), style: field }, { move text => Msg.PathChanged(move text) })
+        v.field("path", "Path to .elf, .bin, .gdi or .chd", s.path, ui.FieldSpec { w: fixed(if s.disc_path.is_empty() { 238.0f32 } else { std.f32.clamp(s.width - 1110.0f32, 130.0f32, 238.0f32) }), h: fixed(FIELD_H), style: field }, { move text => Msg.PathChanged(move text) })
         v.on_key(.Enter, ui.Mods {}, Msg.OpenPath)
         v.on_key(.Escape, ui.Mods {}, Msg.FocusPad)
         action_button(mut v, "open", "folder", "Open", 78.0f32, .Quiet, if s.path.len() == 0u64 { Msg.Browse } else { Msg.OpenPath })
@@ -57,4 +61,10 @@ pub fn header(mut v: ui.View<Msg>, s: StudioState) {
         action_button(mut v, "native", "shippingbox.fill", "Export Native", 132.0f32, .Primary, Msg.Export(.Native))
         action_button(mut v, "wasm", "globe", "Export .wasm", 126.0f32, .Tinted, Msg.Export(.Wasm))
     }
+}
+
+fn disc_controls(mut v: ui.View<Msg>, s: StudioState) {
+    action_button(mut v, "tray", "eject.fill", if s.tray_open { "Close Tray" } else { "Open Tray" },
+        100.0f32, if s.tray_open { .Tinted } else { .Quiet }, Msg.ToggleTray)
+    action_button(mut v, "swap", "arrow.triangle.2.circlepath", "Swap Disc", 102.0f32, .Quiet, Msg.SwapDisc)
 }

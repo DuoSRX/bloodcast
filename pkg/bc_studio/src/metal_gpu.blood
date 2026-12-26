@@ -13,6 +13,7 @@ extern service MetalHost {
         background: u32, shadow: u32, wire: u32, autosort: u32, crt_w: u32, crt_h: u32, slot: u32, direct: [u8], vertices: [f32],
         calls: [MetalDraw], fog_ram: u32, fog_vert: u32, clamp_min: u32, clamp_max: u32,
         density: f32, fog_table: [u32], mut pixels: [u8]) -> u32 = "bc_metal_render"
+    fn readback(handle: u64, slot: u32, w: u32, h: u32, mut pixels: [u8]) -> u32 = "bc_metal_readback"
     fn view_texture(handle: u64, slot: u32) -> u64 = "bc_metal_view"
     fn sorted(handle: u64) -> u32 = "bc_metal_sorted"
     fn uploads(handle: u64) -> u32 = "bc_metal_uploads"
@@ -38,6 +39,7 @@ struct MetalDraw {
     bump: u32
     mip_adjust: u32
     aniso: u32
+    stencil_mode: u32
 }
 
 linear struct MetalRenderer {
@@ -164,7 +166,7 @@ fn MetalRenderer.render(g: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels
         let filtered = display.aniso == 16u32 && c.tex_index >= 0i32 && !bump &&
             (c.tsp & 0x6000u32) != 0u32 && !scene.textures[c.tex_index.to_u64()].mip_levels.is_empty()
         calls.push(MetalDraw {
-            aniso: if filtered { 16u32 } else { 1u32 },
+            stencil_mode: c.stencil_mode.to_u32(), aniso: if filtered { 16u32 } else { 1u32 },
             bump: if bump { 1u32 } else { 0u32 }, mip_adjust: c.mip_d_adjust.to_u32(),
             first: c.first_vertex, count: c.vertex_count, list: c.list_type.to_u32(),
             isp: c.isp, tsp: c.tsp, pcw: if c.has_clip { c.pcw } else { c.pcw & 0xFFFC_FFFFu32 },
@@ -223,4 +225,23 @@ fn Scanout.upload(mut out: Scanout, mut w: ui.Window, mut image: ui.ImageId, pix
         image = ui.ImageId.none()
     }
     image = w.replace_image(image, pixels, width.to_u64(), height.to_u64())
+}
+
+// Snapshot exactly the image being displayed. A CRT picture is already
+// at display resolution, so its scanlines are never filtered a second time.
+fn Scanout.save_shot(out: Scanout, gpu: MetalRenderer, external: bool, rgba: Vec<u8>, size: Raster,
+    dir: str, game: str, frame: u64) -> Option<str> needs { MetalHost, std.sys.Fs }
+{
+    if size.is_empty() { return .None }
+    let bytes = size.w.to_u64() * size.h.to_u64() * 4u64
+    let pixels = if external { std.Vec.zeroed_u8(bytes) } else { rgba.clone() }
+    if pixels.len() != bytes { return .None }
+    if external && MetalHost.readback(gpu.handle, out.current.to_u32() + 1u32, size.w, size.h, mut pixels) == 0u32 {
+        return .None
+    }
+    let png = image.png_encode(image.Image { w: size.w, h: size.h, pixels: move pixels }) ?? return .None
+    let path = std.path.join(dir, "${game}-f${frame}.png")
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return .None }
+    std.sys.Fs.write_atomic(path, png) catch { std.sys.IoError { .. } => return .None }
+    .Some(move path)
 }

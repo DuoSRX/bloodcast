@@ -21,6 +21,7 @@ Opens an .elf, .bin, .gdi or .chd file, or the built-in demo guest when none is 
   --theater                 fill the window with the player and controls
   --full                    show replay guards and bookkeeping in the split view
   --widescreen              start in 16:9
+  --fps60-patch             enable verified 60 FPS gameplay patches
   --cpu-render              use the software PVR2 renderer
   --crt                     enable CRT scanlines and phosphor glow (Metal only)
   --aniso <1|16>            Metal anisotropic filtering, default 16 (also off|16x)
@@ -52,6 +53,7 @@ pub struct Options {
     pub full: bool = false
     pub scale: Option<u8> = .None
     pub widescreen: bool = false
+    pub fps60_patch: bool = false
     pub crt: bool = false
     pub aniso: u32 = 16u32
     pub cpu_render: bool = false
@@ -106,6 +108,7 @@ pub fn parse_options(args: Vec<str>) -> Options fails { UsageError } {
             "--relift" => o.relift = true
             "--full" => o.full = true
             "--widescreen" => o.widescreen = true
+            "--fps60-patch" => o.fps60_patch = true
             "--crt" => o.crt = true
             "--no-aniso" => o.aniso = 1u32
             "--cpu-render" => o.cpu_render = true

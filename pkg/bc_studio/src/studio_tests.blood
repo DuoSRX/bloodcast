@@ -506,6 +506,8 @@ test "export writes a complete project for each target" {
                 assert main.contains("playback_shortcuts(") && main.contains("MenuHost.toggle_fullscreen()")
                 assert main.contains("picture_raster(info.w, info.h, info.scale") && main.contains("center_picture(")
                 assert main.contains("p.scanout.bind(") && main.contains("m.enhancements.res_scale = scale")
+                assert main.contains("m.set_fps60_patch(o.fps60_patch)") && main.contains("--fps60-patch")
+                assert main.contains("m.set_fps60_patch(p.fps60_patch)") && main.contains("p.scanout.save_shot(")
                 assert main.contains("m.set_widescreen(o.widescreen)") && main.contains("m.set_widescreen(on)")
                 assert main.contains("apply_display(mut m, enh)")
                 assert main.contains("std.sys.Process.self_path()") && main.contains("../Resources")
@@ -1336,7 +1338,8 @@ test "native export recovers hot loops loaded outside the boot executable" {
         m.ram.write_ram_u16(pc + 4u32, 0x001Bu16)?
         m.cpu.r[2] = pc
         m.cpu.r[1] = 200000u32
-        let (graph, _) = trace_program(mut m, image, [])?
+        let (graph, _, mmu) = trace_program(mut m, image, [])?
+        assert !mmu
         assert graph.functions.len() == 2u64 && graph.functions[1].entry_pc == pc
         assert image.segments.len() == 1u64 && image.segments[0].data.len() == 4u64
     }
@@ -1378,6 +1381,7 @@ test "native GDI export seeds indirect calls without moving the live machine or 
         assert build.contains("TEST DISC.app") && build.contains("MacOS/test_disc")
         assert build.contains("cp guest.bin") && build.contains("cp disc.path") && build.contains("if true")
         assert main.contains("paths.resource(\"disc.path\")")
+        assert !main.contains("step_disc_frame_lifted_mmu") && !main.contains("mut entries")
         assert main.contains("m.attach_gdi(") && main.contains("step_disc_frame_lifted") && main.contains("step_disc_frame(budget, true)")
         let lock = std.sys.Fs.read_text("${done.dir}/package.lock")?
         assert lock.contains("audio") && !lock.contains("ui.desktop")
@@ -1440,9 +1444,9 @@ test "player shortcuts and CRT controls work with viewport focus at minimum size
         let row = rail.child("enhancements").child("b")
         let .Some(bounds) = scene.rect_of(row) else { assert false; return }
         let edge = bounds.x
-        for key in ["rate", "crt", "geometry"] {
+        for key in ["rate", "fps60", "crt", "geometry"] {
             let .Some(box) = scene.rect_of(row.child(key)) else { assert false; return }
-            assert box.x >= edge && box.w >= 110.0f32
+            assert box.x >= edge && box.w >= 85.0f32
             edge = box.x + box.w
         }
         assert edge <= bounds.x + bounds.w + 0.01f32
@@ -1828,10 +1832,10 @@ test "the player header, slot lamps, VMU LCD and Theater bar line up at every si
                 let rail = page.child("body").child("runtime")
                 let title = (if theater { page.child("top") } else { rail.child("viewport") }).child("title")
                 let edge = 0.0f32
-                for key in ["name", "badge", "controls", "theater"] {
+                for key in ["name", "badge", "shot", "controls", "theater"] {
                     let .Some(box) = scene.rect_of(title.child(key)) else { assert false; return }
                     // One line of text. A squeezed badge wraps instead of overflowing.
-                    assert box.x >= edge && (key == "controls" || key == "theater" || box.h < 20.0f32)
+                    assert box.x >= edge && (key == "controls" || key == "theater" || key == "shot" || box.h < 20.0f32)
                     edge = box.x + box.w + 8.0f32
                 }
                 let .Some(row) = scene.rect_of(title) else { assert false; return }
@@ -3166,5 +3170,225 @@ test "stopping in slots, branch targets and vectors replays every frame bit for 
             }
             assert std.bytes.eq(states[0], states[1])
         }
+    }
+}
+
+// This short synthetic boot program has the verified profile CRC. No game
+// data is required to test the distinction between enabled and applied.
+priv fn timing_disc() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let code: Vec<u8> = [0xFEu8, 0xAFu8, 9u8, 0u8]
+    code.push_u32_le(0xE2AA_D92Bu32)
+    let track = data_track(code, 45000u32)
+    track.copy_from_str(64u64, "MK-51000  V1.005", 0u64, 16u64)
+    std.sys.write_text("/timing.gdi", "1\n1 45000 4 2048 timing.iso 0\n")?
+    std.sys.Fs.write("/timing.iso", track)?
+}
+
+priv fn gameplay(mut m: bc_runtime.DreamcastMachine) fails { bc_core.GuestTrap } {
+    for (offset, word) in [
+        (0x760970u32, 4u32), (0x5176Cu32, 0x2642_4F22u32), (0x51770u32, 0xD447_2242u32),
+        (0x51774u32, 0x2032_2152u32), (0x51880u32, 0x8C75_4EBCu32), (0x51888u32, 0x8C75_4EC4u32),
+        (0x754EBCu32, 2u32), (0x754EC4u32, 2u32),
+        (0x88F5E8u32, 0x4420_0000u32), (0x88F61Cu32, 0x3F80_0000u32)
+    ] { m.ram.write_ram_u32(offset, word)? }
+}
+
+test "60 FPS patch preference survives reset, rewind and quickload independently of frame cap" {
+    provide { std.sys.MemFs } {
+        timing_disc()?
+        let o = parse_options(["--fps60-patch", "--fps", "120"])?
+        assert o.fps60_patch && o.fps == 120u16 && !Options {}.fps60_patch
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        s.open(mut m, "/timing.gdi")
+        update(mut s, mut m, Msg.SetFps(o.fps))
+        assert !m.fps60_patch_name().is_empty() && !s.fps60_active
+        gameplay(mut m)?
+        for on in [true, false] {
+            update(mut s, mut m, Msg.SetFps60(!on))
+            update(mut s, mut m, Msg.QuickSave)
+            s.rewind.push(3u64, m.save_state())
+            s.frame = 4u64
+            update(mut s, mut m, Msg.SetFps60(on))
+            update(mut s, mut m, Msg.Rewind(.Key, true))
+            assert s.frame == 3u64 && s.fps60_patch == on && s.fps60_active == on
+            update(mut s, mut m, Msg.Rewind(.Key, false))
+            update(mut s, mut m, Msg.QuickLoad)
+            assert s.fps60_patch == on && m.fps60_patch_active() == on && s.fps60_active == on
+            assert m.frame_hz() == 120u64
+            for offset in [0x754EBCu32, 0x754EC4u32] {
+                assert m.ram.read_ram_u32(offset)? == (if on { 1u32 } else { 2u32 })
+            }
+        }
+        update(mut s, mut m, Msg.SetFps60(true))
+        update(mut s, mut m, Msg.Reset)
+        assert s.fps60_patch && !s.fps60_active
+        gameplay(mut m)?
+        s.advance(mut m, 1u64)
+        assert s.fps60_active && m.fps60_patch_active()
+    }
+}
+
+test "tray and swap picker preserve running hardware and resync both disc profiles" {
+    provide { std.sys.MemFs, ui.desktop.Host.Memory } {
+        timing_disc()?
+        let track = data_track([0x1Bu8, 0u8], 45000u32)
+        track.copy_from_str(128u64, "DISC TWO ", 0u64, 9u64)
+        std.sys.write_text("/two.gdi", "1\n1 45000 4 2048 two.iso 0\n")?
+        std.sys.Fs.write("/two.iso", track)?
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        s.open(mut m, "/timing.gdi")
+        gameplay(mut m)?
+        update(mut s, mut m, Msg.SetFps60(true))
+        update(mut s, mut m, Msg.SetWidescreen(true))
+        assert s.fps60_active && s.widescreen_patch_active
+        s.playing = true
+        s.frame = 317u64
+        m.cpu.r[3] = 77u32
+        m.ram.write_ram_u32(0x88000u32, 0xABCD_1234u32)?
+        provide { bc_runtime.Pvr.Live(m.rt) } { bc_core.Pvr.vram_write32(40u32, 0xFEED_4321u32)? }
+        dirty_card(mut m, 9u32)?
+        let card = m.vmu_bytes()
+        let cpu = m.cpu.clone()
+        s.rewind.push(315u64, m.save_state())
+        browse(mut s, mut m, true)
+        s.swap_disc(mut m, "/bad.gdi")
+        assert m.disc_title() == "TEST DISC" && !s.tray_open && s.rewind.history.len() == 1u64
+        update(mut s, mut m, Msg.ToggleTray)
+        assert m.disc_tray_open() && s.tray_open && s.window_title().contains("Tray open")
+        assert !s.fps60_active && !s.widescreen_patch_active && s.rewind.history.is_empty()
+        update(mut s, mut m, Msg.ToggleTray)
+        assert !s.tray_open && s.fps60_active && s.widescreen_patch_active
+        update(mut s, mut m, Msg.ToggleTray)
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/two.gdi"]))
+        browse(mut s, mut m, true)
+        assert !m.disc_tray_open() && !s.tray_open && m.disc_title() == "DISC TWO"
+        assert s.window_title().contains("DISC TWO") && s.notice is .Some(n) && n.text == "Swapped disc: DISC TWO"
+        assert s.disc_path == "/two.gdi" && s.boot_disc_path == "/timing.gdi" && s.program.image.name == "TEST DISC"
+        assert s.fps60_patch && !s.fps60_active && !s.widescreen_patch_active
+        assert m.cpu == cpu && s.playing && s.frame == 317u64 && m.vmu_bytes() == card && m.vmu_dirty()
+        assert m.ram.read_ram_u32(0x88000u32)? == 0xABCD_1234u32
+        provide { bc_runtime.Pvr.Live(m.rt) } { assert bc_core.Pvr.vram_read32(40u32)? == 0xFEED_4321u32 }
+        s.swap_disc(mut m, "/timing.gdi")
+        assert s.fps60_active && s.widescreen_patch_active && !s.tray_open
+    }
+}
+
+test "Command P and the camera save just the scaled wide viewport in Studio and Theater" {
+    provide { std.sys.Host, ui.WindowHost, MetalHost } {
+        std.test.with_temp_dir("bc-shot", { dir =>
+            let m = bc_runtime.DreamcastMachine.new()
+            defer m.release()
+            let gpu = MetalRenderer.open(true)
+            defer gpu.close()
+            let rig = Rig { state: StudioState.demo(mut m, 1240.0f32, 760.0f32)? }
+            update(mut rig.state, mut m, Msg.SetScale(2u8))
+            update(mut rig.state, mut m, Msg.SetWidescreen(true))
+            rig.state.advance(mut m, 3u64)
+            let w = ui.Window.open(1240.0f32, 760.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+            defer w.close()
+            let scene = ui.Scene.open<Msg>(4096u64, 1240.0f32, 760.0f32)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let shots = std.path.join(dir, "screenshots")
+            let path = std.path.join(shots, "bloodcast_demo-f3.png")
+            for theater in [false, true] {
+                rig.state.theater = theater
+                scene.invalidate()
+                for _ in 0u64..2u64 { let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) }) }
+                if theater {
+                    click(mut scene, mut w, mut rig, mut m, node(["root", "page", "top", "title", "shot", "action"]))
+                } else {
+                    send(mut scene, mut w, mut rig, mut m, .Key { key: .Char { ch: 112u32 }, mods: ui.Mods { cmd: true } })
+                }
+                assert rig.state.shot_pending
+                rig.state.finish_shot(gpu, shots)
+                assert !rig.state.shot_pending && rig.state.notice is .Some(note) && note.in_status_bar && note.text == "Saved $path"
+                let shot = image.png_decode(std.sys.Fs.read(path)?, image.Caps {}, .Libpng)?
+                assert shot.w == 1708u32 && shot.h == 960u32 && shot.pixels == rig.state.viewport.rgba
+                std.sys.Fs.remove(path)?
+                send(mut scene, mut w, mut rig, mut m, .Key { key: .Char { ch: 54u32 }, mods: ui.Mods { cmd: true } })
+                assert rig.state.fps60_patch == !theater && rig.state.frame == 3u64
+            }
+        })?
+    }
+}
+
+test "WinCE re-lift retains mapped code and literal pages across eviction without changing the guest" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let image = bc_loader.load_auto("boot.bin", [0x0Bu8, 0u8, 9u8, 0u8])?
+        let s = StudioState.new(move image, mut m)?
+        let pc = 0x0040_0000u32
+        m.ram.mmu.mmucr = 1u32
+        m.ram.mmu.pteh = 7u32
+        m.ram.mmu.utlb[0] = bc_core.TlbEntry { pteh: pc | 7u32, ptel: 0x0C20_0174u32 }
+        m.ram.mmu.utlb[1] = bc_core.TlbEntry { pteh: 0x0080_0007u32, ptel: 0x0400_0164u32 }
+        m.ram.mmu.utlb[2] = bc_core.TlbEntry { pteh: 0x00A0_0008u32, ptel: 0x0C30_0164u32 }
+        // MOV.L @(1,PC),R1 / BRA back / NOP, with a literal at PC + 8.
+        m.ram.write_ram_u16(0x0020_0000u32, 0xD101u16)?
+        m.ram.write_ram_u16(0x0020_0002u32, 0xAFFDu16)?
+        m.ram.write_ram_u16(0x0020_0004u32, 0x0009u16)?
+        m.ram.write_ram_u32(0x0020_0008u32, 0x1234_5678u32)?
+        m.ram.write_ram_u32(0x0020_0C04u32, 0xDEAD_BEEFu32)?
+        m.cpu.pc = pc
+        let saved = m.save_state()
+        update(mut s, mut m, Msg.Relift)
+        assert s.notice is .Some(note) && note.tone == NoticeTone.Success
+        assert m.save_state() == saved && s.program.function_at(pc) == .Some(s.selected)
+        assert s.program.mapped.len() == 4u64 && s.traced.contains(pc)
+        let .Some(pool) = s.program.mapped.get_view(pc + 3072u32) else { assert false; return }
+        assert std.bytes.load_u32_le(pool.bytes, 4u64) == 0xDEAD_BEEFu32
+        m.ram.mmu.utlb[0] = bc_core.TlbEntry {}
+        m.ram.mmu.invalidate_cache()
+        m.cpu.pc = s.program.image.entry_pc
+        m.cpu.pr = m.cpu.pc
+        update(mut s, mut m, Msg.Relift)
+        let .Some(index) = s.program.function_at(pc) else { assert false; return }
+        s.select(index, m)
+        let annotated = false
+        for row in s.listing.rows {
+            if row.pc == pc && row.note == "= 12345678" { annotated = true }
+        }
+        assert annotated
+        let source = bc_lift.emit_counted_disc_mmu(s.program.graph, "guest.lifted")
+        assert source.contains("fn_00400000") && source.contains("mut entries: u64")
+        let main = fill_template(NATIVE_MAIN, "guest", "Guest", true, .Mmu)
+        assert main.contains("m.step_disc_frame_lifted_mmu(") && main.contains("probe, mut entries)")
+        assert !main.contains("@DISPATCH@") && !main.contains("m.step_disc_frame_lifted(")
+    }
+}
+
+test "native export detects a disc that enables translation partway through its first frame" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        let boot: Vec<u8> = []
+        // Map the boot page at 00400000 via PTEH, PTEL and LDTLB. Write
+        // MMUCR.AT and jump through the new alias to SLEEP at offset 36.
+        for word in [0xD205u16, 0xD306u16, 0x2232u16, 0xD106u16, 0x1211u16, 0x0038u16,
+            0xE001u16, 0x1204u16, 0x7324u16, 0x432Bu16, 9u16, 9u16] { boot.push_u16_le(word) }
+        for value in [0xFF00_0000u32, 0x0040_0000u32, 0x0C01_0174u32, 0x001B_001Bu32] { boot.push_u32_le(value) }
+        std.sys.write_text("/mapped.gdi", "1\n1 45000 4 2048 mapped.iso 0\n")?
+        std.sys.Fs.write("/mapped.iso", data_track(boot, 45000u32))?
+        s.open(mut m, "/mapped.gdi")
+        for name in TOOLKIT {
+            std.sys.Fs.make_dir_all("/pkg/$name")?
+            std.sys.write_text("/pkg/$name/package.blood", "Package { name: \"$name\" }")?
+        }
+        player_kit("/pkg")?
+        std.sys.write_text("/package.lock", "Lock { deps: [] }")?
+        let done = export_project(s.program, m.ram, .Native, "/out", "/pkg", s.disc_path)?
+        let source = std.sys.Fs.read_text("${done.dir}/src/lifted.blood")?
+        let main = std.sys.Fs.read_text("${done.dir}/src/main.blood")?
+        assert source.contains("fn_00400026") && source.contains("mut entries: u64")
+        assert main.contains("m.step_disc_frame_lifted_mmu(") && !main.contains("m.step_disc_frame_lifted(")
+        assert std.sys.Fs.read("${done.dir}/guest.bin")? == boot
+        assert !m.ram.mmu.enabled() && m.cpu.cycles == 0u64
     }
 }
