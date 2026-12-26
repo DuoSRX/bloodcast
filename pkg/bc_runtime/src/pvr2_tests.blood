@@ -144,7 +144,8 @@ test "type 16 sprites use packed header colors and preserve the last intensity f
     }
     let d = s.pvr.ta.triangles[1].c
     assert d.x == 0.0f32 && d.y == 1.0f32 && d.z == 2.0f32
-    assert d.u == 0.0f32 && d.v == 1.0f32 && d.color.b == 1.0f32
+    // U/W and V/W lie on the planes through the first three corners.
+    assert d.u == 0.5f32 && d.v == 1.0f32 && d.color.b == 1.0f32
 
     s.submit([0x8000_003Cu32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32])
     s.submit([0xE000_0000u32, 0u32, 0u32, one, 0u32, 0u32, half, one])
@@ -184,4 +185,85 @@ test "TSP color clamp limits ARGB after the offset and before fog" {
     assert std.bytes.load_u32_le(m.framebuffer_rgba(), 0u64) == 0x4000_FFFFu32
     m.rt.access({ mut s => s.pvr.scene[0].mat.tsp = 0x0090_00C0u32 })
     assert std.bytes.load_u32_le(m.framebuffer_rgba(), 0u64) == 0x8000_FFFFu32
+}
+
+test "sprite fourth corner follows the plane of the first three on a trapezoid" {
+    let one = 0x3F80_0000u32
+    let four = 0x4080_0000u32
+    for far in [1.0f32, 2.0f32] {
+        let s = RuntimeState.new()
+        s.submit([0xA000_0009u32, 0u32, 0u32, 0u32, 0xFFFF_FFFFu32, 0u32, 0u32, 0u32])
+        // A (0,0), B (4,0), C (4,4) and D (0,2), halfway down the far edge.
+        s.submit([0xF000_0000u32, 0u32, 0u32, one, four, 0u32, one, four])
+        s.submit([four, std.f32.to_bits(far), 0u32, 0x4000_0000u32, 0u32, 0u32, 0x3F80_0000u32, 0x3F80_3F80u32])
+        let d = s.pvr.ta.triangles[1].c
+        assert d.x == 0.0f32 && d.y == 2.0f32
+        if far == 1.0f32 { assert d.z == 1.0f32 && d.u == 0.0f32 && d.v == 0.5f32 }
+        else {
+            assert d.z == 1.5f32 && d.v * d.z == 1.0f32
+            assert std.f32.abs(d.u * d.z - 0.5f32) < 0.000001f32
+        }
+    }
+}
+
+test "every culling mode except zero drops faces smaller than FPU_CULL_VAL" {
+    for mode in 0u32..4u32 {
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.rt.access({ mut s =>
+            s.pvr.rendered = true
+            s.pvr_write(0x78u32, 0x3F80_0000u32)
+            let mat = Material { isp: 0xE000_0000u32 | (mode << 27u32) }
+            for x in [0.0f32, 8.0f32] {
+                // Determinant 0.5, then exactly 1.0, facing the viewer.
+                let t = gpu_test_triangle(mat, x)
+                if x != 0.0f32 { t.b.x = 9.0f32 }
+                if mode == 3u32 { std.mem.swap(mut t.b, mut t.c) }
+                let kept = mode == 0u32 || x != 0.0f32
+                assert (t.projected_area(s.pvr) != 0.0f32) == kept
+                s.pvr.scene.push(move t)
+            }
+        })
+        let frame = m.extract_gpu_scene()
+        assert frame.vertices.len() == 6u64 && frame.vertices[3].inv_w == 1.0f32
+        assert frame.vertices[0].inv_w == if mode == 0u32 { 1.0f32 } else { 0.0f32 }
+    }
+}
+
+test "offset addition saturates before fog and translucent blending" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.rt.access({ mut s =>
+        s.pvr.rendered = true
+        s.pvr.vram.put_u16_le(0u64, 65535u16)
+        let t = fog_triangle(Material { pcw: 12u32, isp: 0xE000_0000u32, tsp: 0x0050_00C0u32 })
+        t.c.color = argb(0x80FF_FFFFu32)
+        t.c.offset = argb(0x80FF_FFFFu32)
+        s.pvr.scene.push(move t)
+    })
+    // Half vertex fog toward black.
+    assert (std.bytes.load_u32_le(m.framebuffer_rgba(), 0u64) & 0xFF_FFFFu32) == 0x7F_7F7Fu32
+    // Half source alpha over the black background, without fog.
+    m.rt.access({ mut s =>
+        s.pvr.scene[0].mat.list = 2u32
+        s.pvr.scene[0].mat.tsp = 0x9490_00C0u32
+        s.pvr.translucent.push(0u64)
+    })
+    assert std.bytes.load_u32_le(m.framebuffer_rgba(), 0u64) == 0xFF80_8080u32
+}
+
+test "punch-through texels which pass the alpha test become opaque" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.rt.access({ mut s =>
+        s.pvr.rendered = true
+        s.pvr.scene.push(fog_triangle(Material { list: 4u32, isp: 0xE000_0000u32, tsp: 0x0090_0000u32 }))
+        // Green scaled by destination alpha, added to the red texel.
+        let t = fog_triangle(Material { list: 2u32, isp: 0xE000_0000u32, tsp: 0xC490_0000u32 })
+        t.c.color = argb(0xFF00_FF00u32)
+        s.pvr.scene.push(move t)
+    })
+    assert std.bytes.load_u32_le(m.framebuffer_rgba(), 0u64) == 0xFF00_00FFu32
+    m.rt.access({ mut s => s.pvr.translucent.push(1u64) })
+    assert std.bytes.load_u32_le(m.framebuffer_rgba(), 0u64) == 0xFF00_FFFFu32
 }

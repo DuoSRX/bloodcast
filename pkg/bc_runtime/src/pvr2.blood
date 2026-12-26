@@ -269,6 +269,35 @@ priv fn TileAccelerator.strip(mut ta: TileAccelerator, w: [u32; 8], more: [u32; 
     ta.count = if (w[0] & 0x1000_0000u32) != 0u32 { 0u64 } else { ta.count + 1u64 }
 }
 
+// The CORE rasterizes a sprite with the planes through its first three
+// corners. Express the fourth in the basis b->a, b->c, which are both one
+// for a parallelogram. UVs are planar only after multiplication by 1/W.
+priv fn Vertex.complete(mut d: Vertex, a: Vertex, b: Vertex, c: Vertex) {
+    let ax = a.x - b.x
+    let ay = a.y - b.y
+    let cx = c.x - b.x
+    let cy = c.y - b.y
+    let dx = d.x - b.x
+    let dy = d.y - b.y
+    let det = ax * cy - ay * cx
+    let s = (dx * cy - dy * cx) / det
+    let t = (ax * dy - ay * dx) / det
+    if !std.f32.is_finite(s) || !std.f32.is_finite(t) {
+        s = 1.0f32
+        t = 1.0f32
+    }
+    d.z = b.z + (a.z - b.z) * s + (c.z - b.z) * t
+    if (a.z == b.z && b.z == c.z) || !(d.z > 0.0f32) {
+        d.u = b.u + (a.u - b.u) * s + (c.u - b.u) * t
+        d.v = b.v + (a.v - b.v) * s + (c.v - b.v) * t
+    } else {
+        let bu = b.u * b.z
+        let bv = b.v * b.z
+        d.u = (bu + (a.u * a.z - bu) * s + (c.u * c.z - bu) * t) / d.z
+        d.v = (bv + (a.v * a.z - bv) * s + (c.v * c.z - bv) * t) / d.z
+    }
+}
+
 priv fn TileAccelerator.quad(mut ta: TileAccelerator, w: [u32; 8], more: [u32; 8]) {
     let a = Vertex { x: real(w[1]), y: real(w[2]), z: real(w[3]), color: ta.face, offset: ta.offset }
     let b = Vertex { x: real(w[4]), y: real(w[5]), z: real(w[6]), color: ta.face, offset: ta.offset }
@@ -280,10 +309,8 @@ priv fn TileAccelerator.quad(mut ta: TileAccelerator, w: [u32; 8], more: [u32; 8
     a.uv16(more[5])
     b.uv16(more[6])
     c.uv16(more[7])
-    let d = Vertex {
-        x: real(more[2]), y: real(more[3]), z: a.z + c.z - b.z,
-        u: a.u + c.u - b.u, v: a.v + c.v - b.v, color: ta.face, offset: ta.offset
-    }
+    let d = Vertex { x: real(more[2]), y: real(more[3]), color: ta.face, offset: ta.offset }
+    d.complete(a, b, c)
     ta.emit(a, b, c)
     ta.emit(a, c, d)
 }
