@@ -4,12 +4,12 @@ namespace bc_studio
 
 priv const CONSOLE_LINE: f32 = 16.0f32
 
-priv fn display(mut v: ui.View<Msg>, s: StudioState, height: f32) {
+priv fn display(mut v: ui.View<Msg>, s: StudioState, width: f32, height: f32) {
     let bezel = v.style(ui.Style { bg: .Some(ink(0x00_0000u32)), border: .Some(ink(EDGE_WARM)), border_w: 1.0f32, radius: 8.0f32, clip_children: true })
-    v.col("bezel", ui.Box { style: bezel, w: fixed(STAGE_W), h: fixed(height), align: .Center, justify: .Center }) { mut v =>
+    v.col("bezel", ui.Box { style: bezel, w: fixed(width), h: fixed(height), align: .Center, justify: .Center }) { mut v =>
         // The bezel's border takes a point on every side.
         let ratio = if s.enhancements.widescreen_16_9 { 480.0f32 / 854.0f32 } else { 0.75f32 }
-        let w = std.f32.min(STAGE_W - 2.0f32, (height - 2.0f32) / ratio)
+        let w = std.f32.min(width - 2.0f32, (height - 2.0f32) / ratio)
         let size = ui.Size { w: std.f32.round(w), h: std.f32.round(w * ratio) }
         if s.viewport.image.is_none() {
             write(mut v, "blank", "No frame yet", MUTED, sans(PT_BODY))
@@ -69,9 +69,11 @@ pub fn trigger_of(key: ui.KeyIn) -> Option<u8> {
     }
 }
 
-priv fn viewport_card(mut v: ui.View<Msg>, s: StudioState, stage_h: f32) {
+priv fn viewport_card(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
     let card = v.style(panel_style())
-    v.col("viewport", ui.Box { style: card, h: fixed(stage_h + VIEWPORT_CHROME_H), gap: 10.0f32, pad: ui.Insets.all(12.0f32) }) { mut v =>
+    // The four keys share the row in proportion to their labels.
+    let unit = (at.stage_w - 24.0f32) / 344.0f32
+    v.col("viewport", ui.Box { style: card, h: fixed(at.stage_h + VIEWPORT_CHROME_H), gap: 10.0f32, pad: ui.Insets.all(12.0f32) }) { mut v =>
         v.row("title", ui.Box { h: fixed(18.0f32), align: .Center, gap: 8.0f32 }) { mut v =>
             write(mut v, "name", "PVR2 viewport", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
             gap(mut v, "space")
@@ -79,13 +81,13 @@ priv fn viewport_card(mut v: ui.View<Msg>, s: StudioState, stage_h: f32) {
             let renderer = if s.metal { "Metal" } else { "CPU" }
             write(mut v, "badge", "$renderer  ·  ${s.viewport.w} × ${s.viewport.h}  ·  $rate", MUTED, sans(PT_BODY))
         }
-        display(mut v, s, stage_h)
+        display(mut v, s, at.stage_w, at.stage_h)
         v.row("transport", ui.Box { gap: 8.0f32, align: .Center }) { mut v =>
-            action_button(mut v, "play", if s.playing { "pause.fill" } else { "play.fill" }, if s.playing { "Pause" } else { "Play" }, 88.0f32, .Primary, Msg.TogglePlay)
-            action_button(mut v, "step", "forward.frame.fill", "Step Frame", 104.0f32, .Quiet, Msg.StepFrame)
-            action_button(mut v, "reset", "arrow.counterclockwise", "Reset", 74.0f32, .Quiet, Msg.Reset)
+            action_button(mut v, "play", if s.playing { "pause.fill" } else { "play.fill" }, if s.playing { "Pause" } else { "Play" }, 88.0f32 * unit, .Primary, Msg.TogglePlay)
+            action_button(mut v, "step", "forward.frame.fill", "Step Frame", 104.0f32 * unit, .Quiet, Msg.StepFrame)
+            action_button(mut v, "reset", "arrow.counterclockwise", "Reset", 74.0f32 * unit, .Quiet, Msg.Reset)
             // Muted takes the dark crimson key, so silence is never a mystery.
-            action_button(mut v, "sound", if s.muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" }, if s.muted { "Muted" } else { "Sound" }, 78.0f32,
+            action_button(mut v, "sound", if s.muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" }, if s.muted { "Muted" } else { "Sound" }, 78.0f32 * unit,
                 if s.muted { .Tinted } else { .Quiet }, Msg.ToggleMute)
         }
     }
@@ -98,7 +100,9 @@ priv fn control(mut v: ui.View<Msg>, key: str, label: str, body: |mut ui.View<Ms
     }
 }
 
-priv fn enhancements_card(mut v: ui.View<Msg>, s: StudioState) {
+priv fn enhancements_card(mut v: ui.View<Msg>, s: StudioState, width: f32) {
+    // Half of the half beside the renderer switch.
+    let key_w = ((width - 12.0f32) / 2.0f32 - 8.0f32) / 2.0f32
     let card = v.style(panel_style())
     let e = s.enhancements
     v.col("enhancements", ui.Box { style: card, h: fixed(ENHANCEMENTS_H), gap: 10.0f32, pad: ui.Insets.all(12.0f32) }) { mut v =>
@@ -131,8 +135,8 @@ priv fn enhancements_card(mut v: ui.View<Msg>, s: StudioState) {
             v.col("state", ui.Box { gap: 5.0f32 }) { mut v =>
                 write(mut v, "label", "Quick state", MUTED, sans(PT_SMALL))
                 v.row("actions", ui.Box { gap: 8.0f32 }) { mut v =>
-                    action_button(mut v, "save", "square.and.arrow.down", "Save", 84.0f32, .Quiet, Msg.QuickSave)
-                    action_button(mut v, "load", "arrow.uturn.backward", "Load", 84.0f32, .Quiet, Msg.QuickLoad)
+                    action_button(mut v, "save", "square.and.arrow.down", "Save", key_w, .Quiet, Msg.QuickSave)
+                    action_button(mut v, "load", "arrow.uturn.backward", "Load", key_w, .Quiet, Msg.QuickLoad)
                 }
             }
         }
@@ -170,9 +174,9 @@ priv fn console_card(mut v: ui.View<Msg>, s: StudioState, height: f32) {
 }
 
 pub fn right_rail(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
-    v.col("runtime", ui.Box { w: fixed(RIGHT_W), h: .Fill, gap: GUTTER }) { mut v =>
-        viewport_card(mut v, s, at.stage_h)
-        enhancements_card(mut v, s)
+    v.col("runtime", ui.Box { w: fixed(at.right_w), h: .Fill, gap: GUTTER }) { mut v =>
+        viewport_card(mut v, s, at)
+        enhancements_card(mut v, s, at.stage_w)
         console_card(mut v, s, at.console_h)
     }
 }

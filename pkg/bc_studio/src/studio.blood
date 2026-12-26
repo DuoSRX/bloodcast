@@ -57,7 +57,8 @@ priv fn status_bar(mut v: ui.View<Msg>, s: StudioState) {
             write(mut v, "text", text, TEXT, sans(PT_SMALL, ui.FACE_MEDIUM))
         }
         write(mut v, "frame", "Frame ${grouped(s.frame)}", MUTED, sans(PT_SMALL))
-        write(mut v, "mapped", "${grouped(s.program.mapped_bytes)} bytes mapped", MUTED, sans(PT_SMALL))
+        // A fault needs the room for its reason in the narrowest window.
+        if s.fault is .None { write(mut v, "mapped", "${grouped(s.program.mapped_bytes)} bytes mapped", MUTED, sans(PT_SMALL)) }
         if s.gamepad_count > 0u32 {
             write(mut v, "pad", "Pad: ${plural(s.gamepad_count.to_u64(), "controller", "controllers")}", STEEL_LIGHT, sans(PT_SMALL, ui.FACE_MEDIUM))
         }
@@ -65,6 +66,8 @@ priv fn status_bar(mut v: ui.View<Msg>, s: StudioState) {
         hint(mut v, "play", "⌘ Return", "play or pause")
         hint(mut v, "step", "⌘ .", "step frame")
         hint(mut v, "mute", "⌘ M", if s.muted { "unmute" } else { "mute" })
+        hint(mut v, "save", "⌘ S", "save state")
+        hint(mut v, "load", "⌘ L", "load state")
         hint(mut v, "walk", "⌘ ↑ ↓", "change function")
         hint(mut v, "open", "⌘ O", "open")
     }

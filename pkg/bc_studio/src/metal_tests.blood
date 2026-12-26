@@ -18,6 +18,13 @@ priv fn surface(pcw: u32, isp: u32, tsp: u32, color: u32, z: f32 = 1.0f32, z1: f
     bc_core.Pvr.ta_submit_32([0u32; 8])?
 }
 
+// Only an unsupported GPU excuses a missing renderer. A shader that no longer
+// compiles must fail here instead of skipping every comparison.
+priv fn MetalRenderer.live(g: MetalRenderer) -> bool needs { std.test.Asserts, MetalHost } {
+    assert g.is_live() == (MetalHost.supported() != 0u32)
+    g.is_live()
+}
+
 priv fn check_pixels(m: bc_runtime.DreamcastMachine, gpu: MetalRenderer, mut pixels: Vec<u8>)
     needs { std.test.Asserts, MetalHost, bc_core.Pvr } fails { bc_core.GuestTrap }
 {
@@ -40,7 +47,7 @@ test "Metal matches CPU culling, user clips, reciprocal depth, texture cache and
     provide { MetalHost } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
-        if !gpu.is_live() { return }
+        if !gpu.live() { return }
         let m = bc_runtime.DreamcastMachine.new(bc_core.Enhancements { widescreen_16_9: true })
         defer m.release()
         let pixels: Vec<u8> = []
@@ -68,7 +75,7 @@ test "Metal preserves accumulation alpha, punch-through and modifier volume pari
     provide { MetalHost } {
         let gpu = MetalRenderer.open()
         defer gpu.close()
-        if !gpu.is_live() { return }
+        if !gpu.live() { return }
         let m = bc_runtime.DreamcastMachine.new()
         defer m.release()
         let pixels: Vec<u8> = []
@@ -93,6 +100,53 @@ test "Metal preserves accumulation alpha, punch-through and modifier volume pari
                 check_pixels(m, gpu, mut pixels)?
                 let expected = if crossings == 1u64 { 0xFF7F_7F7Fu32 } else { 0xFFFF_FFFFu32 }
                 assert std.bytes.load_u32_le(pixels, 0u64) == expected
+            }
+        }
+    }
+}
+
+test "Metal skips broken triangles like the CPU instead of rejecting the frame" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let pixels: Vec<u8> = []
+        provide { bc_runtime.Pvr.Live(m.rt) } {
+            for bad in [0u32, 0xBF80_0000u32, 0x7FC0_0000u32, 0x7F80_0000u32] {
+                let z = std.f32.from_bits(bad)
+                surface(0u32, 0xE000_0000u32, 0u32, 0xFF00_FF00u32)?
+                surface(0u32, 0xE000_0000u32, 0u32, 0xFFFF_0000u32, z, z)?
+                check_pixels(m, gpu, mut pixels)?
+                assert std.bytes.load_u32_le(pixels, 0u64) == 0xFF00_FF00u32
+            }
+        }
+    }
+}
+
+test "Metal wireframe outlines the shaded picture like the CPU, whatever the blend mode" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        for scale in [1u8, 4u8] {
+            let m = bc_runtime.DreamcastMachine.new(bc_core.Enhancements { wireframe: true, res_scale: scale })
+            defer m.release()
+            let pixels: Vec<u8> = []
+            provide { bc_runtime.Pvr.Live(m.rt) } {
+                surface(0u32, 0xE000_0000u32, 0u32, 0xFF20_4060u32)?
+                check_pixels(m, gpu, mut pixels)?
+                // Clockwise edges are crimson. The inside keeps its color.
+                assert std.bytes.load_u32_le(pixels, 0u64) == 0xFF3C_14DCu32
+                let inside = (30u64 * 640u64 * scale.to_u64() + 30u64) * scale.to_u64() * 4u64
+                assert std.bytes.load_u32_le(pixels, inside) == 0xFF60_4020u32
+                // Additive, source alpha, then through the accumulation buffer.
+                surface(0u32, 0xE000_0000u32, 0u32, 0xFF20_4060u32)?
+                for tsp in [0x2400_0000u32, 0x9410_0000u32, 0x2110_0000u32, 0x4600_0000u32] {
+                    surface(0x0200_0000u32, 0xC000_0000u32, tsp, 0x8040_2010u32)?
+                }
+                check_pixels(m, gpu, mut pixels)?
             }
         }
     }

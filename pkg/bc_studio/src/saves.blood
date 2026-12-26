@@ -42,6 +42,9 @@ fn StudioState.quick_save(mut s: StudioState, m: bc_runtime.DreamcastMachine) ne
 fn StudioState.quick_load(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) needs { std.sys.Fs } {
     if !s.flush_vmu(mut m) { return }
     let path = save_path(s.program.image.name, "bcss")
+    // The memory card is not part of the moment being restored. An old image
+    // of it would wipe later in-game saves with the guest's next write.
+    let card = m.vmu_bytes()
     m.load_state_file(path) catch {
         std.sys.IoError { kind: .NotFound, .. } => {
             s.notify(.Failure, "No quicksave for this game yet")
@@ -61,6 +64,7 @@ fn StudioState.quick_load(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
             return
         }
     }
+    if m.vmu_dirty() || m.vmu_bytes() != card { let _ = m.set_vmu_bytes(card) }
     s.cut_sound()
     s.fault = .None
     s.measured_fps = 0u64

@@ -54,7 +54,7 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
     }
 
     inline float4 shade(Interpolants v, constant Screen &s, constant Draw &d,
-                        texture2d<float> tex, sampler smp, bool front) {
+                        texture2d<float> tex, sampler smp) {
         uint mode = (d.pcw >> 16) & 3;
         if (mode >= 2) {
             float2 p = v.pos.xy * float2(s.pixelW, s.pixelH) - float2(s.inset, 0);
@@ -75,30 +75,67 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
         }
         c.rgb += v.offset;
         if (d.list == 4 && c.a < float(d.cutoff) / 255.f) discard_fragment();
-        if (s.wire) return front ? float4(220,20,60,255)/255.f : float4(0,1,1,1);
         return c;
     }
     fragment float4 primary(Interpolants v [[stage_in]], constant Screen &s [[buffer(0)]],
                             constant Draw &d [[buffer(1)]], texture2d<float> tex [[texture(0)]],
-                            sampler smp [[sampler(0)]], bool front [[front_facing]]) {
-        return shade(v, s, d, tex, smp, front);
+                            sampler smp [[sampler(0)]]) {
+        return shade(v, s, d, tex, smp);
     }
     // Framebuffer fetch reads the previous accumulation value at this pixel
     // in raster order, including overlaps within a single draw call.
     struct Secondary { float4 rgba [[color(1)]]; };
     fragment Secondary accumulate(Interpolants v [[stage_in]], constant Screen &s [[buffer(0)]],
                                  constant Draw &d [[buffer(1)]], texture2d<float> tex [[texture(0)]],
-                                 sampler smp [[sampler(0)]], bool front [[front_facing]],
-                                 float4 previous [[color(1)]]) {
-        float4 c = shade(v, s, d, tex, smp, front);
+                                 sampler smp [[sampler(0)]], float4 previous [[color(1)]]) {
+        float4 c = shade(v, s, d, tex, smp);
         return {(d.tsp & 0x02000000) ? previous : c};
     }
     fragment float4 resolve(Interpolants v [[stage_in]], constant Screen &s [[buffer(0)]],
                             constant Draw &d [[buffer(1)]], texture2d<float> tex [[texture(0)]],
-                            sampler smp [[sampler(0)]], bool front [[front_facing]],
-                            float4 previous [[color(1)]]) {
-        shade(v, s, d, tex, smp, front);
+                            sampler smp [[sampler(0)]], float4 previous [[color(1)]]) {
+        shade(v, s, d, tex, smp);
         return previous;
+    }
+    inline float4 factor(uint code, float4 other, float src, float dst) {
+        switch (code) {
+            case 0: return 0;
+            case 1: return 1;
+            case 2: return other;
+            case 3: return 1 - other;
+            case 4: return src;
+            case 5: return 1 - src;
+            case 6: return dst;
+            default: return 1 - dst;
+        }
+    }
+    // Wireframe marks one guest pixel inside every edge on top of the shaded
+    // picture. Edges replace whatever the material would have blended, so this
+    // path blends in the shader and always carries both color targets.
+    struct Targets { float4 color [[color(0)]]; float4 accum [[color(1)]]; };
+    struct Outlined {
+        float4 pos [[position]];
+        float2 uv;
+        float4 color;
+        float3 offset;
+        float3 bary [[barycentric_coord, center_no_perspective]];
+    };
+    fragment Targets outline(Outlined v [[stage_in]], constant Screen &s [[buffer(0)]],
+                             constant Draw &d [[buffer(1)]], texture2d<float> tex [[texture(0)]],
+                             sampler smp [[sampler(0)]], bool front [[front_facing]],
+                             float4 color [[color(0)]], float4 accum [[color(1)]]) {
+        float3 dx = dfdx(v.bary), dy = dfdy(v.bary);
+        bool edge = any(v.bary * s.pixelW <= sqrt(dx * dx + dy * dy));
+        float4 c = saturate(shade({v.pos, v.uv, v.color, v.offset}, s, d, tex, smp));
+        bool toAccum = d.list == 2 && (d.tsp & 0x01000000);
+        if (d.list == 2) {
+            if (d.tsp & 0x02000000) c = accum;
+            float4 old = toAccum ? accum : color;
+            c = c * factor(d.tsp >> 29, old, c.a, old.a) + old * factor((d.tsp >> 26) & 7, c, c.a, old.a);
+        }
+        if (edge) c = front ? float4(220,20,60,255)/255.f : float4(0,1,1,1);
+        if (toAccum) return {color, c};
+        return {c, accum};
     }
     vertex float4 fullscreen(uint i [[vertex_id]]) {
         return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1);
@@ -156,15 +193,19 @@ void bc_metal_close(uint64_t handle) {
     }
 }
 
+// Barycentric coordinates and framebuffer fetch arrive together with the M1.
+uint32_t bc_metal_supported(void) {
+    @autoreleasepool {
+        return [[MTLCreateSystemDefaultDevice() autorelease] supportsFamily:MTLGPUFamilyApple7];
+    }
+}
+
 uint64_t bc_metal_open(void) {
     @autoreleasepool {
+        if (!bc_metal_supported()) return 0;
         Renderer *r = calloc(1, sizeof(*r));
         if (!r) return 0;
         r->device = MTLCreateSystemDefaultDevice();
-        if (![r->device supportsFamily:MTLGPUFamilyApple1]) {
-            bc_metal_close((uintptr_t)r);
-            return 0;
-        }
         r->queue = [r->device newCommandQueue];
         NSError *error = nil;
         r->library = [r->device newLibraryWithSource:shader options:nil error:&error];
@@ -284,22 +325,24 @@ static MTLBlendFactor blend(unsigned code, bool src, bool alpha) {
 }
 
 static id<MTLRenderPipelineState> pipeline(Renderer *r, enum Pass pass, bool translucent,
-                                           uint32_t tsp, bool accum, bool stencil) {
-    unsigned key = (translucent ? (tsp >> 24) | 256 : 0) | (accum << 9) | (stencil << 10) | (pass << 11);
+                                           uint32_t tsp, bool accum, bool stencil, bool wire) {
+    wire = wire && pass == Surface;
+    if (wire) translucent = false;
+    unsigned key = (wire << 13) | (translucent ? (tsp >> 24) | 256 : 0) | (accum << 9) | (stencil << 10) | (pass << 11);
     id<MTLRenderPipelineState> state = r->pipelines[@(key)];
     if (state) return state;
     bool dst = translucent && (tsp & 0x01000000);
     bool src = translucent && (tsp & 0x02000000);
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [[r->library newFunctionWithName:pass == Shadow ? @"fullscreen" : @"project"] autorelease];
-    NSString *name = pass == Shadow ? @"attenuate" : dst ? @"accumulate" : src ? @"resolve" : @"primary";
+    NSString *name = pass == Shadow ? @"attenuate" : wire ? @"outline" : dst ? @"accumulate" : src ? @"resolve" : @"primary";
     d.fragmentFunction = [[r->library newFunctionWithName:name] autorelease];
     d.depthAttachmentPixelFormat = r->depth.pixelFormat;
     if (stencil) d.stencilAttachmentPixelFormat = r->depth.pixelFormat;
     d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
     if (accum) d.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA8Unorm;
     if (dst || pass == Volume) d.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
-    if (accum && !dst) d.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
+    if (accum && !dst && !wire) d.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
     if (translucent) {
         MTLRenderPipelineColorAttachmentDescriptor *target = d.colorAttachments[dst ? 1 : 0];
         unsigned a = tsp >> 29, b = (tsp >> 26) & 7;
@@ -346,14 +389,13 @@ static bool targets(Renderer *r, uint32_t w, uint32_t h, bool accum, bool stenci
 }
 
 static bool shadowPass(Renderer *r, id<MTLRenderCommandEncoder> enc, bool accum) {
-    id<MTLRenderPipelineState> p = pipeline(r, Shadow, false, 0, accum, true);
+    id<MTLRenderPipelineState> p = pipeline(r, Shadow, false, 0, accum, true, false);
     id<MTLDepthStencilState> depth = depthState(r, Shadow, 0, true);
     if (!p || !depth) return false;
     [enc setRenderPipelineState:p];
     [enc setDepthStencilState:depth];
     [enc setStencilReferenceValue:3];
     [enc setCullMode:MTLCullModeNone];
-    [enc setTriangleFillMode:MTLTriangleFillModeFill];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     return true;
 }
@@ -374,7 +416,7 @@ static bool encode(Renderer *r, id<MTLRenderCommandEncoder> enc, const Screen *s
         }
         enum Pass pass = (d->list & 1) ? Volume : Surface;
         if (pass == Volume && !stencil) continue;
-        id<MTLRenderPipelineState> p = pipeline(r, pass, d->list == 2, d->tsp, accum, stencil);
+        id<MTLRenderPipelineState> p = pipeline(r, pass, d->list == 2, d->tsp, accum, stencil, s->wire);
         id<MTLDepthStencilState> depth = depthState(r, pass, d->isp, stencil);
         id<MTLSamplerState> smp = sampler(r, d->tsp);
         if (!p || !depth || !smp) return false;
@@ -383,7 +425,6 @@ static bool encode(Renderer *r, id<MTLRenderCommandEncoder> enc, const Screen *s
         if (stencil) [enc setStencilReferenceValue:(d->pcw >> 7) & 1];
         unsigned cull = (d->isp >> 27) & 3;
         [enc setCullMode:cull == 2 ? MTLCullModeBack : cull == 3 ? MTLCullModeFront : MTLCullModeNone];
-        [enc setTriangleFillMode:s->wire && pass == Surface ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
         [enc setFragmentBytes:d length:sizeof(*d) atIndex:1];
         [enc setFragmentTexture:d->texture < 0 ? r->white : r->textures[d->texture] atIndex:0];
         [enc setFragmentSamplerState:smp atIndex:0];
@@ -392,28 +433,44 @@ static bool encode(Renderer *r, id<MTLRenderCommandEncoder> enc, const Screen *s
     return !stencil || shadowPass(r, enc, accum);
 }
 
+// Guests submit broken triangles and the software renderer skips them one by
+// one. Do the same here, so one bad vertex cannot cost the whole frame.
+// Returns the largest reciprocal W left in the scene, at least one.
+static float sanitize(float *v, size_t floats) {
+    float top = 1.f;
+    for (size_t i = 0; i < floats; i += 36, v += 36) {
+        float area = (v[13] - v[1]) * (v[24] - v[0]) - (v[12] - v[0]) * (v[25] - v[1]);
+        float z = fmaxf(v[2], fmaxf(v[14], v[26]));
+        if (!isfinite(area) || !isfinite(v[2]) || !isfinite(v[14]) || !isfinite(v[26]) || z <= 0) {
+            for (int k = 0; k < 36; k += 12) v[k] = v[k + 1] = v[k + 2] = 0;
+            continue;
+        }
+        top = fmaxf(z, top);
+        for (int k = 3; k < 5; k++)
+            if (!isfinite(v[k]) || !isfinite(v[k + 12]) || !isfinite(v[k + 24])) v[k] = v[k + 12] = v[k + 24] = 0;
+    }
+    return top;
+}
+
 uint32_t bc_metal_render(uint64_t handle, uint32_t w, uint32_t h, float logicalW, float logicalH,
                          float inset, uint32_t bg, uint32_t shadow, uint32_t wire,
                          const float *vertices, size_t floats, const Draw *draws, size_t count,
                          uint8_t *out, size_t length) {
     @autoreleasepool {
         Renderer *r = (Renderer *)(uintptr_t)handle;
-        if (!w || !h || w > 3416 || h > 1920 || length != w * h * 4 || floats % 12 ||
+        if (!w || !h || w > 3416 || h > 1920 || length != w * h * 4 || floats % 36 ||
             floats > 262144 * 36 || count > 262144) return 0;
-        bool accum = false, stencil = false;
+        // The wireframe shader is bound to both color targets.
+        bool accum = wire, stencil = false;
         for (size_t i = 0; i < count; i++) {
             const Draw *d = draws + i;
-            if ((size_t)d->first + d->count > floats / 12 ||
+            if (d->first % 3 || d->count % 3 || (size_t)d->first + d->count > floats / 12 ||
                 (d->texture >= 0 && (size_t)d->texture >= r->textures.count)) return 0;
             if (d->list == 2 && (d->tsp & 0x03000000)) accum = true;
             if ((d->list & 1) && (shadow & 256)) stencil = true;
         }
         if (!targets(r, w, h, accum, stencil)) return 0;
         Screen s = {logicalW, logicalH, inset, 1.f, logicalW / w, logicalH / h, shadow, wire};
-        for (size_t i = 2; i < floats; i += 12) {
-            if (!isfinite(vertices[i]) || vertices[i] <= 0) return 0;
-            s.maxInvW = fmaxf(vertices[i], s.maxInvW);
-        }
         size_t bytes = floats * sizeof(float);
         if (bytes > r->vertices.length) {
             [r->vertices release];
@@ -421,7 +478,10 @@ uint32_t bc_metal_render(uint64_t handle, uint32_t w, uint32_t h, float logicalW
                 options:MTLResourceStorageModeShared];
             if (!r->vertices) return 0;
         }
-        if (bytes) memcpy(r->vertices.contents, vertices, bytes);
+        if (bytes) {
+            memcpy(r->vertices.contents, vertices, bytes);
+            s.maxInvW = sanitize(r->vertices.contents, floats);
+        }
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = r->color;
         pass.colorAttachments[0].loadAction = MTLLoadActionClear;
