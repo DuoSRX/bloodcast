@@ -46,6 +46,12 @@ pub fn DreamcastMachine.load_binary(mut m: DreamcastMachine, binary: bc_core.Bin
         m.cpu.vbr = 0x8C00_0000u32
         m.cpu.gbr = 0x8C00_0000u32
         m.cpu.dbr = 0x8C00_0010u32
+        // We jump straight to the disc executable. IP.BIN's second bootstrap
+        // hands it bank 1 with exceptions blocked and interrupts masked.
+        // Katana code may temporarily use bank 0 as scratch and restore RB.
+        if binary.format is .GdiDisc {
+            m.cpu.set_sr(bc_core.SR_MD | bc_core.SR_RB | bc_core.SR_BL | bc_core.SR_IMASK)
+        }
     }
     m.rt.access({ mut s =>
         let pads = s.pads
@@ -81,6 +87,11 @@ pub fn DreamcastMachine.video_revision(m: DreamcastMachine) -> u64 {
 
 pub fn DreamcastMachine.render_into(m: DreamcastMachine, mut pixels: Vec<u8>) {
     m.rt.access({ mut s => render_scene(s.pvr, m.enhancements, mut pixels) })
+}
+
+/// Native Studio renderer. Keep worker threads out of the portable runtime path.
+pub fn DreamcastMachine.render_parallel_into(m: DreamcastMachine, mut pixels: Vec<u8>) needs { std.tasks.Tasks } {
+    m.rt.access({ mut s => render_parallel(s.pvr, m.enhancements, mut pixels) })
 }
 
 pub fn DreamcastMachine.framebuffer_rgba(m: DreamcastMachine) -> Vec<u8> {
@@ -125,7 +136,7 @@ pub fn DreamcastMachine.step_disc_frame_with(mut m: DreamcastMachine, budget: u6
 @overflow(wrap)
 priv fn DreamcastMachine.step_using(mut m: DreamcastMachine, budget: u64,
     dispatch: |mut bc_core.CpuState, mut bc_core.GuestRam, Runtime| -> bc_core.StepExit fails E,
-    mode: Execution, read: |GdromDisc, u32, u32| -> Option<Vec<u8>>)
+    mode: Execution, read: |GdromDisc, u32, u32| -> Option<Vec<u8>>, full_period: bool = false)
     -> bc_core.StepExit fails { bc_core.GuestTrap, E }
 {
     let hz = m.frame_hz()
@@ -140,6 +151,7 @@ priv fn DreamcastMachine.step_using(mut m: DreamcastMachine, budget: u64,
     provide { Bus.Live(m.rt), Pvr.Live(m.rt), Audio.Live(m.rt), Input.Live(m.rt) } {
         while m.cpu.cycles - start < budget {
             let before = m.cpu.cycles
+            let queued: Option<u32> = .None
             if schedule.asleep {
                 m.cpu.cycles = before + std.num.min(IDLE_CYCLES, budget - (before - start))
             } else if m.bios && (m.cpu.pc - BIOS_STUB) < 48u32 && (m.cpu.pc & 7u32) == 0u32 &&
@@ -153,9 +165,12 @@ priv fn DreamcastMachine.step_using(mut m: DreamcastMachine, budget: u64,
             } else if !(mode is .Custom) {
                 // No service calls can occur inside the fast prefix. The
                 // fallback instruction is always its own retirement unit.
-                let limit = std.num.min(schedule.deadline, 1024u64)
-                outcome = bc_sh4.run_fast_slice(mut m.cpu, mut m.ram,
-                    std.num.min(limit, budget - (before - start)), BIOS_STUB, next_probe.saturating_sub(before - start))?
+                outcome = bc_sh4.run_fast_slice_with_ta(mut m.cpu, mut m.ram,
+                    std.num.min(schedule.deadline, budget - (before - start)), BIOS_STUB,
+                    next_probe.saturating_sub(before - start), { addr =>
+                        queued = .Some(addr)
+                        true
+                    })?
             } else {
                 outcome = dispatch(mut m.cpu, mut m.ram, m.rt)?
                 if outcome is .FallbackInterp { pc } {
@@ -165,10 +180,10 @@ priv fn DreamcastMachine.step_using(mut m: DreamcastMachine, budget: u64,
             }
             if m.cpu.cycles == before { m.cpu.cycles = before + 1u64 }
             let cycles = std.num.min(m.cpu.cycles - before, 0xFFFF_FFFFu64).to_u32()
-            schedule = m.rt.retire(mut m.ram, cycles, mut m.cpu, mut outcome, schedule.deadline)
+            schedule = m.rt.retire(mut m.ram, cycles, mut m.cpu, mut outcome, schedule.deadline, queued)
             if schedule.presented {
                 m.presented = true
-                break
+                if !full_period { break }
             }
             // Retire first so a delay slot can finish DMA or take an IRQ.
             // Leave the final step of the budget to the interpreter.
@@ -184,7 +199,9 @@ priv fn DreamcastMachine.step_using(mut m: DreamcastMachine, budget: u64,
                         schedule.deadline = schedule.deadline - skip
                     }
                 }
-                next_probe = elapsed + 256u64
+                // Avoid repeatedly stepping a copy of the CPU in geometry
+                // loops. Keep probing frequently once we find a real wait.
+                next_probe = elapsed + if period == 0u64 { 1024u64 } else { 256u64 }
             }
             match outcome {
                 .Halt | .Trap { .. } => break
@@ -202,12 +219,14 @@ pub fn DreamcastMachine.step_frame(mut m: DreamcastMachine, budget: u64 = 333333
         .Interpreter, { _d, _fad, _count => .None })?
 }
 
-pub fn DreamcastMachine.step_disc_frame(mut m: DreamcastMachine, budget: u64 = 3333334u64)
+/// Full-period playback counts CPU time. STARTRENDER and VBlank may both
+/// present within that interval. Debuggers can still stop on either event.
+pub fn DreamcastMachine.step_disc_frame(mut m: DreamcastMachine, budget: u64 = 3333334u64, full_period: bool = false)
     -> bc_core.StepExit needs { std.sys.Fs } fails { bc_core.GuestTrap }
 {
     m.step_using(budget, { mut cpu, mut _ram, _rt => bc_core.StepExit.FallbackInterp { pc: cpu.pc } },
         .Disc, { d, fad, count =>
             let data: Option<Vec<u8>> = try d.read(fad, count)
             data
-        })?
+        }, full_period)?
 }

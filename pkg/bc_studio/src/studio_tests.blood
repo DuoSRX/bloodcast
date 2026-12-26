@@ -290,7 +290,7 @@ test "Studio disc playback keeps the drive on reset and reports BIOS calls durin
             m.cpu.r[4] = 0x8C02_0000u32
             m.cpu.r[7] = 4u32
             update(mut s, mut m, Msg.TogglePlay)
-            s.tick_guest(mut m, 1u64)
+            provide { std.tasks.PoolTasks } { s.tick_guest(mut m, 1u64) }
             assert s.playing && s.fault is .None && s.bios_calls == 1u64 && s.cpu.cycles == m.cpu.cycles
             assert m.ram.read_ram_u32(0x20004u32)? == (if stage < 2u64 { 128u32 } else { 0u32 })
             update(mut s, mut m, Msg.TogglePlay)
@@ -629,5 +629,47 @@ test "unchanged presentations and partial ticks keep the uploaded viewport" {
         assert s.viewport.rev == initial + 1u64 && s.viewport.rgba[0] == 0xAAu8
         update(mut s, mut m, Msg.Reset)
         assert s.viewport.rev == initial + 2u64 && s.frame == 0u64
+    }
+}
+
+test "catch-up measures completed guest frames and preserves fractional timer debt" {
+    let p = Pace {}
+    assert p.due(1u64, 60u64) == 1u64
+    let total = 0u64
+    for i in 1u64..41u64 { total = total + p.due(1u64 + 15_000_000u64 * i, 60u64) }
+    assert total == 36u64
+    assert p.due(650_000_001u64, 60u64) == 3u64
+    assert p.due(650_000_002u64, 60u64) == 0u64
+    assert p.measure(250_000_001u64, 15u64) is .None
+    assert p.measure(500_000_001u64, 15u64) == Option.Some(60u64)
+    assert p.measure(1_000_000_001u64, 20u64) == Option.Some(40u64)
+}
+
+test "a disc tick finishes three periods and refreshes the viewport once" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let wait: Vec<u8> = [0xFEu8, 0xAFu8, 9u8, 0u8]
+        std.sys.write_text("/wait.gdi", "1\n1 45000 4 2048 wait.iso 0\n")?
+        std.sys.Fs.write("/wait.iso", data_track(wait, 45000u32))?
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        s.open(mut m, "/wait.gdi")
+        let rev = s.viewport.rev
+        provide { bc_runtime.Pvr.Live(m.rt) } {
+            bc_core.Pvr.reg_write(bc_runtime.PVR_STARTRENDER, 1u32)?
+        }
+        update(mut s, mut m, Msg.PadDown(2u8))
+        s.tick_guest(mut m, 3u64)
+        assert s.frame == 3u64 && s.cpu.cycles >= 10_000_000u64 && s.cpu.cycles < 10_000_010u64
+        assert s.viewport.rev == rev + 1u64 && s.fault is .None
+        provide { bc_runtime.Input.Live(m.rt) } { assert bc_core.Input.poll_pad(0u8).buttons == 0xFFFBu16 }
+        update(mut s, mut m, Msg.PadUp(2u8))
+        s.tick_guest(mut m, 1u64)
+        provide { bc_runtime.Input.Live(m.rt) } { assert bc_core.Input.poll_pad(0u8).buttons == 0xFFFFu16 }
+        assert s.frame == 4u64 && s.viewport.rev == rev + 1u64
+        // Even an expired UI deadline permits a full frame, then yields
+        // before starting another so key events can be handled.
+        s.tick_guest(mut m, 3u64, 0u64)
+        assert s.frame == 5u64 && s.cpu.cycles >= 16_666_670u64
     }
 }

@@ -6,6 +6,7 @@ priv struct Stream {
     words: Vec<u16>
     budget: u64
     slice: u64
+    queues_to_ram: bool = false
 }
 
 priv fn stream(mut t: std.Tape) -> Stream {
@@ -71,6 +72,11 @@ priv fn observe_slice(c: Stream, fast: bool) -> SliceResult {
     let base = 0x8C00_0200u32
     let cpu = bc_core.CpuState.new(base)
     let ram = bc_core.GuestRam { data: std.Vec.filled(4096u64, 0u8) }
+    if c.queues_to_ram {
+        ram.qacr0 = 12u32
+        ram.qacr1 = 12u32
+        cpu.gbr = 0x8C00_0800u32
+    }
     for i in 0u64..16u64 {
         cpu.r[i] = c.state[i]
         cpu.fr[i] = c.state[i + 16u64]
@@ -117,6 +123,35 @@ test "fast slices match run_steps on randomized streams, RAM, faults and wrappin
     verify.compare(
         verify.TrialOptions { seed: 0x5A14u64, trials: 4096u64 },
         { mut t => stream(mut t) },
+        { c => observe_slice(c, true) },
+        { c => observe_slice(c, false) },
+    )
+}
+
+test "fast queue writes, paired moves and vector instructions agree across slice boundaries" {
+    verify.compare(
+        verify.TrialOptions { seed: 0x5A15u64, trials: 1024u64 },
+        { mut t =>
+            let c = stream(mut t)
+            c.queues_to_ram = true
+            c.state[1] = 0xE000_0820u32 + 32u32 * t.pick(2u64).to_u32()
+            c.state[2] = 0x8C00_0800u32 + 4u32 * t.pick(2u64).to_u32()
+            c.state[3] = 0x8C00_0880u32
+            c.state[50] = bc_core.SR_MD
+            c.state[51] = bc_core.FPSCR_DN | 1u32
+            c.state[52] = 0u32
+            c.words = [
+                0x2146u16, 0xF11Bu16, 0x0183u16, // predecrement stores into SQ, PREF to RAM
+                0x03C3u16, 0xC206u16, 0xC606u16, // MOVCA.L, GBR-relative store/load
+                0xF3FDu16, 0xF129u16, 0xF31Au16, 0xF01Cu16, 0xF3FDu16, // XD0, DR0, alignment
+                0xFBFDu16, 0xF01Du16, 0xF0FDu16, 0xF1FDu16, 0xF3EDu16, // FRCHG, FLDS, FSCA, FTRV, FIPR
+                0xF453u16, 0xF454u16, 0xF455u16, 0xF44Du16, 0xF45Du16,
+                0xF41Du16, 0xF42Du16, 0xF43Du16, 0xF40Du16, 0xF56Du16, 0xF67Du16,
+                0x3455u16, 0x060Au16, 0x345Du16, 0x472Au16, // DMULU.L, STS MACH, DMULS.L, LDS PR
+            ]
+            c.budget = c.words.len()
+            c
+        },
         { c => observe_slice(c, true) },
         { c => observe_slice(c, false) },
     )

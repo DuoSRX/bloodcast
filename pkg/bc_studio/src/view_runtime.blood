@@ -50,7 +50,7 @@ priv fn viewport_card(mut v: ui.View<Msg>, s: StudioState, stage_h: f32) {
         v.row("title", ui.Box { h: fixed(18.0f32), align: .Center, gap: 8.0f32 }) { mut v =>
             write(mut v, "name", "PVR2 viewport", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
             gap(mut v, "space")
-            let rate = if s.playing && s.measured_fps > 0u64 { "${s.measured_fps} fps" } else { "${s.enhancements.fps_cap} fps cap" }
+            let rate = if s.playing && s.measured_fps > 0u64 { "${s.measured_fps} guest fps" } else { "${s.enhancements.fps_cap} fps cap" }
             write(mut v, "badge", "${s.viewport.w} × ${s.viewport.h}  ·  $rate", MUTED, sans(PT_BODY))
         }
         display(mut v, s, stage_h)

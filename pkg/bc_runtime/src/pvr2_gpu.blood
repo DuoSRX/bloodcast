@@ -289,7 +289,7 @@ priv fn unit_sprite(t: Triangle, tex: Sampler, scale: u32, grid: bool) -> bool {
 }
 
 priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
-    mut depth: [f32], mut pixels: [u8], mut shadows: [u8], mut fill: u64)
+    mut depth: [f32], mut pixels: [u8], mut shadows: [u8], mut fill: u64, first: u32, end: u32)
 {
     let a = t.a
     let b = t.b
@@ -311,7 +311,12 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
     let y1 = std.f32.clamp(max3(a.y, b.y, c.y) * scale + 1.0f32, 0.0f32, size.height.to_f32()).to_u32()
     let cost = (x1 - x0).to_u64() * (y1 - y0).to_u64() / (size.scale * size.scale).to_u64()
     if cost > fill { return }
+    // Charge the whole triangle in every band. Even a band it misses must
+    // make the same fill-limit decision for later triangles.
     fill = fill - cost
+    y0 = std.num.max(first, y0)
+    y1 = std.num.min(end, y1)
+    if y0 >= y1 || x0 >= x1 { return }
     let reference = byte_unit(p.reg(0x11Cu32))
     let inv_area = sign / area
     let tex = sampler(p, t.mat)
@@ -344,7 +349,7 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
             next_b = next_b - eb.dy * step
             next_c = next_c - ec.dy * step
             if ea.outside(da) || eb.outside(db) || ec.outside(dc) || clipped(t.mat, x, y) { continue }
-            let index = (row * size.width + col).to_u64()
+            let index = ((row - first) * size.width + col).to_u64()
             let u = da * inv_area * a.z
             let v = db * inv_area * b.z
             let w = dc * inv_area * c.z
@@ -385,16 +390,36 @@ pub fn render_scene(pvr: PvrState, enh: bc_core.Enhancements, mut rgba_out: Vec<
 }
 
 fn render_limited(pvr: PvrState, enh: bc_core.Enhancements, mut rgba_out: Vec<u8>, limit: u64) {
-    let fill = limit
     let size = frame_size(enh)
     let count = size.width.to_u64() * size.height.to_u64()
     rgba_out.resize_u8(count * 4u64, 0u8)
-    let clear = background(pvr)
-    for i in 0u64..count { std.bytes.store_u32_le_slice(mut rgba_out, i * 4u64, clear) }
-    if !pvr.rendered {
-        scanout(pvr, size, mut rgba_out)
+    draw_rows(pvr, size, enh.wireframe, mut rgba_out, limit, 0u32)
+    if !pvr.rendered { scanout(pvr, size, mut rgba_out) }
+}
+
+// Each worker owns disjoint RGBA rows and private depth and stencil storage.
+// All bands see the same immutable scene, draw order and top-left edges.
+fn render_parallel(pvr: PvrState, enh: bc_core.Enhancements, mut pixels: Vec<u8>) needs { std.tasks.Tasks } {
+    if !pvr.rendered || pvr.scene.len() < 8u64 {
+        render_scene(pvr, enh, mut pixels)
         return
     }
+    let size = frame_size(enh)
+    let stride = size.width.to_u64() * 4u64
+    pixels.resize_u8(stride * size.height.to_u64(), 0u8)
+    let rows = 30u64 * size.scale.to_u64()
+    std.tasks.par_for_chunks_mut(mut pixels, rows * stride, { i, mut band =>
+        draw_rows(pvr, size, enh.wireframe, mut band, SCENE_FILL, (i * rows).to_u32())
+    })
+}
+
+priv fn draw_rows(pvr: PvrState, size: FrameSize, wireframe: bool, mut pixels: [u8], limit: u64, first: u32) {
+    let fill = limit
+    let count = pixels.len() / 4u64
+    let end = first + count.to_u32() / size.width
+    let clear = background(pvr)
+    for i in 0u64..count { std.bytes.store_u32_le_slice(mut pixels, i * 4u64, clear) }
+    if !pvr.rendered { return }
     let depth = std.Vec.filled(count, 0.0f32)
     let shadows: Vec<u8> = []
     // In single-volume mode FPU_SHAD_SCALE controls the attenuation.
@@ -404,7 +429,7 @@ fn render_limited(pvr: PvrState, enh: bc_core.Enhancements, mut rgba_out: Vec<u8
         if modifier && shadows.len() == 0u64 { continue }
         for t in pvr.scene {
             if t.mat.list == list {
-                rasterize(t, pvr, size, enh.wireframe, mut depth, mut rgba_out, mut shadows, mut fill)
+                rasterize(t, pvr, size, wireframe, mut depth, mut pixels, mut shadows, mut fill, first, end)
             }
         }
         if modifier {
@@ -413,7 +438,7 @@ fn render_limited(pvr: PvrState, enh: bc_core.Enhancements, mut rgba_out: Vec<u8
                 if shadows[i] == 3u8 {
                     for j in 0u64..3u64 {
                         let at = i * 4u64 + j
-                        rgba_out[at] = ((rgba_out[at].to_u32() * scale) >> 8u32).to_u8()
+                        pixels[at] = ((pixels[at].to_u32() * scale) >> 8u32).to_u8()
                     }
                 }
                 shadows[i] = 0u8

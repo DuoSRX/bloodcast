@@ -363,6 +363,12 @@ pub fn mem_write_u32(mut ram: GuestRam, addr: u32, val: u32)
     }
 }
 
+/// The TA window repeats every 32 MiB. Only the first 8 MiB of each
+/// mirror accepts polygon parameters. YUV and texture bursts use the bus.
+pub fn is_polygon_fifo(dest: u32) -> bool {
+    classify_addr(dest) is .TaFifo { offset } && (offset & 0x0180_0000u32) == 0u32
+}
+
 /// Executes SH-4 `PREF @Rn`: if `addr` lies in the Store Queue window (`0xE000_0000..0xE3FF_FFFF`),
 /// flushes the 32-byte burst to the destination selected by QACR0/QACR1.
 @overflow(wrap)
@@ -376,14 +382,9 @@ pub fn mem_pref(mut ram: GuestRam, addr: u32)
     let dest = ram.sq_target_addr(addr)
     let words = ram.sq_words(addr)
     match classify_addr(dest) {
-        AddrSpace.TaFifo { offset } => {
-            // 0x1000_0000 / 0x1200_0000 is the TA polygon list FIFO;
-            // route the YUV and texture windows through Bus.sq_burst.
-            if (offset & 0x0180_0000u32) == 0u32 {
-                Pvr.ta_submit_32(words)?
-            } else {
-                Bus.sq_burst(dest, words)?
-            }
+        AddrSpace.TaFifo { .. } => {
+            if is_polygon_fifo(dest) { Pvr.ta_submit_32(words)? }
+            else { Bus.sq_burst(dest, words)? }
         }
         AddrSpace.MainRam { offset } => {
             for i in 0u64..8u64 {

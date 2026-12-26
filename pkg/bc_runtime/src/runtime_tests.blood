@@ -196,6 +196,34 @@ test "SH4 guest writes texture, queues a strip, reads Maple, prints and renders"
     assert m.step_frame(2u64)? == bc_core.StepExit.Halt
 }
 
+test "a polygon PREF at the end of a fast slice interrupts before the next instruction" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    for fast in [false, true] {
+        // nop / mov #0,r0 / mov.l r0,@r1 / pref @r1 / mov #1,r8
+        m.load_bytes("queue.bin", [9u8, 0u8, 0u8, 0xE0u8, 2u8, 0x21u8, 0x83u8, 1u8, 1u8, 0xE8u8])?
+        let base = m.cpu.pc
+        m.cpu.vbr = 0x8C00_0000u32
+        m.cpu.set_sr(bc_core.SR_MD)
+        m.cpu.r[1] = SQ | 0x0200_0020u32 // second mirror, SQ1
+        m.ram.qacr1 = 0x10u32
+        m.ram.sq_write_u32(32u32, WHITE)?
+        m.ram.write_ram_u16(0x600u32, 0xE902u16)? // handler sets r9
+        provide { Bus.Live(m.rt) } {
+            bc_core.Bus.write32(SB_IML6NRM, 0x80u32)?
+            if fast { let _ = m.step_frame(5u64)? }
+            else {
+                let _ = m.step_frame_with(5u64, { mut cpu, mut _ram, _rt =>
+                    bc_core.StepExit.FallbackInterp { pc: cpu.pc }
+                })?
+            }
+            assert m.cpu.spc == base + 8u32 && m.cpu.pc == 0x8C00_0602u32
+            assert m.cpu.r[8] == 0u32 && m.cpu.r[9] == 2u32
+            assert bc_core.Bus.read32(INTEVT)? == 0x320u32 && m.cpu.cycles == 5u64
+        }
+    }
+}
+
 test "channel 2 DMA drains six TA packets and raises W1C interrupt" {
     let m = DreamcastMachine.new()
     defer m.release()

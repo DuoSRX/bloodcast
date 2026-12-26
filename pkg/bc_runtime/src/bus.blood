@@ -423,13 +423,16 @@ struct Schedule {
 
 // An interrupt resumes a sleeping CPU, so its SLEEP is not a halt to report.
 fn Runtime.retire(rt: Runtime, mut ram: bc_core.GuestRam, cycles: u32, mut cpu: bc_core.CpuState,
-    mut outcome: bc_core.StepExit, deadline: u64) -> Schedule
+    mut outcome: bc_core.StepExit, deadline: u64, queued: Option<u32>) -> Schedule
 {
     // MMIO can reprogram the scan generator and TMU. Only reuse the
     // remainder of the previous deadline across clean early exits.
     let dirty = rt.is_dirty()
     if dirty { rt.dirty.store(0u32, .Relaxed) }
     rt.access({ mut s =>
+        // A final polygon PREF may raise a list interrupt. Submit it under
+        // this lock before checking the CPU's interrupt mask.
+        if queued is .Some(addr) { s.submit(ram.sq_words(addr)) }
         s.channel2(ram)
         if s.g2_pending { s.aica_dma(mut ram) }
         s.advance(cycles.to_u64())

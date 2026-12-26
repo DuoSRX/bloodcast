@@ -85,12 +85,11 @@ pub struct StudioState {
     pub path: str = ""
     pub show_guards: bool = false
     pub playing: bool = false
-    /// Guest frames presented since reset.
+    /// Guest frames completed since reset, including skipped presentations.
     pub frame: u64 = 0u64
-    pending_cycles: u64 = 0u64
     pub bios_calls: u64 = 0u64
     pub sectors_read: u64 = 0u64
-    /// Frames drawn per second while playing, or zero when unknown.
+    /// Completed guest frames per wall-clock second, or zero when unknown.
     pub measured_fps: u64 = 0u64
     pub enhancements: bc_core.Enhancements = bc_core.Enhancements {}
     pub viewport: Viewport = Viewport {}
@@ -191,15 +190,19 @@ pub fn StudioState.notify(mut s: StudioState, tone: NoticeTone, move text: str) 
 
 // Pulls registers, console and pixels out of the machine for display.
 fn StudioState.refresh(mut s: StudioState, m: bc_runtime.DreamcastMachine, force: bool = true) {
+    if s.needs_pixels(m, force) { m.render_into(mut s.viewport.rgba) }
+}
+
+fn StudioState.needs_pixels(mut s: StudioState, m: bc_runtime.DreamcastMachine, force: bool) -> bool {
     s.telemetry(m)
     let revision = m.video_revision()
-    if !force && revision == s.viewport.source { return }
+    if !force && revision == s.viewport.source { return false }
     s.viewport.source = revision
-    m.render_into(mut s.viewport.rgba)
     let size = bc_runtime.frame_size(m.enhancements)
     s.viewport.w = size.width
     s.viewport.h = size.height
     s.viewport.rev = s.viewport.rev + 1u64
+    true
 }
 
 fn StudioState.telemetry(mut s: StudioState, m: bc_runtime.DreamcastMachine) {
@@ -211,56 +214,49 @@ fn StudioState.telemetry(mut s: StudioState, m: bc_runtime.DreamcastMachine) {
     s.console = m.scif_output().lines()
 }
 
-// The interpreter can take much longer than one host tick to reach VBlank.
-// Keep transport and input responsive and count only finished guest frames.
-fn StudioState.tick_guest(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, count: u64) needs { std.sys.Fs } {
-    let start = std.perf.now_ns()
-    let frame = s.frame
-    m.set_pad(0u8, bc_core.PadState { buttons: s.buttons })
-    let presented = false
-    while s.frame - frame < count {
-        if !s.run_slice(mut m, 100000u64) { break }
-        presented = presented || m.presented
-        if std.perf.now_ns() - start >= 12000000u64 { break }
-    }
-    if presented { s.refresh(m, false) } else { s.telemetry(m) }
+// A tick always finishes its guest frames. Sample the pad once per batch
+// and rasterize only the last presentation before returning to the UI.
+fn StudioState.tick_guest(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, count: u64,
+    yield_at: u64 = 0xFFFF_FFFF_FFFF_FFFFu64)
+    needs { std.sys.Fs, std.tasks.Tasks }
+{
+    if s.run_frames(mut m, count, yield_at) {
+        if s.needs_pixels(m, false) { m.render_parallel_into(mut s.viewport.rgba) }
+    } else { s.telemetry(m) }
 }
 
-/// Runs up to `count` guest frames and shows the last one. A fast host asks
-/// for one. A slow renderer asks for more so the guest keeps real time.
+/// Runs up to count guest frames and shows the last one.
 pub fn StudioState.advance(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, count: u64) needs { std.sys.Fs } {
-    m.set_pad(0u8, bc_core.PadState { buttons: s.buttons })
-    let presented = false
-    for _ in 0u64..count {
-        if !s.run_slice(mut m, 3333334u64) { break }
-        presented = presented || m.presented
-    }
-    if presented { s.refresh(m, false) } else { s.telemetry(m) }
+    if s.run_frames(mut m, count) { s.refresh(m, false) } else { s.telemetry(m) }
 }
 
-// False once the guest cannot go on.
-fn StudioState.run_slice(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, budget: u64) -> bool needs { std.sys.Fs } {
-    if s.pending_cycles == 0u64 { s.pending_cycles = 199999999u64 / m.frame_hz() + 1u64 }
-    let before = m.cpu.cycles
-    let exit = m.step_disc_frame(std.num.min(s.pending_cycles, budget)) catch {
-        trap => {
-            s.stop_with(trap_text(trap))
-            return false
-        }
-    }
-    match exit {
-        .Halt => s.stop_with("Guest halted at ${address(m.cpu.pc)}")
-        .Trap { code } => s.stop_with("Guest trap ${code} at ${address(m.cpu.pc)}")
-        _ => {
-            s.pending_cycles = s.pending_cycles.saturating_sub(m.cpu.cycles.wrapping_sub(before))
-            if m.presented || s.pending_cycles == 0u64 {
-                s.frame = s.frame + 1u64
-                s.pending_cycles = 0u64
+fn StudioState.run_frames(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, count: u64,
+    yield_at: u64 = 0xFFFF_FFFF_FFFF_FFFFu64) -> bool needs { std.sys.Fs }
+{
+    m.set_pad(0u8, bc_core.PadState { buttons: s.buttons })
+    let budget = 199999999u64 / m.frame_hz() + 1u64
+    let disc = s.program.image.format is .GdiDisc
+    let presented = false
+    for i in 0u64..count {
+        if i > 0u64 && std.perf.now_ns() >= yield_at { break }
+        let exit = m.step_disc_frame(budget, disc) catch {
+            trap => {
+                s.stop_with(trap_text(trap))
+                break
             }
-            return true
         }
+        match exit {
+            .Halt => s.stop_with("Guest halted at ${address(m.cpu.pc)}")
+            .Trap { code } => s.stop_with("Guest trap ${code} at ${address(m.cpu.pc)}")
+            _ => {
+                presented = presented || m.presented
+                s.frame = s.frame + 1u64
+                continue
+            }
+        }
+        break
     }
-    false
+    presented
 }
 
 fn StudioState.stop_with(mut s: StudioState, move reason: str) {
@@ -279,7 +275,6 @@ fn StudioState.set_enhancements(mut s: StudioState, mut m: bc_runtime.DreamcastM
 fn StudioState.reboot(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) {
     s.frame = 0u64
     s.measured_fps = 0u64
-    s.pending_cycles = 0u64
     s.fault = .None
     m.load_binary(s.program.image) catch {
         trap => {
@@ -314,7 +309,6 @@ pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, 
     s.program = move program
     s.frame = 0u64
     s.measured_fps = 0u64
-    s.pending_cycles = 0u64
     s.fault = .None
     s.hover = .None
     s.filter = ""

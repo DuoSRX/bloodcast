@@ -322,3 +322,39 @@ test "GDC rejects invalid transfers, keeps PIO callback across DMA ack and suppo
         assert syscall(mut m, 0xBCu32, 1u32, stream, BUF)? == 0u32
     }
 }
+
+test "disc bootstrap preserves mesh pointers across a bank-zero scratch routine" {
+    provide { std.sys.MemFs } {
+        synthetic_gdi()?
+        let disc = GdromDisc.open("/test.gdi")?
+        let image = disc.boot_image()?
+        let m = DreamcastMachine.new()
+        defer m.release()
+        for fast in [false, true] {
+            m.load_binary(image)?
+            assert m.cpu.sr == 0x7000_00F0u32
+            // The guest uses bank 0 temporarily, explicitly selects bank 1
+            // on return, then loads the next UV pair via a banked pointer.
+            m.cpu.r[2] = BUF
+            m.cpu.r[8] = bc_core.SR_MD
+            m.cpu.r[9] = bc_core.SR_MD | bc_core.SR_RB
+            put(mut m.ram, BUF + 20u32, BUF + 36u32)
+            put(mut m.ram, BUF + 32u32, 0xABCD_1234u32)
+            let words = [
+                0x480Eu16, 0xE200u16, 0x490Eu16, // ldc r8,sr / mov #0,r2 / ldc r9,sr
+                0x5125u16, 0x6B13u16,             // mov.l @(20,r2),r1 / mov r1,r11
+                0xB000u16, 0x7BFCu16, 0x60B5u16   // bsr / add #-4,r11 / mov.w @r11+,r0
+            ]
+            for i in 0u64..words.len() { m.ram.write_ram_u16(image.entry_pc + i.to_u32() * 2u32, words[i])? }
+            if fast { let _ = m.step_disc_frame(words.len())? }
+            else {
+                let _ = m.step_disc_frame_with(words.len(), { mut cpu, mut _ram, _rt =>
+                    bc_core.StepExit.FallbackInterp { pc: cpu.pc }
+                })?
+            }
+            assert m.cpu.r[0] == 0x1234u32 && m.cpu.r[2] == BUF && m.cpu.r[11] == BUF + 34u32
+        }
+        m.load_bytes("guest.bin", [9u8, 0u8])?
+        assert !m.cpu.rb_flag() && !m.cpu.bl_flag()
+    }
+}

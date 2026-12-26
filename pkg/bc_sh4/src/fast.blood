@@ -1,6 +1,6 @@
 namespace bc_sh4
 
-// Only aligned, coherent RAM can be touched inside a slice. In particular
+// Only aligned, coherent RAM can be fetched inside a slice. In particular
 // EC00_0000 is P4 control space, even though its physical bits look like RAM.
 priv fn direct(addr: u32, size: u32) -> bool {
     addr < 0xE000_0000u32 && (addr & (0x1C00_0000u32 | (size - 1u32))) == 0x0C00_0000u32
@@ -26,6 +26,17 @@ priv fn store_direct(mut ram: bc_core.GuestRam, addr: u32, size: u32, value: u32
         2u32 => std.bytes.store_u16_le_slice(mut ram.data, at, value.to_u16())
         _ => std.bytes.store_u32_le_slice(mut ram.data, at, value)
     }
+}
+
+// Queue writes only stage data in GuestRam. PREF still retires separately
+// when it may submit a packet to a device. Reject before changing anything.
+priv fn store_long(mut ram: bc_core.GuestRam, addr: u32, value: u32) -> bool {
+    if direct(addr, 4u32) {
+        store_direct(mut ram, addr, 4u32, value)
+    } else if (addr & 0xFC00_0003u32) == 0xE000_0000u32 {
+        ram.sq_write_u32(addr, value) ?? { return false }
+    } else { return false }
+    true
 }
 
 // The caller has excluded enabled exceptions. Restrict arithmetic to finite
@@ -61,6 +72,7 @@ priv fn fast_arithmetic(mut cpu: bc_core.CpuState, n: u64, m: u64, op: u16) -> b
 
 // Only instructions legal in a delay slot, with no change on refusal. This
 // lets a rejected slot restart the entire transfer in step, even on a fault.
+@inline
 @overflow(wrap)
 priv fn straight(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, raw: u16) -> bool {
     let n = ((raw >> 8u16) & 15u16).to_u64()
@@ -78,8 +90,7 @@ priv fn straight(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, raw: u16)
         }
         1u16 => {
             let addr = a + lo.to_u32() * 4u32
-            if !direct(addr, 4u32) { return false }
-            store_direct(mut ram, addr, 4u32, b)
+            return store_long(mut ram, addr, b)
         }
         6u16 => match lo {
             0u16 | 1u16 | 2u16 | 4u16 | 5u16 | 6u16 => {
@@ -103,8 +114,12 @@ priv fn straight(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, raw: u16)
             0u16 | 1u16 | 2u16 | 4u16 | 5u16 | 6u16 => {
                 let size = 1u32 << (lo & 3u16).to_u32()
                 let addr = if lo >= 4u16 { a - size } else { a }
-                if !direct(addr, size) { return false }
-                store_direct(mut ram, addr, size, b)
+                if size == 4u32 {
+                    if !store_long(mut ram, addr, b) { return false }
+                } else {
+                    if !direct(addr, size) { return false }
+                    store_direct(mut ram, addr, size, b)
+                }
                 if lo >= 4u16 { cpu.r[n] = addr }
             }
             7u16 => alu(mut cpu, .Div0s, m.to_u8(), n.to_u8())
@@ -123,11 +138,13 @@ priv fn straight(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, raw: u16)
             2u16 => cpu.set_t(a >= b)
             3u16 => cpu.set_t(a.to_i32() >= b.to_i32())
             4u16 => cpu.r[n] = div1(mut cpu, a, b)
+            5u16 => set_mac(mut cpu, a.to_u64() * b.to_u64())
             6u16 => cpu.set_t(a > b)
             7u16 => cpu.set_t(a.to_i32() > b.to_i32())
             8u16 => cpu.r[n] = a - b
             10u16 => alu(mut cpu, .Subc, m.to_u8(), n.to_u8())
             12u16 => cpu.r[n] = a + b
+            13u16 => set_mac(mut cpu, (a.to_i32().to_i64() * b.to_i32().to_i64()).to_u64())
             14u16 => alu(mut cpu, .Addc, m.to_u8(), n.to_u8())
             _ => return false
         }
@@ -145,6 +162,13 @@ priv fn straight(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, raw: u16)
         12u16 => {
             let imm = raw.to_u8().to_u32()
             match n {
+                0u64 | 1u64 | 2u64 | 4u64 | 5u64 | 6u64 => {
+                    let size = 1u32 << (n.to_u32() & 3u32)
+                    let addr = cpu.gbr + imm * size
+                    if !direct(addr, size) { return false }
+                    if n >= 4u64 { cpu.r[0] = load_direct(ram, addr, size) }
+                    else { store_direct(mut ram, addr, size, cpu.r[0]) }
+                }
                 8u64 => cpu.set_t((cpu.r[0] & imm) == 0u32)
                 9u64 => cpu.r[0] = cpu.r[0] & imm
                 10u64 => cpu.r[0] = cpu.r[0] ^ imm
@@ -174,10 +198,20 @@ priv fn straight(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, raw: u16)
                 0x19u8 if n == 0u64 => cpu.sr = cpu.sr & (0xFFFF_FFFFu32 ^ (bc_core.SR_Q | bc_core.SR_M | bc_core.SR_T))
                 0x5Au8 if !cpu.fd_flag() => cpu.r[n] = cpu.fpul
                 0x6Au8 if !cpu.fd_flag() => cpu.r[n] = cpu.fpscr
+                0x0Au8 => cpu.r[n] = cpu.mach
                 0x1Au8 => cpu.r[n] = cpu.macl
                 0x29u8 => cpu.r[n] = cpu.sr & bc_core.SR_T
                 0x2Au8 => cpu.r[n] = cpu.pr
-                0x83u8 if direct(a, 1u32) => {}
+                0x83u8 => {
+                    if (a & 0xFC00_0000u32) == 0xE000_0000u32 {
+                        let dst = ram.sq_target_addr(a)
+                        if !direct(dst, 32u32) { return false }
+                        let at = (dst & bc_core.RAM_MASK).to_u64()
+                        if (a & 32u32) == 0u32 { ram.data.copy_from_slice(at, ram.sq0, 0u64, 32u64) }
+                        else { ram.data.copy_from_slice(at, ram.sq1, 0u64, 32u64) }
+                    }
+                }
+                0xC3u8 => return store_long(mut ram, a, cpu.r[0])
                 0x93u8 | 0xA3u8 | 0xB3u8 => {}
                 _ => return false
             }
@@ -195,6 +229,7 @@ priv fn straight(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, raw: u16)
             0x05u8 => unary(mut cpu, .Rotr, n.to_u8())
             0x24u8 => unary(mut cpu, .Rotcl, n.to_u8())
             0x25u8 => unary(mut cpu, .Rotcr, n.to_u8())
+            0x2Au8 => cpu.pr = a
             0x5Au8 if !cpu.fd_flag() => cpu.fpul = a
             0x08u8 => cpu.r[n] = a << 2u32
             0x09u8 => cpu.r[n] = a >> 2u32
@@ -222,24 +257,55 @@ priv fn straight(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, raw: u16)
             _ => return false
         }
         15u16 => {
-            if cpu.fd_flag() || (cpu.fpscr & (bc_core.FPSCR_PR | bc_core.FPSCR_SZ | 0xF80u32)) != 0u32 { return false }
+            if cpu.fd_flag() || (cpu.fpscr & (bc_core.FPSCR_PR | 0xF80u32)) != 0u32 { return false }
+            let wide = (cpu.fpscr & bc_core.FPSCR_SZ) != 0u32
+            let size = if wide { 8u32 } else { 4u32 }
             match lo {
                 0u16 | 1u16 | 2u16 | 14u16 => return fast_arithmetic(mut cpu, n, m, lo)
+                3u16 | 4u16 | 5u16 => {
+                    if !ordinary(cpu.fr[n]) || !ordinary(cpu.fr[m]) { return false }
+                    let op: FloatOp = if lo == 3u16 { .Fdiv } else if lo == 4u16 { .FcmpEq } else { .FcmpGt }
+                    float_binary(mut cpu, op, m.to_u8(), n.to_u8(), false) ?? { return false }
+                }
                 6u16 | 8u16 | 9u16 => {
                     let addr = if lo == 6u16 { b + cpu.r[0] } else { b }
-                    if !direct(addr, 4u32) { return false }
-                    cpu.fr[n] = load_direct(ram, addr, 4u32)
-                    if lo == 9u16 { cpu.r[m] = b + 4u32 }
+                    if !direct(addr, size) { return false }
+                    let first = load_direct(ram, addr, 4u32)
+                    if wide {
+                        let bits = (first.to_u64() << 32u64) | load_direct(ram, addr + 4u32, 4u32).to_u64()
+                        put_bits(mut cpu, float_reg(n.to_u8(), true), bits)
+                    } else { cpu.fr[n] = first }
+                    if lo == 9u16 { cpu.r[m] = b + size }
                 }
                 7u16 | 10u16 | 11u16 => {
-                    let addr = if lo == 7u16 { a + cpu.r[0] } else if lo == 11u16 { a - 4u32 } else { a }
-                    if !direct(addr, 4u32) { return false }
-                    store_direct(mut ram, addr, 4u32, cpu.fr[m])
+                    let addr = if lo == 7u16 { a + cpu.r[0] } else if lo == 11u16 { a - size } else { a }
+                    if wide {
+                        if !direct(addr, size) { return false }
+                        let bits = fp_bits(cpu, float_reg(m.to_u8(), true))
+                        store_direct(mut ram, addr, 4u32, (bits >> 32u64).to_u32())
+                        store_direct(mut ram, addr + 4u32, 4u32, bits.to_u32())
+                    } else if !store_long(mut ram, addr, cpu.fr[m]) { return false }
                     if lo == 11u16 { cpu.r[n] = addr }
                 }
-                12u16 => cpu.fr[n] = cpu.fr[m]
+                12u16 => {
+                    let bits = fp_bits(cpu, float_reg(m.to_u8(), wide))
+                    put_bits(mut cpu, float_reg(n.to_u8(), wide), bits)
+                }
+                13u16 if m == 0u64 => cpu.fr[n] = cpu.fpul
+                13u16 if m == 1u64 => cpu.fpul = cpu.fr[n]
+                13u16 if m == 2u64 => float_unary(mut cpu, .Float, n.to_u8(), false) ?? { return false }
+                13u16 if m == 3u64 => float_unary(mut cpu, .Ftrc, n.to_u8(), false) ?? { return false }
+                13u16 if m == 4u64 => cpu.fr[n] = cpu.fr[n] ^ SIGN
+                13u16 if m == 5u64 => cpu.fr[n] = cpu.fr[n] & 0x7FFF_FFFFu32
+                13u16 if m == 6u64 && ordinary(cpu.fr[n]) => float_unary(mut cpu, .Fsqrt, n.to_u8(), false) ?? { return false }
+                13u16 if m == 7u64 && ordinary(cpu.fr[n]) => fsrra(mut cpu, n.to_u8()) ?? { return false }
                 13u16 if m == 8u64 => cpu.fr[n] = 0u32
                 13u16 if m == 9u64 => cpu.fr[n] = 0x3F80_0000u32
+                13u16 if m == 14u64 => fipr(mut cpu, (n.to_u8() & 3u8) * 4u8, n.to_u8() & 12u8) ?? { return false }
+                13u16 if (raw & 0x03FFu16) == 0x01FDu16 => transform(mut cpu, n.to_u8() & 12u8) ?? { return false }
+                13u16 if (raw & 0x01FFu16) == 0x00FDu16 => fsca(mut cpu, n.to_u8()) ?? { return false }
+                13u16 if raw == 0xF3FDu16 => cpu.fschg()
+                13u16 if raw == 0xFBFDu16 => cpu.frchg()
                 _ => return false
             }
         }
@@ -304,9 +370,20 @@ priv fn transfer_fast(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, raw:
 /// any operation that may need a service, fault, change interrupt eligibility
 /// or enter the BIOS. The caller retires this prefix before retrying. When
 /// there is no prefix, step handles the first instruction in full.
-@overflow(wrap)
 pub fn run_fast_slice(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget: u64,
     bios_stub: u32, probe_after: u64 = 0xFFFF_FFFF_FFFF_FFFFu64) -> bc_core.StepExit
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+    fails { bc_core.GuestTrap }
+{
+    run_fast_slice_with_ta(mut cpu, mut ram, budget, bios_stub, probe_after, { _addr => false })?
+}
+
+/// Returning true from defer_ta accepts a final polygon PREF for retirement
+/// by the caller. Submit that queue before sampling interrupts or resuming
+/// the CPU. Other device writes and delay slots still use step.
+@overflow(wrap)
+pub fn run_fast_slice_with_ta(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget: u64,
+    bios_stub: u32, probe_after: u64, defer_ta: |u32| -> bool) -> bc_core.StepExit
     needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
     fails { bc_core.GuestTrap }
 {
@@ -333,7 +410,19 @@ pub fn run_fast_slice(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budg
                 if !direct(addr, size) { break }
                 cpu.r[((raw >> 8u16) & 15u16).to_u64()] = load_direct(ram, addr, size)
             }
-        } else if !straight(mut cpu, mut ram, raw) { break }
+        } else if !straight(mut cpu, mut ram, raw) {
+            // Only the polygon FIFO may retire together with the prefix.
+            // A list-end IRQ must be sampled before the next instruction.
+            if (raw & 0xF0FFu16) == 0x0083u16 {
+                let addr = cpu.r[((raw >> 8u16) & 15u16).to_u64()]
+                if bc_core.is_polygon_fifo(ram.sq_target_addr(addr)) && defer_ta(addr) {
+                    cpu.pc = pc + 2u32
+                    cpu.cycles = cpu.cycles + 1u64
+                    return .Continue
+                }
+            }
+            break
+        }
         last = .Continue
         cpu.pc = pc + 2u32
         cpu.cycles = cpu.cycles + 1u64
