@@ -1,0 +1,94 @@
+namespace bc_cli
+
+const BIOS_STUB: u32 = 0x8C00_1000u32
+
+struct CallRecorder {
+    targets: Set<u32>
+    limit: u64
+    frames: u64 = 0u64
+}
+
+// run_fast_slice returns only the last exit. Bound it by the first possible
+// transfer, including the transfer itself. Stop on potential stores too so a
+// rewrite of the next instruction cannot hide a call in the middle of a slice.
+fn trace_window(ram: bc_core.GuestRam, pc: u32) -> (u64, bool) {
+    if (pc & 1u32) != 0u32 || !(bc_core.classify_addr(pc) is .MainRam { .. }) { return (1u64, false) }
+    let start = (pc & bc_core.RAM_MASK).to_u64()
+    let limit = std.num.min(64u64, (ram.data.len() - start) / 2u64)
+    for i in 0u64..limit {
+        let raw = std.bytes.load_u16_le(ram.data, start + i * 2u64)
+        match raw >> 12u16 {
+            3u16 | 5u16 | 6u16 | 7u16 | 9u16 | 13u16 | 14u16 => {}
+            2u16 if (raw & 15u16) >= 7u16 => {}
+            15u16 if !((raw & 15u16) is 7u16 | 10u16 | 11u16) => {}
+            // Identify JMP now, before its slot can overwrite the instruction.
+            _ => return (i + 1u64, (raw & 0xF0FFu16) == 0x402Bu16)
+        }
+    }
+    (limit, false)
+}
+
+fn CallRecorder.step(mut calls: CallRecorder, mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam)
+    -> bc_core.StepExit needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+    fails { bc_core.GuestTrap }
+{
+    let (budget, jump) = trace_window(ram, cpu.pc)
+    let result = bc_sh4.run_fast_slice(mut cpu, mut ram, budget, BIOS_STUB)?
+    let dest = match result {
+        .Call { target, .. } | .IndirectCall { target, .. } => target
+        // BRAF switch cases are local edges, JMP can be a tail call.
+        .IndirectJump { target } if jump => target
+        _ => return result
+    }
+    if calls.targets.len() < calls.limit && (dest & 1u32) == 0u32 &&
+        bc_core.classify_addr(dest) is .MainRam { .. } && dest.wrapping_sub(BIOS_STUB) >= 48u32 {
+        let _ = calls.targets.insert(dest)
+    }
+    result
+}
+
+fn record_calls(mut m: bc_runtime.DreamcastMachine, options: RunOptions, max_seeds: u64)
+    -> CallRecorder needs { std.sys.Fs } fails { bc_core.GuestTrap }
+{
+    let calls = CallRecorder { targets: std.Set.new<u32>(), limit: max_seeds }
+    m.set_pad(0u8, bc_core.PadState { buttons: options.pad })
+    let budget = 199999999u64 / m.frame_hz() + 1u64
+    for i in 0u64..options.frames {
+        update_pad(m, options, i)
+        let result = m.step_disc_frame_with(budget, { mut cpu, mut ram, rt =>
+            provide {
+                bc_runtime.Bus.Live(rt), bc_runtime.Pvr.Live(rt),
+                bc_runtime.Audio.Live(rt), bc_runtime.Input.Live(rt)
+            } {
+                calls.step(mut cpu, mut ram)?
+            }
+        })?
+        calls.frames = i + 1u64
+        let _ = m.mix_audio_frames(48000u64 / m.frame_hz())
+        if result is .Trap { .. } | .Halt { break }
+    }
+    calls
+}
+
+/// Run a loaded machine and return distinct, sorted call and tail-call PCs.
+pub fn trace_disc_calls(mut m: bc_runtime.DreamcastMachine, frames: u64, press_start_at: Option<u64>,
+    max_seeds: u64) -> Vec<u32> needs { std.sys.Fs } fails { bc_core.GuestTrap }
+{
+    let options = RunOptions { frames }
+    if press_start_at is .Some(at) { options.press_start.push(at) }
+    let calls = record_calls(mut m, options, max_seeds)?
+    let seeds = calls.targets.items()
+    seeds.sort()
+    seeds
+}
+
+fn trace_image(path: str, scrambled: bool, options: RunOptions) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, bc_core.GuestTrap, bc_loader.LoadError }
+{
+    let m = bc_runtime.DreamcastMachine.new()
+    defer m.release()
+    let _ = load_machine(mut m, path, scrambled)?
+    let calls = record_calls(mut m, options, 4096u64)?
+    std.sys.write_text(options.seeds_out, bc_lift.format_seed_file(calls.targets.items_view()))?
+    "${calls.frames} frames, ${m.bios_calls} BIOS calls, ${m.sectors_read} sectors, ${calls.targets.len()} unique targets (limit ${calls.limit})\n"
+}

@@ -10,3 +10,17 @@ fn read_binary(path: str, scrambled: bool) -> bc_core.BinaryImage needs { std.sy
     if scrambled { return bc_loader.load_raw_bin(path, bytes, ENTRY, true)? }
     bc_loader.load_auto(path, bytes)?
 }
+
+fn load_machine(mut m: bc_runtime.DreamcastMachine, path: str, scrambled: bool)
+    -> bc_core.BinaryImage needs { std.sys.Fs }
+    fails { std.sys.IoError, bc_core.GuestTrap, bc_loader.LoadError }
+{
+    let image = if std.text.ascii_lower_str(path).ends_with(".gdi") {
+        let disc = bc_runtime.GdromDisc.open(path)?
+        let boot = disc.boot_image(scrambled)?
+        m.attach_disc(.Some(move disc))
+        move boot
+    } else { read_binary(path, scrambled)? }
+    m.load_binary(image)?
+    image
+}

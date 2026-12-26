@@ -4,12 +4,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs }
     fails { bc_core.GuestTrap, std.sys.IoError, std.Malformed }
 {
     try {
-        let options = run_options(std.os.args(), true)?
+        let options = run_options(std.os.args(), .Compiled)?
         let m = bc_runtime.DreamcastMachine.new(options.enhancements)
         defer m.release()
         boot(mut m)?
         m.set_pad(0u8, bc_core.PadState { buttons: options.pad })
-        for _ in 0u64..options.frames {
+        for i in 0u64..options.frames {
+            update_pad(m, options, i)
             let result = step(mut m)?
             let _ = m.mix_audio_frames(48000u64 / m.frame_hz())
             if result is .Halt | .Trap { .. } { break }

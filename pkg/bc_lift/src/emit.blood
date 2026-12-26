@@ -12,11 +12,12 @@ fn opcode(raw: u16) -> str {
 struct FunctionSource {
     body: std.text.Builder
     wraps: bool = false
+    single_block: bool = false
     local: Set<u32>
 }
 
 fn line(mut out: FunctionSource, text: str) {
-    out.body.push_str(INDENT)
+    out.body.push_str(if out.single_block { "            " } else { INDENT })
     out.body.push_line(text)
 }
 
@@ -271,7 +272,7 @@ fn emit_transfer(mut out: FunctionSource, block: bc_core.BasicBlock, i: u64, hin
             if conditional && !out.local.contains(block.end_pc) {
                 line(mut out, "if !cond { return .Continue }")
             }
-            line(mut out, "continue(target)")
+            line(mut out, if out.single_block { "return .Branch { target }" } else { "continue(target)" })
         }
     }
 }
@@ -281,8 +282,8 @@ fn leave(mut out: FunctionSource, block: bc_core.BasicBlock) {
     line(mut out, if out.local.contains(block.end_pc) { "continue(cpu.pc)" } else { "return .Continue" })
 }
 
-fn emit_block(mut out: FunctionSource, block: bc_core.BasicBlock, hint: u32) {
-    for i in 0u64..block.insns.len() {
+fn emit_span(mut out: FunctionSource, block: bc_core.BasicBlock, hint: u32, first: u64, end: u64) {
+    for i in first..end {
         let slot = block.insns[i]
         let inst = decode_static(slot.raw)
         comment(mut out, slot, hint)
@@ -299,7 +300,8 @@ fn emit_block(mut out: FunctionSource, block: bc_core.BasicBlock, hint: u32) {
         }
         emit_linear(mut out, slot)
     }
-    if block.term is .Unresolved { .. } { line(mut out, "return .FallbackInterp { pc: cpu.pc }") }
+    if end < block.insns.len() { line(mut out, "return .Continue") }
+    else if block.term is .Unresolved { .. } { line(mut out, "return .FallbackInterp { pc: cpu.pc }") }
     else { leave(mut out, block) }
 }
 
@@ -315,7 +317,7 @@ pub fn emit_function(func: bc_core.FunctionIr, _ram: bc_core.GuestRam, fpscr_hin
     out.body.push_line("        match block_pc {")
     for block in func.blocks {
         out.body.push_line("            ${literal(block.start_pc)} => {")
-        emit_block(mut out, block, fpscr_hint)
+        emit_span(mut out, block, fpscr_hint, 0u64, block.insns.len())
         out.body.push_line("            }")
     }
     out.body.push_line("            _ => return .Branch { target: block_pc }")
@@ -327,6 +329,7 @@ pub fn emit_function(func: bc_core.FunctionIr, _ram: bc_core.GuestRam, fpscr_hin
 }
 
 pub fn emit_program(prog: bc_core.ProgramGraph, ram: bc_core.GuestRam, module_name: str) -> str {
+    if compact_needed(prog) { return emit_compact(prog, module_name) }
     let out = std.text.Builder.new()
     out.push_line("namespace $module_name")
     out.push_line("")

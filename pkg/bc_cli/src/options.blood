@@ -6,7 +6,8 @@ struct RunOptions {
     frames: u64 = 1u64
     png: str = ""
     trace: str = ""
-    press_start: Option<u64> = .None
+    seeds_out: str = ""
+    press_start: Vec<u64> = []
     pad: u16 = 65535u16
     enhancements: bc_core.Enhancements = bc_core.Enhancements {}
     engine: str = ""
@@ -39,21 +40,28 @@ fn pad_buttons(s: str) -> u16 fails { Usage } {
     bits ^ 65535u16
 }
 
-fn run_options(args: [str], compiled: bool) -> RunOptions fails { Usage } {
+@derive(Copy)
+enum Mode { Run, Trace, Compiled }
+
+fn run_options(args: [str], mode: Mode) -> RunOptions fails { Usage } {
     let run = RunOptions {}
     let i = 0u64
     while i < args.len() {
         let opt = args[i]
+        if mode is .Trace && opt != "--frames" && opt != "--press-start" && opt != "--pad" && opt != "-o" {
+            fail Usage { message: "Unknown trace option $opt" }
+        }
         match opt {
+            "-o" if mode is .Trace => run.seeds_out = argument(args, mut i)?
             "--frames" => {
                 let value = argument(args, mut i)?
                 run.frames = std.num.parse_u64(value) ?? 0u64
                 if run.frames == 0u64 { fail Usage { message: "Expected a positive frame count" } }
             }
-            "--trace" if !compiled => run.trace = argument(args, mut i)?
-            "--press-start" if !compiled => {
+            "--trace" if mode is .Run => run.trace = argument(args, mut i)?
+            "--press-start" => {
                 let n = std.num.parse_u32(argument(args, mut i)?) ?? fail Usage { message: "Expected a frame number" }
-                run.press_start = .Some(n.to_u64())
+                run.press_start.push(n.to_u64())
             }
             "--png" => run.png = argument(args, mut i)?
             "--pad" => run.pad = pad_buttons(argument(args, mut i)?)?
@@ -68,13 +76,14 @@ fn run_options(args: [str], compiled: bool) -> RunOptions fails { Usage } {
                 _ => fail Usage { message: "Expected --fps 60 or 120" }
             }
             "--interp" | "--lifted" => {
-                if compiled || !run.engine.is_empty() { fail Usage { message: "Unexpected engine option $opt" } }
+                if mode is .Compiled || !run.engine.is_empty() { fail Usage { message: "Unexpected engine option $opt" } }
                 run.engine = opt.clone()
             }
             _ => fail Usage { message: "Unknown run option $opt" }
         }
         i = i + 1u64
     }
+    if mode is .Trace && run.seeds_out.is_empty() { fail Usage { message: "trace requires -o <file>" } }
     run
 }
 
@@ -85,4 +94,16 @@ fn save_frame(m: bc_runtime.DreamcastMachine, path: str) needs { std.sys.Fs }
         let bytes = m.framebuffer_png() ?? fail Usage { message: "PNG encoding failed" }
         std.sys.Fs.write(path, bytes)?
     }
+}
+
+fn update_pad(m: bc_runtime.DreamcastMachine, options: RunOptions, i: u64) {
+    let release = false
+    for at in options.press_start {
+        if i >= at && i - at < 4u64 {
+            m.set_pad(0u8, bc_core.PadState { buttons: options.pad & 0xFFF7u16 })
+            return
+        }
+        if i >= at && i - at == 4u64 { release = true }
+    }
+    if release { m.set_pad(0u8, bc_core.PadState { buttons: options.pad }) }
 }

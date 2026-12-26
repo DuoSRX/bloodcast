@@ -1,0 +1,127 @@
+namespace bc_lift
+
+// Bound both the number of arms per function and the size of any inline
+// block. A large executable may have tens of thousands of distinct leaders.
+const CHUNK: u64 = 64u64
+// A match arm containing many instruction guards is expensive to compile.
+// Start a new function after this many bytes of generated source.
+const GROUP_BYTES: u64 = 16384u64
+
+@derive(Copy)
+struct Leader {
+    pc: u32
+    func: u64
+    block: u64
+    first: u64
+    end: u64
+}
+
+struct Group {
+    pc: u32
+    name: str
+}
+
+fn compact_needed(prog: bc_core.ProgramGraph) -> bool {
+    if prog.functions.len() > CHUNK { return true }
+    for func in prog.functions {
+        let slots = 0u64
+        if func.blocks.len() > CHUNK { return true }
+        for block in func.blocks {
+            slots = slots + block.insns.len()
+            if block.insns.len() > 128u64 || slots > 256u64 { return true }
+        }
+    }
+    false
+}
+
+// Emit balanced range tests, with an exact match in each leaf. Gaps and
+// addresses below the lowest entry always reach the same fallback.
+fn route(mut out: std.text.Builder, groups: [Group], indent: str) {
+    if groups.len() == 1u64 {
+        out.push_line("$indent${groups[0].name}(mut cpu, mut ram)?")
+        return
+    }
+    let mid = groups.len() / 2u64
+    out.push_line("${indent}if cpu.pc < ${literal(groups[mid].pc)} {")
+    route(mut out, groups[..mid], "$indent    ")
+    out.push_line("$indent} else {")
+    route(mut out, groups[mid..], "$indent    ")
+    out.push_line("$indent}")
+}
+
+fn emit_routes(mut out: std.text.Builder, groups: [Group], name: str, level: u64 = 0u64) {
+    if groups.len() <= CHUNK {
+        signature(mut out, name)
+        if groups.is_empty() { out.push_line("    $STEP") }
+        else { route(mut out, groups, "    ") }
+        out.push_line("}\n")
+        return
+    }
+    let upper: Vec<Group> = []
+    let i = 0u64
+    while i < groups.len() {
+        let end = std.num.min(i + CHUNK, groups.len())
+        let sub = "${name}_${level}_${hex_pc(groups[i].pc)}"
+        emit_routes(mut out, groups[i..end], sub)
+        upper.push(Group { pc: groups[i].pc, name: sub })
+        i = end
+    }
+    emit_routes(mut out, upper, name, level + 1u64)
+}
+
+/// Compile each distinct leader once, including return continuations. Split
+/// at every function entry and at most every CHUNK blocks, even if many
+/// recovered functions share the same suffix.
+pub fn emit_compact(prog: bc_core.ProgramGraph, module_name: str, disc: bool = false) -> str {
+    let entries = std.Set.new<u32>()
+    let seen = std.Set.new<u32>()
+    let leaders: Vec<Leader> = []
+    for f in 0u64..prog.functions.len() {
+        let func: view bc_core.FunctionIr = prog.functions[f]
+        let _ = entries.insert(func.entry_pc)
+        for b in 0u64..func.blocks.len() {
+            let slots = func.blocks[b].insns.view_of()
+            let first = 0u64
+            while first < slots.len() {
+                let end = std.num.min(first + CHUNK, slots.len())
+                // Transfers and their delay slots are one retirement unit.
+                if end < slots.len() && slots[end].is_delay_slot { end = end + 1u64 }
+                let pc = slots[first].pc
+                if seen.insert(pc) { leaders.push(Leader { pc, func: f, block: b, first, end }) }
+                first = end
+            }
+        }
+    }
+    leaders.sort_by_key({ leader => leader.pc })
+    let out = std.text.Builder.new()
+    out.push_line("namespace $module_name\n")
+    let groups: Vec<Group> = []
+    let i = 0u64
+    while i < leaders.len() {
+        let pc = leaders[i].pc
+        let prefix = if entries.contains(pc) { "fn" } else { "blocks" }
+        let name = "${prefix}_${hex_pc(pc)}"
+        let chunk = FunctionSource { body: std.text.Builder.new(), single_block: true, local: std.Set.new<u32>() }
+        signature(mut chunk.body, name)
+        groups.push(Group { pc, name })
+        chunk.body.push_line("    match cpu.pc {")
+        let end = std.num.min(i + CHUNK, leaders.len())
+        loop {
+            let at = leaders[i]
+            let block: view bc_core.BasicBlock = prog.functions[at.func].blocks[at.block]
+            chunk.body.push_line("        ${literal(at.pc)} => {")
+            emit_span(mut chunk, block, 0u32, at.first, at.end)
+            chunk.body.push_line("        }")
+            i = i + 1u64
+            if i == end || chunk.body.len() >= GROUP_BYTES || entries.contains(leaders[i].pc) { break }
+        }
+        if chunk.wraps { out.push_line("@overflow(wrap)") }
+        out.push_str(chunk.body.finish())
+        if disc { out.push_line("        _ => .FallbackInterp { pc: cpu.pc }") }
+        else { out.push_line("        _ => $STEP") }
+        out.push_line("    }")
+        out.push_line("}\n")
+    }
+    emit_routes(mut out, groups, "dispatch")
+    out.finish()
+}

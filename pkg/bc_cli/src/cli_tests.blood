@@ -131,6 +131,21 @@ test "GDI locates IP.BIN boot file relative to the descriptor and honors the tra
         assert std.sys.Fs.read_text(trace)?.contains("frame 1 cycles 1 pc 8c010002")
         let again: Option<str> = try execute(["run", desc.clone(), "--trace", trace.clone()])
         assert again.is_none()
+        let export = temp.join("native")?
+        let seeds = temp.join("seeds.txt")?
+        let _ = execute(["trace", desc.clone(), "-o", seeds.clone()])?
+        let _ = execute(["export-native", desc.clone(), "--seeds", seeds.clone(), "-o", export.clone()])?
+        assert std.bytes.eq(std.sys.Fs.read("$export/guest.bin")?, [27u8, 0u8])
+        assert std.sys.Fs.read_text("$export/disc.path")? == std.sys.Fs.resolve(desc)?
+        let main = std.sys.Fs.read_text("$export/src/main.blood")?
+        assert main.contains("m.attach_gdi(") && main.contains("m.step_disc_frame_with(")
+        assert main.contains("game.lifted.dispatch(") && main.contains("bc_sh4.run_fast_slice(")
+        assert main.contains("m.load_binary(") && main.contains("std.sys.Fs.read(\"guest.bin\")")
+        assert !std.sys.Fs.read_text("$export/src/guest.blood")?.contains("hex_decode")
+        let other = temp.join("override")?
+        let gdi = "game \"special\".gdi"
+        let _ = execute(["export-native", desc.clone(), "-o", other.clone(), "--gdi", gdi.clone()])?
+        assert std.sys.Fs.read_text("$other/disc.path")? == gdi
         let bin = temp.join("1ST_READ.BIN")?
         std.sys.Fs.write(bin, [27u8, 0u8])?
         assert execute(["inspect", bin.clone()])?.contains("Raw binary")
@@ -142,7 +157,7 @@ test "invalid flags fail before attempting to read guest bytes" {
     provide { std.sys.Host } {
         for args in [["--scale", "3"], ["--fps", "90"], ["--frames", "0"], ["--lifted", "--interp"],
                      ["--pad", "unknown"], ["--png", "--lifted"]] {
-            let invalid: Option<RunOptions> = try run_options(args, false)
+            let invalid: Option<RunOptions> = try run_options(args, .Run)
             assert invalid.is_none()
         }
         let invalid: Option<()> = try check_namespace("a\nnamespace bad")
@@ -177,5 +192,66 @@ test "export-native and export-wasm include the emitted program, host, runtime a
             let repeat: Option<str> = try execute([cmd.clone(), path.clone(), "-o", dir.clone()])
             assert repeat.is_none()
         }
+    }
+}
+
+test "trace sees consecutive BSR, BSRF, JSR and tail JMP destinations before slots clobber registers" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("calls.bin")?
+        let output = temp.join("seeds.txt")?
+        let bytes: Vec<u8> = []
+        for w in [
+            0xE106u16, 0xB001u16, NOP, 0u16, 0x0103u16, 0xE100u16, 0u16, 0u16,
+            0u16, 0xD202u16, 0x420Bu16, 0xE200u16, 0u16, 0u16, 32u16, 0x8C01u16,
+            0xD301u16, 0x432Bu16, 0xE300u16, 0u16, 44u16, 0x8C01u16, 0x001Bu16
+        ] { bytes.push_u16_le(w) }
+        std.sys.Fs.write(path, bytes)?
+        let summary = execute(["trace", path.clone(), "--frames", "2", "--press-start", "0",
+            "--pad", "a,left", "-o", output.clone()])?
+        assert summary.contains("4 unique targets")
+        assert std.sys.Fs.read_text(output)? == "0x8c010008\n0x8c010012\n0x8c010020\n0x8c01002c\n"
+        assert execute(["inspect", path.clone(), "--seeds", output.clone()])?.contains("5 functions")
+        let source = execute(["lift", path.clone(), "--seeds", output.clone()])?
+        assert source.contains("pub fn fn_8c01002c") && !source.contains("unsafe")
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let _ = load_machine(mut m, path, false)?
+        let limited = trace_disc_calls(mut m, 1u64, .None, 2u64)?
+        assert limited.len() == 2u64 && limited[1] == ENTRY + 18u32
+        let missing: Option<str> = try execute(["trace", path.clone()])
+        assert missing.is_none()
+    }
+}
+
+test "call recording excludes switch cases and BIOS stubs, and deduplicates repeated calls" {
+    let calls = CallRecorder { targets: std.Set.new<u32>(), limit: 4u64 }
+    let ram = bc_core.GuestRam.new()
+    let cpu = bc_core.CpuState.new(ENTRY)
+    ram.write_ram_u16(ENTRY + 2u32, NOP)?
+    provide { bc_core.StubHw } {
+        for op in [0x0123u16, 0x410Bu16, 0x410Bu16, 0x412Bu16] {
+            cpu.pc = ENTRY
+            cpu.r[1] = if op == 0x0123u16 { 4u32 } else if op == 0x412Bu16 { BIOS_STUB } else { ENTRY + 16u32 }
+            ram.write_ram_u16(ENTRY, op)?
+            let _ = calls.step(mut cpu, mut ram)?
+        }
+    }
+    assert calls.targets.len() == 1u64 && calls.targets.contains(ENTRY + 16u32)
+}
+
+test "standalone source splits only at definition boundaries including a final blank line" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let dir = temp.join("game")?
+        std.sys.Fs.make_dir_all("$dir/src")?
+        let header = "namespace game.lifted\n\n"
+        let first = "${header}pub fn first() -> u64 { 1u64 }\n\n"
+        let rest = "@overflow(wrap)\npub fn next(x: u64) -> u64 { x + 1u64 }\n\n"
+        write_lifted(dir, "$first$rest", 40u64)?
+        assert std.sys.Fs.read_text("$dir/src/lifted_0.blood")? == first
+        assert std.sys.Fs.read_text("$dir/src/lifted.blood")? == "$header$rest"
     }
 }
