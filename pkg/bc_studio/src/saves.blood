@@ -153,6 +153,7 @@ fn StudioState.quick_load(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
 
 fn StudioState.restore_frame(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, card: [u8], frame: u64, display: bc_core.Enhancements) {
     apply_display(mut m, display)
+    m.set_fps60_patch(s.fps60_patch)
     if m.vmu_dirty() || !std.bytes.eq(m.vmu_bytes(), card) { let _ = m.set_vmu_bytes(card) }
     s.reset_edits()
     s.fault = .None
@@ -160,4 +161,13 @@ fn StudioState.restore_frame(mut s: StudioState, mut m: bc_runtime.DreamcastMach
     s.enhancements = m.enhancements
     s.frame = frame
     s.refresh(m)
+}
+
+fn StudioState.finish_shot(mut s: StudioState, gpu: MetalRenderer, dir: str = "screenshots") needs { std.sys.Fs, MetalHost } {
+    s.shot_pending = false
+    let size = if s.viewport.drawn.is_empty() { Raster { w: s.viewport.w, h: s.viewport.h } } else { s.viewport.drawn }
+    let saved = s.viewport.scanout.save_shot(gpu, s.viewport.image.is_external(), s.viewport.rgba, size,
+        dir, namespace_for(s.program.image.name), s.frame)
+    if saved is .Some(path) { s.notify(.Success, "Saved $path", true) }
+    else { s.notify(.Failure, "Could not save the viewport to $dir") }
 }

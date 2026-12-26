@@ -134,15 +134,18 @@ fn HexEditor.select(mut h: HexEditor, addr: u32, jump: bool) {
     }
 }
 
-// Widescreen keeps its own words in RAM. Take them out around an edit, so
+// Remove projection and timing patches around an edit, so
 // undo data holds the game's values and the projection is patched whole or
 // not at all afterwards.
 priv fn StudioState.edit_ram(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, edit: |mut HexEditor, mut bc_core.GuestRam| -> ()) {
     let latched = m.video_revision() == s.viewport.source
     let wide = m.enhancements.widescreen_16_9
     m.set_widescreen(false)
+    m.set_fps60_patch(false)
     edit(mut s.memory, mut m.ram)
     m.set_widescreen(wide)
+    m.set_fps60_patch(s.fps60_patch)
+    s.fps60_active = m.fps60_patch_active()
     // The picture on screen keeps the projection it was drawn with.
     if latched { s.viewport.source = m.video_revision() }
     s.widescreen_patch_active = m.widescreen_patch_active()

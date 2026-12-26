@@ -1,0 +1,121 @@
+namespace bc_studio
+
+// Keep one copy per virtual 1 KiB page, even across TLB replacements.
+// Bound aliases and trace roots independently of the number of frames.
+priv const PAGE: u32 = 1024u32
+const PAGE_MASK: u32 = 0xFFFF_FC00u32
+priv const MAX_PAGES: u64 = 32768u64
+priv const MAX_ROOTS: u64 = 16384u64
+
+struct DiscTrace {
+    roots: Set<u32> = std.Set.new<u32>()
+    pages: Map<u32, bc_lift.MappedCodeRegion> = std.Map.new<u32, bc_lift.MappedCodeRegion>()
+    sampled: Set<u32> = std.Set.new<u32>()
+}
+
+priv fn DiscTrace.copy_page(mut t: DiscTrace, ram: bc_core.GuestRam, addr: u32, phys: u32) {
+    if !bc_core.is_main_ram(phys) { return }
+    let offset = (phys & bc_core.RAM_MASK).to_u64()
+    let end = offset + PAGE.to_u64()
+    if end > ram.data.len() { return }
+    if t.pages.get_view(addr) is .Some(old) {
+        if std.bytes.eq(old.bytes, ram.data[offset..end]) { return }
+    } else if t.pages.len() >= MAX_PAGES { return }
+    t.pages.insert(addr, bc_lift.MappedCodeRegion { vaddr: addr, bytes: std.slice.to_vec(ram.data[offset..end]) })
+}
+
+// Include non-executed literal pools and jump tables. Probe a private MMU
+// so reads never warm guest translations or change URC, LRUI or the ITLB.
+fn DiscTrace.capture(mut t: DiscTrace, ram: bc_core.GuestRam, pc: u32) {
+    if !ram.mmu.enabled() { return }
+    let probe = bc_core.Mmu { mmucr: ram.mmu.mmucr, pteh: ram.mmu.pteh, utlb: ram.mmu.utlb, itlb: ram.mmu.itlb }
+    for e in ram.mmu.utlb {
+        if (e.ptel & 0x100u32) == 0u32 || !bc_core.is_main_ram(e.ptel) { continue }
+        let size = match e.ptel & 0x90u32 {
+            0u32 => PAGE
+            16u32 => 4096u32
+            128u32 => 65536u32
+            _ => 1048576u32
+        }
+        let base = e.pteh & 0u32.wrapping_sub(size)
+        if (base >= 0x7C00_0000u32 && base < 0xC000_0000u32) || base >= 0xE000_0000u32 { continue }
+        for i in 0u32..(size / PAGE) {
+            let addr = base + i * PAGE
+            let phys = probe.translate(addr, 1u32, .Read, true) ?? {
+                if addr >= 0x8000_0000u32 || (probe.mmucr & 256u32) == 0u32 { continue }
+                probe.translate(addr, 1u32, .Read, false) ?? { continue }
+            }
+            t.copy_page(ram, addr, phys)
+        }
+    }
+    t.observe(ram, pc, true)
+}
+
+// DiscCustom callbacks are bypassed with AT set. Sample the MMU-aware
+// dispatch boundary instead and leave retirement to the fast interpreter.
+// One root per code page plus frame PCs avoids splitting every hot loop.
+priv fn DiscTrace.observe(mut t: DiscTrace, ram: bc_core.GuestRam, pc: u32, force: bool) {
+    if !ram.mmu.enabled() || pc >= 0xE000_0000u32 || (pc & 1u32) != 0u32 { return }
+    let page = pc & PAGE_MASK
+    if !force && t.sampled.contains(page) { return }
+    if t.roots.len() >= MAX_ROOTS { return }
+    let probe = bc_core.Mmu { mmucr: ram.mmu.mmucr, pteh: ram.mmu.pteh, utlb: ram.mmu.utlb, itlb: ram.mmu.itlb }
+    let phys = probe.translate(page, 2u32, .Fetch, true) ?? {
+        if page >= 0x8000_0000u32 { return }
+        probe.translate(page, 2u32, .Fetch, false) ?? { return }
+    }
+    if !bc_core.is_main_ram(phys) { return }
+    let _ = t.sampled.insert(page)
+    let _ = t.roots.insert(pc)
+    t.copy_page(ram, page, phys)
+}
+
+fn DiscTrace.run(mut t: DiscTrace, mut m: bc_runtime.DreamcastMachine, frames: u64, start: bool = false)
+    needs { std.sys.Fs } fails { bc_core.GuestTrap }
+{
+    t.capture(m.ram, m.cpu.pc)
+    for i in 0u64..frames {
+        let pressed = start && i >= 80u64 && i < 84u64
+        let budget = 199999999u64 / m.frame_hz() + 1u64
+        let before = m.cpu.cycles
+        let stopped = false
+        if m.ram.mmu.enabled() {
+            m.set_pad(0u8, bc_core.PadState { buttons: if pressed { 0xFFF7u16 } else { 0xFFFFu16 } })
+            let exit = m.step_disc_frame_lifted_mmu(budget, { mut cpu, mut ram, _limit, _probe =>
+                t.observe(ram, cpu.pc, false)
+                bc_core.StepExit.FallbackInterp { pc: cpu.pc }
+            })?
+            let _ = m.mix_audio_frames(48000u64 / m.frame_hz())
+            stopped = exit is .Halt | .Trap { .. }
+        } else {
+            let found = bc_cli.trace_disc_calls(mut m, 1u64, if pressed { .Some(0u64) } else { .None }, MAX_ROOTS)?
+            for pc in found {
+                if t.roots.len() == MAX_ROOTS { break }
+                let _ = t.roots.insert(pc)
+            }
+        }
+        t.capture(m.ram, m.cpu.pc)
+        // The CLI helper returns roots only. An early exit without a
+        // presentation means the guest halted or trapped. Do not resume it.
+        if stopped || (!m.presented && m.cpu.cycles.wrapping_sub(before) < budget) { break }
+    }
+}
+
+fn DiscTrace.recover(mut t: DiscTrace, image: bc_core.BinaryImage, ram: bc_core.GuestRam, live: [u32])
+    -> (bc_core.ProgramGraph, Vec<u32>) fails { bc_core.GuestTrap }
+{
+    let seeds = t.roots.items()
+    for pc in live { seeds.push(pc) }
+    seeds.sort()
+    seeds.dedup()
+    if t.pages.is_empty() { return (bc_lift.recover_from_ram(image, ram, seeds)?, move seeds) }
+    // P1 and P2 are direct even after AT. Retain unpacked kernel targets
+    // outside the original segments alongside the sparse U0 and P3 pages.
+    for pc in seeds {
+        if pc >= 0x8000_0000u32 && pc < 0xC000_0000u32 {
+            t.copy_page(ram, pc & PAGE_MASK, pc & PAGE_MASK)
+        }
+    }
+    let graph = bc_lift.recover_from_mapped_code(t.pages.values_view(), image.entry_pc, seeds, .Some(image.clone()))?
+    (move graph, move seeds)
+}

@@ -34,6 +34,7 @@ pub fn action_button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, w: 
         let rewind = msg is .Rewind(.Pointer, _)
         let description = match msg {
             .ToggleControls => "Controls (⌘K)"
+            .Screenshot => "Save viewport screenshot (⌘P)"
             .QuickSave => "Save state"
             .QuickLoad => "Load state"
             _ => ""

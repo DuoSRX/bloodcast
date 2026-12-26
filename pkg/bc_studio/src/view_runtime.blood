@@ -23,10 +23,14 @@ priv fn display(mut v: ui.View<Msg>, s: StudioState, width: f32, height: f32) {
 
 priv fn player_title(mut v: ui.View<Msg>, s: StudioState, width: f32) {
     v.row("title", ui.Box { h: fixed(CONTROL_H), align: .Center, gap: 8.0f32 }) { mut v =>
-        write(mut v, "name", if s.theater { s.program.image.name } else { "PVR2 viewport" }, TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
+        let title = if !s.theater { if width < 485.0f32 { "PVR2" } else { "PVR2 viewport" } }
+            else if s.tray_open { "Tray open" } else if !s.disc_title.is_empty() { s.disc_title } else { s.program.image.name }
+        let font = sans(PT_TITLE, ui.FACE_SEMIBOLD)
+        let label = fit_label(mut v, title, std.f32.max(width - 1020.0f32, 110.0f32), font)
+        write(mut v, "name", label, TEXT, font)
         gap(mut v, "space")
         // The narrowest card would wrap the badge once it also shows the speed.
-        let wide = width >= 536.0f32
+        let wide = width >= 580.0f32
         let rate = if s.playing && s.measured_fps > 0u64 { "${s.measured_fps} ${if wide { "guest fps" } else { "fps" }}" } else { "${s.enhancements.fps_cap} fps cap" }
         let renderer = if s.metal { "Metal" } else { "CPU" }
         let size = if wide { "${s.viewport.w} × ${s.viewport.h}  ·  " } else { "" }
@@ -37,7 +41,14 @@ priv fn player_title(mut v: ui.View<Msg>, s: StudioState, width: f32) {
         }
         else if s.theater && s.fault is .Some(reason) { write(mut v, "badge", reason, AMBER, sans(PT_BODY)) }
         else { write(mut v, "badge", "$renderer  ·  $size$speed$rate", if s.speed > 1u8 { TEXT } else { MUTED }, sans(PT_BODY)) }
-        let full = width >= 640.0f32
+        if s.theater {
+            if !s.disc_path.is_empty() { disc_controls(mut v, s) }
+            action_button(mut v, "fps60", "speedometer", "60 FPS patch", 116.0f32,
+                if s.fps60_patch { .Tinted } else { .Quiet }, Msg.SetFps60(!s.fps60_patch))
+            if s.fps60_active { write(mut v, "active", "● Active", LCD_LIGHT, sans(PT_SMALL)) }
+        }
+        let full = width >= 694.0f32
+        action_button(mut v, "shot", "camera.fill", "", 34.0f32, .Quiet, Msg.Screenshot)
         action_button(mut v, "controls", "gamecontroller.fill", if full { "Controls  ⌘K" } else { "" },
             if full { 118.0f32 } else { 34.0f32 }, .Quiet, Msg.ToggleControls)
         action_button(mut v, "theater", if s.theater { "sidebar.left" } else { "arrow.up.left.and.arrow.down.right" },
@@ -96,7 +107,7 @@ priv fn player_settings(mut v: ui.View<Msg>, s: StudioState) {
 }
 
 priv fn crt_control(mut v: ui.View<Msg>, s: StudioState) {
-    control(mut v, "crt", if s.metal { "CRT · ⌘T" } else { "CRT · Metal only" }, { mut v =>
+    control(mut v, "crt", if s.metal { "CRT · ⌘T" } else { "CRT · Metal" }, { mut v =>
         segment(mut v, "Off", !s.crt, Msg.SetCrt(false))
         segment(mut v, "On", s.crt, Msg.SetCrt(true))
     })
@@ -150,10 +161,14 @@ priv fn enhancements_card(mut v: ui.View<Msg>, s: StudioState, width: f32) {
     v.col("enhancements", ui.Box { style: card, h: fixed(ENHANCEMENTS_H), gap: 6.0f32, pad: ui.Insets.xy(12.0f32, 9.0f32) }) { mut v =>
         v.row("a", ui.Box { gap: 10.0f32 }) { mut v => player_settings(mut v, s) }
         v.row("b", ui.Box { gap: 10.0f32 }) { mut v =>
-            control(mut v, "rate", "Frame rate", { mut v =>
-                segment(mut v, "60 FPS", e.fps_cap == 60u16, Msg.SetFps(60u16))
-                segment(mut v, "120 FPS", e.fps_cap == 120u16, Msg.SetFps(120u16))
+            control(mut v, "rate", "FPS cap", { mut v =>
+                segment(mut v, "60", e.fps_cap == 60u16, Msg.SetFps(60u16))
+                segment(mut v, "120", e.fps_cap == 120u16, Msg.SetFps(120u16))
             })
+            control(mut v, "fps60", if s.fps60_active { "● 60 FPS patch" } else { "60 FPS patch" }, { mut v =>
+                segment(mut v, "Off", !s.fps60_patch, Msg.SetFps60(false))
+                segment(mut v, "On", s.fps60_patch, Msg.SetFps60(true))
+            }, s.fps60_active)
             crt_control(mut v, s)
             control(mut v, "geometry", "Wireframe", { mut v =>
                 segment(mut v, "Off", !e.wireframe, Msg.SetWireframe(false))

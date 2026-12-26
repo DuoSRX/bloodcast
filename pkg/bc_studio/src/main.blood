@@ -46,6 +46,9 @@ fn start(o: Options, mut m: bc_runtime.DreamcastMachine) -> Option<StudioState>
         }
     }
     for pc in o.breaks { let _ = state.debugger.points.insert(pc) }
+    state.fps60_patch = o.fps60_patch
+    m.set_fps60_patch(o.fps60_patch)
+    state.fps60_active = m.fps60_patch_active()
     state.crt = o.crt
     state.aniso = o.aniso
     state.theater = o.theater
@@ -148,15 +151,19 @@ priv fn export_and_exit(target: ExportTarget, mut s: StudioState, mut m: bc_runt
     0u8
 }
 
-priv fn browse(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) needs { std.sys.Fs, ui.desktop.Host } {
-    let picked = ui.desktop.Host.open_files(ui.desktop.OpenFileOptions {
+priv fn browse(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, swap: bool = false) needs { std.sys.Fs, ui.desktop.Host } {
+    let options = if swap { ui.desktop.OpenFileOptions {
+        title: .Some("Insert a Dreamcast disc"), prompt: .Some("Swap Disc"), allowed_extensions: ["gdi", "chd"]
+    } } else { ui.desktop.OpenFileOptions {
         title: .Some("Open a Dreamcast binary"), prompt: .Some("Open"), allowed_extensions: ["elf", "bin", "gdi", "chd"]
-    }) catch { err => {
-        s.notify(.Failure, "The file picker failed ($err). Type a path instead.")
+    } }
+    let picked = ui.desktop.Host.open_files(options) catch { err => {
+        s.notify(.Failure, "The file picker failed ($err)")
         return
     } }
     let Option.Some(paths) = picked else { return }
-    if paths.len() > 0u64 { s.open(mut m, paths[0]) }
+    if paths.is_empty() { return }
+    if swap { s.swap_disc(mut m, paths[0]) } else { s.open(mut m, paths[0]) }
 }
 
 // Count completed guest frames, including those whose display was skipped.
@@ -242,7 +249,7 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
     if o.controls { s.toggle_controls() }
     while runner.next(mut s,
         { state, mut shell =>
-            shell.window(ui.app.MAIN, "Bloodcast Recompiler Studio", o.width, o.height)
+            shell.window(ui.app.MAIN, state.window_title(), o.width, o.height)
             let hz = if state.enhancements.fps_cap == 120u16 { 120u64 } else { 60u64 }
             if state.controls.open { shell.every("controls", std.time.nanos(33333333u64), Msg.Tick) }
             else if state.rewind.held() { shell.every("rewind", std.time.nanos(66666667u64), Msg.RewindTick) }
@@ -268,12 +275,13 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
                 state.gamepad_count = pad.count()
                 state.poll_pad(mut m, pad.poll(0u8))
             }
+            let swap = msg is .SwapDisc
             match msg {
                 .Tick => tick(mut state, mut m, mut pace, player)
                 .ToggleFullscreen => MenuHost.toggle_fullscreen()
-                .Browse => if !state.controls.open {
+                .Browse | .SwapDisc => if !state.controls.open {
                     update(mut state, mut m, Msg.Browse)
-                    browse(mut state, mut m)
+                    browse(mut state, mut m, swap)
                     pace = Pace {}
                 }
                 other => {
@@ -302,6 +310,10 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
         }
         if s.viewport.rev != s.viewport.uploaded || s.debug.changed || s.previews_changed() {
             runner.with_window(ui.app.MAIN, { mut w => s.sync_window(mut w, m, gpu) })
+            runner.invalidate(ui.app.MAIN)
+        }
+        if s.shot_pending {
+            s.finish_shot(gpu)
             runner.invalidate(ui.app.MAIN)
         }
     }

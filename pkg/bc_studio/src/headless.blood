@@ -34,6 +34,7 @@ fn StudioState.sync_window(mut s: StudioState, mut w: ui.Window, m: bc_runtime.D
     needs { ui.WindowHost, ui.MacUnsafeHost, MetalHost }
 {
     if s.viewport.pending && s.viewport.scanout.bind(mut w, mut s.viewport.image, gpu, m, s.metal_display(), s.debug.max_calls) {
+        s.viewport.drawn = s.metal_display().crt
         s.debug.sorted = gpu.sorted()
         s.debug.sync(mut w)
         s.sync_previews(mut w)

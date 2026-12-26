@@ -8,6 +8,7 @@ PVR2 runtime.
 blood build bc_studio.main --release -o /tmp/bc_studio
 /tmp/bc_studio                          # built-in demo guest
 /tmp/bc_studio path/to/game.gdi         # or a .chd, .elf or raw 1ST_READ.BIN
+/tmp/bc_studio game.chd --widescreen --fps60-patch
 /tmp/bc_studio game.chd --frames 300 --pvr
 /tmp/bc_studio game.chd --frames 300 --relift --headless-render lifted.png
 /tmp/bc_studio --hex --headless-render ram.png
@@ -30,6 +31,8 @@ blood build bc_studio.main --release -o /tmp/bc_studio
 | ⌘ \ | Switch between Studio and Theater |
 | ⌘ ] | Cycle 1×, 2× and 4× playback speed |
 | ⌘ 1, ⌘ 2, ⌘ 4 | Set the rendering scale |
+| ⌘ 6 | Toggle the 60 FPS gameplay patch |
+| ⌘ P | Save a clean viewport PNG |
 | ⌘ 9 | Switch between 4:3 and 16:9 |
 | ⌘ T | Toggle the Metal CRT effect |
 | ⌘ Y | Toggle 16× anisotropic filtering on Metal |
@@ -46,6 +49,7 @@ blood build bc_studio.main --release -o /tmp/bc_studio
 | ⌘ G | Trace and re-lift from current RAM |
 | ⌘ D | Switch between Code and the PVR2 inspector |
 | ⌘ O | Open a file |
+| ⇧ ⌘ O | Swap the mounted GDI or CHD disc |
 | ⌘ E | Export the native project |
 
 The keyboard controls port A except while a text field has focus. Escape
@@ -147,6 +151,13 @@ targets already known. Repeated traces accumulate targets
 until you open another guest. Studio rebuilds the coverage map, function
 list and split view from the current RAM without advancing the live guest.
 
+For WinCE games, a live trace also collects mapped code, literals and
+jump tables under their SH-4 virtual addresses. Studio reads translations on
+a private MMU and keeps captured pages when the guest replaces TLB entries.
+When the same virtual address changes, the latest capture wins. Native
+exports include these pages and the live trace targets. Opening a different
+guest clears both.
+
 Choose **PVR2** to pause on the current frame. Select a draw to render
 through that row on either CPU or Metal. The step buttons move by one or
 ten draws. **All** restores the whole frame. The texture list always covers
@@ -169,6 +180,16 @@ The green **16:9 patch** label appears in Studio and Theater only while that
 adjustment is active. Other games still get the wider viewport. Switching
 back to **4:3** restores the original projection values where the game has
 left the patch in place.
+
+Select **60 FPS patch**, press ⌘ 6 or pass `--fps60-patch` to opt into
+verified gameplay timing patches. The switch shows your preference, and
+green text shows when the runtime has actually patched the game. Sonic
+Adventure USA v1.005 applies the patch during level gameplay. Its opening
+sequence and menus keep their original timing. Other games run unchanged.
+The separate **FPS cap** control still sets the guest clock and audio
+period. Reset, rewind and quickload keep your current patch preference.
+The exported native player accepts the same shortcut and flag, and shows
+an active patch in its window title.
 
 Studio quickload restores the saved aspect ratio. Rewind and the exported
 player's quickload keep the current aspect ratio. In each case the runtime
@@ -196,6 +217,12 @@ order for equal depths. It keeps two layers in tile memory and spills up to
 the frame with direct blending. Active translucent modifier volumes,
 presorted scenes and wireframes also use the direct path.
 
+For two-volume polygons, Metal builds a stencil mask at the receiver's own
+depth before drawing the two materials. Opaque and punch-through polygons
+use modifier list 1, translucent polygons use list 3. The outside and
+inside draws each shade only their side of the mask. Single-volume shadow
+attenuation skips both halves. The PVR2 inspector counts them separately.
+
 Use `--scale 4 --widescreen --frames 700 --bench-metal 180` to time
 180 guest frames after a 700-frame warm-up. The rate includes emulation,
 scene extraction, uploads and GPU completion. It excludes UI compositing,
@@ -222,6 +249,15 @@ and uploading 26,234,880 bytes per guest frame. The renderer reuses a target
 only after its last UI submission completes. Hosts without external texture
 support fall back to RGBA uploads. Headless Studio captures read back the
 composited window, and standalone snapshots read back the guest pixels.
+
+Press ⌘ P or click the camera in Studio or Theater to save
+`screenshots/<game>-f<frame>.png`. The PNG contains just the game pixels,
+including the current aspect ratio, resolution scale and any PVR2 draw
+limit. With CRT on, Metal saves the final picture at display resolution.
+Studio shows the saved path in the status bar and Theater shows a notice.
+A second capture of the same frame replaces that PNG. The native player
+accepts ⌘ P as well. Terminal launches use the working directory and a
+bundled app uses its own Application Support folder.
 
 Select a slot from 1 to 5 in **Save states**. A dot marks each occupied slot.
 The preview shows the selected slot in both Studio and Theater. Save
@@ -259,6 +295,18 @@ executable and streams later sectors on demand. Use Play to resume a paused
 guest. During startup, watch the SH-4 cycle count and the BIOS and sector
 counters above the serial log. Play after a fault restarts the guest.
 
+For multi-disc games, choose **Swap Disc** or press ⇧ ⌘ O in Studio or
+Theater. The picker accepts GDI and CHD files. Cancelling or choosing an
+invalid image leaves the drive unchanged. To let a game detect the lid,
+choose **Open Tray**, keep playing until prompted and then choose **Swap
+Disc**. **Close Tray** reinserts the previous disc.
+
+Changing media keeps CPU state, RAM, VRAM, VMU, save slots and the original
+boot executable. The title and both patch indicators follow the mounted
+disc. Opening or changing the tray clears rewind history. A quicksave
+requires the same disc or open tray it was taken with. Native export still
+boots from the original disc.
+
 For reproducible headless input, each `--press-start` holds Start for four
 guest frames. This example reaches the Sonic Adventure v1.005 title screen
 with a fresh VMU.
@@ -292,6 +340,13 @@ boots the original segments, reads the disc path from `disc.path` and
 streams the original disc.
 If you move the disc, update that file and rerun the build to refresh the app.
 Large lifts are split across multiple source files.
+
+When translation starts during the trace, Studio captures virtual pages in
+1 KiB slices, up to 32 MiB of distinct mappings. It samples code at execution
+boundaries and reads mapped main RAM at frame boundaries, so short-lived
+mappings may be missed. The WinCE player uses the MMU-aware counted
+dispatcher and lets the interpreter handle missing code or translation
+faults. Flat Katana games keep the original compact dispatcher.
 
 - The Wasm build needs `wasm-ld`. Set `BLOOD_WASM_LD` if it is not on the path.
 - The web page needs a browser with WebAssembly JavaScript Promise Integration.
