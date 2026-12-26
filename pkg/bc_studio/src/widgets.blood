@@ -31,8 +31,24 @@ pub fn action_button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, w: 
     let text_w = if labelled { v.measure_text(label, base.font) } else { 0.0f32 }
     let content = if labelled { icon + 6.0f32 + text_w } else { icon }
     v.stack(key, ui.Box { w: fixed(w), h: fixed(CONTROL_H) }) { mut v =>
+        let rewind = msg is .Rewind(.Pointer, _)
+        let description = match msg {
+            .ToggleControls => "Controls (⌘K)"
+            .QuickSave => "Save state"
+            .QuickLoad => "Load state"
+            _ => ""
+        }
         v.button_box("action", label, .Fill, .Fill, style, move msg)
-        pad_control(mut v)
+        if !labelled { v.describe(0u8, description) }
+        if rewind {
+            v.on_input({ move event =>
+                match event.kind {
+                    .Down { button: .Left, .. } => ui.Reply.Send(Msg.Rewind(.Pointer, true))
+                    .Up { .. } | .Cancel | .Leave => ui.Reply.Send(Msg.Rewind(.Pointer, false))
+                    _ => studio_input(event.kind, event.mods)
+                }
+            })
+        } else { studio_control(mut v) }
         v.row("overlay", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
             v.decorative()
             paint_fill(mut v, 6.0f32, 1.0f32, w - 12.0f32, 1.0f32, tint(0xFF_FFFFu32, if tone == ButtonTone.Quiet { 0.05f32 } else { 0.22f32 }))
@@ -51,7 +67,7 @@ pub fn segmented(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) 
 pub fn segment(mut v: ui.View<Msg>, label: str, active: bool, move msg: Msg) {
     v.button_box(label, label, .Fill, .Fill, v.style(segment_style(active)), move msg)
     v.describe_switch(active)
-    pad_control(mut v)
+    studio_control(mut v)
 }
 
 /// A small outlined tag. Its colour repeats what its text already says.

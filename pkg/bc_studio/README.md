@@ -20,6 +20,8 @@ blood build bc_studio.main --release -o /tmp/bc_studio
 | --- | --- |
 | ⌘ Return | Play or pause |
 | ⌘ . | Step one frame |
+| Backspace or ⌘ Backspace | Hold to rewind |
+| ⌘ K | Open or close Controls |
 | ⌘ F | Toggle macOS fullscreen |
 | ⌘ \ | Switch between Studio and Theater |
 | ⌘ ] | Cycle 1×, 2× and 4× playback speed |
@@ -38,6 +40,16 @@ blood build bc_studio.main --release -o /tmp/bc_studio
 The keyboard controls port A everywhere except the path and function filter
 fields. Return or Escape leaves a field. Arrows or I/J/K/L move both the D-pad and analog stick. Return presses
 Start, Z/X/A/S press A/B/X/Y, and Q/E hold the left and right triggers.
+
+Choose the controller icon beside **Expand** or press ⌘ K to pause and edit
+bindings. Select a row and press a key or a connected controller button. If
+that input already belongs to another action, the two assignments swap.
+The 11 physical inputs include the two analog triggers. Assigning one to
+rewind leaves its former action available on the keyboard. Escape cancels
+a pending assignment, then closes the dialog and restores the previous play
+state. F5 and F9 stay reserved for snapshots. **Reset Defaults** restores
+both layouts. Bindings persist in `saves/controls.txt`. Use `--controls` to
+start with the dialog open, including in headless renders.
 
 Choose **Expand** in the viewport header to hide the workbench. Theater keeps
 playback, display settings and save states in the bottom bar. Choose **Studio**
@@ -65,12 +77,23 @@ support fall back to RGBA uploads. Headless Studio captures read back the
 composited window, and standalone snapshots read back the guest pixels.
 
 Select a slot from 1 to 5 in **Save states**. A dot marks each occupied slot.
-Save replaces the selected snapshot at `saves/<game>.slot<N>.bcss`. Slot 1
+The preview shows the selected slot in both Studio and Theater. Save
+replaces the snapshot at `saves/<game>.slot<N>.bcss` and writes its picture
+to `saves/<game>.slot<N>.png`. Missing or damaged pictures leave the
+snapshot usable. Slot 1
 also reads the older `saves/<game>.bcss` until you save to that slot.
 Studio automatically saves the 128 KB VMU to
 `saves/<game>.vmu`. These paths are relative to the working directory.
 A missing card starts formatted. Reset keeps the card. A quickload restores
 the snapshot's guest and video settings while preserving the current VMU.
+
+Hold **Rewind** in either player bar or hold Backspace to move back through
+recent gameplay. Release to continue from that moment. Studio captures
+compressed snapshots every 15 guest frames, switching to 30 when saving
+takes longer than 5 ms. It retains up to 120 snapshots (about 30 seconds
+at 60 FPS with the default interval) within a 128 MiB memory budget.
+Large snapshots shorten the history. Rewind silences audio and keeps the
+live VMU. Reset, opening another game and loading a slot clear the history.
 
 ## Sound
 

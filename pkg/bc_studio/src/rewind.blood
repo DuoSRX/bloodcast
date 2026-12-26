@@ -1,0 +1,110 @@
+namespace bc_studio
+
+// Only compressed BCSS states live in the queue. Charge allocated capacity
+// so a buffer with spare space cannot silently exceed the memory budget.
+const REWIND_LIMIT: u64 = 128u64 * 1024u64 * 1024u64
+const REWIND_COUNT: u64 = 120u64
+
+struct RewindMoment {
+    frame: u64
+    bytes: Vec<u8>
+}
+
+@derive(Copy)
+pub enum RewindSource {
+    Pointer
+    Key
+    Shortcut
+    Controller
+}
+
+@derive(Copy)
+struct RewindHolds {
+    pointer: bool = false
+    key: bool = false
+    shortcut: bool = false
+    controller: bool = false
+}
+
+struct RewindRing {
+    history: std.VecDeque<RewindMoment> = std.VecDeque.new<RewindMoment>()
+    bytes: u64 = 0u64
+    interval: u64 = 15u64
+    elapsed: u64 = 0u64
+    holds: RewindHolds = RewindHolds {}
+}
+
+fn RewindRing.held(r: RewindRing) -> bool {
+    r.holds.pointer || r.holds.key || r.holds.shortcut || r.holds.controller
+}
+
+fn RewindRing.push(mut r: RewindRing, frame: u64, move bytes: Vec<u8>, limit: u64 = REWIND_LIMIT) {
+    let charge = bytes.cap()
+    if charge > limit { return }
+    while r.history.len() >= REWIND_COUNT || r.bytes > limit - charge {
+        let .Some(old) = r.history.pop_front() else { break }
+        r.bytes = r.bytes - old.bytes.cap()
+    }
+    r.bytes = r.bytes + charge
+    r.history.push_back(RewindMoment { frame, bytes: move bytes })
+}
+
+fn RewindRing.pop(mut r: RewindRing) -> Option<RewindMoment> {
+    let .Some(last) = r.history.pop_back() else { return .None }
+    r.bytes = r.bytes - last.bytes.cap()
+    .Some(move last)
+}
+
+// Sample on guest boundaries, including skipped presentations. A busy guest
+// can take longer to deflate than a whole display period. Use hysteresis so
+// a single cold allocation doesn't permanently halve the rewind resolution.
+fn RewindRing.capture(mut r: RewindRing, m: bc_runtime.DreamcastMachine, frame: u64) {
+    r.elapsed = r.elapsed + 1u64
+    if r.elapsed < r.interval { return }
+    r.elapsed = 0u64
+    let start = std.perf.now_ns()
+    let bytes = m.save_state()
+    let duration = std.perf.now_ns() - start
+    if duration > 5000000u64 { r.interval = 30u64 }
+    else if duration < 4000000u64 { r.interval = 15u64 }
+    r.push(frame, move bytes)
+}
+
+fn StudioState.rewind_step(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) needs { std.sys.Fs } {
+    if !s.rewind.held() { return }
+    if !s.flush_vmu(mut m) {
+        s.rewind.holds = RewindHolds {}
+        return
+    }
+    while s.rewind.pop() is .Some(last) {
+        // A press on the exact capture frame must still move backwards.
+        if last.frame >= s.frame { continue }
+        let card = m.vmu_bytes()
+        let .Ok(_) = try m.load_state(last.bytes) else {
+            s.rewind = RewindRing {}
+            s.notify(.Failure, "Could not rewind the guest")
+            return
+        }
+        s.restore_frame(mut m, card, last.frame)
+        s.rewind.elapsed = 0u64
+        return
+    }
+}
+
+// A pointer leaving the button must not end a keyboard or gamepad hold.
+fn StudioState.hold_rewind(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, source: RewindSource, held: bool) needs { std.sys.Fs } {
+    let before = s.rewind.held()
+    match source {
+        .Pointer => s.rewind.holds.pointer = held
+        .Key => s.rewind.holds.key = held
+        .Shortcut => s.rewind.holds.shortcut = held
+        .Controller => s.rewind.holds.controller = held
+    }
+    if before == s.rewind.held() { return }
+    s.measured_fps = 0u64
+    if held {
+        s.cut_sound()
+        s.notice = .None
+        s.rewind_step(mut m)
+    }
+}
