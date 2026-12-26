@@ -53,18 +53,25 @@ function harness(D) {
   }
   const canvas = document.body.appendChild(document.createElement('canvas'));
   const errors = [];
-  let renderer, restricted;
-  async function read(e, id, w, h, crt = false, noStorage = false) {
+  let renderer, restricted, coarse;
+  async function read(e, id, w, h, crt = false, noStorage = false, depth24 = false) {
     if (!renderer) {
       const device = await (await navigator.gpu.requestAdapter()).requestDevice();
       device.addEventListener('uncapturederror', event => errors.push(event.error.message));
       const format = navigator.gpu.getPreferredCanvasFormat();
       renderer = await D.webgpu(canvas, device, format);
       restricted = await D.webgpu(canvas, device, format, {maxStorageBuffersInFragmentStage: 0});
+      // Read depth24plus back the way a 24-bit attachment stores it. Many
+      // GPUs, Apple's included, substitute a 32-bit float.
+      const {createShaderModule} = device;
+      device.createShaderModule = desc => createShaderModule.call(device, {...desc, code:
+        desc.code.replace(/textureLoad\(opaqueDepth, .*?, 0\)/, 'round($& * 16777215.0) / 16777215.0')});
+      coarse = await D.webgpu(canvas, device, format);
+      delete device.createShaderModule;
     }
     canvas.width = w;
     canvas.height = h;
-    const draw = noStorage ? restricted : renderer;
+    const draw = noStorage ? restricted : depth24 ? coarse : renderer;
     if (!draw(e, id, crt)) return null;
     const context = new OffscreenCanvas(w, h).getContext('2d', {willReadFrequently: true});
     context.drawImage(canvas, 0, 0);
@@ -79,7 +86,7 @@ function harness(D) {
   };
   window.tsp = (src, dst, extra = 0) => ((src << 29) | (dst << 26) | extra | 0x100000) >>> 0;
   window.scene = async (s, points) => {
-    const w = s.w ?? 640, data = await read(abi(s), 0, w, s.h ?? 480, s.crt, s.noStorage);
+    const w = s.w ?? 640, data = await read(abi(s), 0, w, s.h ?? 480, s.crt, s.noStorage, s.depth24);
     return data && points.map(([x, y]) => [...data.slice((y * w + x) * 4, (y * w + x) * 4 + 3)]);
   };
   // Share of pixels where WebGPU and the software renderer visibly disagree.
@@ -117,13 +124,18 @@ function spy(loseDevice) {
   window.resets = window.traps = 0;
   WebAssembly.instantiate = async (...args) => {
     const e = {...(await instantiate(...args)).instance.exports};
-    const {bc_reset, bc_set_pad_full, bc_advance} = e;
+    const {bc_reset, bc_set_pad_full, bc_advance, bc_load_state, blood_free} = e;
     e.bc_reset = id => { resets++; return bc_reset(id); };
     e.bc_set_pad_full = (id, ...values) => { window.pad = values; bc_set_pad_full(id, ...values); };
     e.bc_advance = (...values) => {
       if (window.trap) { traps++; throw new WebAssembly.RuntimeError('unreachable'); }
       return bc_advance(...values);
     };
+    e.bc_load_state = (...values) => {
+      if (window.trapLoad) { traps++; throw new WebAssembly.RuntimeError('unreachable'); }
+      return bc_load_state(...values);
+    };
+    e.blood_free = (...values) => { if (traps) window.freed = true; blood_free(...values); };
     return {instance: {exports: e}};
   };
   const {requestDevice} = GPUAdapter.prototype;
@@ -313,6 +325,10 @@ try {
     [[5,5],[50,50],[150,50]], [green,[0,128,0],[0,64,0]]);
   await scene('CRT scanlines, grille and vignette', '{crt:true,bg:0xff808080,calls:[]}',
     [[318,240],[319,240],[318,241],[0,0]], [[139,132,130],[133,138,130],[128,121,120],[121,115,113]]);
+  await scene('autosort keeps translucent decals on a 24-bit receiver', `{depth24:true,autosort:1,shadow:0x180,calls:[
+    ...[{pcw:128},{list:2,tsp:tsp(1,0)}].map((c,i)=>({...c,v:quad(0,0,640,480,1,i?${G}:${R}).map(v=>{if(v[0]) v[2]=3.7; return v;})})),
+    {list:1,isp:0,v:quad(0,0,9,9,.5,${B})}].sort((a,b)=>(a.list??0)-(b.list??0))}`,
+    Array.from({length: 40}, (_, i) => [i * 16 + 3, i * 12 + 1]), Array(40).fill(green));
   const wrong = await run('parity()');
   check('demo matches the software renderer', wrong < 0.005, wrong);
 
@@ -367,6 +383,30 @@ try {
     return !canvas.hidden && document.querySelector('#crt').getAttribute('aria-pressed') === 'true' &&
       canvas.width === Math.round(rect.width * devicePixelRatio) && canvas.height === Math.round(rect.height * devicePixelRatio);
   })()`));
+  // The browser snaps both edges of the canvas box to device pixels. A mask
+  // that is one pixel off gets resampled into bands across the picture.
+  const snapped = () => run(`new Promise(resolve => {
+    const canvas = document.querySelector('#gpu');
+    new ResizeObserver(([entry], observer) => {
+      observer.disconnect();
+      const {inlineSize, blockSize} = entry.devicePixelContentBoxSize[0];
+      requestAnimationFrame(() => resolve([canvas.width, canvas.height, inlineSize, blockSize]));
+    }).observe(canvas, {box: 'device-pixel-content-box'});
+  })`);
+  const uneven = [];
+  for (let width = 700; width < 1280; width += 37) {
+    await send('Emulation.setDeviceMetricsOverride', {width, height: 600 + width * 7 % 500, deviceScaleFactor: 1, mobile: false});
+    const size = await snapped();
+    if (size[0] !== size[2] || size[1] !== size[3]) uneven.push([width, ...size]);
+  }
+  check('CRT mask maps one to one onto display pixels', !uneven.length, uneven);
+  await send('Emulation.setDeviceMetricsOverride', {width: 1280, height: 1300, deviceScaleFactor: 1, mobile: false});
+  await sleep(100);
+  await run('document.querySelector("main").style.width = "801px"');
+  await sleep(100);
+  state = await snapped();
+  check('CRT follows a layout change while paused', state[0] === state[2] && state[1] === state[3], state);
+  await run('document.querySelector("main").style.width = ""');
   await click('#crt');
   check('CRT off restores internal resolution', await run('document.querySelector("#gpu").width === 1280'));
   await click('#quick-save');
@@ -424,6 +464,11 @@ try {
   check('a trapped instance is never called again', await run('traps') === 1);
   await click('#pause');
   check('Restart recovers from a trap', await until('document.querySelector("#status").textContent === "Running"'));
+  await run("trapLoad = true; upload('test.bcss', new Uint8Array(8), '#state-file')");
+  check('a trap while loading a file stops the player', await until('document.querySelector("#status").textContent === "Stopped"'));
+  check('a trap skips the cleanup of the abandoned instance', await run('traps === 1 && !window.freed && document.querySelector(".files").disabled'));
+  await click('#pause');
+  check('Restart recovers from a trapped load', await until('document.querySelector("#status").textContent === "Running"'));
   await send('Emulation.setDeviceMetricsOverride', {width: 844, height: 390, deviceScaleFactor: 1, mobile: false});
   state = await run('[document.querySelector("#gpu").getBoundingClientRect().height, document.documentElement.scrollWidth]');
   check('a landscape phone fits the whole picture', state[0] <= 390 && state[1] <= 844, state);

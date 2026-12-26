@@ -300,6 +300,34 @@ const chain = copy(e.bc_scene_tex_mip_ptr(id, 0), 340);
 assert.deepEqual(chain.subarray(0, 256), copy(e.bc_scene_tex_ptr(id, 0), 256));
 assert.deepEqual([0, 256, 320, 336].map(i => [...chain.subarray(i, i + 4)]),
   [[48,235,0,255], [250,239,0,255], [250,239,0,255], [48,235,0,255]]);
+// Hostile files leave the running machine alone, whatever their length.
+const running = save();
+const states = [Buffer.alloc(0), Buffer.from('BCSS'), state.subarray(0, 9), Buffer.concat([state, state]).subarray(0, state.length + 1),
+  Buffer.concat([state.subarray(0, 8), Buffer.alloc(4096, 0xff)]), Buffer.concat([Buffer.from([66, 67, 83, 83, 4, 0, 0, 0]), state.subarray(8)])];
+for (const data of states) assert.equal(send(e.bc_load_state, data), 0);
+for (const data of [Buffer.alloc(0), Buffer.concat([changed, changed]).subarray(0, 131073)]) assert.equal(send(e.bc_load_vmu, data), 0);
+for (const [data, format] of [[Buffer.alloc(0), 0], [Buffer.alloc(0), 1], [Buffer.alloc(0), 2], [elf, 3],
+  [elf.subarray(0, 60), 1], [Buffer.alloc(17 << 20, 9), 0], [Buffer.alloc((64 << 20) + 1), 0]]) {
+  assert.equal(send(e.bc_load_guest, data, format), 0);
+}
+assert.deepEqual(save(), running, 'refused files change nothing');
+
+// Every cycle handles a 27 MB state and a new 16 MB guest RAM.
+function cycle(times) {
+  for (let i = 0; i < times; i++) {
+    assert.equal(send(e.bc_load_guest, i % 2 ? raw : elf, 0), 1);
+    e.bc_advance(id, base, size);
+    e.bc_extract_scene(id);
+    const saved = save();
+    assert.equal(e.bc_reset(id), 1);
+    assert.equal(send(e.bc_load_state, saved), 1);
+    card();
+    lcd();
+  }
+  return e.memory.buffer.byteLength;
+}
+const settled = cycle(30);
+assert.ok(cycle(90) - settled < 4 << 20, 'switching guests and states must not leak');
 e.bc_release(id);
 e.blood_free(base, size);
 console.log('BCSS v3, 128 KiB VMU, Maple LCD, BIN/ELF reload, autosort, bump and full mip chain passed');

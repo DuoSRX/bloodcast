@@ -201,13 +201,16 @@ function pipelines(device, format, depthStencil, groups, oit) {
     // Only the ISP compare, culling, Z write and translucent blend modes
     // change the pipeline. All other material state lives in the draw table.
     const gather = stage === 'gather', replay = stage === 'replay';
+    // A 24-bit attachment may round the opaque surface up, past an equal
+    // translucent depth that the shader still holds in full precision.
+    const slack = gather && stencil && depthStencil !== floatStencil ? 2 ** -24 : 0;
     const volume = list === 1 || list === 3;
     const openVol = volume && !(pcw & 64) && (isp >>> 29) !== 0;
     const shadow = list === -2;
     const foldInc = list === -3, foldExc = list === -4, clearPar = list === -5;
     const fold = foldInc || foldExc || clearPar;
     const special = shadow ? 1 : foldInc ? 2 : foldExc ? 3 : clearPar ? 4 : 0;
-    const key = gather ? 0x1000000 | ((isp >>> 27) & 3) : (replay ? 0x2000000 : 0)
+    const key = gather ? 0x1000000 | (slack ? 4 : 0) | ((isp >>> 27) & 3) : (replay ? 0x2000000 : 0)
       | (isp >>> 26) | (list === 2 ? 0x1000 | ((tsp >>> 26) << 6) : 0)
       | (stencil ? 0x2000 : 0) | (volume ? 0x4000 : 0) | (openVol ? 0x8000 : 0)
       | (outline << 16) | (special << 18);
@@ -241,7 +244,7 @@ function pipelines(device, format, depthStencil, groups, oit) {
       depthStencil: gather ? undefined : depthState,
       vertex: {module, entryPoint: full ? 'fullscreen' : replay ? 'replay' : 'vs_main', buffers: full ? [] : buffers},
       fragment: {module, entryPoint: full ? 'attenuate' : gather ? 'gather' : 'fs_main', targets: [target],
-        constants: {outline}},
+        constants: gather ? {outline, slack} : {outline}},
       primitive: {topology: 'triangle-list', frontFace: 'cw', cullMode: full ? 'none' : culling[(isp >>> 27) & 3]},
     };
     if (warmup) return device.createRenderPipelineAsync(desc).then(p => cache.set(key, p));
@@ -493,7 +496,7 @@ export async function webgpu(canvas, device, format, adapterLimits = device.limi
       for (let j = firstTrans; j < calls.length; j += drawWords) {
         if (calls[j + 2] !== 2) continue;
         const tsp = calls[j + 4];
-        pass.setPipeline(pipeline(2, calls[j + 3], tsp, false, 0, false, 0, 'gather'));
+        pass.setPipeline(pipeline(2, calls[j + 3], tsp, stencil, 0, false, 0, 'gather'));
         pass.setBindGroup(1, material.bind(textures[calls[j + 6]], tsp));
         pass.draw(calls[j + 1], 1, calls[j], j / drawWords);
       }
@@ -629,8 +632,28 @@ export async function display(gpuCanvas, cpuCanvas, badge, e, id, base, size, re
   window.addEventListener('keydown', event => {
     if (event.code === 'KeyC' && !event.repeat && !event.metaKey && !event.ctrlKey && !event.altKey) toggle.click();
   });
-  // A paused guest still needs a fresh pixel mask after a resize or zoom.
-  window.addEventListener('resize', () => { if (crt && draw && shown) refresh(); });
+  // The browser snaps each edge of the canvas box to a device pixel, on a
+  // grid of 1/64. Rounding the width instead is often one pixel off, and the
+  // stretch to fit then beats against the mask.
+  function devicePixels() {
+    const rect = gpuCanvas.getBoundingClientRect(), limit = device.limits.maxTextureDimension2D;
+    const edge = n => Math.round(Math.round(n * devicePixelRatio * 64) / 64);
+    const span = (from, to) => Math.max(1, Math.min(limit, edge(to) - edge(from)));
+    return [span(rect.left, rect.right), span(rect.top, rect.bottom)];
+  }
+  // A paused guest still needs a fresh pixel mask after a resize or zoom, or
+  // when a scrollbar or a new layout moves the canvas without either.
+  function relayout() {
+    if (!crt || !draw || !shown || gpuCanvas.hidden) return;
+    const [width, height] = devicePixels();
+    if (gpuCanvas.width !== width || gpuCanvas.height !== height) refresh();
+  }
+  window.addEventListener('resize', relayout);
+  if (draw) {
+    const observer = new ResizeObserver(relayout);
+    try { observer.observe(gpuCanvas, {box: 'device-pixel-content-box'}); }
+    catch { observer.observe(gpuCanvas); } // Safari
+  }
   function present() {
     shown = true;
     const w = e.bc_fb_width(id), h = e.bc_fb_height(id);
@@ -649,9 +672,7 @@ export async function display(gpuCanvas, cpuCanvas, badge, e, id, base, size, re
         // the guest's render scale. CSS never stretches pre-baked scanlines.
         cpuCanvas.hidden = true;
         gpuCanvas.hidden = false;
-        const rect = gpuCanvas.getBoundingClientRect();
-        const pixels = n => Math.max(1, Math.min(device.limits.maxTextureDimension2D, Math.round(n * devicePixelRatio)));
-        resize(gpuCanvas, pixels(rect.width), pixels(rect.height));
+        resize(gpuCanvas, ...devicePixels());
       } else resize(gpuCanvas);
       try { gpuFrame = draw(e, id, crt, direct); }
       catch (error) { fallback(error); }
