@@ -8,6 +8,7 @@ extern service MetalHost {
     fn close(handle: u64) = "bc_metal_close"
     fn begin(handle: u64, revision: u64) = "bc_metal_begin"
     fn hd_cached(handle: u64, id: u64) -> i32 = "bc_metal_hd_cached"
+    fn hd_fits(handle: u64, id: u64, w: u32, h: u32) -> u32 = "bc_metal_hd_fits"
     fn hd_texture(handle: u64, id: u64, w: u32, h: u32, pixels: [u8]) -> u32 = "bc_metal_hd_texture"
     fn levels(handle: u64, index: u32) -> u32 = "bc_metal_levels"
     fn texture(handle: u64, id: u64, w: u32, h: u32, levels: u32, pixels: [u8]) -> u32 = "bc_metal_texture"
@@ -120,7 +121,13 @@ priv fn MetalRenderer.bind_hd(g: MetalRenderer, t: bc_runtime.GpuTexture, hd: Hd
     let .Some(path) = hd.paths.get_view(t.id) else { return 0u32 }
     let levels = MetalHost.hd_cached(g.handle, t.id)
     if levels >= 0i32 { return levels.to_u32() }
-    let .Some(pic) = hd_image(path) else {
+    // Keep reading the file that was measured, even if an editor swaps it.
+    let .Some(png) = hd_read(path) else {
+        return MetalHost.hd_texture(g.handle, t.id, 0u32, 0u32, [])
+    }
+    let (w, h) = hd_size(png.view_of())
+    if MetalHost.hd_fits(g.handle, t.id, w, h) == 0u32 { return 0u32 }
+    let .Some(pic) = hd_decode(png.view_of()) else {
         return MetalHost.hd_texture(g.handle, t.id, 0u32, 0u32, [])
     }
     MetalHost.hd_texture(g.handle, t.id, pic.w, pic.h, pic.pixels)
@@ -194,9 +201,13 @@ fn MetalRenderer.render(g: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels
         // Select both the sampler and shader path with the same draw flag.
         let filtered = display.aniso == 16u32 && c.tex_index >= 0i32 && !bump &&
             (c.tsp & 0x6000u32) != 0u32 && mipmapped[c.tex_index.to_u64()]
+        // A guest texture without mipmaps leaves its D adjustment unset,
+        // often at zero. That would pin a generated chain to its base level.
+        let adjust = if c.tex_index >= 0i32 && scene.textures[c.tex_index.to_u64()].mip_levels.is_empty() { 4u32 }
+            else { c.mip_d_adjust.to_u32() }
         calls.push(MetalDraw {
             stencil_mode: c.stencil_mode.to_u32(), aniso: if filtered { 16u32 } else { 1u32 },
-            bump: if bump { 1u32 } else { 0u32 }, mip_adjust: c.mip_d_adjust.to_u32(),
+            bump: if bump { 1u32 } else { 0u32 }, mip_adjust: adjust,
             first: c.first_vertex, count: c.vertex_count, list: c.list_type.to_u32(),
             isp: c.isp, tsp: c.tsp, pcw: if c.has_clip { c.pcw } else { c.pcw & 0xFFFC_FFFFu32 },
             texture: c.tex_index, cutoff: c.pt_alpha_ref.to_u32(),

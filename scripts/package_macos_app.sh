@@ -41,7 +41,7 @@ cat > "$contents/Info.plist" <<'PLIST'
     <key>CFBundleShortVersionString</key><string>0.2.0</string>
     <key>CFBundleIconFile</key><string>Bloodcast.icns</string>
     <key>NSHighResolutionCapable</key><true/>
-    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>

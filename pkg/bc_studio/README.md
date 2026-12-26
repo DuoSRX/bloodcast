@@ -27,6 +27,9 @@ and the macOS command-line tools installed. The script builds both ThinLTO
 release executables, renders the SVG icon at 1× and 2×, signs the app
 locally and verifies its signature. Double-click `dist/Bloodcast Studio.app`
 to start Studio. The companion CLI is in `Contents/MacOS/bloodcast`.
+The app needs macOS 15 on Apple Silicon. Open a game with it from Finder,
+or drop one on its icon, to load that game at launch or into the running
+window. A multiple selection loads its first file.
 
 Studio starts with `fixtures/kos_demo.elf` in a checkout or the copy in
 `Contents/Resources/fixtures/` in the app. A loose executable without the
@@ -35,7 +38,8 @@ guest directly. An explicit game path takes priority.
 
 When Finder starts the app from `/`, Studio keeps its writable folders in
 `~/Library/Application Support/Bloodcast/`. Terminal launches keep their
-working directory. Exporting source projects still requires a checkout.
+working directory. Relative paths passed on the command line always refer
+to the directory where the command ran. Exporting source projects still requires a checkout.
 
 ## Keys
 
@@ -193,7 +197,8 @@ the inspector.
 2. Edit or upscale `textures/<game>/<HASH16>.png`. The folder uses the
    same game name as saves and screenshots. The 16 uppercase hexadecimal
    digits match the original texture ID shown in the inspector. Keep the
-   filename and alpha channel. Dumping skips existing files and bump maps.
+   filename and alpha channel. Dumping skips bump maps and any hash that
+   already has a file, in upper or lower case.
 3. Choose **Reload HD** to rescan and redraw the paused viewport. The list
    and preview still show the original VRAM data. The HD count shows how
    many files passed the index checks. Click **HD Tex** in the viewport
@@ -207,7 +212,8 @@ direct framebuffer scanout always show the original guest image.
 Studio checks up to 8,192 candidate PNGs per game. Each file must be at
 most 16 MiB, with both dimensions between 1 and 4096 pixels. Images decode
 to RGBA8 on first use. Metal generates the full mip chain at upload so
-filtered draws can use 16× AF. Invalid images and replacements beyond the
+filtered draws can use 16× AF, whatever mipmap bias the guest left on a
+texture without mipmaps. Invalid images and replacements beyond the
 256 MiB per-scene GPU budget fall back to the original texture.
 
 Exported native players accept the same flags, including for snapshots.
