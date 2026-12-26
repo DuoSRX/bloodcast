@@ -1,0 +1,67 @@
+namespace bc_studio
+
+// Live sound. The machine mixes, the state holds one tick's worth, and the
+// player hands it to the speakers. Only the window loop opens a real player.
+
+extern service AudioHost {
+    fn open(sample_rate: u32) -> u64 = "bc_audio_open"
+    fn push(handle: u64, samples: [f32]) = "bc_audio_push"
+    fn queued_frames(handle: u64) -> u64 = "bc_audio_queued_frames"
+    fn set_muted(handle: u64, muted: u32) = "bc_audio_set_muted"
+    fn clear(handle: u64) = "bc_audio_clear"
+    fn close(handle: u64) = "bc_audio_close"
+}
+
+extern service MenuHost {
+    fn free_command_m() -> u32 = "bc_menu_free_command_m"
+}
+
+/// An output stream. Without a handle every operation does nothing.
+pub linear struct AudioPlayer {
+    handle: u64 = 0u64
+    muted: bool = false
+    cuts: u64 = 0u64
+}
+
+/// Opens the default output. The player is silent when there is none.
+pub fn AudioPlayer.open(sample_rate: u32 = audio.SR) -> AudioPlayer needs { AudioHost } {
+    AudioPlayer { handle: AudioHost.open(sample_rate) }
+}
+
+/// A player that never touches the audio hardware.
+pub fn AudioPlayer.disabled() -> AudioPlayer { AudioPlayer {} }
+
+pub fn AudioPlayer.is_live(p: AudioPlayer) -> bool { p.handle != 0u64 }
+
+pub fn AudioPlayer.push_buffer(p: AudioPlayer, buf: audio.Buffer) needs { AudioHost } {
+    if p.is_live() && buf.samples.len() > 0u64 { AudioHost.push(p.handle, buf.samples) }
+}
+
+/// Stereo frames waiting to be played.
+pub fn AudioPlayer.queued_frames(p: AudioPlayer) -> u64 needs { AudioHost } {
+    if p.is_live() { AudioHost.queued_frames(p.handle) } else { 0u64 }
+}
+
+pub fn AudioPlayer.set_muted(mut p: AudioPlayer, muted: bool) needs { AudioHost } {
+    p.muted = muted
+    if p.is_live() { AudioHost.set_muted(p.handle, if muted { 1u32 } else { 0u32 }) }
+}
+
+/// Drops everything queued, so a pause or reset has no echo.
+pub fn AudioPlayer.clear(p: AudioPlayer) needs { AudioHost } {
+    if p.is_live() { AudioHost.clear(p.handle) }
+}
+
+pub fn AudioPlayer.close(move p: AudioPlayer) needs { AudioHost } {
+    let AudioPlayer { handle, .. } = move p
+    if handle != 0u64 { AudioHost.close(handle) }
+}
+
+/// Applies whatever the reducer decided about sound since the last message.
+fn AudioPlayer.follow(mut p: AudioPlayer, s: StudioState) needs { AudioHost } {
+    if p.muted != s.muted { p.set_muted(s.muted) }
+    if p.cuts != s.sound_cuts {
+        p.clear()
+        p.cuts = s.sound_cuts
+    }
+}

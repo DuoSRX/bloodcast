@@ -10,6 +10,15 @@ Package {
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
         Dep { name: "ui.app", source: .Blood, allow_ffi: true },
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true },
-        Dep { name: "image", source: .Blood }
+        Dep { name: "image", source: .Blood },
+        Dep { name: "audio", source: .Blood, caps: [.Fs] }
     ]
+    ffi: Ffi {
+        symbols: ["bc_audio_*", "bc_menu_*"]
+        macos: Link {
+            c_sources: ["c/audio_macos.c", "c/menu_macos.m"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            frameworks: ["AudioToolbox", "AppKit"]
+        }
+    }
 }

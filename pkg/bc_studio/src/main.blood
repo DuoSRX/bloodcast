@@ -134,7 +134,9 @@ fn Pace.measure(mut p: Pace, now: u64, frames: u64) -> Option<u64> {
     .Some(rate)
 }
 
-priv fn tick(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, mut pace: Pace) needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn tick(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, mut pace: Pace, player: AudioPlayer)
+    needs { std.sys.Fs, std.tasks.Tasks, AudioHost }
+{
     if !s.playing { return }
     let now = std.perf.now_ns()
     let hz = m.frame_hz()
@@ -143,6 +145,7 @@ priv fn tick(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, mut pace: P
     let frame = s.frame
     let period = 1000000000u64 / hz
     s.tick_guest(mut m, count, now + period)
+    player.push_buffer(s.sound)
     let completed = s.frame - frame
     // Return to the event loop between expensive whole frames. Keep any
     // unspent credit for the next timer, subject to the same catch-up cap.
@@ -151,10 +154,17 @@ priv fn tick(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, mut pace: P
 }
 
 priv fn run_window(o: Options, mut s: StudioState, mut m: bc_runtime.DreamcastMachine)
-    needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks }
+    needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, AudioHost, MenuHost }
 {
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
+    let player = AudioPlayer.open()
+    defer player.close()
+    // Loading the guest already counted as a cut. Without this the first tick
+    // would be cleared and a boot chime would lose its attack.
+    player.follow(s)
+    if !player.is_live() { s.notify(.Info, "No audio output is available, so playback is silent") }
+    let menu_ready = false
     let pace = Pace {}
     s.playing = true
     while runner.next(mut s,
@@ -168,7 +178,7 @@ priv fn run_window(o: Options, mut s: StudioState, mut m: bc_runtime.DreamcastMa
         { _id, state, mut v => studio_view(mut v, state) },
         { mut state, move msg, mut _cmds =>
             match msg {
-                .Tick => tick(mut state, mut m, mut pace)
+                .Tick => tick(mut state, mut m, mut pace, player)
                 .Browse => {
                     browse(mut state, mut m)
                     pace = Pace {}
@@ -181,8 +191,10 @@ priv fn run_window(o: Options, mut s: StudioState, mut m: bc_runtime.DreamcastMa
                     update(mut state, mut m, move other)
                 }
             }
+            player.follow(state)
         })
     {
+        if !menu_ready { menu_ready = MenuHost.free_command_m() != 0u32 }
         if s.viewport.rev != s.viewport.uploaded {
             runner.with_window(ui.app.MAIN, { mut w => s.sync_viewport(mut w) })
         }
@@ -190,7 +202,7 @@ priv fn run_window(o: Options, mut s: StudioState, mut m: bc_runtime.DreamcastMa
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Live, std.tasks.PoolTasks, AudioHost, MenuHost } {
         let options = parse_options(arguments()) catch { err => {
             complain(err.text())
             std.sys.Stdio.eprintln(USAGE)

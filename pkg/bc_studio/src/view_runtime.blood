@@ -55,9 +55,12 @@ priv fn viewport_card(mut v: ui.View<Msg>, s: StudioState, stage_h: f32) {
         }
         display(mut v, s, stage_h)
         v.row("transport", ui.Box { gap: 8.0f32, align: .Center }) { mut v =>
-            action_button(mut v, "play", if s.playing { "pause.fill" } else { "play.fill" }, if s.playing { "Pause" } else { "Play" }, 118.0f32, .Primary, Msg.TogglePlay)
-            action_button(mut v, "step", "forward.frame.fill", "Step Frame", 128.0f32, .Quiet, Msg.StepFrame)
-            action_button(mut v, "reset", "arrow.counterclockwise", "Reset", 106.0f32, .Quiet, Msg.Reset)
+            action_button(mut v, "play", if s.playing { "pause.fill" } else { "play.fill" }, if s.playing { "Pause" } else { "Play" }, 88.0f32, .Primary, Msg.TogglePlay)
+            action_button(mut v, "step", "forward.frame.fill", "Step Frame", 104.0f32, .Quiet, Msg.StepFrame)
+            action_button(mut v, "reset", "arrow.counterclockwise", "Reset", 74.0f32, .Quiet, Msg.Reset)
+            // Muted takes the dark crimson key, so silence is never a mystery.
+            action_button(mut v, "sound", if s.muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" }, if s.muted { "Muted" } else { "Sound" }, 78.0f32,
+                if s.muted { .Tinted } else { .Quiet }, Msg.ToggleMute)
         }
     }
 }

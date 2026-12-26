@@ -20,6 +20,7 @@ blood build bc_studio.main --release -o /tmp/bc_studio
 | ⌘ Return | Play or pause |
 | ⌘ . | Step one frame |
 | ⌘ R | Reset the guest |
+| ⌘ M | Mute or unmute. Minimize moves to ⇧ ⌘ M |
 | ⌘ ↑, ⌘ ↓ | Previous or next function |
 | ⌘ O | Open a file |
 | ⌘ E | Export the native project |
@@ -27,6 +28,13 @@ blood build bc_studio.main --release -o /tmp/bc_studio
 Click the viewport to send keys to the pad in port A. The arrows drive both the
 D-pad and the analog stick. Return presses Start, and Z, X, A, S press the
 A, B, X, Y buttons.
+
+## Sound
+
+Live playback goes to the default macOS output at 48 kHz stereo. Pausing, stepping,
+resetting or opening another binary drops whatever is queued. A guest that runs
+below full speed leaves gaps, which fade to silence. `--headless-render`, the
+exports and the tests never open an audio device.
 
 ## Playing a GDI disc
 

@@ -26,6 +26,7 @@ pub enum Msg {
     TogglePlay
     StepFrame
     Reset
+    ToggleMute
     Select(u64)
     GoTo(u32)
     SelectBy(i64)
@@ -100,6 +101,11 @@ pub struct StudioState {
     /// Counts notices, so each one gets its own time on screen.
     pub notices: u64 = 0u64
     pub hover: Option<u32> = .None
+    pub muted: bool = false
+    /// Sound mixed by the last live tick, one frame period per guest frame.
+    pub sound: audio.Buffer = audio.Buffer { sample_rate: audio.SR, samples: [] }
+    /// Counts the times that queued sound became stale.
+    pub sound_cuts: u64 = 0u64
     /// Active-low controller buttons for port A.
     pub buttons: u16 = 0xFFFFu16
     pub export_root: str = "exports"
@@ -220,14 +226,15 @@ fn StudioState.tick_guest(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
     yield_at: u64 = 0xFFFF_FFFF_FFFF_FFFFu64)
     needs { std.sys.Fs, std.tasks.Tasks }
 {
-    if s.run_frames(mut m, count, yield_at) {
+    s.sound.samples.clear()
+    if s.run_frames(mut m, count, true, yield_at) {
         if s.needs_pixels(m, false) { m.render_parallel_into(mut s.viewport.rgba) }
     } else { s.telemetry(m) }
 }
 
-/// Runs up to count guest frames and shows the last one.
+/// Runs up to count guest frames without sound and shows the last one.
 pub fn StudioState.advance(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, count: u64) needs { std.sys.Fs } {
-    if s.run_frames(mut m, count) { s.refresh(m, false) } else { s.telemetry(m) }
+    if s.run_frames(mut m, count, false) { s.refresh(m, false) } else { s.telemetry(m) }
 }
 
 // The keyboard has one set of arrows. Keep the digital buttons for menus
@@ -242,7 +249,9 @@ fn studio_pad(buttons: u16) -> bc_core.PadState {
     }
 }
 
-fn StudioState.run_frames(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, count: u64,
+// Every completed frame advances the mixer by its own period, heard or not,
+// so voices end on time and a note that lives for one frame is not lost.
+fn StudioState.run_frames(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, count: u64, audible: bool,
     yield_at: u64 = 0xFFFF_FFFF_FFFF_FFFFu64) -> bool needs { std.sys.Fs }
 {
     m.set_pad(0u8, studio_pad(s.buttons))
@@ -263,6 +272,8 @@ fn StudioState.run_frames(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
             _ => {
                 presented = presented || m.presented
                 s.frame = s.frame + 1u64
+                let sound = m.mix_audio_frames(audio.SR.to_u64() / m.frame_hz())
+                if audible { s.sound.samples.append_copy(sound.samples) }
                 continue
             }
         }
@@ -271,8 +282,15 @@ fn StudioState.run_frames(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
     presented
 }
 
+// Whatever is queued belongs to a moment the guest has left.
+fn StudioState.cut_sound(mut s: StudioState) {
+    s.sound.samples.clear()
+    s.sound_cuts = s.sound_cuts + 1u64
+}
+
 fn StudioState.stop_with(mut s: StudioState, move reason: str) {
     s.playing = false
+    s.cut_sound()
     s.notify(.Failure, "$reason. Press Play to restart or open another image.")
     s.fault = .Some(move reason)
 }
@@ -288,6 +306,7 @@ fn StudioState.reboot(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) {
     s.frame = 0u64
     s.measured_fps = 0u64
     s.fault = .None
+    s.cut_sound()
     m.load_binary(s.program.image) catch {
         trap => {
             s.stop_with(trap_text(trap))
@@ -318,6 +337,7 @@ pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, 
         }
     }
     m.attach_disc(move disc)
+    s.cut_sound()
     s.program = move program
     s.frame = 0u64
     s.measured_fps = 0u64
@@ -350,15 +370,18 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
             }
             s.playing = !s.playing && s.fault is .None
             s.measured_fps = 0u64
+            if !s.playing { s.cut_sound() }
         }
         .StepFrame => {
             s.playing = false
+            s.cut_sound()
             if s.fault is .None { s.advance(mut m, 1u64) }
         }
         .Reset => {
             s.reboot(mut m)
             if s.fault is .None { s.notify(.Info, "Guest reset") }
         }
+        .ToggleMute => s.muted = !s.muted
         .Select(index) => s.select(index, m)
         .GoTo(addr) => if s.program.function_at(addr) is .Some(index) { s.select(index, m) }
         .SelectBy(by) => {

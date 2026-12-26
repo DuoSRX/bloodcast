@@ -8,6 +8,7 @@ priv fn shortcuts(mut v: ui.View<Msg>) {
     v.key(.Enter, COMMAND, Msg.TogglePlay)
     v.key(.Char { ch: 46u32 }, COMMAND, Msg.StepFrame)
     v.key(.Char { ch: 114u32 }, COMMAND, Msg.Reset)
+    v.key(.Char { ch: 109u32 }, COMMAND, Msg.ToggleMute)
     v.key(.Char { ch: 101u32 }, COMMAND, Msg.Export(.Native))
     v.key(.Char { ch: 111u32 }, COMMAND, Msg.Browse)
     v.key(.Up, COMMAND, Msg.SelectBy(-1i64))
@@ -56,6 +57,7 @@ priv fn status_bar(mut v: ui.View<Msg>, s: StudioState) {
         gap(mut v, "space")
         hint(mut v, "play", "⌘ Return", "play or pause")
         hint(mut v, "step", "⌘ .", "step frame")
+        hint(mut v, "mute", "⌘ M", if s.muted { "unmute" } else { "mute" })
         hint(mut v, "walk", "⌘ ↑ ↓", "change function")
         hint(mut v, "open", "⌘ O", "open")
     }
