@@ -609,3 +609,25 @@ test "headless studio frame is a full, live PNG" {
         assert inside > 2000u64 && outside == 0u64
     }
 }
+
+test "unchanged presentations and partial ticks keep the uploaded viewport" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        let initial = s.viewport.rev
+        s.advance(mut m, 0u64)
+        assert s.viewport.rev == initial
+        provide { bc_runtime.Pvr.Live(m.rt) } { bc_core.Pvr.present_frame() }
+        s.advance(mut m, 1u64)
+        assert m.presented && s.frame == 1u64 && s.cpu.cycles > 0u64 && s.viewport.rev == initial
+        provide { bc_runtime.Pvr.Live(m.rt) } {
+            bc_core.Pvr.reg_write(bc_runtime.PVR_BKG_COLOR, 0x00AA_4400u32)?
+            bc_core.Pvr.present_frame()
+        }
+        s.advance(mut m, 1u64)
+        assert s.viewport.rev == initial + 1u64 && s.viewport.rgba[0] == 0xAAu8
+        update(mut s, mut m, Msg.Reset)
+        assert s.viewport.rev == initial + 2u64 && s.frame == 0u64
+    }
+}

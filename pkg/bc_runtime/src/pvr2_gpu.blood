@@ -78,9 +78,18 @@ priv fn background(p: PvrState) -> u32 {
     rgba(argb(rgb | 0xFF00_0000u32))
 }
 
+// Expand 5:5:5 / 5:6:5 directly into the little-endian RGBA target.
+priv fn opaque16(word: u32, format: u32) -> u32 {
+    let r = (word >> (10u32 + format)) & 31u32
+    let g = (word >> 5u32) & (31u32 + format * 32u32)
+    let b = word & 31u32
+    let green = if format == 1u32 { (g << 2u32) | (g >> 4u32) } else { (g << 3u32) | (g >> 2u32) }
+    0xFF00_0000u32 | (b << 19u32) | ((b >> 2u32) << 16u32) | (green << 8u32) | (r << 3u32) | (r >> 2u32)
+}
+
 fn display_pixel(vram: [u8], at: u32, format: u32) -> u32 {
     if format <= 1u32 {
-        return rgba(decode16(tex16(vram, at), format)) | 0xFF00_0000u32
+        return opaque16(tex16(vram, at), format)
     }
     let b = vram[(at & bc_core.VRAM_MASK).to_u64()].to_u32()
     let g = vram[((at + 1u32) & bc_core.VRAM_MASK).to_u64()].to_u32()
@@ -117,6 +126,14 @@ priv fn scanout(p: PvrState, size: FrameSize, mut pixels: Vec<u8>) {
             let field = if (sy & 1u32) != 0u32 { other } else { base }
             field + (sy / 2u32) * pitch
         } else { base + sy * pitch }
+        if format <= 1u32 && width == 640u32 * size.scale {
+            let at = dst + left.to_u64() * 4u64
+            for x in 0u32..width {
+                let pixel = opaque16(tex16(p.vram, start + x * 2u32), format)
+                std.bytes.store_u32_le_slice(mut pixels, at + x.to_u64() * 4u64, pixel)
+            }
+            continue
+        }
         for x in 0u32..(640u32 * size.scale) {
             let sx = (x * width) / (640u32 * size.scale)
             let color = display_pixel(p.vram, start + sx * bpp, format)
@@ -132,17 +149,17 @@ priv fn mix3(a: Color, b: Color, c: Color, u: f32, v: f32, w: f32) -> Color {
     }
 }
 
-priv fn shade(t: Triangle, p: PvrState, u: f32, v: f32, w: f32) -> Color {
+priv fn shade(t: Triangle, p: PvrState, texture: Sampler, u: f32, v: f32, w: f32) -> Color {
     let base = t.c.color
     let offset = t.c.offset
     let mat = t.mat
     if (mat.pcw & 2u32) != 0u32 {
         base = mix3(t.a.color, t.b.color, t.c.color, u, v, w)
-        offset = mix3(t.a.offset, t.b.offset, t.c.offset, u, v, w)
+        if (mat.pcw & 4u32) != 0u32 { offset = mix3(t.a.offset, t.b.offset, t.c.offset, u, v, w) }
     }
     if (mat.tsp & 0x100000u32) == 0u32 { base.a = 1.0f32 }
     if (mat.pcw & 8u32) != 0u32 {
-        let tex = sample_texture(p, mat, t.a.u * u + t.b.u * v + t.c.u * w, t.a.v * u + t.b.v * v + t.c.v * w)
+        let tex = texture.sample(p, t.a.u * u + t.b.u * v + t.c.u * w, t.a.v * u + t.b.v * v + t.c.v * w)
         if (mat.tsp & 0x80000u32) != 0u32 { tex.a = 1.0f32 }
         match (mat.tsp >> 6u32) & 3u32 {
             0u32 => base = tex
@@ -175,10 +192,18 @@ priv fn factor(code: u32, other: f32, src_a: f32, dst_a: f32) -> f32 {
 priv fn blend(src: Color, dst: u32, tsp: u32) -> Color {
     let sa = tsp >> 29u32
     let da = (tsp >> 26u32) & 7u32
+    // Only these factors reduce to replacement for alpha one. Additive
+    // and destination-dependent translucent materials still need dst.
+    if src.a == 1.0f32 && (sa == 1u32 || sa == 4u32) && (da == 0u32 || da == 5u32) { return src }
     let a = byte_unit(dst >> 24u32)
     let r = byte_unit(dst)
     let g = byte_unit(dst >> 8u32)
     let b = byte_unit(dst >> 16u32)
+    if sa == 4u32 && da == 5u32 {
+        let inv = 1.0f32 - src.a
+        return Color { r: src.r * src.a + r * inv, g: src.g * src.a + g * inv,
+            b: src.b * src.a + b * inv, a: src.a + a * inv }
+    }
     Color {
         r: src.r * factor(sa, r, src.a, a) + r * factor(da, src.r, src.a, a),
         g: src.g * factor(sa, g, src.a, a) + g * factor(da, src.g, src.a, a),
@@ -234,6 +259,35 @@ priv fn Edge.outside(e: Edge, d: f32) -> bool { d < 0.0f32 || (d == 0.0f32 && !e
 priv fn min3(a: f32, b: f32, c: f32) -> f32 { std.f32.min(a, std.f32.min(b, c)) }
 priv fn max3(a: f32, b: f32, c: f32) -> f32 { std.f32.max(a, std.f32.max(b, c)) }
 
+// In this range, integer vertices and pixel centers (down to 1/8)
+// keep both cross products and their difference within 24 significant
+// bits. Step these edges exactly. Subpixel vertices use the canonical
+// shared anchor so adjacent triangles agree at ties.
+priv fn on_grid(v: Vertex) -> bool {
+    v.x >= -128.0f32 && v.x <= 896.0f32 && v.y >= -128.0f32 && v.y <= 896.0f32 &&
+        v.x == std.f32.trunc(v.x) && v.y == std.f32.trunc(v.y)
+}
+
+// Flat white, opaque RGB sprites with unit UV gradients sample exactly
+// one texel per pixel. Clipping, depth and wireframe still use the ISP.
+priv fn unit_sprite(t: Triangle, tex: Sampler, scale: u32, grid: bool) -> bool {
+    if !grid || scale != 1u32 || t.mat.list != 0u32 || (t.mat.pcw & 14u32) != 8u32 ||
+        tex.format != 1u32 || tex.vq || tex.level != 0u32 || tex.pitch != 0u32 ||
+        (t.mat.tsp & 0x100000u32) != 0u32 { return false }
+    let c = t.c.color
+    if c.r != 1.0f32 || c.g != 1.0f32 || c.b != 1.0f32 { return false }
+    let w = tex.width.to_f32()
+    let h = tex.height.to_f32()
+    let left = min3(t.a.x, t.b.x, t.c.x)
+    let top = min3(t.a.y, t.b.y, t.c.y)
+    if t.a.z < 0.000001f32 || t.a.z > 1000000.0f32 { return false }
+    for v in [t.a, t.b, t.c] {
+        if v.z != t.a.z || v.u * w != v.x - left || v.v * h != v.y - top ||
+            (v.u != 0.0f32 && v.u != 1.0f32) || (v.v != 0.0f32 && v.v != 1.0f32) { return false }
+    }
+    true
+}
+
 priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
     mut depth: [f32], mut pixels: [u8], mut shadows: [u8], mut fill: u64)
 {
@@ -260,13 +314,35 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
     fill = fill - cost
     let reference = byte_unit(p.reg(0x11Cu32))
     let inv_area = sign / area
+    let tex = sampler(p, t.mat)
+    let flat = t.mat.list == 0u32 && (t.mat.pcw & 10u32) == 0u32
+    let solid = if flat { rgba(shade(t, p, tex, 0.0f32, 0.0f32, 1.0f32)) } else { 0u32 }
+    let grid = on_grid(a) && on_grid(b) && on_grid(c)
+    let sprite = unit_sprite(t, tex, size.scale, grid)
+    let left = min3(a.x, b.x, c.x)
+    let top = min3(a.y, b.y, c.y)
+    let step = 1.0f32 / scale
+    let first_x = (x0.to_f32() + 0.5f32) * step - pad
+    let first_y = (y0.to_f32() + 0.5f32) * step
+    let row_a = ea.eval(first_x, first_y)
+    let row_b = eb.eval(first_x, first_y)
+    let row_c = ec.eval(first_x, first_y)
     for row in y0..y1 {
-        let y = (row.to_f32() + 0.5f32) / scale
+        let y = (row.to_f32() + 0.5f32) * step
+        let next_a = row_a
+        let next_b = row_b
+        let next_c = row_c
+        row_a = row_a + ea.dx * step
+        row_b = row_b + eb.dx * step
+        row_c = row_c + ec.dx * step
         for col in x0..x1 {
-            let x = (col.to_f32() + 0.5f32) / scale - pad
-            let da = ea.eval(x, y)
-            let db = eb.eval(x, y)
-            let dc = ec.eval(x, y)
+            let x = (col.to_f32() + 0.5f32) * step - pad
+            let da = if grid { next_a } else { ea.eval(x, y) }
+            let db = if grid { next_b } else { eb.eval(x, y) }
+            let dc = if grid { next_c } else { ec.eval(x, y) }
+            next_a = next_a - ea.dy * step
+            next_b = next_b - eb.dy * step
+            next_c = next_c - ec.dy * step
             if ea.outside(da) || eb.outside(db) || ec.outside(dc) || clipped(t.mat, x, y) { continue }
             let index = (row * size.width + col).to_u64()
             let u = da * inv_area * a.z
@@ -281,15 +357,21 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
                 continue
             }
             if !depth_pass(t.mat.isp >> 29u32, z, depth[index]) { continue }
-            let color = shade(t, p, u / z, v / z, w / z)
-            if t.mat.list == 4u32 && color.a < reference { continue }
-            if shadows.len() > 0u64 { shadows[index] = ((t.mat.pcw >> 7u32) & 1u32).to_u8() }
             let at = index * 4u64
-            if t.mat.list == 2u32 {
-                color = blend(color, std.bytes.load_u32_le(pixels, at), t.mat.tsp)
+            let pixel = solid
+            if sprite {
+                let pos = tex.column(p, (x - left).to_i32()) + tex.row(p, (y - top).to_i32())
+                pixel = opaque16(tex16(p.vram, tex.base + pos * 2u32), 1u32)
+            } else if !flat {
+                let color = shade(t, p, tex, u / z, v / z, w / z)
+                if t.mat.list == 4u32 && color.a < reference { continue }
+                if t.mat.list == 2u32 {
+                    color = blend(color, std.bytes.load_u32_le(pixels, at), t.mat.tsp)
+                }
+                pixel = rgba(color)
             }
+            if shadows.len() > 0u64 { shadows[index] = ((t.mat.pcw >> 7u32) & 1u32).to_u8() }
             if (t.mat.isp & 0x0400_0000u32) == 0u32 { depth[index] = z }
-            let pixel = rgba(color)
             if wireframe && (da <= ea.thickness || db <= eb.thickness || dc <= ec.thickness) {
                 pixel = if area > 0.0f32 { 0xFF3C_14DCu32 } else { 0xFFFF_FF00u32 }
             }

@@ -64,6 +64,7 @@ pub struct Viewport {
     pub w: u32 = 0u32
     pub h: u32 = 0u32
     pub image: ui.ImageId = ui.ImageId.none()
+    source: u64 = 0u64
     pub rev: u64 = 0u64
     pub uploaded: u64 = 0u64
 }
@@ -189,8 +190,11 @@ pub fn StudioState.notify(mut s: StudioState, tone: NoticeTone, move text: str) 
 }
 
 // Pulls registers, console and pixels out of the machine for display.
-fn StudioState.refresh(mut s: StudioState, m: bc_runtime.DreamcastMachine) {
+fn StudioState.refresh(mut s: StudioState, m: bc_runtime.DreamcastMachine, force: bool = true) {
     s.telemetry(m)
+    let revision = m.video_revision()
+    if !force && revision == s.viewport.source { return }
+    s.viewport.source = revision
     m.render_into(mut s.viewport.rgba)
     let size = bc_runtime.frame_size(m.enhancements)
     s.viewport.w = size.width
@@ -213,20 +217,25 @@ fn StudioState.tick_guest(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
     let start = std.perf.now_ns()
     let frame = s.frame
     m.set_pad(0u8, bc_core.PadState { buttons: s.buttons })
+    let presented = false
     while s.frame - frame < count {
-        if !s.run_slice(mut m, 100000u64) || std.perf.now_ns() - start >= 12000000u64 { break }
+        if !s.run_slice(mut m, 100000u64) { break }
+        presented = presented || m.presented
+        if std.perf.now_ns() - start >= 12000000u64 { break }
     }
-    if frame == s.frame && s.fault is .None { s.telemetry(m) } else { s.refresh(m) }
+    if presented { s.refresh(m, false) } else { s.telemetry(m) }
 }
 
 /// Runs up to `count` guest frames and shows the last one. A fast host asks
 /// for one. A slow renderer asks for more so the guest keeps real time.
 pub fn StudioState.advance(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, count: u64) needs { std.sys.Fs } {
     m.set_pad(0u8, bc_core.PadState { buttons: s.buttons })
+    let presented = false
     for _ in 0u64..count {
         if !s.run_slice(mut m, 3333334u64) { break }
+        presented = presented || m.presented
     }
-    s.refresh(m)
+    if presented { s.refresh(m, false) } else { s.telemetry(m) }
 }
 
 // False once the guest cannot go on.

@@ -88,41 +88,86 @@ priv fn Material.height(mat: Material) -> u32 {
     if mat.mipmapped() { mat.width() } else { 8u32 << (mat.tsp & 7u32) }
 }
 
-priv fn texel(p: PvrState, mat: Material, tx: i32, ty: i32) -> Color {
-    let format = (mat.tcw >> 27u32) & 7u32
-    let linear = mat.linear()
-    let mipmap = mat.mipmapped()
-    let w = mat.width()
-    let h = mat.height()
-    let x = wrap_texel(tx, w, (mat.tsp & 0x10000u32) != 0u32, (mat.tsp & 0x40000u32) != 0u32)
-    let y = wrap_texel(ty, h, (mat.tsp & 0x8000u32) != 0u32, (mat.tsp & 0x20000u32) != 0u32)
-    let base = (mat.tcw & 0x000F_FFFFu32) * 8u32
-    let pitch = (p.reg(0xE4u32) & 31u32) * 32u32
-    let strided = linear && (mat.tcw & 0x0200_0000u32) != 0u32 && pitch != 0u32
-    let pos = texel_index(x, y, if strided { pitch } else { w }, h, linear)
-    if mipmap { pos = pos + 3u32 + mip_offset(w) }
-    if mat.paletted() {
-        let four = format == 5u32
-        let at = base + if four { pos >> 1u32 } else { pos }
+// Decode the material once per triangle. Cache only address arithmetic:
+// every fetch observes the current VRAM, including DMA and palette changes.
+@derive(Copy)
+struct Sampler {
+    tsp: u32
+    tcw: u32
+    base: u32
+    format: u32
+    width: u32
+    height: u32
+    pitch: u32
+    side: u32
+    level: u32
+    vq: bool
+    paletted: bool
+}
+
+fn sampler(p: PvrState, mat: Material) -> Sampler {
+    let width = mat.width()
+    let height = mat.height()
+    let pitch = 0u32
+    if mat.linear() {
+        pitch = (p.reg(0xE4u32) & 31u32) * 32u32
+        if (mat.tcw & 0x0200_0000u32) == 0u32 || pitch == 0u32 { pitch = width }
+    }
+    let vq = !mat.paletted() && (mat.tcw & 0x4000_0000u32) != 0u32
+    let level = if !mat.mipmapped() { 0u32 } else if vq { 1u32 + mip_offset(width / 2u32) }
+        else { 3u32 + mip_offset(width) }
+    Sampler { tsp: mat.tsp, tcw: mat.tcw, base: (mat.tcw & 0x000F_FFFFu32) * 8u32,
+        format: (mat.tcw >> 27u32) & 7u32, width, height, pitch, side: std.num.min(width, height),
+        level, vq, paletted: mat.paletted() }
+}
+
+// The upper coordinate bits select a square, the remaining bits select
+// a Morton address within that square. Bilinear taps share each axis.
+fn Sampler.column(s: Sampler, p: PvrState, tx: i32) -> u32 {
+    let x = wrap_texel(tx, s.width, (s.tsp & 0x10000u32) != 0u32, (s.tsp & 0x40000u32) != 0u32)
+    if s.pitch != 0u32 { return if s.vq { x * 2u32 } else { x } }
+    let low = x & (s.side - 1u32)
+    (x - low) * s.side + (p.morton[low.to_u64()] << 1u32)
+}
+
+fn Sampler.row(s: Sampler, p: PvrState, ty: i32) -> u32 {
+    let y = wrap_texel(ty, s.height, (s.tsp & 0x8000u32) != 0u32, (s.tsp & 0x20000u32) != 0u32)
+    if s.pitch != 0u32 {
+        // Linear VQ uses the texture width, regardless of stride selection.
+        if s.vq { return (y >> 1u32) * s.width * 2u32 + (y & 1u32) }
+        return y * s.pitch
+    }
+    let low = y & (s.side - 1u32)
+    (y - low) * s.side + p.morton[low.to_u64()]
+}
+
+priv fn Sampler.tap(s: Sampler, p: PvrState, col: u32, row: u32) -> Color {
+    let pos = col + row
+    if s.paletted {
+        pos = pos + s.level
+        let four = s.format == 5u32
+        let at = s.base + if four { pos >> 1u32 } else { pos }
         let code = p.vram[(at & bc_core.VRAM_MASK).to_u64()].to_u32()
-        if four { code = ((code >> ((pos & 1u32) * 4u32)) & 15u32) | (((mat.tcw >> 21u32) & 63u32) << 4u32) }
-        else { code = code | (((mat.tcw >> 25u32) & 3u32) << 8u32) }
+        if four { code = ((code >> ((pos & 1u32) * 4u32)) & 15u32) | (((s.tcw >> 21u32) & 63u32) << 4u32) }
+        else { code = code | (((s.tcw >> 25u32) & 3u32) << 8u32) }
         return palette(p, code)
     }
-    let step = if linear { 2u32 } else { 4u32 }
-    if (mat.tcw & 0x4000_0000u32) != 0u32 {
-        let index = texel_index(x >> 1u32, y >> 1u32, w / 2u32, h / 2u32, linear)
-        if mipmap { index = index + 1u32 + mip_offset(w / 2u32) }
-        let code = p.vram[((base + 2048u32 + index) & bc_core.VRAM_MASK).to_u64()]
-        pos = code.to_u32() * 4u32 + (x & 1u32) * 2u32 + (y & 1u32)
-        step = 4u32
+    if s.vq {
+        // In Morton order the two low bits are the codebook sub-texel.
+        let index = s.base + 2048u32 + s.level + (pos >> 2u32)
+        let code = p.vram[(index & bc_core.VRAM_MASK).to_u64()]
+        pos = code.to_u32() * 4u32 + (pos & 3u32)
+    } else { pos = pos + s.level }
+    let at = s.base + pos * 2u32
+    if s.format == 3u32 {
+        if s.pitch != 0u32 && !s.vq {
+            let pair = std.bytes.load_u32_le(p.vram, (at & 0x7F_FFFCu32).to_u64())
+            return yuv422(pair & 65535u32, pair >> 16u32, (col & 1u32) != 0u32)
+        }
+        let start = at - (col & 2u32) * 2u32
+        return yuv422(tex16(p.vram, start), tex16(p.vram, start + 4u32), (col & 2u32) != 0u32)
     }
-    let at = base + pos * 2u32
-    if format == 3u32 {
-        let start = at - (x & 1u32) * step
-        return yuv422(tex16(p.vram, start), tex16(p.vram, start + step), (x & 1u32) != 0u32)
-    }
-    decode16(tex16(p.vram, at), format)
+    decode16(tex16(p.vram, at), s.format)
 }
 
 priv fn lerp_color(a: Color, b: Color, t: f32) -> Color {
@@ -137,19 +182,27 @@ priv fn tex_coord(value: f32) -> f32 {
 }
 
 fn sample_texture(p: PvrState, mat: Material, u: f32, v: f32) -> Color {
-    let x = tex_coord(u) * mat.width().to_f32()
-    let y = tex_coord(v) * mat.height().to_f32()
-    if (mat.tsp & 0x6000u32) == 0u32 {
-        return texel(p, mat, std.f32.floor(x).to_i32(), std.f32.floor(y).to_i32())
+    sampler(p, mat).sample(p, u, v)
+}
+
+fn Sampler.sample(s: Sampler, p: PvrState, u: f32, v: f32) -> Color {
+    let x = tex_coord(u) * s.width.to_f32()
+    let y = tex_coord(v) * s.height.to_f32()
+    if (s.tsp & 0x6000u32) == 0u32 {
+        return s.tap(p, s.column(p, std.f32.floor(x).to_i32()), s.row(p, std.f32.floor(y).to_i32()))
     }
-    // Fetch on either side of the texel center. Each tap applies wrapping,
-    // mirroring and clamping independently, including at the texture seam.
     let left = std.f32.floor(x - 0.5f32)
     let top = std.f32.floor(y - 0.5f32)
     let fx = x - 0.5f32 - left
-    let a = left.to_i32()
-    let b = top.to_i32()
-    let upper = lerp_color(texel(p, mat, a, b), texel(p, mat, a + 1i32, b), fx)
-    let lower = lerp_color(texel(p, mat, a, b + 1i32), texel(p, mat, a + 1i32, b + 1i32), fx)
-    lerp_color(upper, lower, y - 0.5f32 - top)
+    let fy = y - 0.5f32 - top
+    let x0 = s.column(p, left.to_i32())
+    let y0 = s.row(p, top.to_i32())
+    let a = s.tap(p, x0, y0)
+    if fx == 0.0f32 && fy == 0.0f32 { return a }
+    let x1 = s.column(p, left.to_i32() + 1i32)
+    let upper = lerp_color(a, s.tap(p, x1, y0), fx)
+    if fy == 0.0f32 { return upper }
+    let y1 = s.row(p, top.to_i32() + 1i32)
+    let lower = lerp_color(s.tap(p, x0, y1), s.tap(p, x1, y1), fx)
+    lerp_color(upper, lower, fy)
 }

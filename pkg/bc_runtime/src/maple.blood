@@ -86,6 +86,7 @@ pub layer Input.Live(rt: view Runtime): bc_core.Input {
     }
 
     fn maple_dma(mut ram: bc_core.GuestRam, dma_addr: u32) fails { bc_core.GuestTrap } {
+        rt.invalidate()
         let pads = rt.access({ mut s => s.pads })
         defer rt.access({ mut s => s.store(bc_core.HOLLY_SB_MDST, 0u32) })
         let done = maple_chain(mut ram, dma_addr, pads)?

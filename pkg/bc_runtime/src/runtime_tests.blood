@@ -454,3 +454,47 @@ test "GPU host accepts opaque and translucent pipelines and releases shader hand
         assert gpu.SimGpuTape.live_shaders() == 0u64
     }
 }
+
+test "slices synchronize timer writes, reads and underflow with single-step retirement" {
+    let base = bc_core.DC_DEFAULT_ENTRY_PC
+    let reference = bc_core.CpuState.new(base)
+    for fast in [false, true] {
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.cpu.set_sr(bc_core.SR_MD)
+        m.cpu.vbr = 0x8C00_0000u32
+        m.cpu.r[0] = 1u32
+        m.cpu.r[1] = TSTR
+        m.cpu.r[2] = 0xFFD8_000Cu32
+        for i in 0u32..100u32 { m.ram.write_ram_u16(base + 2u32 * i, 9u16)? }
+        m.ram.write_ram_u16(base + 60u32, 0x2100u16)? // start TMU0 on cycle 31
+        m.ram.write_ram_u16(base + 90u32, 0x6822u16)? // TCNT seen before first prescaler tick
+        m.ram.write_ram_u16(base + 92u32, 0x6922u16)? // and after
+        m.ram.write_ram_u16(0x600u32, 0x001Bu16)?
+        provide { Bus.Live(m.rt) } {
+            bc_core.Bus.write16(IPRA, 0x9000u16)?
+            bc_core.Bus.write32(0xFFD8_000Cu32, 1u32)?
+            bc_core.Bus.write16(0xFFD8_0010u32, 0x20u16)?
+        }
+        let exit = if fast { m.step_frame(100u64)? } else {
+            m.step_frame_with(100u64, { mut cpu, mut _ram, _rt => bc_core.StepExit.FallbackInterp { pc: cpu.pc } })?
+        }
+        assert exit is .Halt && m.cpu.cycles == 63u64 && m.cpu.spc == base + 124u32
+        assert m.cpu.r[8] == 1u32 && m.cpu.r[9] == 0u32
+        if fast { assert m.cpu == reference } else { reference = m.cpu.clone() }
+    }
+}
+
+test "STARTRENDER in a delayed call presents before the destination executes" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    let base = m.cpu.pc
+    m.cpu.r[1] = START
+    for i in 0u32..32u32 { m.ram.write_ram_u16(base + 2u32 * i, 9u16)? }
+    m.ram.write_ram_u16(base + 64u32, 0xB001u16)?
+    m.ram.write_ram_u16(base + 66u32, 0x2102u16)?
+    m.ram.write_ram_u16(base + 70u32, 0xE203u16)?
+    let exit = m.step_frame(500u64)?
+    assert m.presented && exit == bc_core.StepExit.Call { target: base + 70u32, ret_pc: base + 68u32 }
+    assert m.cpu.pc == base + 70u32 && m.cpu.r[2] == 0u32 && m.cpu.cycles == 34u64
+}

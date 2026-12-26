@@ -65,7 +65,9 @@ struct TileAccelerator {
 
 pub struct PvrState {
     pub vram: Vec<u8>
+    revision: u64 = 0u64
     regs: Vec<u32>
+    morton: Vec<u32>
     line: u32 = 0u32
     ta: TileAccelerator = TileAccelerator {}
     scene: Vec<Triangle> = []
@@ -73,7 +75,8 @@ pub struct PvrState {
 }
 
 pub fn PvrState.new() -> PvrState {
-    let p = PvrState { vram: std.Vec.filled(8388608u64, 0u8), regs: std.Vec.filled(2048u64, 0u32) }
+    let p = PvrState { vram: std.Vec.filled(8388608u64, 0u8), regs: std.Vec.filled(2048u64, 0u32), morton: [] }
+    for i in 0u32..1024u32 { p.morton.push(twiddle(0u32, i)) }
     p.set(PVR_ID, 0x17FD_11DBu32)
     p.set(PVR_REVISION, 0x11u32)
     p.set(PVR_SPG_LOAD, (524u32 << 16u32) | 857u32)
@@ -82,6 +85,10 @@ pub fn PvrState.new() -> PvrState {
     p.set(0x11Cu32, 128u32) // punch-through alpha reference
     p
 }
+
+// A VBlank may present the very same pixels. Track changes to the scene,
+// display registers, palette and backing memory independently of timing.
+fn PvrState.changed(mut p: PvrState) { p.revision = p.revision.wrapping_add(1u64) }
 
 fn PvrState.set(mut p: PvrState, offset: u32, val: u32) { p.regs[((offset & 8191u32) >> 2u32).to_u64()] = val }
 fn PvrState.reg(p: PvrState, offset: u32) -> u32 { p.regs[((offset & 8191u32) >> 2u32).to_u64()] }
@@ -103,14 +110,22 @@ fn RuntimeState.pvr_write(mut s: RuntimeState, offset: u32, val: u32) {
         std.mem.swap(mut s.pvr.scene, mut s.pvr.ta.triangles)
         s.pvr.ta.triangles.clear()
         s.pvr.rendered = true
+        s.pvr.changed()
         s.presented = true
         s.raise_irq(7u32)
         return
     }
-    if key == PVR_FB_R_CTRL { s.pvr.rendered = false }
+    if key == PVR_FB_R_CTRL && s.pvr.rendered {
+        s.pvr.changed()
+        s.pvr.rendered = false
+    }
     let shift = (offset & 3u32) * 8u32
     let old = s.pvr.reg(key)
-    s.pvr.set(key, (old & ((1u32 << shift) - 1u32)) | (val << shift))
+    let value = (old & ((1u32 << shift) - 1u32)) | (val << shift)
+    if value != old {
+        s.pvr.set(key, value)
+        if key >= 0x1000u32 || key <= 0x11Cu32 { s.pvr.changed() }
+    }
 }
 
 pub layer Pvr.Live(rt: view Runtime): bc_core.Pvr {
@@ -123,15 +138,27 @@ pub layer Pvr.Live(rt: view Runtime): bc_core.Pvr {
             value
         })
     }
-    fn reg_write(offset: u32, val: u32) { rt.access({ mut s => s.pvr_write(offset, val) }) }
+    fn reg_write(offset: u32, val: u32) {
+        rt.invalidate()
+        rt.access({ mut s => s.pvr_write(offset, val) })
+    }
     fn vram_read32(offset: u32) -> u32 {
         rt.access({ mut s => std.bytes.load_u32_le(s.pvr.vram, (offset & 0x7F_FFFCu32).to_u64()) })
     }
     fn vram_write32(offset: u32, val: u32) {
-        rt.access({ mut s => std.bytes.store_u32_le_slice(mut s.pvr.vram, (offset & 0x7F_FFFCu32).to_u64(), val) })
+        rt.access({ mut s =>
+            s.pvr.changed()
+            std.bytes.store_u32_le_slice(mut s.pvr.vram, (offset & 0x7F_FFFCu32).to_u64(), val)
+        })
     }
-    fn ta_submit_32(words: [u32; 8]) { rt.access({ mut s => s.submit(words) }) }
-    fn present_frame() { rt.access({ mut s => s.presented = true }) }
+    fn ta_submit_32(words: [u32; 8]) {
+        rt.invalidate()
+        rt.access({ mut s => s.submit(words) })
+    }
+    fn present_frame() {
+        rt.invalidate()
+        rt.access({ mut s => s.presented = true })
+    }
 }
 
 fn byte_unit(bits: u32) -> f32 { (bits & 255u32).to_f32() / 255.0f32 }

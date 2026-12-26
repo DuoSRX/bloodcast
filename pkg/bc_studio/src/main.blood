@@ -2,7 +2,7 @@ namespace bc_studio
 
 // Renders and window ticks may take longer than one guest frame. Catching up
 // beyond this many frames would only make the next one later still.
-priv const MAX_CATCH_UP: u64 = 12u64
+priv const MAX_CATCH_UP: u64 = 1u64
 
 priv fn arguments() -> Vec<str> needs { std.sys.Env } {
     let args: Vec<str> = []

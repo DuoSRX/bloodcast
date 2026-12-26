@@ -32,6 +32,15 @@ pub struct RuntimeState {
     pub pvr: PvrState
     pub aica: Aica
     pads: [bc_core.PadState; 4] = [bc_core.PadState {}; 4]
+    // Dense register windows share storage between MMIO and the scheduler.
+    // Only the remaining sparse, cold registers need a map.
+    irq: [u32; 15] = [0u32; 15]
+    c2: [u32; 3] = [0u32; 3]
+    dmac2: [u32; 4] = [0u32; 4]
+    ipra: u32 = 0u32
+    intevt: u32 = 0u32
+    tstr: u32 = 0u32
+    tmu: [u32; 9] = [0u32; 9]
     registers: std.Map<u32, u32>
     serial: Vec<u8> = []
     head: u64 = 0u64
@@ -57,15 +66,17 @@ fn RuntimeState.new() -> RuntimeState {
 }
 
 pub linear struct Runtime {
+    // Live services can also be called between execution slices.
+    dirty: std.sync.Atomic<u32>
     cell: std.sync.Shared<std.sync.Mutex<RuntimeState>>
 }
 
 pub fn Runtime.new() -> Runtime {
-    Runtime { cell: std.sync.Shared.new_mutex(RuntimeState.new()) }
+    Runtime { dirty: std.sync.Atomic.new(0u32), cell: std.sync.Shared.new_mutex(RuntimeState.new()) }
 }
 
 pub fn Runtime.release(move rt: Runtime) {
-    let Runtime { cell } = move rt
+    let Runtime { cell, .. } = move rt
     cell.release_mutex()
 }
 
@@ -79,18 +90,40 @@ fn Runtime.access<T>(rt: Runtime, body: |mut RuntimeState| -> T from { body }) -
 }
 
 fn RuntimeState.store(mut s: RuntimeState, addr: u32, value: u32) {
-    s.registers.insert(addr, value)
-    if (addr >= SB_ISTNRM && addr <= SB_IML6NRM + 8u32) || addr == IPRA ||
-        addr == 0xFFD8_0010u32 || addr == 0xFFD8_001Cu32 || addr == 0xFFD8_0028u32 {
+    if addr >= SB_ISTNRM && addr <= SB_IML6NRM + 8u32 {
+        s.irq[((addr - SB_ISTNRM) / 4u32).to_u64()] = value
         s.update_irq()
-    }
+    } else if addr >= TCOR0 && addr <= TCOR0 + 32u32 {
+        let index = ((addr - TCOR0) / 4u32).to_u64()
+        s.tmu[index] = value
+        if index % 3u64 == 2u64 { s.update_irq() }
+    } else if addr >= SB_C2DSTAT && addr <= SB_C2DST {
+        s.c2[((addr - SB_C2DSTAT) / 4u32).to_u64()] = value
+    } else if addr >= SAR2 && addr <= SAR2 + 12u32 {
+        s.dmac2[((addr - SAR2) / 4u32).to_u64()] = value
+    } else if addr == TSTR { s.tstr = value }
+    else if addr == INTEVT { s.intevt = value }
+    else if addr == IPRA {
+        s.ipra = value
+        s.update_irq()
+    } else { s.registers.insert(addr, value) }
 }
 
-fn RuntimeState.get(s: RuntimeState, addr: u32) -> u32 { s.registers.lookup(addr) ?? 0u32 }
+fn RuntimeState.get(s: RuntimeState, addr: u32) -> u32 {
+    if addr >= SB_ISTNRM && addr <= SB_IML6NRM + 8u32 { return s.irq[((addr - SB_ISTNRM) / 4u32).to_u64()] }
+    if addr >= TCOR0 && addr <= TCOR0 + 32u32 { return s.tmu[((addr - TCOR0) / 4u32).to_u64()] }
+    if addr >= SB_C2DSTAT && addr <= SB_C2DST { return s.c2[((addr - SB_C2DSTAT) / 4u32).to_u64()] }
+    if addr >= SAR2 && addr <= SAR2 + 12u32 { return s.dmac2[((addr - SAR2) / 4u32).to_u64()] }
+    if addr == TSTR { return s.tstr }
+    if addr == INTEVT { return s.intevt }
+    if addr == IPRA { return s.ipra }
+    s.registers.lookup(addr) ?? 0u32
+}
 
 fn RuntimeState.raise_irq(mut s: RuntimeState, bits: u32) {
-    let status = s.get(SB_ISTNRM)
-    s.store(SB_ISTNRM, status | bits)
+    if (s.irq[0] & bits) == bits { return }
+    s.irq[0] = s.irq[0] | bits
+    s.update_irq()
 }
 
 // Holly drives IRL13/11/9 at levels 2/4/6. TMU priorities come from IPRA.
@@ -99,18 +132,17 @@ priv fn RuntimeState.update_irq(mut s: RuntimeState) {
     s.priority = 0u32
     s.event = 0u32
     for level in [2u32, 4u32, 6u32] {
-        for offset in [0u32, 4u32, 8u32] {
-            let status = s.get(SB_ISTNRM + offset)
-            if (status & s.get(SB_ISTNRM + offset + level * 8u32)) != 0u32 {
+        for i in 0u64..3u64 {
+            if (s.irq[i] & s.irq[i + level.to_u64() * 2u64]) != 0u32 {
                 s.priority = level
                 s.event = 0x3E0u32 - level * 32u32
             }
         }
     }
-    let ipra = s.get(IPRA)
+    let ipra = s.ipra
     for i in 0u32..3u32 {
         let level = (ipra >> (12u32 - 4u32 * i)) & 15u32
-        if level > s.priority && (s.get(TCOR0 + 8u32 + 12u32 * i) & 0x120u32) == 0x120u32 {
+        if level > s.priority && (s.tmu[i.to_u64() * 3u64 + 2u64] & 0x120u32) == 0x120u32 {
             s.priority = level
             s.event = 0x400u32 + i * 32u32
         }
@@ -127,7 +159,7 @@ priv fn RuntimeState.interrupt(mut s: RuntimeState, mut cpu: bc_core.CpuState) -
     cpu.set_sr(sr)
     cpu.pc = cpu.vbr + 0x600u32
     let event = s.event
-    s.store(INTEVT, event)
+    s.intevt = event
     s.log("irq", event, cpu.spc)
     true
 }
@@ -138,11 +170,11 @@ priv fn RuntimeState.can_wake(s: RuntimeState, cpu: bc_core.CpuState) -> bool {
     if cpu.bl_flag() { return false }
     let mask = (cpu.sr & bc_core.SR_IMASK) >> 4u32
     for level in [2u32, 4u32, 6u32] {
-        if level > mask && (s.get(SB_ISTNRM + level * 8u32) & 0x18u32) != 0u32 { return true }
+        if level > mask && (s.irq[level.to_u64() * 2u64] & 0x18u32) != 0u32 { return true }
     }
     for i in 0u32..3u32 {
-        let tcr = s.get(TCOR0 + 8u32 + 12u32 * i)
-        if ((s.get(IPRA) >> (12u32 - 4u32 * i)) & 15u32) > mask && (s.get(TSTR) & (1u32 << i)) != 0u32 &&
+        let tcr = s.tmu[i.to_u64() * 3u64 + 2u64]
+        if ((s.ipra >> (12u32 - 4u32 * i)) & 15u32) > mask && (s.tstr & (1u32 << i)) != 0u32 &&
             (tcr & 0x20u32) != 0u32 && (tcr & 7u32) <= 4u32 { return true }
     }
     false
@@ -208,6 +240,7 @@ fn RuntimeState.write(mut s: RuntimeState, addr: u32, val: u32, mask: u32) {
         if area >= TA_TEXTURE {
             let at = (area & bc_core.VRAM_MASK).to_u64()
             let word = std.bytes.load_u32_le(s.pvr.vram, at) & (0xFFFF_FFFFu32 ^ (mask << shift))
+            s.pvr.changed()
             std.bytes.store_u32_le_slice(mut s.pvr.vram, at, word | (val << shift))
             return
         }
@@ -243,15 +276,28 @@ pub fn Runtime.scif_output(rt: Runtime) -> str {
     result
 }
 
+fn Runtime.is_dirty(rt: Runtime) -> bool { rt.dirty.load(.Relaxed) != 0u32 }
+fn Runtime.invalidate(rt: Runtime) { rt.dirty.store(1u32, .Relaxed) }
+
 pub layer Bus.Live(rt: view Runtime): bc_core.Bus {
     fn read8(addr: u32) -> u8 { rt.access({ mut s => (s.traced_read(addr) & 255u32).to_u8() }) }
     fn read16(addr: u32) -> u16 { rt.access({ mut s => (s.traced_read(addr) & 65535u32).to_u16() }) }
     fn read32(addr: u32) -> u32 { rt.access({ mut s => s.traced_read(addr) }) }
-    fn write8(addr: u32, val: u8) { rt.access({ mut s => s.write(addr, val.to_u32(), 255u32) }) }
-    fn write16(addr: u32, val: u16) { rt.access({ mut s => s.write(addr, val.to_u32(), 65535u32) }) }
-    fn write32(addr: u32, val: u32) { rt.access({ mut s => s.write(addr, val, 0xFFFF_FFFFu32) }) }
+    fn write8(addr: u32, val: u8) {
+        rt.invalidate()
+        rt.access({ mut s => s.write(addr, val.to_u32(), 255u32) })
+    }
+    fn write16(addr: u32, val: u16) {
+        rt.invalidate()
+        rt.access({ mut s => s.write(addr, val.to_u32(), 65535u32) })
+    }
+    fn write32(addr: u32, val: u32) {
+        rt.invalidate()
+        rt.access({ mut s => s.write(addr, val, 0xFFFF_FFFFu32) })
+    }
     fn sq_burst(dest_addr: u32, words: [u32; 8]) fails { bc_core.GuestTrap } {
         if bc_core.classify_addr(dest_addr) is .Unmapped { addr } { fail .UnmappedWrite { addr, size: 32u8 } }
+        rt.invalidate()
         rt.access({ mut s =>
             for i in 0u64..8u64 {
                 let addr = (dest_addr & 0xFFFF_FFE0u32) + i.to_u32() * 4u32
@@ -275,12 +321,12 @@ pub layer Bus.Live(rt: view Runtime): bc_core.Bus {
 // SH-4 peripheral clock = core / 4. TMU0..2 each have a prescaler,
 // reload latch and sticky UNF. Preserve fractional ticks across short steps.
 priv fn RuntimeState.timers(mut s: RuntimeState, cycles: u64) {
-    let enabled = s.get(TSTR)
+    let enabled = s.tstr
     if enabled == 0u32 { return }
     for i in 0u32..3u32 {
         if (enabled & (1u32 << i)) == 0u32 { continue }
-        let base = TCOR0 + i * 12u32
-        let tcr = s.get(base + 8u32)
+        let base = i.to_u64() * 3u64
+        let tcr = s.tmu[base + 2u64]
         let scale = tcr & 7u32
         if scale > 4u32 { continue }
         let divider = 16u64 << (scale * 2u32).to_u64()
@@ -288,12 +334,13 @@ priv fn RuntimeState.timers(mut s: RuntimeState, cycles: u64) {
         s.timer_phase[i.to_u64()] = elapsed % divider
         let ticks = elapsed / divider
         if ticks == 0u64 { continue }
-        let count = s.get(base + 4u32).to_u64()
-        if ticks <= count { s.store(base + 4u32, (count - ticks).to_u32()) } else {
-            let reload = s.get(base).to_u64()
+        let count = s.tmu[base + 1u64].to_u64()
+        if ticks <= count { s.tmu[base + 1u64] = (count - ticks).to_u32() } else {
+            let reload = s.tmu[base].to_u64()
             let extra = (ticks - count - 1u64) % (reload + 1u64)
-            s.store(base + 4u32, (reload - extra).to_u32())
-            s.store(base + 8u32, tcr | 0x100u32)
+            s.tmu[base + 1u64] = (reload - extra).to_u32()
+            s.tmu[base + 2u64] = tcr | 0x100u32
+            s.update_irq()
         }
     }
 }
@@ -327,11 +374,12 @@ priv fn RuntimeState.advance(mut s: RuntimeState, cycles: u64) {
 // retiring the triggering instruction / lifted block, before the next poll.
 // A source outside main RAM completes without moving data.
 priv fn RuntimeState.channel2(mut s: RuntimeState, ram: bc_core.GuestRam) {
-    if (s.get(SB_C2DST) & 1u32) == 0u32 { return }
-    let src = s.get(SAR2) & 0x1FFF_FFE0u32
-    let dst = s.get(SB_C2DSTAT) & 0x01FF_FFE0u32
-    let length = s.get(SB_C2DLEN) & 0x00FF_FFE0u32
+    if (s.c2[2] & 1u32) == 0u32 { return }
+    let src = s.dmac2[0] & 0x1FFF_FFE0u32
+    let dst = s.c2[0] & 0x01FF_FFE0u32
+    let length = s.c2[1] & 0x00FF_FFE0u32
     let count = if main_ram(src) { length / 32u32 } else { 0u32 }
+    if dst >= TA_TEXTURE && count != 0u32 { s.pvr.changed() }
     for i in 0u32..count {
         let offset = i * 32u32
         let at = ((src + offset) & bc_core.RAM_MASK).to_u64()
@@ -346,16 +394,18 @@ priv fn RuntimeState.channel2(mut s: RuntimeState, ram: bc_core.GuestRam) {
             s.submit(packet)
         }
     }
-    s.store(SAR2, src + length)
-    s.store(SAR2 + 8u32, 0u32)
-    let chcr = s.get(SAR2 + 12u32)
-    s.store(SAR2 + 12u32, chcr | 2u32)
-    s.store(SB_C2DST, 0u32)
-    s.store(SB_C2DLEN, 0u32)
+    s.dmac2[0] = src + length
+    s.dmac2[2] = 0u32
+    s.dmac2[3] = s.dmac2[3] | 2u32
+    s.c2[2] = 0u32
+    s.c2[1] = 0u32
     s.raise_irq(1u32 << 19u32)
 }
 
+fn Runtime.skip_cycles(rt: Runtime, cycles: u64) { rt.access({ mut s => s.advance(cycles) }) }
+
 pub fn Runtime.tick(rt: Runtime, ram: bc_core.GuestRam, cycles: u32) -> bool {
+    rt.invalidate()
     rt.access({ mut s =>
         s.channel2(ram)
         s.advance(cycles.to_u64())
@@ -363,10 +413,22 @@ pub fn Runtime.tick(rt: Runtime, ram: bc_core.GuestRam, cycles: u32) -> bool {
     })
 }
 
+@derive(Copy)
+struct Schedule {
+    presented: bool = false
+    asleep: bool
+    // Start conservatively. The caller may have changed SR between frames.
+    deadline: u64 = 1u64
+}
+
 // An interrupt resumes a sleeping CPU, so its SLEEP is not a halt to report.
 fn Runtime.retire(rt: Runtime, mut ram: bc_core.GuestRam, cycles: u32, mut cpu: bc_core.CpuState,
-    mut outcome: bc_core.StepExit) -> bool
+    mut outcome: bc_core.StepExit, deadline: u64) -> Schedule
 {
+    // MMIO can reprogram the scan generator and TMU. Only reuse the
+    // remainder of the previous deadline across clean early exits.
+    let dirty = rt.is_dirty()
+    if dirty { rt.dirty.store(0u32, .Relaxed) }
     rt.access({ mut s =>
         s.channel2(ram)
         if s.g2_pending { s.aica_dma(mut ram) }
@@ -379,7 +441,8 @@ fn Runtime.retire(rt: Runtime, mut ram: bc_core.GuestRam, cycles: u32, mut cpu: 
             s.asleep = true
             outcome = .Continue
         }
-        std.mem.replace(mut s.presented, false)
+        let remaining = if dirty || cycles.to_u64() >= deadline { s.next_event() } else { deadline - cycles.to_u64() }
+        Schedule { presented: std.mem.replace(mut s.presented, false), asleep: s.asleep, deadline: remaining }
     })
 }
 
@@ -416,22 +479,19 @@ priv fn RuntimeState.aica_dma(mut s: RuntimeState, mut ram: bc_core.GuestRam) {
     s.g2_pending = false
 }
 
-// Stop before the next scanline or interrupt-enabled timer underflow. The
-// interpreter retires the instruction on the event boundary normally.
-fn Runtime.poll_limit(rt: Runtime, budget: u64) -> u64 {
-    rt.access({ mut s =>
-        let lines = ((s.pvr.reg(PVR_SPG_LOAD) >> 16u32) & 1023u32) + 1u32
-        let limit = std.num.min(budget, (CPU_HZ - s.line_phase - 1u64) / (s.fps * lines.to_u64()))
-        for i in 0u32..3u32 {
-            if (s.get(TSTR) & (1u32 << i)) == 0u32 { continue }
-            let base = TCOR0 + i * 12u32
-            let tcr = s.get(base + 8u32)
-            let scale = tcr & 7u32
-            if scale > 4u32 || (tcr & 0x20u32) == 0u32 { continue }
-            let ticks = s.get(base + 4u32).to_u64() + 1u64
-            let until = ticks * (16u64 << (scale * 2u32).to_u64())
-            limit = std.num.min(limit, until.saturating_sub(s.timer_phase[i.to_u64()] + 1u64))
-        }
-        limit
-    })
+// Inclusive deadline. A taken branch and its slot remain a single step
+// even when that step straddles the deadline.
+fn RuntimeState.next_event(s: RuntimeState) -> u64 {
+    let lines = ((s.pvr.reg(PVR_SPG_LOAD) >> 16u32) & 1023u32) + 1u32
+    let limit = 1u64 + (CPU_HZ - s.line_phase - 1u64) / (s.fps * lines.to_u64())
+    if s.tstr == 0u32 { return limit }
+    for i in 0u64..3u64 {
+        if (s.tstr & (1u32 << i.to_u32())) == 0u32 { continue }
+        let scale = s.tmu[i * 3u64 + 2u64] & 7u32
+        if scale > 4u32 { continue }
+        let ticks = s.tmu[i * 3u64 + 1u64].to_u64() + 1u64
+        let until = ticks * (16u64 << (scale * 2u32).to_u64())
+        limit = std.num.min(limit, std.num.max(1u64, until.saturating_sub(s.timer_phase[i])))
+    }
+    limit
 }

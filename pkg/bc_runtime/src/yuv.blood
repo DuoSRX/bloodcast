@@ -12,6 +12,7 @@ fn RuntimeState.yuv_block(mut s: RuntimeState) {
     let rows = ((control >> 8u32) & 63u32) + 1u32
     let index = s.pvr.reg(YUV_COUNT)
     if index >= cols * rows || (control & 0x0101_0000u32) != 0u32 { return }
+    s.pvr.changed()
     let stride = cols * 32u32
     let start = (s.pvr.reg(YUV_BASE) & 0x007F_FFE0u32) + (index / cols) * 16u32 * stride + (index % cols) * 32u32
     for y in 0u32..16u32 {

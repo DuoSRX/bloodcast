@@ -13,10 +13,14 @@ const INF: u32 = 0x7F80_0000u32
 @overflow(wrap)
 fn fp_status(mut cpu: bc_core.CpuState, cause: u32, unconditional: u32) fails { bc_core.GuestTrap } {
     let enabled = (cpu.fpscr >> 7u32) & 31u32
-    cpu.fpscr = (cpu.fpscr & 0xFFFC_0FFFu32) | (cause << 12u32) | ((cause & 31u32) << 2u32)
+    set_fp_flags(mut cpu, cause)
     if (cause & FPU_ERROR) != 0u32 || (enabled & (cause | unconditional)) != 0u32 {
         fail bc_core.GuestTrap.FpuException { pc: cpu.pc }
     }
+}
+
+fn set_fp_flags(mut cpu: bc_core.CpuState, cause: u32) {
+    cpu.fpscr = (cpu.fpscr & 0xFFFC_0FFFu32) | (cause << 12u32) | ((cause & 31u32) << 2u32)
 }
 
 // Transfers preserve raw bits, including NaNs and denormals. CpuState already
@@ -157,10 +161,16 @@ fn root_error(x: f64, root: f64) -> f64 {
 // Finish a result whose exact value is x plus a remainder with the sign of
 // residual, and post its exceptions. The enable bits in possible trap even
 // when the exception itself did not occur.
-@overflow(wrap)
 fn rounded(mut cpu: bc_core.CpuState, double: bool, x: f64, residual: f64, cause: u32, possible: u32) -> f64
     fails { bc_core.GuestTrap }
 {
+    let (value, flags) = round_value(cpu, double, x, residual, cause)
+    fp_status(mut cpu, flags, possible)?
+    value
+}
+
+@overflow(wrap)
+fn round_value(cpu: bc_core.CpuState, double: bool, x: f64, residual: f64, cause: u32) -> (f64, u32) {
     let flags = cause
     let value = x
     let truncate = cpu.fpscr_rm() == 1u32
@@ -190,8 +200,7 @@ fn rounded(mut cpu: bc_core.CpuState, double: bool, x: f64, residual: f64, cause
     } else if (flags & INEXACT) != 0u32 && truncate {
         value = std.f64.copysign(std.f64.from_bits(0x7FEF_FFFF_FFFF_FFFFu64), x)
     }
-    fp_status(mut cpu, flags, possible)?
-    value
+    (value, flags)
 }
 
 fn fp_result(mut cpu: bc_core.CpuState, i: u8, double: bool, x: f64, residual: f64, cause: u32, possible: u32)
