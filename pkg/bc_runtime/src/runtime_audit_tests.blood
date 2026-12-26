@@ -321,7 +321,7 @@ test "textured TA packets apply shading, independent alpha overrides and RGB off
     let h = flat(0u32)
     h[0] = h[0] | 12u32
     h[3] = 0x1400_0000u32
-    let expected = [0x8800_00FFu32, 0x4400_0080u32, 0x8000_77C4u32, 0x4400_0080u32]
+    let expected = [0x8800_00FFu32, 0x8800_0080u32, 0x8000_77C4u32, 0x4400_0080u32]
     for mode in 0u32..4u32 {
         h[2] = 0x10_0000u32 | (mode << 6u32)
         s.layer_triangle(h, 1.0f32, 0x8080_FF00u32)

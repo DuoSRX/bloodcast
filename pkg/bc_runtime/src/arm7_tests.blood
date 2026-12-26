@@ -340,6 +340,10 @@ test "AICA Yamaha ADPCM nibble order, clamp, skipped nibbles and loop predictor"
         assert b.samples[4] == 200.0f32 / 32768.0f32
         assert b.samples[6] == 302.0f32 / 32768.0f32
         assert b.samples[8] < 0.0f32
+        if format == 3u32 {
+            assert b.samples[10] != b.samples[4]
+            continue
+        }
         for i in 2u64..5u64 { assert b.samples[i * 2u64] == b.samples[(i + 3u64) * 2u64] }
         a.write(0x98u32, 0x1000u32)
         let fast = a.mix_audio_frames(3u64)
@@ -369,7 +373,7 @@ test "AICA envelope stages, KRS, loop link, attenuation and release" {
     assert a.arm_load(0x802810u32, 2u32) == 0x2000u32
     a.advance(40000u64)
     let sustain = a.arm_load(0x802810u32, 2u32)
-    assert (sustain & 0x6000u32) == 0x4000u32 && (sustain & 0x1FFFu32) >= 256u32
+    assert (sustain & 0x6000u32) == 0x4000u32 && (sustain & 0x1FFFu32) >= 32u32 && (sustain & 0x1FFFu32) < 64u32
     a.write(0x80u32, 0x200u32)
     a.write(0u32, 0x8000u32)
     assert (a.arm_load(0x802810u32, 2u32) & 0x6000u32) == 0x6000u32
@@ -490,4 +494,88 @@ test "ARM7 MOV immediate rotations and register returns preserve status" {
     a.arm.spsr = 0x6000_00D3u32
     execute_arm(mut a, 0xE1B0_F00Eu32) // MOVS pc,lr
     assert a.arm.r[15] == 0x204u32 && a.arm.cpsr == 0x6000_00D3u32
+}
+
+test "SH4 AICA subword reads only acknowledge LP on the selected high byte" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.rt.access({ mut s =>
+        program_slot(mut s.aica, 1u32, 0u32, 256u32)
+        s.aica.write(0u32, 0x8000u32)
+        s.aica.advance(18141u64)
+    })
+    provide { Bus.Live(m.rt), Pvr.Live(m.rt), Audio.Live(m.rt) } {
+        bc_core.mem_write_u16(mut m.ram, 0xA070_280Cu32, 0x100u16)?
+        assert bc_core.mem_read_u8(m.ram, 0xA070_2810u32)? == 0u8
+        assert bc_core.mem_read_u8(m.ram, 0xA070_2811u32)? == 0xC0u8
+        assert bc_core.mem_read_u16(m.ram, 0xA070_2810u32)? == 0x4000u16
+    }
+}
+
+test "SH4 AICA byte writes preserve the other lane of a slot register" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    provide { Bus.Live(m.rt), Pvr.Live(m.rt), Audio.Live(m.rt) } {
+        bc_core.mem_write_u16(mut m.ram, 0xA070_0024u32, 0xF00u16)?
+        bc_core.mem_write_u8(mut m.ram, 0xA070_0024u32, 31u8)?
+        assert bc_core.mem_read_u16(m.ram, 0xA070_0024u32)? == 0xF1Fu16
+    }
+}
+
+test "AICA long stream wraps addresses on a whole word without resetting the decoder" {
+    // A refilled ADPCM stream must match the same nibbles in contiguous
+    // memory, even for interpolation across LEA and multi-nibble advances.
+    for pitch in [0x7800u32, 0u32, 0x0A00u32] {
+        let a = Aica.new()
+        program_slot(mut a, 0u32, 3u32, 256u32)
+        a.write(12u32, 7u32)
+        a.write(24u32, pitch)
+        for j in 0u64..32u64 { a.ram.put_u32_le(256u64 + 4u64 * j, 0x80F1_8723u32) }
+        a.write(0u32, 0xC380u32)
+        let linear = a.clone()
+        linear.write(0u32, 0x4100u32)
+        linear.write(12u32, 256u32)
+        let x = a.mix_audio_frames(64u64)
+        let y = linear.mix_audio_frames(64u64)
+        for j in 0u64..128u64 { assert x.samples[j] == y.samples[j] }
+        assert a.read_register(0x2814u32, 65535u32, false) == (linear.read_register(0x2814u32, 65535u32, false) & 7u32)
+        assert (a.read_register(0x2810u32, 65535u32, false) & 0x8000u32) != 0u32
+    }
+}
+
+test "AICA ADPCM signed difference saturates before predictor addition" {
+    let a = Aica.new()
+    // Saturate the predictor and step, then reverse direction. A signed
+    // delta of -32767 cancels the predictor exactly, even at step 24576.
+    for i in 0u64..4u64 { a.ram[i] = 0x77u8 }
+    a.ram[4] = 0x7Fu8
+    program_slot(mut a, 0u32, 2u32, 0u32)
+    a.write(12u32, 10u32)
+    a.write(0u32, 0xC100u32)
+    let b = a.mix_audio_frames(11u64)
+    assert b.samples[16] == 32767.0f32 / 32768.0f32
+    assert b.samples[18] == 0.0f32
+    assert b.samples[20] == 32767.0f32 / 32768.0f32
+}
+
+test "AICA PCM16 ignores SA bit zero and wraps at the end of wave RAM" {
+    let a = Aica.new()
+    a.ram.put_u16_le(0x1FFFFEu64, 0xC000u16)
+    a.ram.put_u16_le(0u64, 0x2000u16)
+    program_slot(mut a, 0u32, 0u32, 65535u32)
+    a.write(0u32, 0xC03Fu32)
+    let b = a.mix_audio_frames(3u64)
+    assert b.samples[0] == -0.5f32 && b.samples[4] == 0.25f32
+}
+
+test "AICA negative octave cannot lower the programmed attack rate and EG is right aligned" {
+    let a = Aica.new()
+    assert a.read_register(0x2810u32, 65535u32, false) == 0x7FFFu32
+    program_slot(mut a, 0u32, 0u32, 0u32)
+    a.write(20u32, 15u32)
+    a.write(24u32, 0x7000u32)
+    a.write(0u32, 0xC200u32)
+    assert a.read_register(0x2810u32, 65535u32, false) == 0x280u32
+    a.advance(4536u64)
+    assert a.read_register(0x2810u32, 65535u32, false) == 0x2000u32
 }

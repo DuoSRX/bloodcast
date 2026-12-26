@@ -689,8 +689,7 @@ test "linear YUV export wraps across VRAM and skips stride padding" {
     m.rt.access({ mut s =>
         s.pvr.set(0xE4u32, 1u32) // 32 texels per row
         s.pvr.rendered = true
-        let v = Vertex {}
-        s.pvr.scene.push(Triangle { a: v, b: v, c: v, mat })
+        s.pvr.scene.push(gpu_test_triangle(mat))
         let rng = std.rand.seeded(557u64)
         for at in 0u32..128u32 {
             let offset = (0x7F_FFF8u32 + at * 4u32) & bc_core.VRAM_MASK

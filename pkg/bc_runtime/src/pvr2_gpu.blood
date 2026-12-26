@@ -149,7 +149,24 @@ priv fn mix3(a: Color, b: Color, c: Color, u: f32, v: f32, w: f32) -> Color {
     }
 }
 
-priv fn shade(t: Triangle, p: PvrState, texture: Sampler, u: f32, v: f32, w: f32) -> Color {
+// FOG_DENSITY is an unsigned 1.7 mantissa and a signed exponent.
+fn PvrState.fog_density(p: PvrState) -> f32 {
+    let raw = p.reg(PVR_FOG_DENSITY)
+    let mantissa = ((raw >> 8u32) & 255u32).to_f32() / 128.0f32
+    mantissa * std.f32.exp2(raw.to_i8().to_f32())
+}
+
+// Sixteen intervals per power of two. Each word stores both endpoints
+// (high byte first), so adjacent intervals can have discontinuities.
+fn PvrState.fog_factor(p: PvrState, scaled: f32) -> f32 {
+    let bits = std.f32.to_bits(std.f32.clamp(scaled, 1.0f32, 255.99998f32)) - 0x3F80_0000u32
+    let word = p.reg(PVR_FOG_TABLE + (bits >> 19u32) * 4u32)
+    let first = byte_unit(word >> 8u32)
+    let fraction = (bits & 0x7FFFFu32).to_f32() / 524288.0f32
+    first + (byte_unit(word) - first) * fraction
+}
+
+priv fn shade(t: Triangle, p: PvrState, texture: Sampler, u: f32, v: f32, w: f32, scaled_z: f32) -> Color {
     let base = t.c.color
     let offset = t.c.offset
     let mat = t.mat
@@ -158,6 +175,12 @@ priv fn shade(t: Triangle, p: PvrState, texture: Sampler, u: f32, v: f32, w: f32
         if (mat.pcw & 4u32) != 0u32 { offset = mix3(t.a.offset, t.b.offset, t.c.offset, u, v, w) }
     }
     if (mat.tsp & 0x100000u32) == 0u32 { base.a = 1.0f32 }
+    let fog = (mat.tsp >> 22u32) & 3u32
+    if fog == 3u32 {
+        // Table mode 2 supplies the base color for a separate blend pass.
+        base = argb(p.reg(PVR_FOG_COL_RAM))
+        base.a = p.fog_factor(scaled_z)
+    }
     if (mat.pcw & 8u32) != 0u32 {
         let tex = texture.sample(p, t.a.u * u + t.b.u * v + t.c.u * w, t.a.v * u + t.b.v * v + t.c.v * w)
         if (mat.tsp & 0x80000u32) != 0u32 { tex.a = 1.0f32 }
@@ -172,13 +195,31 @@ priv fn shade(t: Triangle, p: PvrState, texture: Sampler, u: f32, v: f32, w: f32
                 base.r = base.r * tex.r
                 base.g = base.g * tex.g
                 base.b = base.b * tex.b
-                base.a = base.a * tex.a
+                base.a = if (mat.tsp & 128u32) == 0u32 { tex.a } else { base.a * tex.a }
             }
         }
     }
     base.r = base.r + offset.r
     base.g = base.g + offset.g
     base.b = base.b + offset.b
+    // Clamp all four channels after offset addition, before mixing fog.
+    if (mat.tsp & 0x200000u32) != 0u32 {
+        let lo = argb(p.reg(PVR_FOG_CLAMP_MIN))
+        let hi = argb(p.reg(PVR_FOG_CLAMP_MAX))
+        base.r = std.f32.min(hi.r, std.f32.max(lo.r, base.r))
+        base.g = std.f32.min(hi.g, std.f32.max(lo.g, base.g))
+        base.b = std.f32.min(hi.b, std.f32.max(lo.b, base.b))
+        base.a = std.f32.min(hi.a, std.f32.max(lo.a, base.a))
+    }
+    if fog == 0u32 || (fog == 1u32 && (mat.pcw & 12u32) == 12u32) {
+        let f = if fog == 0u32 { p.fog_factor(scaled_z) } else { offset.a }
+        if f > 0.0f32 {
+            let c = argb(p.reg(if fog == 0u32 { PVR_FOG_COL_RAM } else { PVR_FOG_COL_VERT }))
+            base.r = base.r + (c.r - base.r) * f
+            base.g = base.g + (c.g - base.g) * f
+            base.b = base.b + (c.b - base.b) * f
+        }
+    }
     base
 }
 
@@ -256,6 +297,18 @@ priv fn edge(a: Vertex, b: Vertex, sign: f32) -> Edge {
 
 priv fn Edge.eval(e: Edge, x: f32, y: f32) -> f32 { (y - e.y) * e.dx - (x - e.x) * e.dy }
 priv fn Edge.outside(e: Edge, d: f32) -> bool { d < 0.0f32 || (d == 0.0f32 && !e.inclusive) }
+
+// Reject unusable projections before a GPU host normalizes depth. A strip
+// can contain collapsed vertices at FLT_MAX behind the eye, even when all
+// of its visible triangles have ordinary reciprocal W values.
+fn Triangle.projected_area(t: Triangle, p: PvrState) -> f32 {
+    let area = edge(t.a, t.b, 1.0f32).eval(t.c.x, t.c.y)
+    if !std.f32.is_finite(area) || !std.f32.is_finite(t.a.z) || !std.f32.is_finite(t.b.z) ||
+        !std.f32.is_finite(t.c.z) || (t.a.z <= 0.0f32 && t.b.z <= 0.0f32 && t.c.z <= 0.0f32) { return 0.0f32 }
+    if ((t.mat.isp >> 27u32) & 3u32) == 1u32 && std.f32.abs(area) < real(p.reg(0x78u32)) { return 0.0f32 }
+    area
+}
+
 priv fn min3(a: f32, b: f32, c: f32) -> f32 { std.f32.min(a, std.f32.min(b, c)) }
 priv fn max3(a: f32, b: f32, c: f32) -> f32 { std.f32.max(a, std.f32.max(b, c)) }
 
@@ -273,7 +326,7 @@ priv fn on_grid(v: Vertex) -> bool {
 priv fn unit_sprite(t: Triangle, tex: Sampler, scale: u32, grid: bool) -> bool {
     if !grid || scale != 1u32 || t.mat.list != 0u32 || (t.mat.pcw & 14u32) != 8u32 ||
         tex.format != 1u32 || tex.vq || tex.level != 0u32 || tex.pitch != 0u32 ||
-        (t.mat.tsp & 0x100000u32) != 0u32 { return false }
+        (t.mat.tsp & 0x300000u32) != 0u32 { return false }
     let c = t.c.color
     if c.r != 1.0f32 || c.g != 1.0f32 || c.b != 1.0f32 { return false }
     let w = tex.width.to_f32()
@@ -295,11 +348,10 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
     let a = t.a
     let b = t.b
     let c = t.c
-    let area = edge(a, b, 1.0f32).eval(c.x, c.y)
-    if !std.f32.is_finite(area) || area == 0.0f32 { return }
+    let area = t.projected_area(p)
+    if area == 0.0f32 { return }
     let cull = (t.mat.isp >> 27u32) & 3u32
     if (cull == 2u32 && area < 0.0f32) || (cull == 3u32 && area > 0.0f32) { return }
-    if cull == 1u32 && std.f32.abs(area) < real(p.reg(0x78u32)) { return }
     let sign = if area < 0.0f32 { -1.0f32 } else { 1.0f32 }
     let ea = edge(b, c, sign)
     let eb = edge(c, a, sign)
@@ -321,13 +373,16 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
     let reference = byte_unit(p.reg(PVR_PT_ALPHA_REF))
     let inv_area = sign / area
     let tex = sampler(p, t.mat)
-    let flat = t.mat.list == 0u32 && (t.mat.pcw & 10u32) == 0u32
-    let solid = if flat { rgba(shade(t, p, tex, 0.0f32, 0.0f32, 1.0f32)) } else { 0u32 }
     let constant_z = a.z == b.z && b.z == c.z
+    let fog = (t.mat.tsp >> 22u32) & 3u32
+    let table = fog == 0u32 || fog == 3u32
+    let density = if table { p.fog_density() } else { 0.0f32 }
+    let flat = t.mat.list == 0u32 && (t.mat.pcw & 10u32) == 0u32 && (!table || constant_z || density == 0.0f32)
+    let solid = if flat { rgba(shade(t, p, tex, 0.0f32, 0.0f32, 1.0f32, a.z * density)) } else { 0u32 }
     let src_select = t.mat.list == 2u32 && (t.mat.tsp & 0x0200_0000u32) != 0u32
     let dst_select = t.mat.list == 2u32 && (t.mat.tsp & 0x0100_0000u32) != 0u32
     let grid = on_grid(a) && on_grid(b) && on_grid(c)
-    let sprite = unit_sprite(t, tex, size.scale, grid)
+    let sprite = unit_sprite(t, tex, size.scale, grid) && (!table || (fog == 0u32 && p.fog_factor(a.z * density) == 0.0f32))
     let left = min3(a.x, b.x, c.x)
     let top = min3(a.y, b.y, c.y)
     let step = 1.0f32 / scale
@@ -380,7 +435,7 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
                 let pos = tex.column(p, (x - left).to_i32()) + tex.row(p, (y - top).to_i32())
                 pixel = opaque16(tex16(p.vram, tex.base + pos * 2u32), 1u32)
             } else if !flat {
-                let color = shade(t, p, tex, u / sum, v / sum, w / sum)
+                let color = shade(t, p, tex, u / sum, v / sum, w / sum, z * density)
                 if t.mat.list == 4u32 && color.a < reference { continue }
                 if t.mat.list == 2u32 {
                     if src_select {

@@ -47,6 +47,10 @@ pub service Pvr default Pvr.Stub {
 pub service Audio default Audio.Stub {
     fn reg_read(offset: u32) -> u32 fails { GuestTrap }
     fn reg_write(offset: u32, val: u32) fails { GuestTrap }
+    // Masks are relative to the addressed byte. A wider read can consume
+    // a status latch, so a read/modify/write cannot emulate a byte store.
+    fn reg_read_masked(offset: u32, mask: u32) -> u32 fails { GuestTrap }
+    fn reg_write_masked(offset: u32, val: u32, mask: u32) fails { GuestTrap }
     fn ram_read32(offset: u32) -> u32 fails { GuestTrap }
     fn ram_write32(offset: u32, val: u32) fails { GuestTrap }
 }
@@ -81,6 +85,8 @@ pub layer Pvr.Stub: Pvr {
 pub layer Audio.Stub: Audio {
     fn reg_read(_offset: u32) -> u32 { 0u32 }
     fn reg_write(_offset: u32, _val: u32) {}
+    fn reg_read_masked(_offset: u32, _mask: u32) -> u32 { 0u32 }
+    fn reg_write_masked(_offset: u32, _val: u32, _mask: u32) {}
     fn ram_read32(_offset: u32) -> u32 { 0u32 }
     fn ram_write32(_offset: u32, _val: u32) {}
 }
@@ -126,11 +132,7 @@ pub fn mem_read_u8(ram: GuestRam, addr: u32) -> u8
             let shift = (offset & 3u32) * 8u32
             ((word >> shift) & 0xFFu32).to_u8()
         }
-        AddrSpace.MmioAicaReg { offset } => {
-            let word = Audio.reg_read(offset & 0xFFFF_FFFCu32)?
-            let shift = (offset & 3u32) * 8u32
-            ((word >> shift) & 0xFFu32).to_u8()
-        }
+        AddrSpace.MmioAicaReg { offset } => Audio.reg_read_masked(offset, 0xFFu32)?.to_u8()
         AddrSpace.MmioHolly { offset } => {
             if offset >= HOLLY_PVR_START && offset <= HOLLY_PVR_END {
                 let word = Pvr.reg_read(offset & 0xFFFF_FFFCu32)?
@@ -175,11 +177,7 @@ pub fn mem_read_u16(ram: GuestRam, addr: u32) -> u16
             let shift = (offset & 2u32) * 8u32
             ((word >> shift) & 0xFFFFu32).to_u16()
         }
-        AddrSpace.MmioAicaReg { offset } => {
-            let word = Audio.reg_read(offset & 0xFFFF_FFFCu32)?
-            let shift = (offset & 2u32) * 8u32
-            ((word >> shift) & 0xFFFFu32).to_u16()
-        }
+        AddrSpace.MmioAicaReg { offset } => Audio.reg_read_masked(offset, 0xFFFFu32)?.to_u16()
         AddrSpace.MmioHolly { offset } => {
             if offset >= HOLLY_PVR_START && offset <= HOLLY_PVR_END {
                 let word = Pvr.reg_read(offset & 0xFFFF_FFFCu32)?
@@ -257,7 +255,7 @@ pub fn mem_write_u8(mut ram: GuestRam, addr: u32, val: u8)
             let mask = 0xFFFF_FFFFu32 ^ (0xFFu32 << shift)
             Audio.ram_write32(aligned, (old & mask) | (val.to_u32() << shift))?
         }
-        AddrSpace.MmioAicaReg { offset } => Audio.reg_write(offset, val.to_u32())?
+        AddrSpace.MmioAicaReg { offset } => Audio.reg_write_masked(offset, val.to_u32(), 0xFFu32)?
         AddrSpace.MmioHolly { offset } => {
             if offset >= HOLLY_PVR_START && offset <= HOLLY_PVR_END {
                 Pvr.reg_write(offset, val.to_u32())?
@@ -309,7 +307,7 @@ pub fn mem_write_u16(mut ram: GuestRam, addr: u32, val: u16)
             let mask = 0xFFFF_FFFFu32 ^ (0xFFFFu32 << shift)
             Audio.ram_write32(aligned, (old & mask) | (val.to_u32() << shift))?
         }
-        AddrSpace.MmioAicaReg { offset } => Audio.reg_write(offset, val.to_u32())?
+        AddrSpace.MmioAicaReg { offset } => Audio.reg_write_masked(offset, val.to_u32(), 0xFFFFu32)?
         AddrSpace.MmioHolly { offset } => {
             if offset >= HOLLY_PVR_START && offset <= HOLLY_PVR_END {
                 Pvr.reg_write(offset, val.to_u32())?
