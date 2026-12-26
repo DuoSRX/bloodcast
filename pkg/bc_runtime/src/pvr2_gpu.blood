@@ -473,12 +473,16 @@ priv fn draw_rows(pvr: PvrState, size: FrameSize, wireframe: bool, mut pixels: [
             continue
         }
         let mode = 0u32
+        let volume = 0u32
         for t in pvr.scene {
             if t.mat.list == list {
                 if modifier {
                     let next = t.mat.isp >> 29u32
-                    if mode != 0u32 && mode != next { finish_volume(mut shadows, mut touched, mode) }
+                    if mode != 0u32 && (mode != next || volume != t.mat.tcw) {
+                        finish_volume(mut shadows, mut touched, mode)
+                    }
                     mode = next
+                    volume = t.mat.tcw
                 }
                 rasterize(t, pvr, size, wireframe, mut depth, mut pixels, mut shadows, mut touched, mut accum, mut fill, first, end)
             }

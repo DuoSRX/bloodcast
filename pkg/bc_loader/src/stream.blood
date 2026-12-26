@@ -114,6 +114,9 @@ pub fn load_chd_file(path: str, scrambled: bool = false) -> (bc_core.BinaryImage
 
 pub fn DiscStream.tracks(d: DiscStream) -> [GdiTrack] from { d } { d.reader.tracks }
 
+/// True for CD-ROM images, including MIL-CDs. They have no high-density area.
+pub fn DiscStream.is_cd(d: DiscStream) -> bool { d.cd }
+
 pub fn DiscStream.track_length(d: DiscStream, index: u64) -> u64
     needs { std.sys.Fs } fails { LoadError, std.sys.IoError }
 {

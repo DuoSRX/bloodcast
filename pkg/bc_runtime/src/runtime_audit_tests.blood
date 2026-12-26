@@ -994,3 +994,59 @@ test "parallel raster bands match serial depth, texture, blend and wireframe acr
         }
     }
 }
+
+priv fn volume(mut s: RuntimeState, pcw: u32, isp: u32, left: f32, side: f32) {
+    let z = bits(2.0f32)
+    s.submit([pcw, isp, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32])
+    s.submit([0xF000_0000u32, bits(left), 0u32, z, bits(left + side), 0u32, z, bits(left)])
+    s.submit([bits(side), z, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32])
+}
+
+// A receiver at depth one, below volumes which each fit in one header.
+test "audit_shadow_volume_ends_at_each_closing_header" {
+    for case in [[0x8100_0040u32, 0x2000_0000u32], [0x8100_0000u32, 0x2000_0000u32]] {
+        let s = RuntimeState.new()
+        s.pvr_write(0x74u32, 0x180u32)
+        s.submit([0x8000_0080u32, 0xE000_0000u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32])
+        s.cover(0xFFFF_FFFFu32)
+        s.submit([0u32; 8])
+        // Two identical headers. Their overlap stays in shadow.
+        volume(mut s, case[0], case[1], 0.0f32, 64.0f32)
+        volume(mut s, case[0], case[1], 0.0f32, 64.0f32)
+        volume(mut s, case[0], case[1], 100.0f32, 64.0f32)
+        // Two overlapping exclusions cut the same hole, once.
+        volume(mut s, case[0], 0x4000_0000u32, 100.0f32, 32.0f32)
+        volume(mut s, case[0], 0x4000_0000u32, 100.0f32, 32.0f32)
+        s.submit([0u32; 8])
+        let out = frame(mut s)
+        assert at(out, 8u32, 8u32) == 0xFF7F_7F7Fu32
+        assert at(out, 105u32, 8u32) == 0xFFFF_FFFFu32
+        assert at(out, 105u32, 48u32) == 0xFF7F_7F7Fu32
+        assert at(out, 300u32, 300u32) == 0xFFFF_FFFFu32
+    }
+}
+
+test "audit_shadow_volumes_stay_separate_in_gpu_export_and_save_states" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.rt.access({ mut s =>
+        s.pvr_write(0x74u32, 0x180u32)
+        s.submit([0x8000_0080u32, 0xE000_0000u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32])
+        s.cover(0xFFFF_FFFFu32)
+        s.submit([0u32; 8])
+        // A texture bit means nothing in a modifier header.
+        for _ in 0u32..2u32 { volume(mut s, 0x8100_0048u32, 0u32, 0.0f32, 64.0f32) }
+        for _ in 0u32..2u32 { volume(mut s, 0x8100_0048u32, 0x2000_0000u32, 0.0f32, 64.0f32) }
+        s.submit([0u32; 8])
+        s.pvr_write(PVR_STARTRENDER, 1u32)
+    })
+    let scene = m.extract_gpu_scene()
+    // The receiver, the open part of the first volume, and two closing calls.
+    assert scene.calls.len() == 4u64 && scene.textures.len() == 0u64
+    assert scene.calls[1].vertex_count == 6u32
+    assert scene.calls[2].vertex_count == 3u32 && scene.calls[3].vertex_count == 3u32
+    let pixels = m.framebuffer_rgba()
+    let state = m.save_state()
+    m.load_state(state)?
+    assert std.bytes.eq(m.framebuffer_rgba(), pixels) && std.bytes.eq(m.save_state(), state)
+}

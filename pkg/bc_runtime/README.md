@@ -80,7 +80,10 @@ CRC-16. It supports uncompressed images, CD Deflate, LZMA and FLAC, and
 their single-stream variants. It keeps up to 48 decoded hunks within 1 MiB.
 Disc images are limited to 700,000 frames and 64 frames per hunk. The MIL-CD
 boot path uses the last data session and descrambles raw executables with
-a Dreamcast IP.BIN. GD-ROM boots use the first high-density data track.
+a Dreamcast IP.BIN. CHD metadata omits the 11,400-frame gap before that
+session, so the reader restores it when the ISO extents were mastered with
+it. CHT2 and CHTR images report a CD-ROM XA with a single TOC area. GD-ROM
+boots use the first high-density data track.
 
 Images starting at or above `0x8C010000` that leave low RAM free receive
 BIOS vectors for SYSINFO, ROMFONT, FLASHROM, GD-ROM and SYSTEM. Only the
