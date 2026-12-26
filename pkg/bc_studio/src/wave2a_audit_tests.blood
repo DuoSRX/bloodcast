@@ -1,0 +1,441 @@
+namespace bc_studio
+
+// Adversarial checks of the dual-volume, disc, screenshot and WinCE work.
+
+priv fn bits(v: f32) -> u32 { std.f32.to_bits(v) }
+
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+priv fn Dice.roll(mut d: Dice, n: u32) -> u32 {
+    d.state = std.hash.mix64(d.state.wrapping_add(0x9E37_79B9_7F4A_7C15u64))
+    (d.state >> 33u64).to_u32() % n
+}
+
+priv fn point(mut d: Dice) -> (f32, f32) {
+    ((d.roll(40u32) * 16u32).to_f32(), (d.roll(30u32) * 16u32).to_f32())
+}
+
+// Both list pairs with random receivers, blends, culling and comparisons,
+// under random open, closed, inclusion and exclusion volumes. The CPU sorts
+// whole triangles, so autosorted layers stay flat.
+priv fn random_scene(mut d: Dice, autosort: bool) needs { bc_core.Pvr } fails { bc_core.GuestTrap } {
+    for list in [0u32, 1u32, 2u32, 3u32, 4u32] {
+        for _ in 0u32..(1u32 + d.roll(4u32)) {
+            if (list & 1u32) != 0u32 {
+                let mode = d.roll(3u32)
+                let kind = if d.roll(3u32) == 0u32 { 0u32 } else { 64u32 }
+                bc_core.Pvr.ta_submit_32([0x8000_0000u32 | kind | (list << 24u32), mode << 29u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32])?
+                for _ in 0u32..(1u32 + d.roll(3u32)) {
+                    let (ax, ay) = point(mut d)
+                    let (bx, by) = point(mut d)
+                    let (cx, cy) = point(mut d)
+                    let z = bits(d.roll(60u32).to_f32() * 0.1f32 + 0.05f32)
+                    let far = bits(d.roll(60u32).to_f32() * 0.1f32 + 0.05f32)
+                    bc_core.Pvr.ta_submit_32([0xF000_0000u32, bits(ax), bits(ay), z, bits(bx), bits(by), far, bits(cx)])?
+                    bc_core.Pvr.ta_submit_32([bits(cy), z, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32])?
+                }
+            } else {
+                let dual = d.roll(3u32) != 0u32
+                let blends = [0x9410_0000u32, 0x2410_0000u32, 0x2110_0000u32, 0x4600_0000u32]
+                let tsp = if list == 2u32 { blends[d.roll(4u32).to_u64()] } else { 0x2010_0000u32 }
+                let tsp1 = if list == 2u32 { blends[d.roll(2u32).to_u64()] } else { 0x2010_0000u32 }
+                let compare = if autosort && list == 2u32 { 6u32 } else { 4u32 + d.roll(4u32) }
+                let isp = (compare << 29u32) | (d.roll(4u32) << 27u32) | (if d.roll(4u32) == 0u32 { 0x0400_0000u32 } else { 0u32 })
+                bc_core.Pvr.ta_submit_32([0x8000_0000u32 | (if dual { 0xC0u32 } else { d.roll(2u32) * 128u32 }) | (list << 24u32), isp, tsp, 0u32, tsp1, 0u32, 0u32, 0u32])?
+                let sloped = d.roll(2u32) == 0u32 && !(autosort && list == 2u32)
+                let z = d.roll(60u32).to_f32() * 0.1f32
+                let one = d.roll(0x7FFF_FFFFu32) | 0x8000_0000u32
+                let two = d.roll(0x7FFF_FFFFu32) | 0x4000_0000u32
+                for i in 0u32..4u32 {
+                    let (x, y) = point(mut d)
+                    let depth = if sloped { d.roll(60u32).to_f32() * 0.1f32 + 0.1f32 } else { z + 0.1f32 }
+                    bc_core.Pvr.ta_submit_32([if i == 3u32 { 0xF000_0000u32 } else { 0xE000_0000u32 },
+                        bits(x), bits(y), bits(depth), if dual { one } else { 0u32 }, if dual { two } else { 0u32 }, one, 0u32])?
+                }
+            }
+        }
+        bc_core.Pvr.ta_submit_32([0u32; 8])?
+    }
+    bc_core.Pvr.reg_write(bc_runtime.PVR_STARTRENDER, 1u32)?
+}
+
+
+test "Metal dual volumes match the CPU over random receivers, blends and modifier lists" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.is_live() { return }
+        let pixels: Vec<u8> = []
+        let sorted = 0u32
+        for seed in 0u64..40u64 {
+            let d = Dice { state: seed }
+            let wide = d.roll(4u32) == 0u32
+            let wire = d.roll(6u32) == 0u32
+            let presort = d.roll(3u32) == 0u32
+            let m = bc_runtime.DreamcastMachine.new(bc_core.Enhancements { widescreen_16_9: wide, wireframe: wire })
+            defer m.release()
+            provide { bc_runtime.Pvr.Live(m.rt) } {
+                bc_core.Pvr.reg_write(0x74u32, if d.roll(2u32) == 0u32 { 0x140u32 } else { 0u32 })?
+                bc_core.Pvr.reg_write(0x98u32, if presort { 1u32 } else { 0u32 })?
+                random_scene(mut d, !presort)?
+            }
+            assert gpu.present(m, mut pixels)
+            if gpu.sorted() { sorted += 1u32 }
+            let reference = m.framebuffer_rgba()
+            assert pixels.len() == reference.len()
+            let bad = 0u64
+            for i in 0u64..pixels.len() {
+                if (i & 3u64) != 3u64 && std.f32.abs(pixels[i].to_f32() - reference[i].to_f32()) > 3.0f32 { bad += 1u64 }
+            }
+            // The two rasterizers may disagree along edges and crossings.
+            if bad > 1800u64 { std.test.fail_msg("seed $seed, wide $wide, wire $wire, sorted ${gpu.sorted()}: $bad channels differ") }
+        }
+        assert sorted > 0u32
+    }
+}
+
+priv fn flat_receiver(list: u32, x: f32, z: f32) needs { bc_core.Pvr } fails { bc_core.GuestTrap } {
+    let tsp = if list == 2u32 { 0x9410_0000u32 } else { 0u32 }
+    bc_core.Pvr.ta_submit_32([0x8000_00C0u32 | (list << 24u32), 0xC000_0000u32, tsp, 0u32, tsp, 0u32, 0u32, 0u32])?
+    for (dx, y, end) in [(0.0f32, 0.0f32, 0xE000_0000u32), (32.0f32, 0.0f32, 0xE000_0000u32), (0.0f32, 32.0f32, 0xF000_0000u32)] {
+        bc_core.Pvr.ta_submit_32([end, bits(x + dx), bits(y), bits(z), 0x40FF_0000u32, 0x4000_FF00u32, 0u32, 0u32])?
+    }
+}
+
+priv fn flat_volume(list: u32, x: f32, z: f32) needs { bc_core.Pvr } fails { bc_core.GuestTrap } {
+    bc_core.Pvr.ta_submit_32([0x8000_0040u32 | (list << 24u32), 0x2000_0000u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32])?
+    bc_core.Pvr.ta_submit_32([0xF000_0000u32, bits(x), 0u32, bits(z), bits(x + 24.0f32), 0u32, bits(z), bits(x)])?
+    bc_core.Pvr.ta_submit_32([bits(24.0f32), bits(z), 0u32, 0u32, 0u32, 0u32, 0u32, 0u32])?
+}
+
+test "Metal masks each two-volume receiver only with the volumes over it" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.is_live() { return }
+        for scale in [1u8, 4u8] {
+            let m = bc_runtime.DreamcastMachine.new(bc_core.Enhancements { widescreen_16_9: true, res_scale: scale })
+            defer m.release()
+            let pixels: Vec<u8> = []
+            provide { bc_runtime.Pvr.Live(m.rt) } {
+                for i in 0u32..16u32 { flat_receiver(0u32, i.to_f32() * 40.0f32, 1.0f32 + i.to_f32())? }
+                bc_core.Pvr.ta_submit_32([0u32; 8])?
+                for i in 0u32..16u32 { flat_volume(1u32, i.to_f32() * 40.0f32, 100.0f32)? }
+                bc_core.Pvr.ta_submit_32([0u32; 8])?
+                bc_core.Pvr.reg_write(bc_runtime.PVR_STARTRENDER, 1u32)?
+            }
+            assert gpu.present(m, mut pixels)
+            // Replaying every volume for every receiver would take 256.
+            assert MetalHost.folds(gpu.handle) == 16u32
+            let reference = m.framebuffer_rgba()
+            for i in 0u32..16u32 {
+                let x = (107u32 + i * 40u32 + 4u32) * scale.to_u32()
+                let at = (4u32 * scale.to_u32() * 854u32 * scale.to_u32() + x).to_u64() * 4u64
+                assert pixels[at] == 0u8 && pixels[at + 1u64] == 255u8 && reference[at + 1u64] == 255u8
+            }
+        }
+    }
+}
+
+test "Metal replays a two-volume scene past the layer limit with stencil-tested blending" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.is_live() { return }
+        for layers in [16u32, 20u32] {
+            let m = bc_runtime.DreamcastMachine.new()
+            defer m.release()
+            let pixels: Vec<u8> = []
+            provide { bc_runtime.Pvr.Live(m.rt) } {
+                for i in 0u32..layers { flat_receiver(2u32, 0.0f32, 1.0f32 + i.to_f32())? }
+                bc_core.Pvr.ta_submit_32([0u32; 8])?
+                flat_volume(3u32, 0.0f32, 8.5f32)?
+                bc_core.Pvr.ta_submit_32([0u32; 8])?
+                bc_core.Pvr.reg_write(bc_runtime.PVR_STARTRENDER, 1u32)?
+            }
+            assert gpu.present(m, mut pixels) && gpu.sorted() == (layers == 16u32)
+            let reference = m.framebuffer_rgba()
+            assert pixels[4] > 0u8 && pixels[5] > 0u8
+            for c in 4u64..7u64 { assert std.f32.abs(pixels[c].to_f32() - reference[c].to_f32()) <= 3.0f32 }
+        }
+    }
+}
+
+test "software frames, screenshots and previews are opaque whatever alpha the guest left" {
+    provide { std.sys.MemFs, MetalHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let gpu = MetalRenderer.open(true)
+        defer gpu.close()
+        let s = StudioState.demo(mut m)?
+        provide { bc_runtime.Pvr.Live(m.rt) } {
+            surface(0u32, 0xE000_0000u32, 0x0010_0000u32, 0x40FF_FFFFu32)?
+            bc_core.Pvr.reg_write(bc_runtime.PVR_STARTRENDER, 1u32)?
+        }
+        // The runtime's own picture still carries the blending alpha.
+        assert m.framebuffer_rgba()[3] == 64u8
+        s.refresh(m)
+        s.finish_shot(gpu)
+        let shot = image.png_decode(std.sys.Fs.read("screenshots/bloodcast_demo-f0.png")?, image.Caps {}, .Libpng)?
+        assert shot.pixels[0] == 255u8 && shot.pixels[3] == 255u8 && s.viewport.rgba[3] == 255u8
+        s.metal = true
+        update(mut s, mut m, Msg.QuickSave)
+        assert s.previews[0].picture is .Some(pic) && pic.pixels[3] == 255u8
+    }
+}
+
+test "screenshots never overwrite an earlier picture or leave their folder" {
+    provide { std.sys.MemFs, MetalHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let gpu = MetalRenderer.open(true)
+        defer gpu.close()
+        let s = StudioState.demo(mut m)?
+        s.advance(mut m, 3u64)
+        let stem = "screenshots/bloodcast_demo-f3"
+        s.finish_shot(gpu)
+        let first = std.sys.Fs.read("$stem.png")?
+        s.finish_shot(gpu)
+        // The same picture keeps its name. New settings on the paused frame
+        // and the same frame number after a reset get their own files.
+        assert s.notice is .Some(note) && note.text == "Saved $stem.png"
+        assert !std.sys.Fs.exists("$stem-2.png")?
+        for scale in [2u8, 4u8] {
+            update(mut s, mut m, Msg.SetScale(scale))
+            s.finish_shot(gpu)
+            assert s.notice is .Some(note) && note.text == (if scale == 2u8 { "Saved $stem-2.png" } else { "Saved $stem-3.png" })
+        }
+        assert std.sys.Fs.read("$stem.png")? == first
+        inspect(m)?
+        update(mut s, mut m, Msg.SetDebug(true))
+        update(mut s, mut m, Msg.Scrub(.Some(1u32)))
+        s.finish_shot(gpu)
+        let part = image.png_decode(std.sys.Fs.read("$stem-4.png")?, image.Caps {}, .Libpng)?
+        assert part.pixels == s.viewport.rgba
+        for name in ["../../etc/passwd", "/abs/olute", "a/b\\c: d?.elf", "..", "", "日本語.gdi", "%2e%2e/x\n"] {
+            s.program.image.name = name.clone()
+            s.finish_shot(gpu)
+            let .Some(note) = s.notice else { assert false; return }
+            assert note.tone == NoticeTone.Success && note.text.starts_with("Saved screenshots/")
+            let file = note.text["Saved screenshots/".len()..]
+            for i in 0u64..file.len() {
+                let b = file.byte(i)
+                assert (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+            }
+            assert !file.contains("..")
+        }
+    }
+}
+
+priv fn inspect(m: bc_runtime.DreamcastMachine) fails { bc_core.GuestTrap } {
+    provide { bc_runtime.Pvr.Live(m.rt) } {
+        surface(0u32, 0xE000_0000u32, 0u32, 0xFFFF_0000u32)?
+        surface(0u32, 0xE000_0000u32, 0x0100u32, 0xFF00_FF00u32, 2.0f32, 2.0f32)?
+        bc_core.Pvr.reg_write(bc_runtime.PVR_STARTRENDER, 1u32)?
+    }
+}
+
+// Sonic Adventure's identity over an eight-byte program, and a second disc.
+priv fn two_discs() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let code: Vec<u8> = [0xFEu8, 0xAFu8, 9u8, 0u8]
+    code.push_u32_le(0xE2AA_D92Bu32)
+    let track = data_track(code, 45000u32)
+    track.copy_from_str(64u64, "MK-51000  V1.005", 0u64, 16u64)
+    track.copy_from_str(37u64, "GD-ROM1/2", 0u64, 9u64)
+    std.sys.write_text("/one.gdi", "1\n1 45000 4 2048 one.iso 0\n")?
+    std.sys.Fs.write("/one.iso", track)?
+    let other = data_track([0x1Bu8, 0u8], 45000u32)
+    other.copy_from_str(128u64, "DISC TWO ", 0u64, 9u64)
+    other.copy_from_str(37u64, "GD-ROM2/2", 0u64, 9u64)
+    std.sys.write_text("/two.gdi", "1\n1 45000 4 2048 two.iso 0\n")?
+    std.sys.Fs.write("/two.iso", other)?
+}
+
+priv fn patched_words(mut m: bc_runtime.DreamcastMachine) fails { bc_core.GuestTrap } {
+    for (offset, word) in [
+        (0x760970u32, 4u32), (0x5176Cu32, 0x2642_4F22u32), (0x51770u32, 0xD447_2242u32),
+        (0x51774u32, 0x2032_2152u32), (0x51880u32, 0x8C75_4EBCu32), (0x51888u32, 0x8C75_4EC4u32),
+        (0x754EBCu32, 2u32), (0x754EC4u32, 2u32),
+        (0x88F5E8u32, 0x4420_0000u32), (0x88F61Cu32, 0x3F80_0000u32)
+    ] { m.ram.write_ram_u32(offset, word)? }
+}
+
+test "a bad disc never disturbs the guest, the lid or the swap controls" {
+    provide { std.sys.MemFs } {
+        two_discs()?
+        std.sys.Fs.write("/game.elf", demo_elf())?
+        std.sys.Fs.write("/cut.chd", b"MComprHD\x00\x00\x00\x7C\x00\x00\x00\x05")?
+        std.sys.write_text("/lost.gdi", "1\n1 45000 4 2048 gone.iso 0\n")?
+        std.sys.write_text("/huge.gdi", "1\n1 4294967295 4 2048 one.iso 0\n")?
+        std.sys.write_text("/many.gdi", "99999999999\n")?
+        std.sys.Fs.make_dir_all("/folder.gdi")?
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = StudioState.demo(mut m)?
+        // Without a disc the drive controls do nothing at all.
+        let before = m.save_state()
+        update(mut s, mut m, Msg.ToggleTray)
+        s.swap_disc(mut m, "/two.gdi")
+        assert m.save_state() == before && !s.tray_open && s.disc_path.is_empty() && s.disc_title.is_empty()
+        s.open(mut m, "/one.gdi")
+        for open in [false, true] {
+            if open { update(mut s, mut m, Msg.ToggleTray) }
+            s.rewind.push(1u64, m.save_state())
+            let state = m.save_state()
+            for bad in ["/missing.gdi", "/game.elf", "/cut.chd", "/lost.gdi", "/huge.gdi", "/many.gdi", "/folder.gdi", ""] {
+                s.swap_disc(mut m, bad)
+                assert s.notice is .Some(note) && note.tone == NoticeTone.Failure
+                assert m.save_state() == state && m.disc_tray_open() == open && s.tray_open == open
+                assert s.disc_path == "/one.gdi" && s.path == "/one.gdi" && s.rewind.history.len() == 1u64
+            }
+        }
+        // The lid still closes on the disc that was in the drive.
+        update(mut s, mut m, Msg.ToggleTray)
+        assert !s.tray_open && m.disc_title() == "TEST DISC"
+        s.swap_disc(mut m, "/two.gdi")
+        assert save_path(s.program.image.name, "vmu") == "saves/test_disc.vmu" && m.disc_title() == "DISC TWO"
+        // A snapshot from the first disc is refused without a trace.
+        s.swap_disc(mut m, "/one.gdi")
+        update(mut s, mut m, Msg.QuickSave)
+        s.swap_disc(mut m, "/two.gdi")
+        let two = m.save_state()
+        update(mut s, mut m, Msg.QuickLoad)
+        assert s.notice is .Some(note) && note.text == "Quicksave belongs to a different disc"
+        assert m.save_state() == two && m.disc_title() == "DISC TWO"
+    }
+}
+
+test "closing the tray keeps the Open field and says what happened" {
+    provide { std.sys.MemFs } {
+        two_discs()?
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = StudioState.demo(mut m)?
+        s.open(mut m, "/one.gdi")
+        update(mut s, mut m, Msg.ToggleTray)
+        update(mut s, mut m, Msg.PathChanged("/next/game.elf"))
+        update(mut s, mut m, Msg.ToggleTray)
+        assert !s.tray_open && s.path == "/next/game.elf" && s.disc_path == "/one.gdi"
+        assert s.notice is .Some(note) && note.text == "Tray closed: TEST DISC"
+    }
+}
+
+test "the lid leaves the inspector on its draw while the projection patch comes and goes" {
+    provide { std.sys.MemFs } {
+        two_discs()?
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = StudioState.demo(mut m)?
+        s.open(mut m, "/one.gdi")
+        patched_words(mut m)?
+        inspect(m)?
+        update(mut s, mut m, Msg.SetWidescreen(true))
+        update(mut s, mut m, Msg.SetDebug(true))
+        update(mut s, mut m, Msg.Scrub(.Some(1u32)))
+        assert s.widescreen_patch_active && s.debug.max_calls == .Some(1u32)
+        update(mut s, mut m, Msg.ToggleTray)
+        assert !s.widescreen_patch_active && s.debug.max_calls == .Some(1u32)
+        s.swap_disc(mut m, "/one.gdi")
+        assert s.widescreen_patch_active && s.debug.max_calls == .Some(1u32)
+    }
+}
+
+test "RAM edits lift and restore the projection and timing patches together" {
+    provide { std.sys.MemFs } {
+        two_discs()?
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = StudioState.demo(mut m)?
+        s.open(mut m, "/one.gdi")
+        patched_words(mut m)?
+        update(mut s, mut m, Msg.SetWidescreen(true))
+        update(mut s, mut m, Msg.SetFps60(true))
+        let wide = (0x88F5E8u32, 0x43F0_0000u32, 0x4420_0000u32)
+        let timing = (0x754EBCu32, 1u32, 2u32)
+        for (edited, other) in [(wide, timing), (timing, wide)] {
+            assert s.widescreen_patch_active && s.fps60_active
+            update(mut s, mut m, Msg.Hex(.Open))
+            update(mut s, mut m, Msg.Hex(.Address(hex(ram_address(edited.0)))))
+            update(mut s, mut m, Msg.Hex(.Width(4u32)))
+            update(mut s, mut m, Msg.Hex(.Value("12345678")))
+            for action in [HexAction.Undo, HexAction.Revert] {
+                update(mut s, mut m, Msg.Hex(.Patch))
+                // Undo data holds the game's value, never a patched one.
+                assert s.memory.patches[0].original == edited.2
+                assert m.ram.read_ram_u32(edited.0)? == 0x1234_5678u32 && m.ram.read_ram_u32(other.0)? == other.1
+                assert s.widescreen_patch_active == (edited.0 == timing.0) && s.fps60_active == (edited.0 == wide.0)
+                update(mut s, mut m, Msg.Hex(action.clone()))
+                assert m.ram.read_ram_u32(edited.0)? == edited.1 && s.widescreen_patch_active && s.fps60_active
+            }
+        }
+        update(mut s, mut m, Msg.SetFps60(false))
+        update(mut s, mut m, Msg.SetWidescreen(false))
+        for word in [wide, timing] { assert m.ram.read_ram_u32(word.0)? == word.2 }
+    }
+}
+
+test "a long disc title stays on one line beside the tray, swap and patch controls" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        for (width, height) in [(1240.0f32, 760.0f32), (1348.0f32, 800.0f32), (1440.0f32, 900.0f32), (1920.0f32, 1200.0f32)] {
+            let m = bc_runtime.DreamcastMachine.new()
+            defer m.release()
+            let s = StudioState.demo(mut m, width, height)?
+            s.playing = true
+            s.metal = true
+            s.speed = 4u8
+            s.measured_fps = 480u64
+            s.disc_path = "/games/disc.chd"
+            s.disc_title = "SHENMUE II DISC 3 OF 4 WITH A VERY LONG NAME INDEED"
+            s.path = s.disc_path.clone()
+            s.fps60_patch = true
+            s.fps60_active = true
+            s.viewport.w = 3416u32
+            s.viewport.h = 1920u32
+            let w = ui.Window.open(width, height, "test", .Dark, .Headless { scale: .Scale1x })
+            defer w.close()
+            let scene = ui.Scene.open<Msg>(4096u64, width, height)
+            defer scene.close()
+            scene.prefer(.Instant)
+            for theater in [false, true] {
+                for tray in [false, true] {
+                    s.theater = theater
+                    s.tray_open = tray
+                    scene.invalidate()
+                    for _ in 0u64..3u64 { let _ = scene.step_host_with(s, mut w, { s, mut v => studio_view(mut v, s) }) }
+                    let page = ui.Id.root().child("root").child("page")
+                    let row = if theater { page.child("top").child("title") } else { page.child("header") }
+                    let .Some(bounds) = scene.rect_of(row) else { assert false; return }
+                    let edge = bounds.x
+                    for key in if theater { ["name", "badge", "tray", "swap", "fps60", "active", "shot", "controls", "theater"] }
+                        else { ["wordmark", "binary", "lifted", "tray", "swap", "path", "open", "native", "wasm"] }
+                    {
+                        let .Some(box) = scene.rect_of(row.child(key)) else { assert false; return }
+                        assert box.x >= edge && box.h <= 34.0f32
+                        edge = box.x + box.w
+                    }
+                    assert edge <= bounds.x + bounds.w + 0.01f32
+                }
+            }
+        }
+    }
+}
+
+test "WinCE page capture stays within its limit under a full TLB and older live pages" {
+    let m = bc_runtime.DreamcastMachine.new()
+    defer m.release()
+    m.ram.mmu.mmucr = 1u32
+    for i in 0u32..64u32 {
+        m.ram.mmu.utlb[i.to_u64()] = bc_core.TlbEntry { pteh: i * 0x10_0000u32, ptel: 0x0C00_01F4u32 | ((i & 15u32) << 20u32) }
+    }
+    let before = m.save_state()
+    let t = DiscTrace {}
+    t.capture(m.ram, 0u32)
+    assert t.pages.len() == 32768u64 && m.save_state() == before
+    // Merging the live guest's pages replaces known ones and adds no more.
+    let fresh = bc_lift.MappedCodeRegion { vaddr: 0x7000_0000u32, bytes: std.Vec.filled(1024u64, 7u8) }
+    t.keep(fresh)
+    assert t.pages.len() == 32768u64 && !t.pages.contains(0x7000_0000u32)
+    t.keep(bc_lift.MappedCodeRegion { vaddr: 0u32, bytes: std.Vec.filled(1024u64, 7u8) })
+    assert t.pages.get_view(0u32) is .Some(page) && page.bytes[0] == 7u8
+}

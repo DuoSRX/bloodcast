@@ -62,6 +62,7 @@ priv fn StudioState.save_preview(mut s: StudioState, mut m: bc_runtime.Dreamcast
     if redraw { m.enhancements.res_scale = 1u8 }
     let size = bc_runtime.frame_size(m.enhancements)
     let pixels = if redraw { m.framebuffer_rgba() } else { std.mem.replace(mut s.viewport.rgba, []) }
+    force_opaque(mut pixels)
     let source = image.Image { w: size.width, h: size.height, pixels: move pixels }
     let h = (128u32 * source.h + source.w / 2u32) / source.w
     let result = try image.resize(source, 128u32, h)

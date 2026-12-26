@@ -130,6 +130,7 @@ fn StudioState.software_frame(mut s: StudioState, m: bc_runtime.DreamcastMachine
     s.debug.sorted = false
     if s.debug.max_calls is .Some(limit) { m.render_calls_into(limit, mut s.viewport.rgba) }
     else { m.render_into(mut s.viewport.rgba) }
+    force_opaque(mut s.viewport.rgba)
 }
 
 fn StudioState.switch_debug(mut s: StudioState, m: bc_runtime.DreamcastMachine, active: bool) {

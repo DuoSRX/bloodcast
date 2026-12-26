@@ -23,7 +23,9 @@ priv fn binary_badge(mut v: ui.View<Msg>, s: StudioState) {
     v.col("binary", ui.Box { w: .Hug, h: .Hug, gap: 3.0f32 }) { mut v =>
         let font = sans(PT_TITLE, ui.FACE_SEMIBOLD)
         let name = if s.tray_open { "Tray open" } else if !s.disc_title.is_empty() { s.disc_title } else { s.program.image.name }
-        let label = fit_label(mut v, name, std.f32.max(168.0f32, s.width - 1070.0f32), font)
+        // The tray and swap buttons take their room from a disc's title.
+        let taken = if s.disc_path.is_empty() { 1070.0f32 } else { 1186.0f32 }
+        let label = fit_label(mut v, name, std.f32.max(168.0f32, s.width - taken), font)
         write(mut v, "name", label, TEXT, font)
         v.row("facts", ui.Box { w: .Hug, h: .Hug, gap: 8.0f32, align: .Center }) { mut v =>
             let chd = std.text.ascii_lower_str(s.disc_path).ends_with(".chd")

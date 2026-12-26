@@ -240,6 +240,7 @@ priv fn present(mut p: Player, mut w: ui.Window, m: bc_runtime.DreamcastMachine,
     if !p.metal {
         p.display.crt = Raster {}
         m.render_parallel_into(mut p.pixels)
+        force_opaque(mut p.pixels)
     }
     let out = if p.display.crt.is_empty() { Raster { w: size.width, h: size.height } } else { p.display.crt }
     p.scanout.upload(mut w, mut p.image, p.pixels, out.w, out.h)
@@ -426,7 +427,10 @@ priv fn snapshot(mut m: bc_runtime.DreamcastMachine, o: Options, frames: u64, ou
     let pixels: Vec<u8> = []
     let size = bc_runtime.frame_size(m.enhancements)
     let crt = if o.crt { Raster { w: size.width, h: size.height } } else { Raster {} }
-    if !gpu.present(m, mut pixels, MetalDisplay { crt, aniso: o.aniso }) { m.render_parallel_into(mut pixels) }
+    if !gpu.present(m, mut pixels, MetalDisplay { crt, aniso: o.aniso }) {
+        m.render_parallel_into(mut pixels)
+        force_opaque(mut pixels)
+    }
     let .Ok(png) = try bc_runtime.encode_png(move pixels, m.enhancements) else {
         std.sys.Stdio.eprintln("PNG encoding failed")
         return 1u8
@@ -645,6 +649,7 @@ The app saves `@NS@.vmu` and `@NS@.bcss` in
 
 Screenshots go to `screenshots/@NS@-f<frame>.png` under the app's saves
 folder or the terminal player's working directory. The title shows the result.
+Existing pictures are kept: a later one of the same frame gets a `-2` suffix.
 
 - Use `--fps60-patch` to enable verified gameplay timing changes. The title
   shows when the patch is active. Reset and quickload keep your choice.

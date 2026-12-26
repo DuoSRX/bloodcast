@@ -10,7 +10,7 @@ priv fn index_of(s: StudioState, name: str) -> u64 { s.program.index_of(name) ??
 
 // A GDI data track: IP.BIN in sector 0, a volume descriptor, a root folder
 // and `file` as 1ST_READ.BIN.
-priv fn data_track(file: [u8], origin: u32) -> Vec<u8> {
+fn data_track(file: [u8], origin: u32) -> Vec<u8> {
     let sectors = 21u64 + (file.len() + 2047u64) / 2048u64
     let track = std.Vec.filled<u8>(sectors * 2048u64, 0u8)
     track.copy_from_str(0u64, "SEGA SEGAKATANA ", 0u64, 16u64)

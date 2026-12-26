@@ -362,7 +362,10 @@ fn StudioState.tick_guest(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
     if s.rewind.held() { return }
     s.sound.samples.clear()
     if s.run_frames(mut m, count, s.speed == 1u8, s.playing, yield_at) {
-        if s.needs_cpu_pixels(m, false) { m.render_parallel_into(mut s.viewport.rgba) }
+        if s.needs_cpu_pixels(m, false) {
+            m.render_parallel_into(mut s.viewport.rgba)
+            force_opaque(mut s.viewport.rgba)
+        }
     } else { s.telemetry(m) }
 }
 
@@ -476,8 +479,9 @@ fn StudioState.reboot(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) ne
 
 // Keep the boot image, VMU, symbols and save slots tied to the same game.
 // A drive change invalidates rewind snapshots that require different media.
-fn StudioState.swap_disc(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, path: str) needs { std.sys.Fs } {
+fn StudioState.swap_disc(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, path: str, closing: bool = false) needs { std.sys.Fs } {
     if s.disc_path.is_empty() { return }
+    let latched = m.video_revision() == s.viewport.source
     // The runtime validates first and signals media change atomically.
     // A cancelled or invalid selection must never eject a working disc.
     m.swap_disc_path(path) catch {
@@ -491,13 +495,21 @@ fn StudioState.swap_disc(mut s: StudioState, mut m: bc_runtime.DreamcastMachine,
         }
     }
     s.disc_path = std.sys.Fs.resolve(path) ?? path.clone()
-    s.path = path.clone()
+    // Closing the lid on the same disc leaves the Open field to its user.
+    if !closing { s.path = path.clone() }
     s.disc_title = m.disc_title()
     if s.disc_title.is_empty() { s.disc_title = base_name(path) }
+    s.drive_changed(m, latched)
+    s.notify(.Success, if closing { "Tray closed: ${s.disc_title}" } else { "Swapped disc: ${s.disc_title}" })
+}
+
+// The disc selects the projection patch, which moves the video revision, but
+// not the latched scene. Keep the inspector's draw, as set_enhancements does.
+priv fn StudioState.drive_changed(mut s: StudioState, m: bc_runtime.DreamcastMachine, latched: bool) {
+    if latched { s.viewport.source = m.video_revision() }
     s.rewind = RewindRing {}
     s.cut_sound()
     s.refresh(m, false)
-    s.notify(.Success, "Swapped disc: ${s.disc_title}")
 }
 
 fn StudioState.window_title(s: StudioState) -> str {
@@ -651,12 +663,11 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
         .ToggleTray => if !s.disc_path.is_empty() {
             if m.disc_tray_open() {
                 let path = s.disc_path.clone()
-                s.swap_disc(mut m, path)
+                s.swap_disc(mut m, path, true)
             } else {
+                let latched = m.video_revision() == s.viewport.source
                 m.open_disc_tray()
-                s.rewind = RewindRing {}
-                s.cut_sound()
-                s.refresh(m, false)
+                s.drive_changed(m, latched)
                 s.notify(.Info, "Tray open · choose Swap Disc to insert a new disc")
             }
         }

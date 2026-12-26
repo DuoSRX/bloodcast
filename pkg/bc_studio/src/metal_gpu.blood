@@ -17,6 +17,7 @@ extern service MetalHost {
     fn view_texture(handle: u64, slot: u32) -> u64 = "bc_metal_view"
     fn sorted(handle: u64) -> u32 = "bc_metal_sorted"
     fn uploads(handle: u64) -> u32 = "bc_metal_uploads"
+    fn folds(handle: u64) -> u32 = "bc_metal_folds"
     fn spill(handle: u64) -> u64 = "bc_metal_spill"
 }
 
@@ -118,6 +119,7 @@ fn MetalRenderer.render(g: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels
     if crt.is_empty() && slot == 0u32 && scene.direct_fb is .Some(fb) {
         pixels.clear()
         pixels.push_bytes(fb)
+        force_opaque(mut pixels)
         return true
     }
     for t in scene.textures {
@@ -184,6 +186,17 @@ fn MetalRenderer.render(g: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels
         scene.fog_clamp_min, scene.fog_clamp_max, scene.fog_density, scene.fog_table, mut pixels) != 0u32
 }
 
+// Guest alpha only takes part in blending. The software renderer leaves an
+// opaque polygon's alpha in the picture, where the window and a PNG would
+// both show it as transparent. Metal reads back opaque pixels already.
+fn force_opaque(mut pixels: Vec<u8>) {
+    let at = 3u64
+    while at < pixels.len() {
+        pixels[at] = 255u8
+        at = at + 4u64
+    }
+}
+
 // WindowHost keeps up to three submissions in flight. Track the last UI
 // submission that sampled each target before lending it back to PVR2.
 // Ticket zero is the host query for the latest submission, never a wait.
@@ -240,8 +253,25 @@ fn Scanout.save_shot(out: Scanout, gpu: MetalRenderer, external: bool, rgba: Vec
         return .None
     }
     let png = image.png_encode(image.Image { w: size.w, h: size.h, pixels: move pixels }) ?? return .None
-    let path = std.path.join(dir, "${game}-f${frame}.png")
     std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return .None }
-    std.sys.Fs.write_atomic(path, png) catch { std.sys.IoError { .. } => return .None }
-    .Some(move path)
+    save_new(dir, "${game}-f${frame}", png)
+}
+
+// A reset or a quickload counts the same frames again, and a paused frame can
+// be shot with other settings. Never write over an earlier picture. Only an
+// identical one keeps its name.
+priv fn save_new(dir: str, stem: str, bytes: [u8]) -> Option<str> needs { std.sys.Fs } {
+    for n in 1u32..10000u32 {
+        let path = std.path.join(dir, if n == 1u32 { "$stem.png" } else { "$stem-$n.png" })
+        if std.sys.Fs.exists(path) ?? return .None {
+            let info = std.sys.Fs.stat(path) ?? { continue }
+            if info.len != bytes.len() { continue }
+            let old = std.sys.Fs.read(path) ?? { continue }
+            if std.bytes.eq(old, bytes) { return .Some(move path) }
+            continue
+        }
+        std.sys.Fs.write_atomic(path, bytes) catch { std.sys.IoError { .. } => return .None }
+        return .Some(move path)
+    }
+    .None
 }

@@ -220,7 +220,8 @@ presorted scenes and wireframes also use the direct path.
 For two-volume polygons, Metal builds a stencil mask at the receiver's own
 depth before drawing the two materials. Opaque and punch-through polygons
 use modifier list 1, translucent polygons use list 3. The outside and
-inside draws each shade only their side of the mask. Single-volume shadow
+inside draws each shade only their side of the mask. Each receiver replays
+only the volumes that overlap it on screen. Single-volume shadow
 attenuation skips both halves. The PVR2 inspector counts them separately.
 
 Use `--scale 4 --widescreen --frames 700 --bench-metal 180` to time
@@ -255,9 +256,10 @@ Press ⌘ P or click the camera in Studio or Theater to save
 including the current aspect ratio, resolution scale and any PVR2 draw
 limit. With CRT on, Metal saves the final picture at display resolution.
 Studio shows the saved path in the status bar and Theater shows a notice.
-A second capture of the same frame replaces that PNG. The native player
-accepts ⌘ P as well. Terminal launches use the working directory and a
-bundled app uses its own Application Support folder.
+An existing PNG is never overwritten. If the frame number was already used
+for a different picture, such as after a reset, the new one gets a `-2`,
+`-3` suffix. The native player accepts ⌘ P as well. Terminal launches use the
+working directory and a bundled app uses its own Application Support folder.
 
 Select a slot from 1 to 5 in **Save states**. A dot marks each occupied slot.
 The preview shows the selected slot in both Studio and Theater. Save
@@ -299,7 +301,7 @@ For multi-disc games, choose **Swap Disc** or press ⇧ ⌘ O in Studio or
 Theater. The picker accepts GDI and CHD files. Cancelling or choosing an
 invalid image leaves the drive unchanged. To let a game detect the lid,
 choose **Open Tray**, keep playing until prompted and then choose **Swap
-Disc**. **Close Tray** reinserts the previous disc.
+Disc**. **Close Tray** reinserts the previous disc and leaves the Open field alone.
 
 Changing media keeps CPU state, RAM, VRAM, VMU, save slots and the original
 boot executable. The title and both patch indicators follow the mounted
