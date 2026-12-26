@@ -19,7 +19,7 @@ priv fn poll_safe(cpu: bc_core.CpuState, inst: Inst) -> bool {
 pub fn poll_period(cpu: bc_core.CpuState, mut ram: bc_core.GuestRam,
     snapshot: Option<(u32, u32)> = .None) -> u64
 {
-    if ram.mmu.enabled() { return 0u64 }
+    if ram.mmu.enabled() { return mapped_period(cpu, ram, snapshot) }
     let probe = cpu.clone()
     provide { bc_core.StubHw } {
         for _ in 0u64..32u64 {
@@ -56,6 +56,61 @@ pub fn poll_period(cpu: bc_core.CpuState, mut ram: bc_core.GuestRam,
                 probe.cycles = cpu.cycles
                 return if probe == cpu { period } else { 0u64 }
             }
+        }
+    }
+    0u64
+}
+
+// The MMU probe admits only pure register operations, cached RAM reads,
+// and conditional branches without a slot. It never fills a TLB, touches
+// LRUI, changes URC, or issues a speculative device read.
+@overflow(wrap)
+priv fn mapped_period(cpu: bc_core.CpuState, ram: bc_core.GuestRam, snapshot: Option<(u32, u32)>) -> u64 {
+    let pc = cpu.pc
+    let md = cpu.md_flag()
+    let first = ram.mmu.poll_fetch(pc, md)
+    if first == 0u32 { return 0u64 }
+    let probe = cpu.clone()
+    let translated = false
+    for i in 1u64..33u64 {
+        if ((probe.pc ^ pc) & 0xFFFF_FC01u32) != 0u32 { return 0u64 }
+        let raw = ram.read_ram_u16((first & 0xFFFF_FC00u32) | (probe.pc & 1023u32)) ?? { return 0u64 }
+        let inst = decode(raw, probe.fpscr)
+        let next = probe.pc + 2u32
+        match inst {
+            .Load { addr, width, n } => {
+                let size = width.bytes()
+                let ptr = address(probe, addr, size)
+                let phys = ram.mmu.probe_data(ptr, size, .Read, md)
+                if phys != 0u32 {
+                    if phys < 0x8000_0000u32 { translated = true }
+                    probe.r[n.to_u64()] = load_direct(ram, phys, size)
+                } else {
+                    let .Some((reg, value)) = snapshot else { return 0u64 }
+                    if !md || size != 4u32 || (ptr & 0xDFFF_FFFFu32) != (0x8000_0000u32 | reg) { return 0u64 }
+                    probe.r[n.to_u64()] = value
+                }
+                if addr is .PostInc(m) && m != n { probe.r[m.to_u64()] = ptr + size }
+            }
+            .Bt { disp } => if probe.t_flag() { next = branch_target(probe.pc, disp) }
+            .Bf { disp } => if !probe.t_flag() { next = branch_target(probe.pc, disp) }
+            .Alu { op, m, n } => alu(mut probe, op, m, n)
+            .Unary { op, n } => unary(mut probe, op, n)
+            .MovImm { imm, n } => probe.r[n.to_u64()] = imm.to_i32().to_u32()
+            .CmpEqImm { imm } => probe.set_t(probe.r[0] == imm.to_i32().to_u32())
+            .Nop => {}
+            _ => return 0u64
+        }
+        probe.pc = next
+        if next == pc {
+            if probe != cpu { return 0u64 }
+            if !translated { return i }
+            // Return a whole number of URC revolutions. Even if the loop
+            // performs several reads it then leaves the counter unchanged.
+            let boundary = (ram.mmu.mmucr >> 18u32) & 63u32
+            let urc = (ram.mmu.mmucr >> 10u32) & 63u32
+            if boundary != 0u32 && urc >= boundary { return 0u64 }
+            return i * if boundary == 0u32 { 64u64 } else { boundary.to_u64() }
         }
     }
     0u64

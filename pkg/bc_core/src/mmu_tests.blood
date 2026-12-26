@@ -125,3 +125,79 @@ test "guest writes always leave a canonical MMU and planted reserved bits do not
         assert !m.canonical()
     }
 }
+
+test "software TLB tags distinguish modes, ASIDs, shared entries and write permission" {
+    let m = Mmu { mmucr: 1u32, pteh: 0x4055u32, ptel: 0x0F00_0170u32 }
+    m.ldtlb()
+    assert m.translate(0x4010u32, 4u32, .Read, false)? == 0x0F00_0010u32
+    let before = m.mmucr
+    assert m.cached_data(0x4010u32, 4u32, .Read, true) == 0u32
+    assert m.cached_data(0x4010u32, 4u32, .Write, false) == 0u32
+    assert m.cached_data(0x4011u32, 2u32, .Read, false) == 0u32
+    assert m.cached_data(0x4400u32, 4u32, .Read, false) == 0u32
+    assert m.mmucr == before
+    assert m.cached_data(0x43FCu32, 4u32, .Read, false) == 0x0F00_03FCu32
+    assert m.mmucr == before + 1024u32
+    assert m.write(0u32, 0x4066u32)
+    assert m.cached_data(0x4010u32, 4u32, .Read, false) == 0u32
+    assert (try m.translate(0x4010u32, 4u32, .Read, false)) is .Err(_)
+    assert m.write(16u32, 257u32)
+    assert m.translate(0x4010u32, 4u32, .Read, true)? == 0x0F00_0010u32
+    assert m.cached_data(0x4010u32, 4u32, .Read, false) == 0u32
+    assert m.write(0xF700_0000u32, 0x0C00_0156u32) // shared, read only
+    assert m.cached_data(0x4010u32, 4u32, .Read, true) == 0u32
+    assert m.translate(0x4010u32, 4u32, .Read, false)? == 0x0C00_0010u32
+    assert m.cached_data(0x4010u32, 4u32, .Write, false) == 0u32
+    assert m.write(0xF600_0080u32, 0x4000u32)
+    assert m.cached_data(0x4010u32, 4u32, .Read, false) == 0u32
+}
+
+test "software TLB never admits devices, SQ, user P1 or overlapping pages" {
+    for base in [0x005F_8000u32, 0x0400_0000u32, 0x0080_0000u32, 0x1000_0000u32] {
+        let m = Mmu { mmucr: 1u32, pteh: 0x4000u32, ptel: base | 0x174u32 }
+        m.ldtlb()
+        assert m.translate(0x4000u32, 4u32, .Read, false)? == base
+        assert m.translate(0x4000u32, 2u32, .Fetch, false)? == base
+        assert m.cached_fetch(0x4000u32, false).phys == 0u32
+        assert m.cached_data(0x4000u32, 4u32, .Read, false) == 0u32
+    }
+    let m = Mmu { mmucr: 1u32, pteh: 0xE000_0000u32, ptel: 0x0C00_0174u32 }
+    m.ldtlb()
+    assert m.translate(0xE000_0000u32, 4u32, .Flush, true)? == 0x0C00_0000u32
+    assert m.cached_data(0xE000_0000u32, 4u32, .Write, true) == 0u32
+    assert m.cached_data(0x7C00_0000u32, 4u32, .Read, true) == 0u32
+    assert m.cached_fetch(0x8C00_0000u32, false).phys == 0u32
+    assert m.cached_data(0xAC00_0000u32, 4u32, .Write, false) == 0u32
+    m.pteh = 0x4000u32
+    m.ldtlb()
+    assert m.translate(0x4000u32, 4u32, .Read, false)? == 0x0C00_0000u32
+    m.pteh = 0x4400u32
+    m.ptel = 0x0D00_0164u32
+    m.ldtlb()
+    assert m.translate(0x4000u32, 4u32, .Read, false)? == 0x0C00_0000u32
+    assert m.cached_data(0x4400u32, 4u32, .Read, false) == 0u32
+    assert (try m.translate(0x4400u32, 4u32, .Read, false)) == .Err(MmuFault { addr: 0x4400u32, event: 0x140u32 })
+}
+
+test "software TLB invalidates both paths on register and array writes and generation wrap" {
+    for offset in [0u32, 16u32, 0xF200_0000u32, 0xF300_0000u32, 0xF600_0000u32,
+        0xF700_0000u32, 0xF780_0000u32, 0xF600_0080u32] {
+        let m = Mmu { mmucr: 1u32, pteh: 0x4000u32, ptel: 0x0C00_0174u32 }
+        m.ldtlb()
+        let _ = m.translate(0x4000u32, 4u32, .Read, true)?
+        let _ = m.translate(0x4000u32, 2u32, .Fetch, true)?
+        assert m.cached_fetch(0x4000u32, true).phys != 0u32
+        assert m.cached_data(0x4000u32, 4u32, .Write, true) != 0u32
+        assert m.write(offset, if offset == 16u32 { 5u32 } else { 1u32 })
+        assert m.cached_fetch(0x4000u32, true).phys == 0u32
+        assert m.cached_data(0x4000u32, 4u32, .Read, true) == 0u32
+    }
+    let m = Mmu { mmucr: 1u32, pteh: 0x4000u32, ptel: 0x0C00_0174u32 }
+    m.ldtlb()
+    m.cache_gen = 1u32
+    let _ = m.translate(0x4000u32, 4u32, .Read, true)?
+    let _ = m.translate(0x4000u32, 2u32, .Fetch, true)?
+    m.cache_gen = std.u32.MAX
+    m.ldtlb()
+    assert m.cache_gen == 1u32 && m.code_pages.is_empty() && m.data_pages.is_empty()
+}

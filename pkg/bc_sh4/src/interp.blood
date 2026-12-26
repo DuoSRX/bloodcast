@@ -215,6 +215,7 @@ priv fn exception_entry(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, ev
     if event == 0x140u32 {
         // A TLB multiple hit is a reset. It saves no context, turns address
         // translation off and starts at the boot ROM, not at VBR.
+        ram.mmu.invalidate_cache()
         ram.mmu.mmucr = 0u32
         cpu.vbr = 0u32
         cpu.in_delay_slot = false

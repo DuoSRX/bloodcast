@@ -740,3 +740,46 @@ test "WinCE GD request retries a missing page and gathers a split DMA packet" {
         assert syscall(mut m, 0xBCu32, 0u32, 28u32, 0x0C1B_EFF8u32)? == 2u32
     }
 }
+
+test "mapped RAM waits preserve the exact TMU boundary in disc, lifted and custom execution" {
+    provide { std.sys.MemFs } {
+        let reference = bc_core.CpuState {}
+        let control = 0u32
+        for mode in 0u32..4u32 {
+            let m = DreamcastMachine.new()
+            defer m.release()
+            m.cpu.pc = 0x4000u32
+            m.cpu.vbr = 0x8C00_0000u32
+            m.cpu.set_sr(bc_core.SR_MD)
+            m.cpu.r[1] = 0x4100u32
+            m.ram.mmu = bc_core.Mmu { mmucr: 0x000C_0001u32, pteh: 0x4000u32, ptel: 0x0C00_0174u32 }
+            m.ram.mmu.ldtlb()
+            m.ram.write_ram_u16(0u32, 0x6012u16)?
+            m.ram.write_ram_u16(2u32, 0x2008u16)?
+            m.ram.write_ram_u16(4u32, 0x89FCu16)?
+            m.ram.write_ram_u16(0x600u32, 0x001Bu16)?
+            provide { Bus.Live(m.rt) } {
+                bc_core.Bus.write16(IPRA, 0x9000u16)?
+                bc_core.Bus.write32(0xFFD8_000Cu32, 351u32)?
+                bc_core.Bus.write16(0xFFD8_0010u32, 0x20u16)?
+                bc_core.Bus.write8(TSTR, 1u8)?
+            }
+            let called = false
+            let exit = match mode {
+                0u32 => m.step_frame(6500u64)?
+                1u32 => m.step_disc_frame(6500u64)?
+                2u32 => m.step_disc_frame_with(6500u64, { mut _cpu, mut _ram, _rt =>
+                    called = true
+                    bc_core.StepExit.Halt
+                })?
+                _ => m.step_disc_frame_lifted(6500u64, { mut _cpu, mut _ram, _limit, _probe =>
+                    called = true
+                    bc_core.StepExit.Halt
+                })?
+            }
+            assert !called && exit is .Halt && m.cpu.cycles == 5633u64 && m.cpu.pc == 0x8C00_0602u32
+            if mode == 0u32 { reference = m.cpu.clone(); control = m.ram.mmu.mmucr }
+            else { assert m.cpu == reference && m.ram.mmu.mmucr == control }
+        }
+    }
+}

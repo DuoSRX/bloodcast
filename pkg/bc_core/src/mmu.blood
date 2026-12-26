@@ -9,6 +9,34 @@ pub struct TlbEntry {
     pub ptea: u32 = 0u32
 }
 
+// The smallest SH-4 translation is 1 KiB. Cache just the verified slice,
+// even for a 1 MiB mapping that could overlap another entry elsewhere.
+@derive(Copy)
+struct RamPage {
+    tag: u32 = 0u32
+    generation: u32 = 0u32
+    base: u32 = 0u32
+    writable: bool = false
+}
+
+@derive(Copy)
+struct CodePage {
+    tag: u32 = 0u32
+    generation: u32 = 0u32
+    base: u32 = 0u32
+    entry: TlbEntry = TlbEntry {}
+    itlb_gen: u32 = 0u32
+    way: u64 = 4u64
+}
+
+// A speculative fetch never changes the architectural ITLB or counters.
+// Way 4 needs a refill. Way 5 is a direct P1/P2 fetch.
+@derive(Copy)
+pub struct CachedFetch {
+    pub phys: u32 = 0u32
+    way: u64 = 5u64
+}
+
 pub struct Mmu {
     pub pteh: u32 = 0u32
     pub ptel: u32 = 0u32
@@ -20,6 +48,12 @@ pub struct Mmu {
     pub ptea: u32 = 0u32
     pub utlb: [TlbEntry; 64] = [TlbEntry {}; 64]
     pub itlb: [TlbEntry; 4] = [TlbEntry {}; 4]
+    // Host-only, allocated on the first translated main RAM access. ITLB
+    // refills can evict code independently of the data translations.
+    cache_gen: u32 = 1u32
+    itlb_gen: u32 = 1u32
+    data_pages: Vec<RamPage> = []
+    code_pages: Vec<CodePage> = []
 }
 
 @derive(Copy, Eq)
@@ -41,6 +75,7 @@ priv const CONTROL_MASK: u32 = 0xFCFC_FF01u32
 @inline
 pub fn Mmu.enabled(m: Mmu) -> bool { (m.mmucr & 1u32) != 0u32 }
 
+@inline
 priv fn TlbEntry.mask(e: TlbEntry) -> u32 {
     match e.ptel & 0x90u32 {
         0u32 => 0xFFFF_FC00u32
@@ -55,10 +90,95 @@ priv fn TlbEntry.matches(e: TlbEntry, addr: u32, asid: u32, single: bool) -> boo
         (single || (e.ptel & 2u32) != 0u32 || ((asid ^ e.pteh) & 255u32) == 0u32)
 }
 
+@inline
 priv fn Mmu.advance(mut m: Mmu) {
     let next = ((m.mmucr >> 10u32) + 1u32) & 63u32
     let boundary = (m.mmucr >> 18u32) & 63u32
     m.mmucr = (m.mmucr & 0xFFFF_03FFu32) | if next == boundary { 0u32 } else { next << 10u32 }
+}
+
+priv const PAGE_MASK: u32 = 0xFFFF_FC00u32
+priv const PAGE_COUNT: u64 = 1024u64
+
+// Fold in high VPN bits so code literals and heap pages separated by a
+// multiple of 1 MiB do not continually evict one another.
+@inline(always)
+priv fn page_index(addr: u32) -> u64 { (((addr >> 10u32) ^ (addr >> 20u32)) & 1023u32).to_u64() }
+
+// The ten low bits hold ASID, MD and SV. Shared entries can safely be
+// cached under the current ASID. An ASID change can expose a second hit.
+@inline(always)
+priv fn Mmu.page_tag(m: Mmu, addr: u32, privileged: bool) -> u32 {
+    (addr & PAGE_MASK) | (m.pteh & 255u32) | (m.mmucr & 256u32) | if privileged { 512u32 } else { 0u32 }
+}
+
+/// Invalidate after replacing architectural TLB state. Guest register
+/// writes do this automatically, as must hosts editing the arrays directly.
+pub fn Mmu.invalidate_cache(mut m: Mmu) {
+    m.cache_gen = m.cache_gen.wrapping_add(1u32)
+    if m.cache_gen == 0u32 {
+        m.code_pages.clear()
+        m.data_pages.clear()
+        m.cache_gen = 1u32
+    }
+}
+
+// Called only for an enabled MMU. A failed probe has no side effects.
+// Zero cannot be a physical main RAM address. Only aligned P1/P2 RAM
+// bypasses translation, and only in privileged mode.
+@inline(always)
+pub fn Mmu.probe_data(m: Mmu, addr: u32, size: u32, access: Access, privileged: bool) -> u32 {
+    if size == 0u32 || (addr & (size - 1u32)) != 0u32 || !(access is .Read | .Write) { return 0u32 }
+    if privileged && (addr & 0xDC00_0000u32) == 0x8C00_0000u32 { return addr }
+    if m.data_pages.is_empty() { return 0u32 }
+    let page = m.data_pages[page_index(addr)]
+    if page.generation != m.cache_gen || page.tag != m.page_tag(addr, privileged) ||
+        (access is .Write && !page.writable) { return 0u32 }
+    page.base | (addr & 1023u32)
+}
+
+@inline
+pub fn Mmu.cached_data(mut m: Mmu, addr: u32, size: u32, access: Access, privileged: bool) -> u32 {
+    let phys = m.probe_data(addr, size, access, privileged)
+    // Translated hits still count as UTLB accesses. P1/P2 bypass it.
+    if phys != 0u32 && phys < 0x8000_0000u32 { m.advance() }
+    phys
+}
+
+/// Probe one instruction page. On an intervening hardware refill, check
+/// the four ways again for eviction or a newly overlapping entry. A valid
+/// software tag still proves a unique UTLB match if the ITLB missed.
+pub fn Mmu.cached_fetch(m: Mmu, pc: u32, privileged: bool) -> CachedFetch {
+    if (pc & 1u32) != 0u32 { return CachedFetch {} }
+    if privileged && (pc & 0xDC00_0000u32) == 0x8C00_0000u32 { return CachedFetch { phys: pc } }
+    if m.code_pages.is_empty() { return CachedFetch {} }
+    let page = m.code_pages[page_index(pc)]
+    if page.generation != m.cache_gen || page.tag != m.page_tag(pc, privileged) { return CachedFetch {} }
+    let way = page.way
+    if page.itlb_gen != m.itlb_gen {
+        way = m.find_itlb(pc, privileged && (m.mmucr & 256u32) != 0u32) ?? { return CachedFetch {} }
+        if way != 4u64 && m.itlb[way] != page.entry { return CachedFetch {} }
+    }
+    CachedFetch { phys: page.base | (pc & 1023u32), way }
+}
+
+/// Commit only after the first instruction on this page succeeds. Within
+/// a RAM slice, data accesses only advance URC, so their order relative to
+/// this refill is immaterial. Repeated touches of the same way are idempotent.
+pub fn Mmu.retire_fetch(mut m: Mmu, pc: u32, hit: CachedFetch) {
+    if hit.way == 5u64 { return }
+    let i = page_index(pc)
+    let way = hit.way
+    if way == 4u64 {
+        m.advance()
+        let entry = m.code_pages[i].entry
+        way = m.refill(entry)
+    }
+    m.touch(way)
+    if !m.code_pages.is_empty() && m.code_pages[i].itlb_gen != m.itlb_gen {
+        m.code_pages[i].way = way
+        m.code_pages[i].itlb_gen = m.itlb_gen
+    }
 }
 
 priv fn Mmu.invalidate_code(mut m: Mmu, tag: u32) {
@@ -71,6 +191,7 @@ priv fn Mmu.invalidate_code(mut m: Mmu, tag: u32) {
 // Load the entry selected by URC. Only UTLB lookups advance URC, so a
 // handler which loads the same entry twice replaces it.
 pub fn Mmu.ldtlb(mut m: Mmu) {
+    m.invalidate_cache()
     let i = ((m.mmucr >> 10u32) & 63u32).to_u64()
     let old = m.utlb[i]
     if (old.ptel & VALID) != 0u32 { m.invalidate_code(old.pteh) }
@@ -122,11 +243,15 @@ priv fn TlbEntry.write(mut e: TlbEntry, addr: u32, value: u32, code: bool) {
 
 fn Mmu.write(mut m: Mmu, offset: u32, value: u32) -> bool {
     match offset {
-        0u32 => m.pteh = value & HI_MASK
+        0u32 => {
+            if ((value ^ m.pteh) & 255u32) != 0u32 { m.invalidate_cache() }
+            m.pteh = value & HI_MASK
+        }
         4u32 => m.ptel = value & LO_MASK
         8u32 => m.ttb = value
         12u32 => m.tea = value
         16u32 => {
+            m.invalidate_cache()
             if (value & 4u32) != 0u32 {
                 for e in mut m.utlb { e.ptel = e.ptel & 0xFFFF_FEFFu32 }
                 for e in mut m.itlb { e.ptel = e.ptel & 0xFFFF_FEFFu32 }
@@ -139,6 +264,7 @@ fn Mmu.write(mut m: Mmu, offset: u32, value: u32) -> bool {
         _ => {
             let bank = offset & 0xFE00_0000u32
             if bank != 0xF200_0000u32 && bank != 0xF600_0000u32 { return false }
+            m.invalidate_cache()
             // Only the UTLB address array has an association bit. It takes
             // the page from the data and the ASID from PTEH, then updates
             // V and D in both TLBs. ITLB writes always name an entry.
@@ -175,27 +301,25 @@ priv fn TlbEntry.reserved(e: TlbEntry, data: u32) -> u32 {
 
 // Six pairwise ordering bits in LRUI. Each access changes just the three
 // comparisons involving the hit way. Reset (all zero) replaces way 3 first.
-priv fn Mmu.touch(mut m: Mmu, i: u64) {
+priv fn Mmu.touched(m: Mmu, i: u64) -> u32 {
     let keep = [7u32, 57u32, 62u32, 63u32]
     let set = [0u32, 32u32, 20u32, 11u32]
-    m.mmucr = (m.mmucr & ((keep[i] << 26u32) | 0x03FF_FFFFu32)) | (set[i] << 26u32)
+    (m.mmucr & ((keep[i] << 26u32) | 0x03FF_FFFFu32)) | (set[i] << 26u32)
 }
 
-priv fn Mmu.lookup(mut m: Mmu, addr: u32, single: bool, fetch: bool, write: bool) -> TlbEntry fails { MmuFault } {
-    let way = 4u64
-    if fetch {
-        for i in 0u64..4u64 {
-            if m.itlb[i].matches(addr, m.pteh, single) {
-                if way != 4u64 { fail MmuFault { addr, event: 0x140u32 } }
-                way = i
-            }
-        }
-        if way != 4u64 {
-            m.touch(way)
-            return m.itlb[way]
-        }
-    }
-    m.advance()
+priv fn Mmu.touch(mut m: Mmu, i: u64) { m.mmucr = m.touched(i) }
+
+// Speculation is safe only for an already resident, most recent way.
+// No ITLB refill or LRUI change can then escape a rejected poll.
+pub fn Mmu.poll_fetch(m: Mmu, pc: u32, privileged: bool) -> u32 {
+    let hit = m.cached_fetch(pc, privileged)
+    if hit.way == 4u64 || (hit.way < 4u64 && m.touched(hit.way) != m.mmucr) { return 0u32 }
+    hit.phys
+}
+
+// Searching alone has no architectural effect. In particular, confirming
+// a cold software tag on an ITLB hit must not advance the UTLB counter.
+priv fn Mmu.find_utlb(m: Mmu, addr: u32, single: bool, write: bool) -> TlbEntry fails { MmuFault } {
     let entry = TlbEntry {}
     for e in m.utlb {
         if e.matches(addr, m.pteh, single) {
@@ -204,15 +328,50 @@ priv fn Mmu.lookup(mut m: Mmu, addr: u32, single: bool, fetch: bool, write: bool
         }
     }
     if (entry.ptel & VALID) == 0u32 { fail MmuFault { addr, event: if write { 0x60u32 } else { 0x40u32 } } }
+    entry
+}
+
+priv fn Mmu.find_itlb(m: Mmu, addr: u32, single: bool) -> u64 fails { MmuFault } {
+    let way = 4u64
+    for i in 0u64..4u64 {
+        if m.itlb[i].matches(addr, m.pteh, single) {
+            if way != 4u64 { fail MmuFault { addr, event: 0x140u32 } }
+            way = i
+        }
+    }
+    way
+}
+
+priv fn Mmu.refill(mut m: Mmu, entry: TlbEntry) -> u64 {
+    let lru = m.mmucr >> 26u32
+    let way = if (lru & 56u32) == 56u32 { 0u64 } else if (lru & 38u32) == 6u32 { 1u64 }
+        else if (lru & 21u32) == 1u32 { 2u64 } else { 3u64 }
+    m.itlb_gen = m.itlb_gen.wrapping_add(1u32)
+    if m.itlb_gen == 0u32 {
+        m.code_pages.clear()
+        m.itlb_gen = 1u32
+    }
+    m.itlb[way] = entry
+    way
+}
+
+priv fn Mmu.lookup(mut m: Mmu, addr: u32, single: bool, fetch: bool, write: bool) -> (TlbEntry, u64, bool) fails { MmuFault } {
+    let way = 4u64
     if fetch {
-        let lru = m.mmucr >> 26u32
-        way = if (lru & 56u32) == 56u32 { 0u64 } else if (lru & 38u32) == 6u32 { 1u64 }
-            else if (lru & 21u32) == 1u32 { 2u64 } else { 3u64 }
+        way = m.find_itlb(addr, single)?
+        if way != 4u64 {
+            m.touch(way)
+            return (m.itlb[way], way, false)
+        }
+    }
+    m.advance()
+    let entry = m.find_utlb(addr, single, write)?
+    if fetch {
         entry.ptel = entry.ptel & INSTR_MASK
-        m.itlb[way] = entry
+        way = m.refill(entry)
         m.touch(way)
     }
-    entry
+    (entry, way, true)
 }
 
 /// Translate CPU accesses only. DMA and host loading always use physical
@@ -236,12 +395,36 @@ priv fn Mmu.translate_enabled(mut m: Mmu, addr: u32, size: u32, access: Access, 
     // P0 operand cache RAM is never subject to TLB translation.
     if (addr >= 0x7C00_0000u32 && addr < 0xC000_0000u32) || addr >= 0xE400_0000u32 { return addr }
     let single = privileged && (m.mmucr & 256u32) != 0u32
-    let e = m.lookup(addr, single, fetch, write)?
+    let (e, way, searched) = m.lookup(addr, single, fetch, write)?
     if (!privileged && (e.ptel & 64u32) == 0u32) || (write && (e.ptel & 32u32) == 0u32) {
         fail MmuFault { addr, event: if write { 0xC0u32 } else { 0xA0u32 } }
     }
     if write && (e.ptel & DIRTY) == 0u32 { fail MmuFault { addr, event: 0x80u32 } }
     if sq && !(access is .Flush) { return addr }
     let mask = e.mask()
-    (e.ptel & mask & 0x1FFF_FFFFu32) | (addr & (mask ^ 0xFFFF_FFFFu32))
+    let phys = (e.ptel & mask & 0x1FFF_FFFFu32) | (addr & (mask ^ 0xFFFF_FFFFu32))
+    if !sq && is_main_ram(phys) {
+        let tag = m.page_tag(addr, privileged)
+        let i = page_index(addr)
+        if fetch {
+            if m.code_pages.is_empty() { m.code_pages = std.Vec.filled(PAGE_COUNT, CodePage {}) }
+            let old = m.code_pages[i]
+            if old.generation != m.cache_gen || old.tag != tag {
+                // Guest ITLB array writes can create a hit without a
+                // corresponding unique UTLB entry. Leave those uncached.
+                if !searched {
+                    let source = m.find_utlb(addr, single, false) ?? { return phys }
+                    source.ptel = source.ptel & INSTR_MASK
+                    if source != e { return phys }
+                }
+                m.code_pages[i] = CodePage { tag, generation: m.cache_gen, base: phys & PAGE_MASK,
+                    entry: e, itlb_gen: m.itlb_gen, way }
+            }
+        } else {
+            if m.data_pages.is_empty() { m.data_pages = std.Vec.filled(PAGE_COUNT, RamPage {}) }
+            m.data_pages[i] = RamPage { tag, generation: m.cache_gen, base: phys & PAGE_MASK,
+                writable: (e.ptel & (32u32 | DIRTY)) == (32u32 | DIRTY) }
+        }
+    }
+    phys
 }

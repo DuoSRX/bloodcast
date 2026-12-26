@@ -213,16 +213,15 @@ priv fn DreamcastMachine.step_using(mut m: DreamcastMachine, budget: u64,
                     m.cpu.cycles = before + 1u64
                     break
                 }
-            } else if mode is .Custom | .DiscCustom {
-                if m.ram.mmu.enabled() { outcome = bc_sh4.step(mut m.cpu, mut m.ram)? }
-                else {
-                    outcome = dispatch(mut m.cpu, mut m.ram, m.rt, 1u64, 0u64)?
-                    if outcome is .FallbackInterp { pc } {
-                        m.cpu.pc = pc
-                        outcome = bc_sh4.step(mut m.cpu, mut m.ram)?
-                    }
+            } else if (mode is .Custom | .DiscCustom) && !m.ram.mmu.enabled() {
+                outcome = dispatch(mut m.cpu, mut m.ram, m.rt, 1u64, 0u64)?
+                if outcome is .FallbackInterp { pc } {
+                    m.cpu.pc = pc
+                    outcome = bc_sh4.step(mut m.cpu, mut m.ram)?
                 }
             } else {
+                // All engines use deadline-bounded interpreter slices while
+                // AT is set. Lifted and custom dispatch assume flat addresses.
                 let limit = std.num.min(schedule.deadline, budget - (before - start))
                 let probe = next_probe.saturating_sub(before - start)
                 let fallback = !(mode is .Lifted) || m.ram.mmu.enabled() || m.cpu.in_delay_slot || m.cpu.delay_target != 0u32 ||
