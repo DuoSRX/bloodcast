@@ -32,25 +32,54 @@ priv fn run_frame(mut m: bc_runtime.DreamcastMachine, interpret: bool) -> bc_cor
 }
 "#
 
-priv const ATTACH_DISC: str = r#"        let disc = std.sys.Fs.read_text("disc.path") catch { _ => {
-            std.sys.Stdio.eprintln("Could not read disc.path")
+priv const ATTACH_DISC: str = r#"        let file = paths.resource("disc.path")
+        let descriptor: Option<str> = try std.sys.Fs.read_text(file)
+        let .Some(disc) = descriptor else {
+            std.sys.Stdio.eprintln("Could not read $file")
             return 1u8
-        } }
-        m.attach_gdi(disc.trim()) catch { _ => {
+        }
+        let mounted: Option<()> = try m.attach_gdi(disc.trim())
+        if mounted is .None {
             std.sys.Stdio.eprintln("Could not mount $disc")
             return 1u8
-        } }
+        }
 "#
 
 pub const NATIVE_MAIN: str = r#"namespace @NS@
 
 // @TITLE@, lifted to Blood by Bloodcast Recompiler Studio.
-priv const CARD: str = "@NS@.vmu"
-priv const STATE: str = "@NS@.bcss"
-priv const USAGE: str = "@NS@ [guest.bin] [--widescreen] [--scale 1|2|4] [--fps 60|120] [--cpu-render] [--interpret] [--snapshot <frames> <out.png>]"
+struct Paths {
+    resources: str
+    bundled: bool
+    card: str
+    state: str
+}
+
+// Finder does not set a useful working directory. Never write to the signed
+// bundle. A command-line player still accepts files in the current directory.
+priv fn player_paths() -> Option<Paths> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let exe = std.sys.Process.self_path() ?? { return .None }
+    let dir = std.path.parent(exe) ?? { return .None }
+    let bundled = dir.ends_with("/Contents/MacOS")
+    let resources = if bundled { std.path.join(dir, "../Resources") } else { dir.clone() }
+    let saves = if bundled {
+        let home = std.sys.Env.var_non_empty("HOME") ?? { return .None }
+        std.path.join(home, "Library/Application Support/Bloodcast/@NS@")
+    } else { "saves" }
+    std.sys.Fs.make_dir_all(saves) catch { std.sys.IoError { .. } => return .None }
+    .Some(Paths { resources, bundled, card: std.path.join(saves, "@NS@.vmu"), state: std.path.join(saves, "@NS@.bcss") })
+}
+
+priv fn Paths.resource(paths: Paths, name: str) -> str needs { std.sys.Fs } {
+    if !paths.bundled && (std.sys.Fs.exists(name) ?? false) { return name.clone() }
+    std.path.join(paths.resources, name)
+}
+
+priv const USAGE: str = "@NS@ [guest.bin] [--widescreen] [--scale 1|2|4] [--fps 60|120] [--crt] [--cpu-render] [--interpret] [--snapshot <frames> <out.png>]"
 
 struct Options {
-    guest: str = "guest.bin"
+    guest: Option<str> = .None
+    crt: bool = false
     enh: bc_core.Enhancements = bc_core.Enhancements {}
     interpret: bool = false
     cpu_render: bool = false
@@ -60,11 +89,11 @@ struct Options {
 priv fn options() -> Option<Options> needs { std.sys.Env } {
     let o = Options {}
     let at = 0u64
-    let have_path = false
     while std.sys.Env.arg(at) is .Some(arg) {
         at = at + 1u64
         match arg {
             "--widescreen" => o.enh.widescreen_16_9 = true
+            "--crt" => o.crt = true
             "--cpu-render" => o.cpu_render = true
             "--interpret" => o.interpret = true
             "--scale" => {
@@ -91,9 +120,8 @@ priv fn options() -> Option<Options> needs { std.sys.Env } {
                 at = at + 2u64
             }
             _ => {
-                if arg.starts_with("-") || have_path { return .None }
-                o.guest = arg.clone()
-                have_path = true
+                if arg.starts_with("-") || o.guest.is_some() { return .None }
+                o.guest = .Some(arg.clone())
             }
         }
     }
@@ -107,9 +135,14 @@ enum Msg {
     Up(u8)
     Trigger(u8, u8)
     Release
-    Mute
-    Save
-    Load
+    ToggleFullscreen
+    SetScale(u8)
+    SetWidescreen(bool)
+    SetCrt(bool)
+    Reset
+    ToggleMute
+    QuickSave
+    QuickLoad
 }
 
 struct Player {
@@ -119,23 +152,23 @@ struct Player {
     buttons: u16 = 0xFFFFu16
     triggers: [u8; 2] = [0u8; 2]
     running: bool = true
-    fresh: bool = false
+    scanout: Scanout = Scanout {}
+    crt: bool
     muted: bool = false
     metal: bool
     hz: u64
-    ratio: f32
+    size: bc_runtime.FrameSize
 }
+
+priv fn Player.ratio(p: Player) -> f32 { p.size.height.to_f32() / p.size.width.to_f32() }
 @NATIVE_FRAME@
 priv fn draw(mut v: ui.View<Msg>, p: Player) {
     let screen = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0u32, 1.0f32)) })
-    let w = std.f32.min(v.width(), v.height() / p.ratio)
+    let w = std.f32.min(v.width(), v.height() / p.ratio())
     v.col("screen", ui.Box { style: screen, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-        if !p.image.is_none() { v.image("frame", ui.Size { w, h: w * p.ratio }, p.image) }
+        if !p.image.is_none() { v.image("frame", ui.Size { w, h: w * p.ratio() }, p.image) }
     }
-    let cmd = ui.Mods { cmd: true }
-    v.key(.Char { ch: 109u32 }, cmd, Msg.Mute)
-    v.key(.Char { ch: 115u32 }, cmd, Msg.Save)
-    v.key(.Char { ch: 108u32 }, cmd, Msg.Load)
+    playback_shortcuts(mut v, p.size.inset != 0u32, p.crt)
     v.on_input({ move event =>
         match event.kind {
             .Key { key, .. } => {
@@ -155,24 +188,24 @@ priv fn draw(mut v: ui.View<Msg>, p: Player) {
     })
 }
 
-priv fn flush_card(mut m: bc_runtime.DreamcastMachine) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+priv fn flush_card(mut m: bc_runtime.DreamcastMachine, paths: Paths) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     if m.vmu_dirty() {
-        m.save_vmu_file(CARD) catch { err => {
-            std.sys.Stdio.eprintln("Cannot save $CARD ($err)")
+        m.save_vmu_file(paths.card) catch { err => {
+            std.sys.Stdio.eprintln("Cannot save ${paths.card} ($err)")
             return false
         } }
     }
     true
 }
 
-priv fn restore(mut m: bc_runtime.DreamcastMachine) -> bool needs { std.sys.Fs, std.sys.Stdio } {
-    if !flush_card(mut m) { return false }
+priv fn restore(mut m: bc_runtime.DreamcastMachine, paths: Paths) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !flush_card(mut m, paths) { return false }
     // Loading a state must not roll back the current memory card.
     let card = m.vmu_bytes()
     let enh = m.enhancements
-    let loaded: Option<()> = try m.load_state_file(STATE)
+    let loaded: Option<()> = try m.load_state_file(paths.state)
     if loaded is .None {
-        std.sys.Stdio.eprintln("Cannot load $STATE")
+        std.sys.Stdio.eprintln("Cannot load ${paths.state}")
         return false
     }
     m.enhancements = enh
@@ -180,19 +213,20 @@ priv fn restore(mut m: bc_runtime.DreamcastMachine) -> bool needs { std.sys.Fs, 
     true
 }
 
-priv fn present(mut p: Player, m: bc_runtime.DreamcastMachine, gpu: MetalRenderer)
-    needs { std.tasks.Tasks, MetalHost }
+priv fn present(mut p: Player, mut w: ui.Window, m: bc_runtime.DreamcastMachine, gpu: MetalRenderer)
+    needs { std.tasks.Tasks, MetalHost, ui.WindowHost, ui.MacUnsafeHost }
 {
-    let revision = m.video_revision()
-    if p.revision == .Some(revision) { return }
-    if p.metal { p.metal = gpu.present(m, mut p.pixels) }
+    let size = bc_runtime.frame_size(m.enhancements)
+    p.size = size
+    p.revision = .Some(m.video_revision())
+    if p.metal && p.scanout.bind(mut w, mut p.image, gpu, m, p.crt) { return }
+    if p.metal { p.metal = gpu.present(m, mut p.pixels, p.crt) }
     if !p.metal { m.render_parallel_into(mut p.pixels) }
-    p.revision = .Some(revision)
-    p.fresh = true
+    p.scanout.upload(mut w, mut p.image, p.pixels, size.width, size.height)
 }
 
 priv fn tick(mut p: Player, mut m: bc_runtime.DreamcastMachine, interpret: bool, mut pace: Pace,
-    player: AudioPlayer, pad: GamepadPoller) needs { std.sys.Fs, std.sys.Stdio, AudioHost, GamepadHost }
+    player: AudioPlayer, pad: GamepadPoller, paths: Paths) needs { std.sys.Fs, std.sys.Stdio, AudioHost, GamepadHost }
 {
     if !p.running { return }
     let now = std.perf.now_ns()
@@ -213,15 +247,15 @@ priv fn tick(mut p: Player, mut m: bc_runtime.DreamcastMachine, interpret: bool,
         }
         player.push_buffer(m.mix_audio_frames(audio.SR.to_u64() / p.hz))
         if exit is .Trap { code } { std.sys.Stdio.eprintln("Guest trap $code") }
-        if !flush_card(mut m) || exit is .Halt | .Trap { .. } {
+        if !flush_card(mut m, paths) || exit is .Halt | .Trap { .. } {
             p.running = false
             return
         }
     }
 }
 
-priv fn play(mut m: bc_runtime.DreamcastMachine, interpret: bool, gpu: MetalRenderer)
-    needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, AudioHost, GamepadHost, MetalHost, MenuHost }
+priv fn play(mut m: bc_runtime.DreamcastMachine, o: Options, binary: bc_core.BinaryImage, paths: Paths, gpu: MetalRenderer)
+    needs { ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, AudioHost, GamepadHost, MetalHost, MenuHost }
 {
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
@@ -232,19 +266,22 @@ priv fn play(mut m: bc_runtime.DreamcastMachine, interpret: bool, gpu: MetalRend
     let pace = Pace {}
     let menu_ready = false
     let size = bc_runtime.frame_size(m.enhancements)
-    let p = Player { metal: gpu.is_live(), hz: m.frame_hz(), ratio: size.height.to_f32() / size.width.to_f32() }
+    let p = Player { crt: o.crt, metal: gpu.is_live(), hz: m.frame_hz(), size }
+    let focus_screen = true
     while runner.next(mut p,
         { p, mut shell =>
-            shell.window(ui.app.MAIN, "@TITLE@", 720.0f32 / p.ratio, 720.0f32)
+            shell.window(ui.app.MAIN, "@TITLE@", 720.0f32 / p.ratio(), 720.0f32)
             if p.running { shell.every("frame", std.time.nanos(1000000000u64 / p.hz), Msg.Frame) }
         },
         { _id, p, mut v => draw(mut v, p) },
         { mut p, move msg, mut cmds =>
             match msg {
                 .Frame => {
-                    if p.revision is .None { cmds.focus(ui.Id.root().child("screen")) }
-                    tick(mut p, mut m, interpret, mut pace, player, pad)
-                    present(mut p, m, gpu)
+                    if focus_screen {
+                        cmds.focus(ui.Id.root().child("screen"))
+                        focus_screen = false
+                    }
+                    tick(mut p, mut m, o.interpret, mut pace, player, pad, paths)
                 }
                 .Down(bit) => p.buttons = p.buttons & (0xFFFFu16 ^ (1u16 << bit.to_u16()))
                 .Up(bit) => p.buttons = p.buttons | (1u16 << bit.to_u16())
@@ -253,37 +290,52 @@ priv fn play(mut m: bc_runtime.DreamcastMachine, interpret: bool, gpu: MetalRend
                     p.buttons = 0xFFFFu16
                     p.triggers = [0u8; 2]
                 }
-                .Mute => {
+                .ToggleFullscreen => MenuHost.toggle_fullscreen()
+                .SetScale(scale) => {
+                    m.enhancements.res_scale = scale
+                    p.revision = .None
+                }
+                .SetWidescreen(on) => {
+                    m.enhancements.widescreen_16_9 = on
+                    p.revision = .None
+                }
+                .SetCrt(on) => {
+                    p.crt = on
+                    p.revision = .None
+                }
+                .Reset => if flush_card(mut m, paths) {
+                    player.clear()
+                    pace = Pace {}
+                    p.running = (try m.load_binary(binary)) is .Ok(_)
+                    if !p.running { std.sys.Stdio.eprintln("Cannot reset the guest") }
+                    p.revision = .None
+                }
+                .ToggleMute => {
                     p.muted = !p.muted
                     player.set_muted(p.muted)
                 }
-                .Save => {
-                    m.save_state_file(STATE) catch { err => std.sys.Stdio.eprintln("Cannot save $STATE ($err)") }
+                .QuickSave => {
+                    m.save_state_file(paths.state) catch { err => std.sys.Stdio.eprintln("Cannot save ${paths.state} ($err)") }
                     pace = Pace {}
                 }
-                .Load => if restore(mut m) {
+                .QuickLoad => if restore(mut m, paths) {
                     player.clear()
                     pace = Pace {}
                     p.revision = .None
                     p.running = true
-                    present(mut p, m, gpu)
                 }
             }
         })
     {
         if !menu_ready { menu_ready = MenuHost.free_command_m() != 0u32 }
-        if p.fresh {
-            runner.with_window(ui.app.MAIN, { mut window =>
-                let w = size.width.to_u64()
-                let h = size.height.to_u64()
-                p.image = if p.image.is_none() { window.upload_image(p.pixels, w, h) } else { window.replace_image(p.image, p.pixels, w, h) }
-            })
-            p.fresh = false
+        if p.revision != .Some(m.video_revision()) {
+            runner.with_window(ui.app.MAIN, { mut w => present(mut p, mut w, m, gpu) })
+            runner.invalidate(ui.app.MAIN)
         }
     }
 }
 
-priv fn snapshot(mut m: bc_runtime.DreamcastMachine, interpret: bool, frames: u64, out: str, gpu: MetalRenderer) -> u8
+priv fn snapshot(mut m: bc_runtime.DreamcastMachine, interpret: bool, crt: bool, frames: u64, out: str, gpu: MetalRenderer) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, MetalHost }
 {
     for _ in 0u64..frames {
@@ -301,7 +353,7 @@ priv fn snapshot(mut m: bc_runtime.DreamcastMachine, interpret: bool, frames: u6
     std.sys.Stdio.eprintln(m.scif_output())
     std.sys.Stdio.eprintln("${m.cpu.cycles} cycles, ${m.bios_calls} BIOS calls, ${m.sectors_read} sectors")
     let pixels: Vec<u8> = []
-    if !gpu.present(m, mut pixels) { m.render_parallel_into(mut pixels) }
+    if !gpu.present(m, mut pixels, crt) { m.render_parallel_into(mut pixels) }
     let .Ok(png) = try bc_runtime.encode_png(move pixels, m.enhancements) else {
         std.sys.Stdio.eprintln("PNG encoding failed")
         return 1u8
@@ -314,15 +366,20 @@ priv fn snapshot(mut m: bc_runtime.DreamcastMachine, interpret: bool, frames: u6
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, std.tasks.PoolTasks, AudioHost, MenuHost, GamepadHost, MetalHost } {
+    provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, std.tasks.PoolTasks, AudioHost, MenuHost, GamepadHost, MetalHost } {
         if std.sys.Env.arg(0u64) == .Some("--help") { std.sys.Stdio.eprintln(USAGE); return 0u8 }
         let .Some(o) = options() else { std.sys.Stdio.eprintln(USAGE); return 2u8 }
-        let bytes = std.sys.Fs.read(o.guest) catch { err => {
-            std.sys.Stdio.eprintln("Cannot open ${o.guest} ($err)")
+        let .Some(paths) = player_paths() else {
+            std.sys.Stdio.eprintln("Cannot locate the player or create its saves folder")
+            return 1u8
+        }
+        let guest = o.guest ?? paths.resource("guest.bin")
+        let bytes = std.sys.Fs.read(guest) catch { err => {
+            std.sys.Stdio.eprintln("Cannot open $guest ($err)")
             return 1u8
         } }
         let .Some(binary) = guest_image(bytes) else {
-            std.sys.Stdio.eprintln("${o.guest} does not match this build")
+            std.sys.Stdio.eprintln("$guest does not match this build")
             return 1u8
         }
         let m = bc_runtime.DreamcastMachine.new(o.enh)
@@ -333,19 +390,19 @@ pub fn main() -> u8 {
             return 1u8
         }
 @ATTACH@        try {
-            if std.sys.Fs.exists(CARD)? { m.load_vmu_file(CARD)? }
-            else { m.save_vmu_file(CARD)? }
+            if std.sys.Fs.exists(paths.card)? { m.load_vmu_file(paths.card)? }
+            else { m.save_vmu_file(paths.card)? }
         } catch {
             std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("Cannot mount $CARD. Check its permissions and 128 KiB size.")
+                std.sys.Stdio.eprintln("Cannot mount ${paths.card}. Check its permissions and 128 KiB size.")
                 return 1u8
             }
         }
         let gpu = MetalRenderer.open(o.cpu_render)
         defer gpu.close()
-        let status = if o.shot is .Some(pair) { snapshot(mut m, o.interpret, pair.0, pair.1, gpu) }
-            else { play(mut m, o.interpret, gpu); 0u8 }
-        if !flush_card(mut m) { return 1u8 }
+        let status = if o.shot is .Some(pair) { snapshot(mut m, o.interpret, o.crt, pair.0, pair.1, gpu) }
+            else { play(mut m, o, binary, paths, gpu); 0u8 }
+        if !flush_card(mut m, paths) { return 1u8 }
         return status
     }
 }
@@ -467,20 +524,39 @@ sh build.sh
 ./@NS@
 ```
 
-On macOS the player uses Metal, CoreAudio and the first connected GameController
-gamepad. Arrows or I/J/K/L move the stick and D-pad. Z/X/A/S map to A/B/X/Y,
-Q/E hold the triggers and Return presses Start. ⌘M toggles mute. ⌘S and ⌘L
-save and load `@NS@.bcss`. The game keeps its 128 KiB memory card in
-`@NS@.vmu`. Loading an older state preserves the current card.
+On macOS, double-click `@TITLE@.app` or run `./@NS@`. The app reads its
+resources from the signed bundle. The terminal player looks in the working
+directory first, then beside the executable.
 
-- Choose `--widescreen`, `--scale 1|2|4` or `--fps 60|120` for playback.
+The first connected GameController gamepad controls port A. Arrows or I/J/K/L
+move the stick and D-pad. Z/X/A/S map to A/B/X/Y, Q/E hold the triggers and
+Return presses Start.
+
+| Keys | Action |
+| --- | --- |
+| ⌘F | Enter or leave fullscreen |
+| ⌘1, ⌘2, ⌘4 | Change resolution to 1×, 2× or 4× |
+| ⌘9 | Switch between 4:3 and 16:9 |
+| ⌘T | Toggle CRT scanlines (Metal only) |
+| ⌘M | Mute or unmute |
+| ⌘S or F5 | Quicksave |
+| ⌘L or F9 | Quickload |
+| ⌘R | Reset the guest |
+| ⌘W, ⌘Q | Close the window or quit |
+
+The app saves `@NS@.vmu` and `@NS@.bcss` in
+`~/Library/Application Support/Bloodcast/@NS@/`. The terminal executable uses
+`./saves/`. Loading an older state preserves the current card.
+
+- Choose `--widescreen`, `--scale 1|2|4`, `--crt` or `--fps 60|120` for playback.
 - Use `--cpu-render` for software rendering or `--interpret` for SH-4 interpretation.
 - The lifted sources in `src/` hold the recovered SH-4 code.
 - `src/guest.blood` and `guest.bin` hold the original segments.
 - `vendor/` holds the Bloodcast runtime this project builds against.
 - `./@NS@ --snapshot 60 frame.png` runs 60 frames without a window.
 - For GDI builds, keep the original tracks with their descriptor. Update
-  `disc.path` if the descriptor moves. `seeds.txt` lists the traced call targets.
+  `disc.path` and run `sh build.sh` again if the disc moves. The original
+  tracks stay outside the app. `seeds.txt` lists the traced call targets.
 
 Keep only binaries you have the right to redistribute in `guest.bin`.
 "#
@@ -508,11 +584,68 @@ for hardware inside one function never lets the devices advance. Open
 Keep only binaries you have the right to redistribute in `web/guest.bin`.
 "#
 
+pub const APP_ICON: str = r#"<svg xmlns='http://www.w3.org/2000/svg' width='1024' height='1024' viewBox='0 0 40 40'>
+  <rect width='40' height='40' rx='9' fill='#101016'/>
+  <path fill='#dc1e3c' d='M20 5 L11.9 18.3 A9.2 9.2 0 1 0 28.1 18.3 Z'/>
+  <path fill='none' stroke='#101016' stroke-width='1.7' d='M17.2 20.9 A5 5 0 0 1 21.6 25.9 M17.6 17.4 A8.6 8.6 0 0 1 25.2 25.9'/>
+  <circle cx='16.6' cy='25.9' r='1.8' fill='#101016'/>
+</svg>
+"#
+
 pub const NATIVE_BUILD: str = r#"#!/bin/sh
-set -e
+set -eu
 cd "$(dirname "$0")"
 blood build @NS@.main --release --opt 3 --lto thin -o ./@NS@
-echo "Built ./@NS@"
+app="./@TITLE@.app"
+contents="$app/Contents"
+resources="$contents/Resources"
+mkdir -p "$contents/MacOS" "$resources"
+cp ./@NS@ "$contents/MacOS/@NS@"
+cp guest.bin "$resources/"
+if @DISC@; then
+    cp disc.path "$resources/"
+else
+    rm -f "$resources/disc.path"
+fi
+
+cat > "$contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>@NS@</string>
+    <key>CFBundleIdentifier</key><string>org.bloodcast.@ID@</string>
+    <key>CFBundleName</key><string>@TITLE@</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>CFBundleIconFile</key><string>AppIcon.icns</string>
+</dict>
+</plist>
+PLIST
+
+make_icon() {
+    mkdir "$icons" || return 1
+    sips -s format png AppIcon.svg --out "$tmp/master.png" >/dev/null || return 1
+    for size in 16 32 128 256 512; do
+        double=$((size * 2))
+        sips -z "$size" "$size" "$tmp/master.png" --out "$icons/icon_${size}x${size}.png" >/dev/null || return 1
+        sips -z "$double" "$double" "$tmp/master.png" --out "$icons/icon_${size}x${size}@2x.png" >/dev/null || return 1
+    done
+    iconutil -c icns "$icons" -o "$resources/AppIcon.icns"
+}
+if command -v sips >/dev/null && command -v iconutil >/dev/null; then
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    icons="$tmp/AppIcon.iconset"
+    make_icon || echo "Could not create the optional app icon" >&2
+fi
+if command -v codesign >/dev/null; then
+    codesign --force --sign - ./@NS@
+    codesign --force --deep --sign - "$app"
+fi
+echo "Built ./@NS@ and $app"
 "#
 
 pub const WASM_BUILD: str = r#"#!/bin/sh
@@ -567,5 +700,5 @@ pub const WORKSPACE: str = r#"Workspace {
 
 pub fn fill_template(template: str, ns: str, title: str, disc: bool = false) -> str {
     let host = template.replace("@NATIVE_FRAME@", NATIVE_FRAME).replace("@ATTACH@", if disc { ATTACH_DISC } else { "" })
-    host.replace("@FRAME@", FRAME_SOURCE).replace("@DISC@", if disc { "true" } else { "false" }).replace("@NS@", ns).replace("@TITLE@", title)
+    host.replace("@FRAME@", FRAME_SOURCE).replace("@DISC@", if disc { "true" } else { "false" }).replace("@NS@", ns).replace("@ID@", ns.replace("_", "-")).replace("@TITLE@", title)
 }

@@ -423,13 +423,23 @@ test "export writes a complete project for each target" {
             assert source.contains("pub fn dispatch(")
             if target == ExportTarget.Native {
                 assert source == bc_lift.emit_compact(s.program.graph, "bloodcast_demo.lifted", true)
-                assert std.sys.Fs.read_text("${done.dir}/build.sh")?.contains("--release --opt 3")
+                let build = std.sys.Fs.read_text("${done.dir}/build.sh")?
+                assert build.contains("--release --opt 3 --lto thin")
+                assert build.contains("CFBundleExecutable") && build.contains("CFBundleName")
+                assert build.contains("org.bloodcast.bloodcast-demo") && build.contains("NSHighResolutionCapable")
+                assert build.contains("AppIcon.icns") && std.sys.Fs.exists("${done.dir}/AppIcon.svg")?
+                assert build.contains("codesign --force --deep --sign -")
+                assert !build.contains("@ID@") && !build.contains("@DISC@")
                 for file in PLAYER_BRIDGES { assert std.sys.Fs.exists("${done.dir}/c/$file")? }
                 for file in PLAYER_SOURCES { assert std.sys.Fs.read_text("${done.dir}/src/$file")? == "namespace bloodcast_demo" }
                 let main = std.sys.Fs.read_text("${done.dir}/src/main.blood")?
                 assert main.contains("video_revision()") && main.contains("render_parallel_into(")
                 assert main.contains("player.push_buffer(") && main.contains("bloodcast_demo.vmu")
                 assert !main.contains("@DISC@") && !main.contains("Bus.Live(")
+                assert main.contains("playback_shortcuts(") && main.contains("MenuHost.toggle_fullscreen()")
+                assert main.contains("p.scanout.bind(") && main.contains("m.enhancements.res_scale = scale")
+                assert main.contains("std.sys.Process.self_path()") && main.contains("../Resources")
+                assert main.contains("Library/Application Support/Bloodcast/bloodcast_demo")
             } else {
                 assert source == lifted && !std.sys.Fs.exists("${done.dir}/c")?
             }
@@ -486,8 +496,9 @@ test "export names are valid and quoting is safe" {
 }
 
 test "command line options" {
-    let playback = parse_options(["--cpu-render", "--press-start", "300", "--press-start", "80"])?
-    assert playback.cpu_render && playback.press_start == [80u64, 300u64]
+    assert !parse_options([])?.crt
+    let playback = parse_options(["--crt", "--cpu-render", "--press-start", "300", "--press-start", "80"])?
+    assert playback.crt && playback.cpu_render && playback.press_start == [80u64, 300u64]
     let o = parse_options(["game.elf", "--headless-render", "out.png", "--width", "1600", "--scale", "4", "--widescreen", "--wireframe", "--dpr", "1"])?
     assert o.binary == .Some("game.elf") && o.out == .Some("out.png")
     assert o.width == 1600.0f32 && o.height == 900.0f32 && o.scale == .Some(4u8)
@@ -1180,6 +1191,10 @@ test "native GDI export seeds indirect calls without moving the live machine or 
         assert std.sys.Fs.read_text("${done.dir}/seeds.txt")? == "0x8c01000c\n"
         assert std.sys.Fs.read_text("${done.dir}/src/lifted.blood")?.contains("fn_8c01000c")
         let main = std.sys.Fs.read_text("${done.dir}/src/main.blood")?
+        let build = std.sys.Fs.read_text("${done.dir}/build.sh")?
+        assert build.contains("TEST DISC.app") && build.contains("MacOS/test_disc")
+        assert build.contains("cp guest.bin") && build.contains("cp disc.path") && build.contains("if true")
+        assert main.contains("paths.resource(\"disc.path\")")
         assert main.contains("m.attach_gdi(") && main.contains("step_disc_frame_lifted") && main.contains("step_disc_frame(budget, true)")
         let lock = std.sys.Fs.read_text("${done.dir}/package.lock")?
         assert lock.contains("audio") && !lock.contains("ui.desktop")
@@ -1224,5 +1239,54 @@ test "quick-state controls and shortcuts work at minimum width with viewport foc
             send(mut scene, mut w, mut rig, mut m, .Key { key: load, mods })
             assert rig.state.frame == frame && rig.state.buttons == 0xFFFFu16
         }
+    }
+}
+
+test "player shortcuts and CRT controls work with viewport focus at minimum size" {
+    provide { std.sys.MemFs, ui.WindowHost, MenuHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let rig = Rig { state: StudioState.demo(mut m, 1240.0f32, 760.0f32)? }
+        let w = ui.Window.open(1240.0f32, 760.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+        defer w.close()
+        let scene = ui.Scene.open<Msg>(4096u64, 1240.0f32, 760.0f32)
+        defer scene.close()
+        scene.prefer(.Instant)
+        for _ in 0u64..2u64 { let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) }) }
+        let rail = node(["root", "page", "body", "columns", "runtime"])
+        let row = rail.child("enhancements").child("b")
+        let .Some(bounds) = scene.rect_of(row) else { assert false; return }
+        let edge = bounds.x
+        for key in ["rate", "crt", "geometry"] {
+            let .Some(box) = scene.rect_of(row.child(key)) else { assert false; return }
+            assert box.x >= edge && box.w >= 110.0f32
+            edge = box.x + box.w
+        }
+        assert edge <= bounds.x + bounds.w + 0.01f32
+        let rev = rig.state.viewport.rev
+        click(mut scene, mut w, mut rig, mut m, row.child("crt").child("track").child("On"))
+        assert rig.state.crt && !rig.state.metal && rig.state.viewport.rev == rev
+        click(mut scene, mut w, mut rig, mut m, rail.child("viewport").child("bezel"))
+        let cmd = ui.Mods { cmd: true }
+        // No native main window exists here. Exercise both routing and the
+        // AppKit bridge's no-window case without changing the desktop.
+        scene.input_with(mut rig, .Key { key: .Char { ch: 102u32 }, mods: cmd },
+            { rig, mut v => studio_view(mut v, rig.state) }, { mut rig, move msg, move cmds =>
+                rig.inbox.push(move msg)
+                move cmds
+            })
+        assert rig.inbox.len() == 1u64 && rig.inbox[0] is .ToggleFullscreen
+        rig.inbox.clear()
+        MenuHost.toggle_fullscreen()
+        update(mut rig.state, mut m, Msg.SetMetal(true))
+        send(mut scene, mut w, mut rig, mut m, .Key { key: .Char { ch: 116u32 }, mods: cmd })
+        assert !rig.state.crt && rig.state.viewport.pending
+        send(mut scene, mut w, mut rig, mut m, .Key { key: .Char { ch: 57u32 }, mods: cmd })
+        assert m.enhancements.widescreen_16_9
+        for scale in [2u8, 4u8, 1u8] {
+            send(mut scene, mut w, mut rig, mut m, .Key { key: .Char { ch: 48u32 + scale.to_u32() }, mods: cmd })
+            assert rig.state.viewport.w == 854u32 * scale.to_u32() && rig.state.viewport.h == 480u32 * scale.to_u32()
+        }
+        assert rig.state.buttons == 0xFFFFu16
     }
 }

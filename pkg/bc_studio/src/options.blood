@@ -15,6 +15,7 @@ Opens an .elf, .bin or .gdi file, or the built-in demo guest when none is given.
   --full                    show replay guards and bookkeeping in the split view
   --widescreen              start in 16:9
   --cpu-render              use the software PVR2 renderer
+  --crt                     enable CRT scanlines and phosphor glow (Metal only)
   --wireframe               start with wireframe geometry
   --scale <1|2|4>           guest render scale, default 1, or 2 when headless
   --fps <60|120>            guest frame rate cap
@@ -35,6 +36,7 @@ pub struct Options {
     pub full: bool = false
     pub scale: Option<u8> = .None
     pub widescreen: bool = false
+    pub crt: bool = false
     pub cpu_render: bool = false
     pub wireframe: bool = false
     pub fps: u16 = 60u16
@@ -82,6 +84,7 @@ pub fn parse_options(args: Vec<str>) -> Options fails { UsageError } {
             "--help" | "-h" => o.help = true
             "--full" => o.full = true
             "--widescreen" => o.widescreen = true
+            "--crt" => o.crt = true
             "--cpu-render" => o.cpu_render = true
             "--wireframe" => o.wireframe = true
             _ => {

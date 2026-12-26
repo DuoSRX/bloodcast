@@ -4,15 +4,10 @@ namespace bc_studio
 
 priv const COMMAND: ui.Mods = ui.Mods { cmd: true }
 
-priv fn shortcuts(mut v: ui.View<Msg>) {
+priv fn shortcuts(mut v: ui.View<Msg>, s: StudioState) {
+    playback_shortcuts(mut v, s.enhancements.widescreen_16_9, s.crt)
     v.key(.Enter, COMMAND, Msg.TogglePlay)
     v.key(.Char { ch: 46u32 }, COMMAND, Msg.StepFrame)
-    v.key(.Char { ch: 114u32 }, COMMAND, Msg.Reset)
-    v.key(.Char { ch: 115u32 }, COMMAND, Msg.QuickSave)
-    v.key(.Char { ch: 108u32 }, COMMAND, Msg.QuickLoad)
-    v.key(.F { n: 5u8 }, ui.Mods {}, Msg.QuickSave)
-    v.key(.F { n: 9u8 }, ui.Mods {}, Msg.QuickLoad)
-    v.key(.Char { ch: 109u32 }, COMMAND, Msg.ToggleMute)
     v.key(.Char { ch: 101u32 }, COMMAND, Msg.Export(.Native))
     v.key(.Char { ch: 111u32 }, COMMAND, Msg.Browse)
     v.key(.Up, COMMAND, Msg.SelectBy(-1i64))
@@ -77,7 +72,7 @@ priv fn status_bar(mut v: ui.View<Msg>, s: StudioState) {
 pub fn studio_view(mut v: ui.View<Msg>, s: StudioState) {
     let at = Layout.of(v.width(), v.height())
     let root = v.style(ui.Style { bg: .Some(ink(CANVAS)) })
-    shortcuts(mut v)
+    shortcuts(mut v, s)
     v.stack("root", ui.Box { style: root, w: .Fill, h: .Fill }) { mut v =>
         v.col("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             header(mut v, s)

@@ -38,6 +38,7 @@ fn start(o: Options, mut m: bc_runtime.DreamcastMachine) -> Option<StudioState>
             if o.out is .Some(_) || o.export is .Some(_) { return .None }
         }
     }
+    state.crt = o.crt
     if o.full { update(mut state, mut m, Msg.ToggleGuards) }
     if o.function is .Some(name) {
         let Option.Some(index) = state.program.index_of(name) else {
@@ -50,7 +51,7 @@ fn start(o: Options, mut m: bc_runtime.DreamcastMachine) -> Option<StudioState>
 }
 
 priv fn render_still(gpu: MetalRenderer, o: Options, out: str, mut s: StudioState, mut m: bc_runtime.DreamcastMachine) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, MetalHost }
+    needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, ui.MacUnsafeHost, MetalHost }
 {
     s.playing = true
     s.notice = .None
@@ -63,9 +64,12 @@ priv fn render_still(gpu: MetalRenderer, o: Options, out: str, mut s: StudioStat
         update(mut s, mut m, Msg.PadUp(3u8))
     }
     if s.fault is .None && o.frames > s.frame { s.advance(mut m, o.frames - s.frame) }
-    s.finish_metal(m, gpu)
-    let png = render_studio_png(mut s, o.width, o.height, o.retina) catch { err => {
+    let frame = render_with(mut s, o.width, o.height, o.retina, { mut state, mut w => state.sync_window(mut w, m, gpu) }) catch { err => {
         complain(err.text())
+        return 1u8
+    } }
+    let png = image.png_encode(frame) catch { _ => {
+        complain(RenderError.Encode.text())
         return 1u8
     } }
     std.sys.Fs.write_atomic(out, png) catch { err => {
@@ -120,7 +124,7 @@ fn Pace.measure(mut p: Pace, now: u64, frames: u64) -> Option<u64> {
 fn StudioState.finish_metal(mut s: StudioState, m: bc_runtime.DreamcastMachine, gpu: MetalRenderer) needs { MetalHost } {
     if !s.metal || !s.viewport.pending { return }
     s.viewport.pending = false
-    if gpu.present(m, mut s.viewport.rgba) { return }
+    if gpu.present(m, mut s.viewport.rgba, s.crt) { return }
     s.metal = false
     m.render_into(mut s.viewport.rgba)
     s.notify(.Info, "Metal unavailable · using CPU rendering")
@@ -155,7 +159,7 @@ priv fn tick(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, mut pace: P
 }
 
 priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc_runtime.DreamcastMachine)
-    needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, AudioHost, MenuHost, GamepadHost, MetalHost }
+    needs { std.sys.Fs, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host, std.tasks.Tasks, AudioHost, MenuHost, GamepadHost, MetalHost }
 {
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
@@ -188,6 +192,7 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
                     state.hw_pad = pad.poll(0u8)
                     tick(mut state, mut m, mut pace, player)
                 }
+                .ToggleFullscreen => MenuHost.toggle_fullscreen()
                 .Browse => {
                     browse(mut state, mut m)
                     pace = Pace {}
@@ -200,7 +205,6 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
                     update(mut state, mut m, move other)
                 }
             }
-            state.finish_metal(m, gpu)
             player.follow(state)
         })
     {
@@ -208,13 +212,14 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
         s.gamepad_count = pad.count()
         s.hw_pad = pad.poll(0u8)
         if s.viewport.rev != s.viewport.uploaded {
-            runner.with_window(ui.app.MAIN, { mut w => s.sync_viewport(mut w) })
+            runner.with_window(ui.app.MAIN, { mut w => s.sync_window(mut w, m, gpu) })
+            runner.invalidate(ui.app.MAIN)
         }
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Live, std.tasks.PoolTasks, AudioHost, MenuHost, GamepadHost, MetalHost } {
+    provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Live, std.tasks.PoolTasks, AudioHost, MenuHost, GamepadHost, MetalHost } {
         let options = parse_options(arguments()) catch { err => {
             complain(err.text())
             std.sys.Stdio.eprintln(USAGE)
@@ -232,6 +237,7 @@ pub fn main() -> u8 {
         let gpu = MetalRenderer.open(options.cpu_render && options.out.is_some())
         defer gpu.close()
         state.metal = !options.cpu_render && gpu.is_live()
+        state.viewport.pending = state.metal
         let status = if options.out is .Some(out) { render_still(gpu, options, out, mut state, mut m) }
             else {
                 run_window(gpu, options, mut state, mut m)

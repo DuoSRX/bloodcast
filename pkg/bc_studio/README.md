@@ -19,6 +19,10 @@ blood build bc_studio.main --release -o /tmp/bc_studio
 | --- | --- |
 | ⌘ Return | Play or pause |
 | ⌘ . | Step one frame |
+| ⌘ F | Toggle macOS fullscreen |
+| ⌘ 1, ⌘ 2, ⌘ 4 | Set the rendering scale |
+| ⌘ 9 | Switch between 4:3 and 16:9 |
+| ⌘ T | Toggle the Metal CRT effect |
 | ⌘ R | Reset the guest |
 | ⌘ S or F5 | Quicksave |
 | ⌘ L or F9 | Quickload |
@@ -38,11 +42,23 @@ the active renderer. Choose CPU or Metal in the right rail, or start with
 `--cpu-render`. Direct framebuffer display uses the runtime's scanout pixels.
 Studio switches to software rendering if Metal is unavailable.
 
+Choose **CRT** or start with `--crt` for a subtle RGB aperture grille, warm
+highlights and darker corners. At 2× and 4×, scanlines follow the 480 guest
+rows. At 1× the shader lightly alternates rows to keep small text legible.
+The preference stays set in CPU mode and takes effect when Metal is active.
+
+Studio and the native player bind an opaque sRGB view of the rendered Metal
+texture directly to the window. At 4× widescreen this avoids reading back
+and uploading 26,234,880 bytes per guest frame. The renderer reuses a target
+only after its last UI submission completes. Hosts without external texture
+support fall back to RGBA uploads. Headless Studio captures read back the
+composited window, and standalone snapshots read back the guest pixels.
+
 Save and Load share one quicksave slot per game. Studio writes a machine
 snapshot to `saves/<game>.bcss` and automatically saves the 128 KB VMU to
 `saves/<game>.vmu`. These paths are relative to the working directory.
 A missing card starts formatted. Reset keeps the card. A quickload restores
-the snapshot's machine state, including its VMU and video settings.
+the snapshot's guest and video settings while preserving the current VMU.
 
 ## Sound
 
@@ -73,12 +89,19 @@ An export is a separate workspace. It holds the guest image, the lifted function
 and copies of the five toolkit packages, so run the export from inside a Bloodcast
 checkout. Run `sh build.sh` in the exported directory.
 
+On macOS a native build produces a terminal executable and a double-clickable
+`.app` with the player and guest resources. Both accept the display, audio,
+reset and quick-state shortcuts above. ⌘W closes the window and ⌘Q quits.
+The executable uses `./saves/` in the working directory. The app uses
+`~/Library/Application Support/Bloodcast/<name>/`. The build signs locally
+with an ad-hoc identity when `codesign` is available.
+
 For a native GDI export, Studio traces the first 120 frames on a separate
 machine at export time, pressing Start at frame 80. The recorded targets
 in `seeds.txt` guide control-flow recovery. The generated player reads the
 original descriptor path from `disc.path` and streams the original tracks.
-If you move the disc, update that file. Large lifts are split across multiple
-source files.
+If you move the disc, update that file and rerun the build to refresh the app.
+Large lifts are split across multiple source files.
 
 - The Wasm build needs `wasm-ld`. Set `BLOOD_WASM_LD` if it is not on the path.
 - The web page needs a browser with WebAssembly JavaScript Promise Integration.

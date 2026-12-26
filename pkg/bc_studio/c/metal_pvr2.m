@@ -1,5 +1,5 @@
-// Synchronous PVR2 presentation on Apple GPUs. No pointer into Blood memory
-// outlives its call. One in-flight frame lets us reuse targets and vertices.
+// No pointer into Blood memory outlives its call. PVR2 finishes before
+// handoff. The UI may still be reading older targets on its own queue.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <math.h>
@@ -144,6 +144,29 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
         c.rgb = floor(round(c.rgb * 255.f) * float(s.shadow & 255) / 256.f) / 255.f;
         return c;
     }
+    // Modulate the unfiltered beam, adding only a little spill from bright
+    // neighbours. A guest row spans 1, 2 or 4 texels regardless of aspect.
+    fragment float4 phosphor(float4 pos [[position]], texture2d<float, access::read> src [[texture(0)]]) {
+        uint2 p = uint2(pos.xy);
+        uint2 size = uint2(src.get_width(), src.get_height());
+        uint scale = max(1u, size.y / 480u);
+        float3 rgb = src.read(p).rgb;
+        uint2 step = uint2(max(1u, scale / 2u), 0u);
+        uint2 low = max(p, step.xx) - step.xx;
+        uint2 high = min(p + step.xx, size - 1u);
+        float3 halo = (src.read(uint2(low.x, p.y)).rgb + src.read(uint2(high.x, p.y)).rgb
+                     + src.read(uint2(p.x, low.y)).rgb + src.read(uint2(p.x, high.y)).rgb) * 0.25f;
+        rgb += halo * halo * float3(0.065f, 0.045f, 0.026f);
+        // At native resolution there are no subrows. Keep the alternating
+        // line accent faint so one-pixel lettering stays legible.
+        float beam = scale == 1u ? (p.y & 1u ? 0.94f : 1.02f)
+                   : 0.95f + 0.105f * cos(6.2831853f * (float(p.y % scale) / float(scale) - (scale == 4u ? 0.25f : 0.f)));
+        float3 grille = float3(0.985f);
+        grille[p.x % 3u] = 1.03f;
+        float2 q = pos.xy * 2.f / float2(size) - 1.f;
+        float radius = dot(q, q);
+        return float4(rgb * grille * beam * (1.f - 0.032f * radius * radius), 1.f);
+    }
 );
 #undef MSL
 
@@ -151,9 +174,11 @@ typedef struct {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLLibrary> library;
-    id<MTLBuffer> vertices, scanout;
-    size_t stride;
-    id<MTLTexture> color, depth, accum, white;
+    id<MTLBuffer> vertices;
+    // Zero is reserved for snapshots. Up to three UI submissions can
+    // overlap the next render. Each view shares its target's storage.
+    id<MTLTexture> output[5], view[5], beam, depth, accum, white;
+    id<MTLRenderPipelineState> crt;
     NSMutableDictionary *pipelines, *previous, *current;
     NSMutableArray *textures;
     id<MTLSamplerState> samplers[32];
@@ -181,11 +206,15 @@ void bc_metal_close(uint64_t handle) {
         [r->current release];
         [r->textures release];
         [r->white release];
-        [r->color release];
+        for (int i = 0; i < 5; i++) {
+            [r->view[i] release];
+            [r->output[i] release];
+        }
+        [r->beam release];
+        [r->crt release];
         [r->accum release];
         [r->depth release];
         [r->vertices release];
-        [r->scanout release];
         [r->library release];
         [r->queue release];
         [r->device release];
@@ -361,31 +390,62 @@ static id<MTLRenderPipelineState> pipeline(Renderer *r, enum Pass pass, bool tra
     return state;
 }
 
-static bool targets(Renderer *r, uint32_t w, uint32_t h, bool accum, bool stencil) {
-    if (r->color.width != w || r->color.height != h) {
-        [r->color release];
-        [r->depth release]; r->depth = nil;
-        [r->accum release]; r->accum = nil;
-        // A buffer-backed target is already in row order. Avoid getBytes'
-        // tiled-to-linear conversion on every presentation.
-        [r->scanout release];
-        NSUInteger align = [r->device minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatRGBA8Unorm];
-        r->stride = (w * 4 + align - 1) & ~(align - 1);
-        r->scanout = [r->device newBufferWithLength:r->stride * h options:MTLResourceStorageModeShared];
-        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-            width:w height:h mipmapped:NO];
-        d.storageMode = MTLStorageModeShared;
-        d.usage = MTLTextureUsageRenderTarget;
-        r->color = [r->scanout newTextureWithDescriptor:d offset:0 bytesPerRow:r->stride];
+static bool targets(Renderer *r, uint32_t w, uint32_t h, bool accum, bool stencil, bool crt, uint32_t slot) {
+    MTLTextureUsage usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    if (r->output[slot].width != w || r->output[slot].height != h) {
+        [r->view[slot] release];
+        r->view[slot] = nil;
+        [r->output[slot] release];
+        r->output[slot] = texture(r, w, h, MTLPixelFormatRGBA8Unorm, MTLStorageModeShared,
+                                  usage | MTLTextureUsagePixelFormatView);
+    }
+    if (slot && !r->view[slot]) {
+        // Match upload_image's sRGB decoding. Alpha participates in guest
+        // blending but scanout is opaque, without touching the RGB bytes.
+        MTLTextureSwizzleChannels swizzle = MTLTextureSwizzleChannelsMake(
+            MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleOne);
+        r->view[slot] = [r->output[slot] newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB
+            textureType:MTLTextureType2D levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1) swizzle:swizzle];
+        if (!r->view[slot]) return false;
+    }
+    if (crt && (r->beam.width != w || r->beam.height != h)) {
+        [r->beam release];
+        r->beam = texture(r, w, h, MTLPixelFormatRGBA8Unorm, MTLStorageModeShared, usage);
     }
     MTLPixelFormat format = stencil ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatDepth32Float;
-    if (r->depth.pixelFormat != format) {
+    if (r->depth.width != w || r->depth.height != h || r->depth.pixelFormat != format) {
         [r->depth release];
         r->depth = texture(r, w, h, format, MTLStorageModePrivate, MTLTextureUsageRenderTarget);
     }
-    if (accum && !r->accum)
+    if (accum && (r->accum.width != w || r->accum.height != h)) {
+        [r->accum release];
         r->accum = texture(r, w, h, MTLPixelFormatRGBA8Unorm, MTLStorageModePrivate, MTLTextureUsageRenderTarget);
-    return r->color && r->depth && (!accum || r->accum);
+    }
+    return r->output[slot] && (!crt || r->beam) && r->depth && (!accum || r->accum);
+}
+
+static bool phosphorPass(Renderer *r, id<MTLCommandBuffer> cmd, id<MTLTexture> output) {
+    if (!r->crt) {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = [[r->library newFunctionWithName:@"fullscreen"] autorelease];
+        d.fragmentFunction = [[r->library newFunctionWithName:@"phosphor"] autorelease];
+        d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        NSError *error = nil;
+        r->crt = [r->device newRenderPipelineStateWithDescriptor:d error:&error];
+        [d release];
+        if (!r->crt) { NSLog(@"PVR2 CRT pipeline: %@", error); return false; }
+    }
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = output;
+    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
+    if (!enc) return false;
+    [enc setRenderPipelineState:r->crt];
+    [enc setFragmentTexture:r->beam atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    return true;
 }
 
 static bool shadowPass(Renderer *r, id<MTLRenderCommandEncoder> enc, bool accum) {
@@ -452,13 +512,52 @@ static float sanitize(float *v, size_t floats) {
     return top;
 }
 
+static bool drawScene(Renderer *r, id<MTLCommandBuffer> cmd, id<MTLTexture> color, uint32_t bg,
+                      const Screen *s, const Draw *draws, size_t count, bool accum, bool stencil) {
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = color;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake((bg & 255)/255., ((bg>>8)&255)/255.,
+        ((bg>>16)&255)/255., (bg>>24)/255.);
+    if (accum) {
+        pass.colorAttachments[1].texture = r->accum;
+        pass.colorAttachments[1].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[1].clearColor = MTLClearColorMake(0,0,0,0);
+        pass.colorAttachments[1].storeAction = MTLStoreActionDontCare;
+    }
+    pass.depthAttachment.texture = r->depth;
+    pass.depthAttachment.loadAction = MTLLoadActionClear;
+    pass.depthAttachment.clearDepth = 0;
+    pass.depthAttachment.storeAction = MTLStoreActionDontCare;
+    if (stencil) {
+        pass.stencilAttachment.texture = r->depth;
+        pass.stencilAttachment.loadAction = MTLLoadActionClear;
+        pass.stencilAttachment.clearStencil = 0;
+        pass.stencilAttachment.storeAction = MTLStoreActionDontCare;
+    }
+    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
+    if (!enc) return 0;
+    bool ok = encode(r, enc, s, draws, count, accum, stencil);
+    [enc endEncoding];
+    return ok;
+}
+
+// Borrowed only for the immediate bind_external call. The UI retains the view.
+uint64_t bc_metal_view(uint64_t handle, uint32_t slot) {
+    Renderer *r = (Renderer *)(uintptr_t)handle;
+    return r && slot < 5 ? (uintptr_t)r->view[slot] : 0;
+}
+
 uint32_t bc_metal_render(uint64_t handle, uint32_t w, uint32_t h, float logicalW, float logicalH,
-                         float inset, uint32_t bg, uint32_t shadow, uint32_t wire,
+                         float inset, uint32_t bg, uint32_t shadow, uint32_t wire, uint32_t crt, uint32_t slot,
+                         const uint8_t *direct, size_t directLength,
                          const float *vertices, size_t floats, const Draw *draws, size_t count,
                          uint8_t *out, size_t length) {
     @autoreleasepool {
         Renderer *r = (Renderer *)(uintptr_t)handle;
-        if (!w || !h || w > 3416 || h > 1920 || length != w * h * 4 || floats % 36 ||
+        if (!w || !h || w > 3416 || h > 1920 || slot >= 5 ||
+            (!slot && length != w * h * 4) || (directLength && directLength != w * h * 4) || floats % 36 ||
             floats > 262144 * 36 || count > 262144) return 0;
         // The wireframe shader is bound to both color targets.
         bool accum = wire, stencil = false;
@@ -469,7 +568,7 @@ uint32_t bc_metal_render(uint64_t handle, uint32_t w, uint32_t h, float logicalW
             if (d->list == 2 && (d->tsp & 0x03000000)) accum = true;
             if ((d->list & 1) && (shadow & 256)) stencil = true;
         }
-        if (!targets(r, w, h, accum, stencil)) return 0;
+        if (!targets(r, w, h, accum, stencil, crt, slot)) return 0;
         Screen s = {logicalW, logicalH, inset, 1.f, logicalW / w, logicalH / h, shadow, wire};
         size_t bytes = floats * sizeof(float);
         if (bytes > r->vertices.length) {
@@ -482,46 +581,18 @@ uint32_t bc_metal_render(uint64_t handle, uint32_t w, uint32_t h, float logicalW
             memcpy(r->vertices.contents, vertices, bytes);
             s.maxInvW = sanitize(r->vertices.contents, floats);
         }
-        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.colorAttachments[0].texture = r->color;
-        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-        pass.colorAttachments[0].clearColor = MTLClearColorMake((bg & 255)/255., ((bg>>8)&255)/255.,
-            ((bg>>16)&255)/255., (bg>>24)/255.);
-        if (accum) {
-            pass.colorAttachments[1].texture = r->accum;
-            pass.colorAttachments[1].loadAction = MTLLoadActionClear;
-            pass.colorAttachments[1].clearColor = MTLClearColorMake(0,0,0,0);
-            pass.colorAttachments[1].storeAction = MTLStoreActionDontCare;
-        }
-        pass.depthAttachment.texture = r->depth;
-        pass.depthAttachment.loadAction = MTLLoadActionClear;
-        pass.depthAttachment.clearDepth = 0;
-        pass.depthAttachment.storeAction = MTLStoreActionDontCare;
-        if (stencil) {
-            pass.stencilAttachment.texture = r->depth;
-            pass.stencilAttachment.loadAction = MTLLoadActionClear;
-            pass.stencilAttachment.clearStencil = 0;
-            pass.stencilAttachment.storeAction = MTLStoreActionDontCare;
-        }
+        id<MTLTexture> color = crt ? r->beam : r->output[slot];
         id<MTLCommandBuffer> cmd = [r->queue commandBuffer];
-        id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
-        if (!enc) return 0;
-        bool ok = encode(r, enc, &s, draws, count, accum, stencil);
-        [enc endEncoding];
-        if (!ok) return 0;
+        if (directLength) {
+            [color replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:direct bytesPerRow:w*4];
+        } else if (!drawScene(r, cmd, color, bg, &s, draws, count, accum, stencil)) return 0;
+        if (crt && !phosphorPass(r, cmd, r->output[slot])) return 0;
         [cmd commit];
         [cmd waitUntilCompleted];
         if (cmd.status != MTLCommandBufferStatusCompleted) return 0;
-        // Alpha participates in blending, but scanout is opaque.
-        const uint8_t *row = r->scanout.contents;
-        for (uint32_t y = 0; y < h; y++, row += r->stride, out += w * 4) {
-            for (uint32_t x = 0; x < w; x++) {
-                uint32_t rgba;
-                memcpy(&rgba, row + x * 4, 4);
-                rgba |= 0xff000000;
-                memcpy(out + x * 4, &rgba, 4);
-            }
+        if (!slot) {
+            [r->output[0] getBytes:out bytesPerRow:w*4 fromRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0];
+            for (size_t i = 3; i < length; i += 4) out[i] = 255;
         }
         return 1;
     }

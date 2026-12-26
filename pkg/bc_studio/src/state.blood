@@ -29,6 +29,8 @@ pub enum Msg {
     QuickSave
     QuickLoad
     SetMetal(bool)
+    SetCrt(bool)
+    ToggleFullscreen
     ToggleMute
     Select(u64)
     GoTo(u32)
@@ -70,6 +72,7 @@ pub struct Viewport {
     pub w: u32 = 0u32
     pub h: u32 = 0u32
     pub image: ui.ImageId = ui.ImageId.none()
+    scanout: Scanout = Scanout {}
     source: u64 = 0u64
     pending: bool = false
     pub rev: u64 = 0u64
@@ -98,6 +101,7 @@ pub struct StudioState {
     pub frame: u64 = 0u64
     saved_frame: Option<(u64, u64)> = .None
     pub metal: bool = false
+    pub crt: bool = false
     pub bios_calls: u64 = 0u64
     pub sectors_read: u64 = 0u64
     /// Completed guest frames per wall-clock second, or zero when unknown.
@@ -402,6 +406,11 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
         }
         .QuickSave => s.quick_save(m)
         .QuickLoad => s.quick_load(mut m)
+        .ToggleFullscreen => {} // The window shell owns AppKit.
+        .SetCrt(on) => if s.crt != on {
+            s.crt = on
+            if s.metal { s.refresh(m) }
+        }
         .SetMetal(on) => {
             s.metal = on
             s.refresh(m)

@@ -85,3 +85,21 @@ fn studio_pad_with_triggers(buttons: u16, l_trigger: u8, r_trigger: u8) -> bc_co
         joy_y: base.joy_y,
     }
 }
+
+// Studio and the exported native player use the same key map. AppKit
+// handles Command-W and Command-Q before the view sees them.
+priv fn playback_shortcuts(mut v: ui.View<Msg>, wide: bool, crt: bool) {
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char { ch: 102u32 }, cmd, Msg.ToggleFullscreen)
+    v.key(.Char { ch: 116u32 }, cmd, Msg.SetCrt(!crt))
+    v.key(.Char { ch: 49u32 }, cmd, Msg.SetScale(1u8))
+    v.key(.Char { ch: 50u32 }, cmd, Msg.SetScale(2u8))
+    v.key(.Char { ch: 52u32 }, cmd, Msg.SetScale(4u8))
+    v.key(.Char { ch: 57u32 }, cmd, Msg.SetWidescreen(!wide))
+    v.key(.Char { ch: 114u32 }, cmd, Msg.Reset)
+    v.key(.Char { ch: 115u32 }, cmd, Msg.QuickSave)
+    v.key(.Char { ch: 108u32 }, cmd, Msg.QuickLoad)
+    v.key(.F { n: 5u8 }, ui.Mods {}, Msg.QuickSave)
+    v.key(.F { n: 9u8 }, ui.Mods {}, Msg.QuickLoad)
+    v.key(.Char { ch: 109u32 }, cmd, Msg.ToggleMute)
+}

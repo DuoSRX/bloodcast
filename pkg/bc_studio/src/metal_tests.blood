@@ -151,3 +151,73 @@ test "Metal wireframe outlines the shaded picture like the CPU, whatever the ble
         }
     }
 }
+
+test "CRT follows guest rows, keeps scanout opaque and turns off without changing a byte" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let pixels: Vec<u8> = []
+        for scale in [1u32, 2u32, 4u32] {
+            let scene = bc_runtime.GpuScene {
+                width: 640u32 * scale, height: 480u32 * scale, logical_w: 640.0f32, logical_h: 480.0f32,
+                x_offset: 0.0f32, wireframe: false, bg_rgba: 0x4080_8080u32
+            }
+            assert gpu.render(scene, mut pixels)
+            let original = pixels.clone()
+            let stride = scene.width.to_u64() * 4u64
+            let center = stride * (scene.height.to_u64() / 2u64) + 318u64 * scale.to_u64() * 4u64
+            assert std.bytes.load_u32_le(original, center) == 0xFF80_8080u32
+            assert gpu.render(scene, mut pixels, 0.0f32, true)
+            let peak = if scale == 4u32 { center + stride } else { center }
+            let trough = peak + (if scale == 4u32 { 2u64 } else { 1u64 }) * stride
+            let period = std.num.max(scale, 2u32).to_u64() * stride
+            assert pixels[peak] > pixels[trough] && pixels[trough] > 95u8
+            assert pixels[peak] == pixels[peak + period] && pixels[peak + 3u64] == 255u8
+            assert pixels[peak] > pixels[peak + 4u64] && pixels[peak + 5u64] > pixels[peak + 1u64]
+            assert pixels[0] < pixels[center]
+            assert gpu.render(scene, mut pixels)
+            assert original == pixels
+            // A direct framebuffer bypasses the triangle pass but still uses CRT.
+            scene.direct_fb = .Some(move original)
+            assert gpu.render(scene, mut pixels, 0.0f32, true)
+            assert pixels[peak] > pixels[trough]
+        }
+    }
+}
+
+test "Metal external scanout matches RGBA uploads, supports resize and returns to software" {
+    provide { MetalHost, ui.WindowHost, ui.MacUnsafeHost, std.sys.MemFs } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = StudioState.demo(mut m)?
+        s.advance(mut m, 4u64)
+        update(mut s, mut m, Msg.SetMetal(true))
+        for crt in [false, true] {
+            update(mut s, mut m, Msg.SetCrt(crt))
+            s.finish_metal(m, gpu)
+            let uploaded = render_studio(mut s, 1440.0f32, 900.0f32, false)?
+            s.viewport.rgba.clear()
+            s.viewport.pending = true
+            let shared = render_with(mut s, 1440.0f32, 900.0f32, false, { mut state, mut w =>
+                state.sync_window(mut w, m, gpu)
+                assert state.viewport.image.is_external() && state.viewport.rgba.is_empty()
+            })?
+            assert uploaded.pixels == shared.pixels
+        }
+        let w = ui.Window.open(1240.0f32, 760.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+        defer w.close()
+        for scale in [2u8, 4u8, 1u8] {
+            update(mut s, mut m, Msg.SetScale(scale))
+            s.sync_window(mut w, m, gpu)
+            assert s.viewport.image.is_external() && s.viewport.uploaded == s.viewport.rev
+        }
+        update(mut s, mut m, Msg.SetMetal(false))
+        s.sync_window(mut w, m, gpu)
+        assert !s.viewport.image.is_external() && !s.viewport.image.is_none()
+        assert s.viewport.rgba == m.framebuffer_rgba()
+    }
+}

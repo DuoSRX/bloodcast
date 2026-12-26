@@ -87,6 +87,10 @@ priv fn enhancements_card(mut v: ui.View<Msg>, s: StudioState, width: f32) {
                 segment(mut v, "60 FPS", e.fps_cap == 60u16, Msg.SetFps(60u16))
                 segment(mut v, "120 FPS", e.fps_cap == 120u16, Msg.SetFps(120u16))
             })
+            control(mut v, "crt", if s.metal { "CRT · ⌘T" } else { "CRT · Metal only" }, { mut v =>
+                segment(mut v, "Off", !s.crt, Msg.SetCrt(false))
+                segment(mut v, "On", s.crt, Msg.SetCrt(true))
+            })
             control(mut v, "geometry", "Wireframe", { mut v =>
                 segment(mut v, "Off", !e.wireframe, Msg.SetWireframe(false))
                 segment(mut v, "On", e.wireframe, Msg.SetWireframe(true))

@@ -9,8 +9,9 @@ extern service MetalHost {
     fn begin(handle: u64) = "bc_metal_begin"
     fn texture(handle: u64, id: u64, w: u32, h: u32, pixels: [u8]) -> u32 = "bc_metal_texture"
     fn render(handle: u64, w: u32, h: u32, logical_w: f32, logical_h: f32, inset: f32,
-        background: u32, shadow: u32, wire: u32, vertices: [f32],
+        background: u32, shadow: u32, wire: u32, crt: u32, slot: u32, direct: [u8], vertices: [f32],
         calls: [MetalDraw], mut pixels: [u8]) -> u32 = "bc_metal_render"
+    fn view_texture(handle: u64, slot: u32) -> u64 = "bc_metal_view"
     fn uploads(handle: u64) -> u32 = "bc_metal_uploads"
 }
 
@@ -53,7 +54,8 @@ fn MetalRenderer.uploads(g: MetalRenderer) -> u32 needs { MetalHost } {
 
 // The small-polygon threshold is a live PVR register outside GpuScene.
 // Resolve it only for mode 1. Metal handles the two winding modes directly.
-fn MetalRenderer.present(g: MetalRenderer, m: bc_runtime.DreamcastMachine, mut pixels: Vec<u8>) -> bool needs { MetalHost } {
+fn MetalRenderer.present(g: MetalRenderer, m: bc_runtime.DreamcastMachine, mut pixels: Vec<u8>,
+    crt: bool = false, slot: u32 = 0u32) -> bool needs { MetalHost } {
     if !g.is_live() { return false }
     let scene = m.extract_gpu_scene()
     let threshold = 0.0f32
@@ -65,15 +67,16 @@ fn MetalRenderer.present(g: MetalRenderer, m: bc_runtime.DreamcastMachine, mut p
             break
         }
     }
-    g.render(scene, mut pixels, threshold)
+    g.render(scene, mut pixels, threshold, crt, slot)
 }
 
-fn MetalRenderer.render(g: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels: Vec<u8>, threshold: f32 = 0.0f32)
+fn MetalRenderer.render(g: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels: Vec<u8>, threshold: f32 = 0.0f32,
+    crt: bool = false, slot: u32 = 0u32)
     -> bool needs { MetalHost }
 {
     if !g.is_live() { return false }
     MetalHost.begin(g.handle)
-    if scene.direct_fb is .Some(fb) {
+    if !crt && slot == 0u32 && scene.direct_fb is .Some(fb) {
         pixels.clear()
         pixels.push_bytes(fb)
         return true
@@ -111,8 +114,51 @@ fn MetalRenderer.render(g: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels
             x0: c.clip_x0, y0: c.clip_y0, x1: c.clip_x1, y1: c.clip_y1
         })
     }
-    pixels.resize_u8(scene.width.to_u64() * scene.height.to_u64() * 4u64, 0u8)
+    if slot == 0u32 { pixels.resize_u8(scene.width.to_u64() * scene.height.to_u64() * 4u64, 0u8) }
     MetalHost.render(g.handle, scene.width, scene.height, scene.logical_w, scene.logical_h, scene.x_offset,
         scene.bg_rgba, scene.shadow_scale, if scene.wireframe { 1u32 } else { 0u32 },
-        vertices, calls, mut pixels) != 0u32
+        if crt { 1u32 } else { 0u32 }, slot, scene.direct_fb ?? [], vertices, calls, mut pixels) != 0u32
+}
+
+// WindowHost keeps up to three submissions in flight. Track the last UI
+// submission that sampled each target before lending it back to PVR2.
+// Ticket zero is the host query for the latest submission, never a wait.
+@derive(Copy)
+struct Scanout {
+    current: u64 = 0u64
+    fences: [u64; 4] = [0u64; 4]
+}
+
+fn Scanout.bind(mut out: Scanout, mut w: ui.Window, mut image: ui.ImageId, gpu: MetalRenderer,
+    m: bc_runtime.DreamcastMachine, crt: bool) -> bool needs { ui.WindowHost, ui.MacUnsafeHost, MetalHost }
+{
+    if !gpu.is_live() || !w.has_cap(ui.CAP_EXTERNAL_TEX) { return false }
+    let .Some(slot) = ui.ExternalSlot.new(1u32) else { return false }
+    let host = w.host_handle()
+    if image.is_external() { out.fences[out.current] = ui.WindowHost.gpu_fence(host, 0u64) }
+    for i in 0u64..out.fences.len() {
+        let token = out.fences[i]
+        if token != 0u64 && ui.WindowHost.gpu_fence(host, token) != 0u64 { continue }
+        let index = i.to_u32() + 1u32
+        let empty: Vec<u8> = []
+        if !gpu.present(m, mut empty, crt, index) { return false }
+        let texture = MetalHost.view_texture(gpu.handle, index)
+        if texture == 0u64 || !w.bind_external(slot, .MetalTexture, texture, false) { return false }
+        if !image.is_none() && !image.is_external() { w.release_image(image) }
+        image = ui.ImageId.external(slot)
+        out.current = i
+        return true
+    }
+    false
+}
+
+fn Scanout.upload(mut out: Scanout, mut w: ui.Window, mut image: ui.ImageId, pixels: [u8], width: u32, height: u32)
+    needs { ui.WindowHost }
+{
+    if image.is_external() {
+        out.fences[out.current] = ui.WindowHost.gpu_fence(w.host_handle(), 0u64)
+        if ui.ExternalSlot.new(1u32) is .Some(slot) { w.clear_external(slot) }
+        image = ui.ImageId.none()
+    }
+    image = w.replace_image(image, pixels, width.to_u64(), height.to_u64())
 }

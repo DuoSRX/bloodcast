@@ -332,13 +332,15 @@ pub fn export_project(program: Program, ram: bc_core.GuestRam, target: ExportTar
     w.put("package.lock", project_lock(toolkit, native)?)?
     w.put("package.blood", fill_template(if native { NATIVE_PACKAGE } else { WASM_PACKAGE }, ns, title))?
     w.put("README.md", fill_template(if native { NATIVE_README } else { WASM_README }, ns, title))?
-    w.put("build.sh", fill_template(if native { NATIVE_BUILD } else { WASM_BUILD }, ns, title))?
+    w.put("build.sh", fill_template(if native { NATIVE_BUILD } else { WASM_BUILD }, ns, title, disc))?
     w.put("src/main.blood", fill_template(if native { NATIVE_MAIN } else { WASM_MAIN }, ns, title, disc))?
     w.put("src/guest.blood", guest)?
     w.lifted(source, ns)?
     w.put(if native { "guest.bin" } else { "web/guest.bin" }, packed)?
-    if native { vendor_player(mut w, toolkit, ns)? }
-    else { w.put("web/index.html", fill_template(WEB_PAGE, ns, title))? }
+    if native {
+        w.put("AppIcon.svg", APP_ICON)?
+        vendor_player(mut w, toolkit, ns)?
+    } else { w.put("web/index.html", fill_template(WEB_PAGE, ns, title))? }
     for name in TOOLKIT { vendor(mut w, std.path.join(toolkit, name), "vendor/$name")? }
     ExportResult { dir: w.root.clone(), files: w.files }
 }
