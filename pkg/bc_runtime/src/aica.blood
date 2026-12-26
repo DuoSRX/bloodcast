@@ -246,8 +246,16 @@ priv fn Voice.tick(mut v: Voice, regs: [u32], ram: [u8]) -> f32 {
     let end = if format == 3u32 { (lea + 3u32) & 0x1_FFFCu32 } else { lea }
     let looping = (regs[0] & 512u32) != 0u32 && start < lea
     if v.index >= end {
-        v.stop()
-        return 0.0f32
+        // Stream drivers can move LEA behind the read position. A looping
+        // slot wraps there, only a one-shot ends. Both latch LP.
+        v.looped = true
+        if !looping {
+            v.stop()
+            return 0.0f32
+        }
+        v.index = start
+        v.decoded = false
+        if format == 2u32 { v.decoder = v.restart }
     }
     v.envelope(regs)
     if !v.playing { return 0.0f32 }

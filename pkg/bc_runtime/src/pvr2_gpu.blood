@@ -199,9 +199,11 @@ priv fn shade(t: Triangle, p: PvrState, texture: Sampler, u: f32, v: f32, w: f32
             }
         }
     }
-    base.r = base.r + offset.r
-    base.g = base.g + offset.g
-    base.b = base.b + offset.b
+    // The combiner works on 8-bit channels. Saturate the sum here, so an
+    // overbright offset cannot leak through fog or a blend factor.
+    base.r = std.f32.clamp(base.r + offset.r, 0.0f32, 1.0f32)
+    base.g = std.f32.clamp(base.g + offset.g, 0.0f32, 1.0f32)
+    base.b = std.f32.clamp(base.b + offset.b, 0.0f32, 1.0f32)
     // Clamp all four channels after offset addition, before mixing fog.
     if (mat.tsp & 0x200000u32) != 0u32 {
         let lo = argb(p.reg(PVR_FOG_CLAMP_MIN))
@@ -212,7 +214,7 @@ priv fn shade(t: Triangle, p: PvrState, texture: Sampler, u: f32, v: f32, w: f32
         base.a = std.f32.min(hi.a, std.f32.max(lo.a, base.a))
     }
     if fog == 0u32 || (fog == 1u32 && (mat.pcw & 12u32) == 12u32) {
-        let f = if fog == 0u32 { p.fog_factor(scaled_z) } else { offset.a }
+        let f = if fog == 0u32 { p.fog_factor(scaled_z) } else { std.f32.min(1.0f32, offset.a) }
         if f > 0.0f32 {
             let c = argb(p.reg(if fog == 0u32 { PVR_FOG_COL_RAM } else { PVR_FOG_COL_VERT }))
             base.r = base.r + (c.r - base.r) * f
@@ -305,7 +307,8 @@ fn Triangle.projected_area(t: Triangle, p: PvrState) -> f32 {
     let area = edge(t.a, t.b, 1.0f32).eval(t.c.x, t.c.y)
     if !std.f32.is_finite(area) || !std.f32.is_finite(t.a.z) || !std.f32.is_finite(t.b.z) ||
         !std.f32.is_finite(t.c.z) || (t.a.z <= 0.0f32 && t.b.z <= 0.0f32 && t.c.z <= 0.0f32) { return 0.0f32 }
-    if ((t.mat.isp >> 27u32) & 3u32) == 1u32 && std.f32.abs(area) < real(p.reg(0x78u32)) { return 0.0f32 }
+    // Every culling mode but zero also drops faces below FPU_CULL_VAL.
+    if ((t.mat.isp >> 27u32) & 3u32) != 0u32 && std.f32.abs(area) < real(p.reg(0x78u32)) { return 0.0f32 }
     area
 }
 
@@ -436,7 +439,11 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
                 pixel = opaque16(tex16(p.vram, tex.base + pos * 2u32), 1u32)
             } else if !flat {
                 let color = shade(t, p, tex, u / sum, v / sum, w / sum, z * density)
-                if t.mat.list == 4u32 && color.a < reference { continue }
+                if t.mat.list == 4u32 {
+                    // Texels which pass the test become fully opaque.
+                    if color.a < reference { continue }
+                    color.a = 1.0f32
+                }
                 if t.mat.list == 2u32 {
                     if src_select {
                         let src = accum[index]

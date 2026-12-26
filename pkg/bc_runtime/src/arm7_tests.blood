@@ -579,3 +579,75 @@ test "AICA negative octave cannot lower the programmed attack rate and EG is rig
     a.advance(4536u64)
     assert a.read_register(0x2810u32, 65535u32, false) == 0x2000u32
 }
+
+test "AICA looping slot wraps when LEA moves behind the read position" {
+    for format in [0u32, 1u32, 2u32, 3u32] {
+        let a = Aica.new()
+        program_slot(mut a, 0u32, format, 256u32)
+        a.write(8u32, 4u32)
+        a.write(12u32, 64u32)
+        a.write(0u32, 0xC200u32 | (format << 7u32))
+        let _ = a.mix_audio_frames(50u64)
+        assert a.read_register(0x2814u32, 65535u32, false) > 32u32
+        a.write(12u32, 16u32)
+        let _ = a.mix_audio_frames(2u64)
+        // Still playing inside the new loop, with the wrap latched in LP.
+        let ca = a.read_register(0x2814u32, 65535u32, false)
+        assert a.active == 1u64 && ca >= 4u32 && ca < 16u32
+        assert (a.read_register(0x2810u32, 65535u32, false) & 0x8000u32) != 0u32
+        // The same change ends a one-shot, which also reports its end.
+        a.write(0u32, 0x4000u32 | (format << 7u32))
+        a.write(12u32, 2u32)
+        let _ = a.mix_audio_frames(2u64)
+        assert a.active == 0u64
+        assert (a.read_register(0x2810u32, 65535u32, false) & 0x8000u32) != 0u32
+    }
+}
+
+test "SH4 AICA byte stores key slots only through the high lane" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.rt.access({ mut s => program_slot(mut s.aica, 1u32, 0u32, 256u32) })
+    provide { Bus.Live(m.rt), Pvr.Live(m.rt), Audio.Live(m.rt) } {
+        bc_core.mem_write_u8(mut m.ram, 0xA070_0081u32, 0xC2u8)?
+        m.rt.access({ mut s => assert s.aica.active == 2u64 && s.aica.regs[32] == 0x4200u32 })
+        // The low lane holds PCMS and SA. It neither keys off nor retriggers.
+        bc_core.mem_write_u8(mut m.ram, 0xA070_0080u32, 0x81u8)?
+        assert bc_core.mem_read_u16(m.ram, 0xA070_0080u32)? == 0x4281u16
+        assert bc_core.mem_read_u8(m.ram, 0xA070_0081u32)? == 0x42u8
+        // MSLC shares its word with the MIDI output byte.
+        bc_core.mem_write_u8(mut m.ram, 0xA070_280Du32, 1u8)?
+        bc_core.mem_write_u8(mut m.ram, 0xA070_280Cu32, 0x55u8)?
+        assert bc_core.mem_read_u16(m.ram, 0xA070_280Cu32)? == 0x155u16
+        assert (bc_core.mem_read_u8(m.ram, 0xA070_2811u32)? & 0x60u8) == 0u8
+        bc_core.mem_write_u8(mut m.ram, 0xA070_0081u32, 0x82u8)?
+        assert (bc_core.mem_read_u8(m.ram, 0xA070_2811u32)? & 0x60u8) == 0x60u8
+    }
+}
+
+test "savestate resumes both ADPCM modes across a loop boundary bit for bit" {
+    for format in [2u32, 3u32] {
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.rt.access({ mut s =>
+            for j in 0u64..4u64 { s.aica.ram.put_u32_le(256u64 + 4u64 * j, 0x80F1_8723u32) }
+            program_slot(mut s.aica, 0u32, format, 256u32)
+            s.aica.write(8u32, 4u32)
+            s.aica.write(12u32, 15u32)
+            s.aica.write(24u32, 0x0123u32)
+            s.aica.write(0u32, 0xC200u32 | (format << 7u32))
+            let _ = s.aica.mix_audio_frames(23u64)
+        })
+        let saved = m.save_state()
+        let first = m.mix_audio_frames(200u64)
+        m.load_state(saved)?
+        assert std.bytes.eq(saved, m.save_state())
+        let second = m.mix_audio_frames(200u64)
+        let sound = false
+        for i in 0u64..400u64 {
+            assert first.samples[i] == second.samples[i]
+            if first.samples[i] != 0.0f32 { sound = true }
+        }
+        assert sound
+    }
+}
