@@ -185,9 +185,10 @@ priv fn mip_axis(t: Triangle, db: f32, dc: f32) -> MipAxis {
     }
 }
 
-priv fn MipAxis.squared(d: MipAxis, u: f32, v: f32) -> f32 {
-    let x = d.du - u * d.dz
-    let y = d.dv - v * d.dz
+priv fn MipAxis.squared(d: MipAxis, u: f32, v: f32, w: f32) -> f32 {
+    // Scale before squaring. The squares of a distant 1/W would underflow.
+    let x = (d.du - u * d.dz) * w
+    let y = (d.dv - v * d.dz) * w
     x * x + y * y
 }
 
@@ -195,15 +196,27 @@ priv fn MipAxis.squared(d: MipAxis, u: f32, v: f32) -> f32 {
 priv struct MipGradient {
     x: MipAxis = MipAxis {}
     y: MipAxis = MipAxis {}
-    varies: bool = false
+    // Zero for a plain texture, 1 for a single level, 2 and 3 for the
+    // trilinear passes.
+    mode: u32 = 0u32
 }
 
-priv fn MipGradient.lod(g: MipGradient, u: f32, v: f32, z: f32) -> u32 {
-    // Quotient rule, then D = max(length(dUV/dx), length(dUV/dy)).
-    // The exponent of D² gives floor(log2(D)) without sqrt or log.
-    let d2 = std.f32.max(g.x.squared(u, v), g.y.squared(u, v)) / (z * z)
-    if !(d2 >= 4.0f32) { return 0u32 }
-    ((std.f32.to_bits(d2) >> 23u32) - 127u32) >> 1u32
+// Quotient rule, then D = max(length(dUV/dx), length(dUV/dy)). Its exponent
+// is the level. Trilinear pass A draws that level scaled by one minus the
+// fraction of D. Pass B adds the next level scaled by the fraction.
+priv fn MipGradient.lod(g: MipGradient, u: f32, v: f32, z: f32) -> (u32, f32) {
+    let w = 1.0f32 / z
+    let d = std.f32.sqrt(std.f32.max(g.x.squared(u, v, w), g.y.squared(u, v, w)))
+    let level = 0u32
+    let part = 0.0f32
+    if d >= 1.0f32 {
+        let bits = std.f32.to_bits(d)
+        level = (bits >> 23u32) - 127u32
+        part = (bits & 0x7F_FFFFu32).to_f32() / 8388608.0f32
+    }
+    match g.mode {
+        2u32 => (level, 1.0f32 - part), 3u32 => (level + 1u32, part), _ => (level, 1.0f32)
+    }
 }
 
 priv fn shade(t: Triangle, p: PvrState, texture: Sampler, grad: MipGradient,
@@ -211,6 +224,7 @@ priv fn shade(t: Triangle, p: PvrState, texture: Sampler, grad: MipGradient,
     let base = t.c.color
     let offset = t.c.offset
     let mat = t.mat
+    let weight = 1.0f32
     if (mat.pcw & 2u32) != 0u32 {
         base = mix3(t.a.color, t.b.color, t.c.color, u, v, w)
         if (mat.pcw & 4u32) != 0u32 && !mat.bump() { offset = mix3(t.a.offset, t.b.offset, t.c.offset, u, v, w) }
@@ -225,7 +239,12 @@ priv fn shade(t: Triangle, p: PvrState, texture: Sampler, grad: MipGradient,
     if (mat.pcw & 8u32) != 0u32 {
         let tu = t.a.u * u + t.b.u * v + t.c.u * w
         let tv = t.a.v * u + t.b.v * v + t.c.v * w
-        let level = if grad.varies { texture.at_mip(grad.lod(tu, tv, z)) } else { texture }
+        let level = texture
+        if grad.mode != 0u32 {
+            let (mip, scale) = grad.lod(tu, tv, z)
+            level = texture.at_mip(mip)
+            weight = scale
+        }
         let tex = level.sample(p, tu, tv)
         if texture.format == 4u32 {
             tex = bump_color(tex, offset)
@@ -269,6 +288,9 @@ priv fn shade(t: Triangle, p: PvrState, texture: Sampler, grad: MipGradient,
             base.g = base.g + (c.g - base.g) * f
             base.b = base.b + (c.b - base.b) * f
         }
+    }
+    if weight != 1.0f32 {
+        base = Color { r: base.r * weight, g: base.g * weight, b: base.b * weight, a: base.a * weight }
     }
     base
 }
@@ -376,7 +398,7 @@ priv fn on_grid(v: Vertex) -> bool {
 // one texel per pixel. Clipping, depth and wireframe still use the ISP.
 priv fn unit_sprite(t: Triangle, tex: Sampler, scale: u32, grid: bool) -> bool {
     if !grid || scale != 1u32 || t.mat.list != 0u32 || (t.mat.pcw & 14u32) != 8u32 ||
-        tex.format != 1u32 || tex.vq || tex.level != 0u32 || tex.pitch != 0u32 ||
+        tex.format != 1u32 || tex.vq != 0u32 || tex.level != 0u32 || tex.pitch != 0u32 ||
         (t.mat.tsp & 0x300000u32) != 0u32 { return false }
     let c = t.c.color
     if c.r != 1.0f32 || c.g != 1.0f32 || c.b != 1.0f32 { return false }
@@ -426,12 +448,17 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
     let tex = sampler(p, t.mat)
     let constant_z = a.z == b.z && b.z == c.z
     let grad = MipGradient {}
-    if tex.max_mip != 0u32 && (t.mat.pcw & 8u32) != 0u32 && t.mat.d_adjust() != 0u32 {
+    let filter = t.mat.filter()
+    if tex.max_mip != 0u32 && (t.mat.pcw & 8u32) != 0u32 {
         let k = inv_area * tex.width.to_f32() * t.mat.d_adjust().to_f32() / (4.0f32 * scale)
         grad.x = mip_axis(t, -eb.dy * k, -ec.dy * k)
         grad.y = mip_axis(t, eb.dx * k, ec.dx * k)
-        grad.varies = !constant_z
-        if constant_z { tex = tex.at_mip(grad.lod(0.0f32, 0.0f32, a.z)) }
+        // Punch-through polygons cannot blend two trilinear passes.
+        grad.mode = if filter < 2u32 || t.mat.list == 4u32 { 1u32 } else { filter }
+        if constant_z && grad.mode == 1u32 {
+            tex = tex.at_mip(grad.lod(0.0f32, 0.0f32, a.z).0)
+            grad.mode = 0u32
+        }
     }
     let fog = (t.mat.tsp >> 22u32) & 3u32
     let table = fog == 0u32 || fog == 3u32
@@ -440,6 +467,7 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
     let solid = if flat { rgba(shade(t, p, tex, grad, 0.0f32, 0.0f32, 1.0f32, a.z, a.z * density)) } else { 0u32 }
     let src_select = t.mat.list == 2u32 && (t.mat.tsp & 0x0200_0000u32) != 0u32
     let dst_select = t.mat.list == 2u32 && (t.mat.tsp & 0x0100_0000u32) != 0u32
+    let depth_mode = p.depth_mode(t.mat)
     let grid = on_grid(a) && on_grid(b) && on_grid(c)
     let sprite = unit_sprite(t, tex, size.scale, grid) && (!table || (fog == 0u32 && p.fog_factor(a.z * density) == 0.0f32))
     let left = min3(a.x, b.x, c.x)
@@ -487,7 +515,7 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
                 }
                 continue
             }
-            if !depth_pass(t.mat.isp >> 29u32, z, depth[index]) { continue }
+            if !depth_pass(depth_mode, z, depth[index]) { continue }
             let at = index * 4u64
             let pixel = solid
             if sprite {

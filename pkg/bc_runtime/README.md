@@ -143,19 +143,34 @@ framebuffer scanout has no calls and always returns the complete picture.
 
 `GpuScene.translucent_autosort` records the sort mode at STARTRENDER.
 Hosts can sort translucent fragments per pixel when it is true. When false,
-preserve the submitted order. The first region selects the mode for type 2
-region arrays. Other arrays use ISP_FEED_CFG bit 0.
+preserve the submitted order. In type 2 region arrays, the first region with
+a translucent list selects the mode. Other arrays use ISP_FEED_CFG bit 0.
+
+Bits 31:29 of `GpuDrawCall.isp` hold the depth comparison in effect. For
+punch-through and autosorted translucent calls this is always greater or
+equal, whatever the guest wrote. Bits 14:13 of `tsp` hold the filter in
+effect: trilinear textures without mipmaps are point sampled.
 
 `GpuTexture.rgba` holds the top level. `mip_levels` holds tightly packed
 RGBA8 buffers from half size through 1×1. All levels count toward the
 128 MiB texture budget and the content ID. Multiply the screen-space texel
-footprint by `GpuDrawCall.mip_d_adjust / 4.0` before selecting a level.
+footprint D by `GpuDrawCall.mip_d_adjust / 4.0` before selecting a level.
+The level is `floor(log2(D))`, at least zero, and `part = D / 2^level - 1`,
+or zero when D is below one. Filter 2 (trilinear pass A) samples that level
+and multiplies the final color and alpha, after fog, by `1 - part`. Filter 3
+(pass B) samples the next level and multiplies by `part`. The guest adds the
+two passes. Without these weights the surface is twice as bright.
+Punch-through calls always use a single level at full weight.
 
 When `is_bump` is true, the texture contains bytes `(S, R, 0, 255)`.
-For normalized samples, elevation is `red * π/2` and azimuth is
-`green * (255/256) * 2π`. The third vertex supplies K1, K2, K3 and Q
+Angles are bytes in steps of 1/256, except that 255 means 256. For a byte
+`x = 255 * sample`, use `turn(x) = (x + max(0, x - 254)) / 256`. Elevation is
+`turn(S) * π/2`, azimuth is `turn(R) * 2π` and the light is at `turn(Q) * 2π`.
+The intensity is `clamp(K1 + K2 sin(S) + K3 cos(S) cos(R - Q), 0, 1)`. The third vertex supplies K1, K2, K3 and Q
 in the offset ARGB channels for the whole triangle. Use white RGB and
-the computed intensity as texture alpha. See the [Dreamcast System
+the computed intensity as texture alpha. Ignore-texture-alpha has no effect
+on it, and the parameters take part neither in offset addition nor in vertex
+fog. See the [Dreamcast System
 Architecture manual](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=118)
 for the bump equations and [mip offsets](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=148).
 
@@ -176,16 +191,17 @@ bindings and submission. Hosts can also upload the CPU framebuffer directly.
 This is an instruction-clocked runtime. It models the two VRAM
 aliases with the common offset supplied by `bc_core`. TA output goes to the
 host framebuffer. It supports single-volume shadows and two accumulation
-buffers for translucent blending. The first region selects submission order
+buffers for translucent blending. One region selects submission order
 or back-to-front sorting for the frame. Sorting by the farthest vertex is
 exact for flat layers and approximate for intersecting surfaces.
 Twiddled, VQ and paletted textures support complete mip chains. The CPU
 selects one level using perspective-correct UV derivatives, then uses
-point or bilinear filtering within it. Linear textures use level zero.
+point or bilinear filtering within it. Trilinear passes blend two adjacent
+levels. Linear textures use level zero.
 The YUV converter writes planar 4:2:0 input
 to linear UYVY textures. Linear textures support programmable row stride.
 
-Render-to-texture, dual-volume shading and per-pixel order-independent
+Texture super-sampling, render-to-texture, dual-volume shading and per-pixel order-independent
 transparency are outside the CPU renderer's scope.
 
 ## AICA audio
