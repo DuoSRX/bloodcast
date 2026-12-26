@@ -1,0 +1,110 @@
+namespace bc_runtime
+
+// 288 narrow, 7078 wide and 129 VMU icon glyphs.
+priv const FONT_START: u32 = 0xA010_0020u32
+priv const FONT_SIZE: u32 = 288u32 * 36u32 + 7078u32 * 72u32 + 129u32 * 128u32
+
+priv fn font_call(mut m: DreamcastMachine, op: u32) -> u32 needs { std.sys.Fs } fails { bc_core.GuestTrap } {
+    m.cpu.r[1] = op
+    // r7 selects the function for every other vector and must be ignored.
+    syscall(mut m, 0xB4u32, op ^ 1u32)?
+}
+
+test "ROMFONT rejects unknown functions without touching the mutex" {
+    provide { std.sys.MemFs } {
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.load_bytes("font.bin", [9u8, 0u8])?
+        for held in [false, true] {
+            if held { assert font_call(mut m, 1u32)? == 0u32 }
+            let ram = m.ram.data.clone()
+            for op in [3u32, 7u32, 0x100u32, 0x101u32, 0x102u32, 0x8000_0001u32, BIOS_ERROR] {
+                assert font_call(mut m, op)? == BIOS_ERROR && m.ram.data == ram
+            }
+            // The address query ignores the mutex.
+            assert font_call(mut m, 0u32)? == FONT_START && m.ram.data == ram
+        }
+        assert font_call(mut m, 1u32)? == BIOS_ERROR
+        // Unlocking twice is harmless and never leaves the stub damaged.
+        for _ in 0u32..2u32 { assert font_call(mut m, 2u32)? == 0u32 }
+        assert get(m.ram, BIOS_STUB + 8u32) == 0x000B_C3B4u32 && get(m.ram, BIOS_STUB + 12u32) == 9u32
+        assert font_call(mut m, 1u32)? == 0u32
+    }
+}
+
+test "every BCSS version restores a held and a released ROMFONT mutex" {
+    provide { std.sys.MemFs } {
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.load_bytes("font.bin", [9u8, 0u8])?
+        let free = m.save_state()
+        assert font_call(mut m, 1u32)? == 0u32
+        let held = m.save_state()
+        let raw = payload(held)
+        for (version, tail) in [(3u32, 0u64), (2u32, 1u64), (1u32, STATE_TAIL)] {
+            m.load_state(free)?
+            assert font_call(mut m, 1u32)? == 0u32
+            m.load_state(free)?
+            m.load_state(versioned(raw[..raw.len() - tail], version))?
+            assert font_call(mut m, 1u32)? == BIOS_ERROR
+        }
+        m.rt.access({ mut s => s.pvr.rtt_count = 1u64 })
+        let extended = m.save_state()
+        assert std.bytes.load_u32_le(extended, 4u64) == 4u32
+        m.load_state(free)?
+        m.load_state(extended)?
+        assert font_call(mut m, 1u32)? == BIOS_ERROR
+        // A refused state leaves the live mutex alone.
+        assert font_call(mut m, 2u32)? == 0u32
+        assert verdict(mut m, held[..held.len() / 2u64]) == .Some(.Corrupt)
+        assert font_call(mut m, 1u32)? == 0u32
+        m.load_bytes("font.bin", [9u8, 0u8])?
+        assert font_call(mut m, 1u32)? == 0u32
+    }
+}
+
+test "the whole ROM font reads as blank read-only memory at every width and alias" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.load_bytes("font.bin", [9u8, 0u8])?
+    let end = FONT_START + FONT_SIZE
+    assert FONT_SIZE == 536496u32 && end == 0xA018_2FD0u32
+    provide { Bus.Live(m.rt), Pvr.Live(m.rt), Audio.Live(m.rt), Input.Live(m.rt) } {
+        let addr = FONT_START
+        while addr < end {
+            assert bc_core.mem_read_u32(m.ram, addr)? == 0u32
+            addr = addr + 4u32
+        }
+        // The 2 MB ROM ends where flash begins.
+        for base in [0u32, 0x8000_0000u32, 0xA000_0000u32] {
+            for at in [0u32, 0x0010_0020u32, 0x0014_5FFCu32, 0x0018_2FCCu32, 0x001F_FFFCu32] {
+                let p = base + at
+                bc_core.mem_write_u32(mut m.ram, p, 0xFFFF_FFFFu32)?
+                bc_core.mem_write_u16(mut m.ram, p + 2u32, 0xFFFFu16)?
+                bc_core.mem_write_u8(mut m.ram, p + 3u32, 255u8)?
+                assert bc_core.mem_read_u32(m.ram, p)? == 0u32
+                assert bc_core.mem_read_u16(m.ram, p + 2u32)? == 0u16
+                for i in 0u32..4u32 { assert bc_core.mem_read_u8(m.ram, p + i)? == 0u8 }
+            }
+        }
+    }
+}
+
+test "sets with an unusual disc number still accept states keyed by their header" {
+    provide { std.sys.MemFs } {
+        for info in ["1234 GD-ROM /2  ", "1234 GD-ROM0/2  ", "1234 GD-ROM3/2  "] {
+            disc_file("odd", info, 1u8)?
+            let m = DreamcastMachine.new()
+            defer m.release()
+            m.attach_disc_path("/odd.gdi")?
+            let raw = payload(m.save_state())
+            // Builds before the full media checksum used IP.BIN's first
+            // 256 bytes for any count above one.
+            let ip = std.sys.Fs.read("/odd.iso")?
+            raw.put_u32_le(28u64, std.hash.crc32(ip[..256]))
+            assert verdict(mut m, versioned(raw, 3u32)).is_none()
+            raw.put_u32_le(28u64, std.hash.crc32(ip[..255]))
+            assert verdict(mut m, versioned(raw, 3u32)) == .Some(.DiscMismatch)
+        }
+    }
+}

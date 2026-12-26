@@ -601,6 +601,8 @@ priv fn StateIo.header(mut io: StateIo, m: DreamcastMachine, mut f: MachineField
     let mounted = disc_layout(m.disc)
     // States from before the volume checksum end after the last track.
     if layout.len() + 4u64 == mounted.len() && mounted.len() % 16u64 == 12u64 { mounted.truncate(layout.len()) }
+    else if m.disc is .Some(d) && d.old_volume is .Some(key) && layout.len() == mounted.len() &&
+        std.bytes.load_u32_le(layout, layout.len() - 4u64) == key { mounted.put_u32_le(mounted.len() - 4u64, key) }
     if !std.bytes.eq(layout, mounted) { fail .DiscMismatch }
     io.machine(mut f)
     if io.bad { fail .Corrupt }
