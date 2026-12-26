@@ -21,7 +21,7 @@ fn uses_fpu(inst: Inst, raw: u16) -> bool {
 @overflow(wrap)
 fn execute(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, inst: Inst, raw: u16) -> bc_core.StepExit
     needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
-    fails { bc_core.GuestTrap }
+    fails { bc_core.GuestTrap, bc_core.MmuFault }
 {
     let pc = cpu.pc
     if !cpu.md_flag() && privileged(inst) {
@@ -50,11 +50,11 @@ fn execute(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, inst: Inst, raw
             let equal = cpu.r[0] == imm.to_i32().to_u32()
             cpu.set_t(equal)
         }
-        .Load { width, addr, n } => load_reg(mut cpu, ram, width, addr, n)?
+        .Load { width, addr, n } => load_reg(mut cpu, mut ram, width, addr, n)?
         .Store { width, m, addr } => store_reg(mut cpu, mut ram, width, addr, m)?
         .Mova { disp } => cpu.r[0] = address(cpu, .Pc(disp), 4u32)
         .Tas { n } => {
-            let ptr = cpu.r[n.to_u64()]
+            let ptr = data_address(cpu, mut ram, cpu.r[n.to_u64()], 1u32, .Write)?
             let old = bc_core.mem_read_u8(ram, ptr)?
             bc_core.mem_write_u8(mut ram, ptr, old | 0x80u8)?
             cpu.set_t(old == 0u8)
@@ -67,8 +67,8 @@ fn execute(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, inst: Inst, raw
             cpu.set_m(false)
             cpu.set_t(false)
         }
-        .MacL { m, n } => mac(mut cpu, ram, .Long, m, n)?
-        .MacW { m, n } => mac(mut cpu, ram, .Word, m, n)?
+        .MacL { m, n } => mac(mut cpu, mut ram, .Long, m, n)?
+        .MacW { m, n } => mac(mut cpu, mut ram, .Word, m, n)?
 
         .Bf { disp } | .BfS { disp } => {
             if !cpu.t_flag() { return .Branch { target: branch_target(pc, disp) } }
@@ -96,6 +96,8 @@ fn execute(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, inst: Inst, raw
             return .Return { target }
         }
         .Trapa { imm } => {
+            ram.mmu.tra = imm.to_u32() << 2u32
+            ram.mmu.expevt = 0x160u32
             cpu.ssr = cpu.sr
             cpu.spc = pc + 2u32
             cpu.sgr = cpu.r[15]
@@ -105,17 +107,27 @@ fn execute(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, inst: Inst, raw
             return .Trap { code: imm }
         }
 
-        // Main RAM is coherent and bc_core models no MMU or cache tags.
-        .Nop | .Ocbi { .. } | .Ocbp { .. } | .Ocbwb { .. } | .Ldtlb => {}
+        // Main RAM is coherent, with no separate cache tags.
+        .Nop | .Ocbi { .. } | .Ocbp { .. } | .Ocbwb { .. } => {}
+        .Ldtlb => ram.mmu.ldtlb()
         .Clrt => cpu.set_t(false)
         .Sett => cpu.set_t(true)
         .Clrs => cpu.set_s(false)
         .Sets => cpu.set_s(true)
         .Clrmac => set_mac(mut cpu, 0u64)
         .Sleep => return .Halt
-        .Pref { n } => bc_core.mem_pref(mut ram, cpu.r[n.to_u64()])?
-        .MovcaL { n } => bc_core.mem_write_u32(mut ram, cpu.r[n.to_u64()], cpu.r[0])?
-        .Ldc { m, reg, memory } | .Lds { m, reg, memory } => load_special(mut cpu, ram, m, reg, memory)?
+        .Pref { n } => {
+            let addr = cpu.r[n.to_u64()]
+            if ram.mmu.enabled() && (addr & 0xFC00_0000u32) == 0xE000_0000u32 {
+                let dest = ram.mmu.translate(addr, 4u32, .Flush, cpu.md_flag())?
+                bc_core.mem_sq_flush(mut ram, addr, dest & 0xFFFF_FFE0u32)?
+            } else { bc_core.mem_pref(mut ram, addr)? }
+        }
+        .MovcaL { n } => {
+            let dest = data_address(cpu, mut ram, cpu.r[n.to_u64()], 4u32, .Write)?
+            bc_core.mem_write_u32(mut ram, dest, cpu.r[0])?
+        }
+        .Ldc { m, reg, memory } | .Lds { m, reg, memory } => load_special(mut cpu, mut ram, m, reg, memory)?
         .Stc { n, reg, memory } | .Sts { n, reg, memory } => store_special(mut cpu, mut ram, n, reg, memory)?
 
         .Fldi0 { n } => cpu.set_f32(n, 0.0f32)
@@ -124,7 +136,7 @@ fn execute(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, inst: Inst, raw
             let bits = fp_bits(cpu, src)
             put_bits(mut cpu, dst, bits)
         }
-        .Fload { addr, dst } => float_load(mut cpu, ram, addr, dst)?
+        .Fload { addr, dst } => float_load(mut cpu, mut ram, addr, dst)?
         .Fstore { src, addr } => float_store(mut cpu, mut ram, addr, src)?
         .Flds { m } => cpu.fpul = cpu.fr[m.to_u64()]
         .Fsts { n } => cpu.fr[n.to_u64()] = cpu.fpul
@@ -145,9 +157,9 @@ fn execute(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, inst: Inst, raw
 }
 
 @overflow(wrap)
-fn run_slot(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, target: u32) -> bc_core.StepExit
+fn run_slot(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, target: u32, rte: bool) -> bc_core.StepExit
     needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
-    fails { bc_core.GuestTrap }
+    fails { bc_core.GuestTrap, bc_core.MmuFault }
 {
     cpu.pc = cpu.pc + 2u32
     cpu.in_delay_slot = true
@@ -156,7 +168,9 @@ fn run_slot(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, target: u32) -
         cpu.in_delay_slot = false
         cpu.delay_target = 0u32
     }
-    let raw = bc_core.mem_read_u16(ram, cpu.pc)?
+    // RTE prefetches its slot in kernel mode, then executes with restored SR.
+    let fetch = ram.mmu.translate(cpu.pc, 2u32, .Fetch, rte || cpu.md_flag())?
+    let raw = bc_core.mem_read_u16(ram, fetch)?
     let inst = decode(raw, cpu.fpscr)
     if inst.is_illegal_in_delay_slot() || (!cpu.md_flag() && privileged(inst)) {
         fail bc_core.GuestTrap.DelaySlotIllegal { pc: cpu.pc, raw }
@@ -174,6 +188,47 @@ pub fn step(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_core.Ste
     needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
     fails { bc_core.GuestTrap }
 {
+    try {
+        restartable_step(mut cpu, mut ram)?
+    } catch {
+        bc_core.MmuFault { addr, event } => mmu_exception(mut cpu, mut ram, addr, event)
+        // WinCE sets SR.FD on context switches and restores the incoming
+        // thread's floating-point registers on its first FPU instruction.
+        bc_core.GuestTrap.FpuException { pc } if ram.mmu.enabled() && cpu.fd_flag() => {
+            let event = if pc == cpu.pc { 0x800u32 } else { 0x820u32 }
+            exception_entry(mut cpu, mut ram, event)
+        }
+        _ => ?
+    }
+}
+
+/// Enter a guest fault after unwinding the slot and restoring the original
+/// PC, PR and register bank. The BIOS also uses this for guest pointers.
+pub fn mmu_exception(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, addr: u32, event: u32) -> bc_core.StepExit {
+    ram.mmu.tea = addr
+    ram.mmu.pteh = (addr & 0xFFFF_FC00u32) | (ram.mmu.pteh & 255u32)
+    exception_entry(mut cpu, mut ram, event)
+}
+
+priv fn exception_entry(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, event: u32) -> bc_core.StepExit {
+    ram.mmu.expevt = event
+    cpu.spc = if cpu.in_delay_slot { cpu.pc.wrapping_sub(2u32) } else { cpu.pc }
+    cpu.ssr = cpu.sr
+    cpu.sgr = cpu.r[15]
+    cpu.in_delay_slot = false
+    cpu.delay_target = 0u32
+    let sr = cpu.sr | bc_core.SR_MD | bc_core.SR_RB | bc_core.SR_BL
+    cpu.set_sr(sr)
+    let vector = if event == 0x40u32 || event == 0x60u32 { 0x400u32 } else { 0x100u32 }
+    cpu.pc = cpu.vbr.wrapping_add(vector)
+    cpu.cycles = cpu.cycles.wrapping_add(1u64)
+    bc_core.StepExit.Branch { target: cpu.pc }
+}
+
+priv fn restartable_step(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_core.StepExit
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+    fails { bc_core.GuestTrap, bc_core.MmuFault }
+{
     let (pc, pr, sr, cycles) = (cpu.pc, cpu.pr, cpu.sr, cpu.cycles)
     errdefer {
         cpu.set_sr(sr)
@@ -181,7 +236,25 @@ pub fn step(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_core.Ste
         cpu.pr = pr
         cpu.cycles = cycles
     }
-    let raw = bc_core.mem_read_u16(ram, pc)?
+    let fetch = ram.mmu.translate(pc, 2u32, .Fetch, cpu.md_flag())?
+    let raw = if bc_core.is_main_ram(fetch) { ram.read_ram_u16(fetch)? } else { bc_core.mem_read_u16(ram, fetch)? }
+    // Streaming MMIO is dominated by the two indirect MOV.L encodings.
+    // Avoid building a decoded instruction for each word of a long upload.
+    let op = raw & 0xF00Fu16
+    if op == 0x2002u16 || op == 0x6002u16 {
+        let n = ((raw >> 8u16) & 15u16).to_u64()
+        let m = ((raw >> 4u16) & 15u16).to_u64()
+        if op == 0x2002u16 {
+            let ptr = data_address(cpu, mut ram, cpu.r[n], 4u32, .Write)?
+            bc_core.mem_write_u32(mut ram, ptr, cpu.r[m])?
+        } else {
+            let ptr = data_address(cpu, mut ram, cpu.r[m], 4u32, .Read)?
+            cpu.r[n] = bc_core.mem_read_u32(ram, ptr)?
+        }
+        cpu.pc = pc.wrapping_add(2u32)
+        cpu.cycles = cycles.wrapping_add(1u64)
+        return .Continue
+    }
     let inst = decode(raw, cpu.fpscr)
     step_decoded(mut cpu, mut ram, inst, raw)?
 }
@@ -191,7 +264,7 @@ pub fn step(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_core.Ste
 @overflow(wrap)
 fn step_decoded(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, inst: Inst, raw: u16) -> bc_core.StepExit
     needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
-    fails { bc_core.GuestTrap }
+    fails { bc_core.GuestTrap, bc_core.MmuFault }
 {
     let outcome = execute(mut cpu, mut ram, inst, raw)?
     cpu.cycles = cpu.cycles + 1u64
@@ -199,7 +272,7 @@ fn step_decoded(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, inst: Inst
         .Branch { target } | .Call { target, .. } | .IndirectCall { target, .. } |
         .IndirectJump { target } | .Return { target } => {
             if inst.has_delay_slot() {
-                let slot = run_slot(mut cpu, mut ram, target)?
+                let slot = run_slot(mut cpu, mut ram, target, inst is .Rte)?
                 if slot == bc_core.StepExit.Halt { outcome = slot }
             }
             cpu.pc = target

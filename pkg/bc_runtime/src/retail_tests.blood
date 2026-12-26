@@ -1,0 +1,66 @@
+namespace bc_runtime
+
+// Optional regression using one user-provided US disc. The only writable
+// memory card is the machine's freshly formatted, in-memory A1.
+test "retail VMU artwork save and widescreen profile" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    assert !m.vmu_lcd_active() && !m.vmu_dirty() && !sonic_save_valid(m.vmu_bytes())
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BC_RETAIL_DISC") is .Some(path) {
+            let disc = GdromDisc.open(path)?
+            let image = disc.boot_image()?
+            m.load_binary(image)?
+            m.attach_disc(.Some(move disc))
+            assert !m.game_id().is_empty() && !m.game_title().is_empty() && !m.widescreen_patch_name().is_empty()
+            m.set_widescreen(true)
+            let art = false
+            let rev = m.vmu_lcd_revision()
+            for i in 0u64..2100u64 {
+                let buttons = if i < 1900u64 && i % 211u64 < 9u64 { 0xFFF7u16 }
+                    else if i % 43u64 < 11u64 { 0xFFFBu16 } else { 0xFFFFu16 }
+                m.set_pad(0u8, bc_core.PadState { buttons })
+                let exit = m.step_disc_frame()?
+                assert !(exit is .Halt | .Trap { .. })
+                let _ = m.mix_audio_frames(800u64)
+                if !art && m.vmu_lcd_revision() != rev {
+                    rev = m.vmu_lcd_revision()
+                    let count = 0u64
+                    for p in m.vmu_lcd_pixels() { count = count + p.to_u64() }
+                    art = count > 0u64 && count < 1536u64
+                }
+            }
+            assert art && m.vmu_lcd_active() && m.widescreen_patch_active()
+            if m.game_id() == "MK-51000" {
+                assert m.vmu_dirty() && sonic_save_valid(m.vmu_bytes())
+            }
+            m.set_widescreen(false)
+            for w in m.patch.words { assert get(m.ram, w.addr) == w.expected }
+        }
+    }
+}
+
+// Follow the VMU FAT, then verify the VMS CRC over the header, icons and
+// main save data with its embedded checksum field cleared.
+priv fn sonic_save_valid(card: [u8]) -> bool {
+    let dir = 253u64 * 512u64
+    if !std.bytes.eq(card[dir + 4u64..dir + 16u64], b"SONICADV_INT") { return false }
+    let block = std.bytes.load_u16_le(card, dir + 2u64)
+    let crc = 0u16
+    let expected = 0u16
+    if std.bytes.load_u16_le(card, dir + 24u64) != 10u16 { return false }
+    for i in 0u64..10u64 {
+        if block >= 200u16 { return false }
+        let start = block.to_u64() * 512u64
+        if i == 0u64 { expected = std.bytes.load_u16_le(card, start + 70u64) }
+        for j in 0u64..512u64 {
+            let byte = if i == 0u64 && (j == 70u64 || j == 71u64) { 0u8 } else { card[start + j] }
+            crc = crc ^ (byte.to_u16() << 8u16)
+            for _ in 0u64..8u64 {
+                crc = (crc << 1u16) ^ if (crc & 0x8000u16) != 0u16 { 0x1021u16 } else { 0u16 }
+            }
+        }
+        block = std.bytes.load_u16_le(card, 254u64 * 512u64 + block.to_u64() * 2u64)
+    }
+    block == 0xFFFAu16 && crc == expected
+}

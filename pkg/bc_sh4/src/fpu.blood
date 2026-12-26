@@ -64,15 +64,16 @@ fn aligned_pair(ptr: u32, reg: FloatReg) fails { bc_core.GuestTrap } {
 }
 
 @overflow(wrap)
-fn float_load(mut cpu: bc_core.CpuState, ram: bc_core.GuestRam, addr: Address, dst: FloatReg)
+fn float_load(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, addr: Address, dst: FloatReg)
     needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio }
-    fails { bc_core.GuestTrap }
+    fails { bc_core.GuestTrap, bc_core.MmuFault }
 {
     let ptr = address(cpu, addr, dst.bytes())
+    let phys = data_address(cpu, mut ram, ptr, dst.bytes(), .Read)?
     aligned_pair(ptr, dst)?
-    let bits = bc_core.mem_read_u32(ram, ptr)?.to_u64()
+    let bits = bc_core.mem_read_u32(ram, phys)?.to_u64()
     if dst.bytes() == 8u32 {
-        bits = (bits << 32u64) | bc_core.mem_read_u32(ram, ptr + 4u32)?.to_u64()
+        bits = (bits << 32u64) | bc_core.mem_read_u32(ram, phys + 4u32)?.to_u64()
     }
     put_bits(mut cpu, dst, bits)
     if addr is .PostInc(m) { cpu.r[m.to_u64()] = ptr + dst.bytes() }
@@ -81,16 +82,17 @@ fn float_load(mut cpu: bc_core.CpuState, ram: bc_core.GuestRam, addr: Address, d
 @overflow(wrap)
 fn float_store(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, addr: Address, src: FloatReg)
     needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
-    fails { bc_core.GuestTrap }
+    fails { bc_core.GuestTrap, bc_core.MmuFault }
 {
     let ptr = address(cpu, addr, src.bytes())
+    let phys = data_address(cpu, mut ram, ptr, src.bytes(), .Write)?
     aligned_pair(ptr, src)?
     let bits = fp_bits(cpu, src)
     if src.bytes() == 8u32 {
-        bc_core.mem_write_u32(mut ram, ptr, (bits >> 32u64).to_u32())?
-        bc_core.mem_write_u32(mut ram, ptr + 4u32, bits.to_u32())?
+        bc_core.mem_write_u32(mut ram, phys, (bits >> 32u64).to_u32())?
+        bc_core.mem_write_u32(mut ram, phys + 4u32, bits.to_u32())?
     } else {
-        bc_core.mem_write_u32(mut ram, ptr, bits.to_u32())?
+        bc_core.mem_write_u32(mut ram, phys, bits.to_u32())?
     }
     if addr is .PreDec(n) { cpu.r[n.to_u64()] = ptr }
 }

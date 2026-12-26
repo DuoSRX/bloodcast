@@ -1,6 +1,10 @@
 namespace bc_runtime
 
 pub struct GdromDisc {
+    product: str = ""
+    version: str = ""
+    title: str = ""
+    wince: bool = false
     disc: bc_loader.DiscStream
     cd_leadout: u32
     audio_ends: Vec<u32>
@@ -43,7 +47,26 @@ pub fn GdromDisc.from_stream(move disc: bc_loader.DiscStream) -> GdromDisc needs
         let last = if t.ctrl == 0u32 { leadout(disc, t) ?? 0u32 } else { 0u32 }
         audio_ends.push(last)
     }
-    GdromDisc { disc: move disc, cd_leadout, leadout: end, audio_ends: move audio_ends }
+    // Same session selection as DiscStream.boot_image, including MIL-CD.
+    // Raw audio and diagnostic mounts need not contain a bootstrap sector.
+    let start: Option<u32> = .None
+    for t in tracks {
+        if (t.ctrl & 4u32) == 0u32 { continue }
+        if disc.is_cd() || start.is_none() || t.lba >= 45000u32 { start = .Some(t.lba) }
+        if !disc.is_cd() && t.lba >= 45000u32 { break }
+    }
+    let d = GdromDisc { disc: move disc, cd_leadout, leadout: end, audio_ends: move audio_ends }
+    if start is .Some(lba) {
+        let sector = d.disc.read_blocks(lba.to_u64(), 1u64) ?? []
+        let ip: Option<bc_loader.IpBinInfo> = try bc_loader.parse_ip_bin(sector)
+        if ip is .Some(info) {
+            d.product = info.product_number.clone()
+            d.version = info.version.clone()
+            d.title = info.title.clone()
+            d.wince = !d.disc.is_cd() && sector[62] == '1' && std.text.ascii_lower_str(info.boot_filename) == "0winceos.bin"
+        }
+    }
+    d
 }
 
 pub fn GdromDisc.read(mut d: GdromDisc, fad: u32, count: u32) -> Vec<u8>
@@ -74,12 +97,28 @@ pub fn DreamcastMachine.attach_disc_path(mut m: DreamcastMachine, path: str)
 pub fn GdromDisc.boot_image(mut d: GdromDisc, scrambled: bool = false) -> bc_core.BinaryImage
     needs { std.sys.Fs } fails { bc_loader.LoadError, std.sys.IoError }
 {
-    d.disc.boot_image(scrambled)?
+    let image = d.disc.boot_image(scrambled)?
+    if d.wince { split_wince_header(mut image) }
+    image
+}
+
+// The GD-ROM bootstrap places the first sector of 0WINCEOS.BIN in a
+// separate buffer. Its kernel code begins at offset 2048, at the usual PC.
+fn split_wince_header(mut image: bc_core.BinaryImage) {
+    if image.segments.len() != 1u64 || image.segments[0].vaddr != bc_core.DC_DEFAULT_ENTRY_PC ||
+        image.segments[0].data.len() <= 2048u64 || image.segments[0].mem_size < 2048u32 { return }
+    let head = std.slice.to_vec(image.segments[0].data[..2048])
+    let body = std.slice.to_vec(image.segments[0].data[2048..])
+    image.segments[0].data = move body
+    image.segments[0].mem_size = image.segments[0].mem_size - 2048u32
+    image.segments.push(bc_core.Segment { name: "WinCE header", vaddr: 0x8CE0_1000u32,
+        mem_size: 2048u32, data: move head })
 }
 
 pub fn DreamcastMachine.attach_disc(mut m: DreamcastMachine, move disc: Option<GdromDisc>) {
     m.reset_audio_disc()
     m.disc = move disc
+    m.select_patch()
     m.gdc = Gdc {}
 }
 
@@ -169,6 +208,7 @@ struct Gdc {
     mode: [u32; 4] = [0u32, 0u32, 0u32, 8u32]
     params: [u32; 4] = [0u32; 4]
     dma_callback: [u32; 2] = [0u32; 2]
+    pio_pending: [u32; 2] = [0u32; 2]
     pio_callback: [u32; 2] = [0u32; 2]
 }
 
@@ -186,10 +226,49 @@ priv fn arguments(ram: bc_core.GuestRam, addr: u32) -> [u32; 4] {
     args
 }
 
-priv fn Gdc.request(mut g: Gdc, ram: bc_core.GuestRam, cmd: u32, ptr: u32) -> u32 {
+// PIO replies use CPU addresses embedded in the command packet. Resolve
+// them while still in the requesting process, before EXEC_SERVER can run
+// with a different ASID. DMA destinations (command 17) are physical.
+fn DreamcastMachine.command_args(mut m: DreamcastMachine, op: u32, cmd: u32, ptr: u32) -> [u32; 4] fails { bc_core.MmuFault } {
+    let args = [0u32; 4]
+    if op == 6u32 || op == 12u32 {
+        if cmd == m.gdc.id && m.gdc.status == STREAMING && guest_range(ptr, 8u32) {
+            args[0] = get(m.ram, ptr)
+            args[1] = get(m.ram, ptr + 4u32)
+            if op == 12u32 && m.ram.mmu.enabled() && m.gdc.pio_callback[0] == 0u32 {
+                args[0] = m.bios_buffer(args[0], args[1], .Write)?
+            }
+        }
+        return args
+    }
+    if op != 0u32 || m.gdc.status != 0u32 { return args }
+    let p = arguments(m.ram, ptr)
+    if !m.ram.mmu.enabled() { return p }
+    match cmd {
+        16u32 => p[2] = if p[1] <= 64u32 { m.bios_buffer(p[2], p[1] * 2048u32, .Write)? } else { BIOS_ERROR }
+        18u32 | 19u32 => {
+            let i = if cmd == 18u32 && p[0] > 1u32 { 0u64 } else { 1u64 }
+            p[i] = m.bios_buffer(p[i], 408u32, .Write)?
+        }
+        30u32 => p[0] = m.bios_buffer(p[0], 16u32, .Write)?
+        34u32 => p[2] = m.bios_buffer(p[2], p[1], .Write)?
+        35u32 => {
+            let i = if p[1] == 6u32 { 2u64 } else { 1u64 }
+            p[i] = m.bios_buffer(p[i], 6u32, .Write)?
+        }
+        36u32 if p[1] != 0u32 => {
+            for i in 0u64..4u64 { p[i] = m.bios_buffer(p[i], 4u32, .Write)? }
+        }
+        36u32 | 40u32 => p[0] = m.bios_buffer(p[0], VERSION.len().to_u32(), .Write)?
+        _ => {}
+    }
+    p
+}
+
+priv fn Gdc.request(mut g: Gdc, cmd: u32, args: [u32; 4]) -> u32 {
     if g.status != 0u32 { return 0u32 }
     g.id = if g.id >= 0x7FFF_FFFFu32 { 1u32 } else { g.id + 1u32 }
-    g.args = arguments(ram, ptr)
+    g.args = args
     g.cmd = cmd
     g.status = BUSY
     g.remaining = 0u32
@@ -200,7 +279,7 @@ priv fn Gdc.request(mut g: Gdc, ram: bc_core.GuestRam, cmd: u32, ptr: u32) -> u3
 
 priv fn Gdc.check(mut g: Gdc, mut ram: bc_core.GuestRam, id: u32, ptr: u32) -> u32 {
     if id != g.id || g.status == 0u32 { return 0u32 }
-    let status = g.status
+    let status = if g.pio_pending[1] != 0u32 { BUSY } else { g.status }
     if ptr != 0u32 && write_words(mut ram, ptr, [g.error, 0u32, g.bytes, 0u32]) != 0u32 { return BIOS_ERROR }
     if status == COMPLETE || status == BIOS_ERROR { g.status = 0u32 }
     status
@@ -336,12 +415,34 @@ priv fn DreamcastMachine.execute_command(mut m: DreamcastMachine,
     true
 }
 
-fn DreamcastMachine.gdrom(mut m: DreamcastMachine,
+// A WinCE PIO request can span more pages than fit in the entire UTLB.
+// Resume at the first uncommitted byte after a kernel miss handler runs.
+// Dispatch callbacks from EXEC_SERVER to avoid recursively entering guest
+// code before the preceding REQ_PIO_TRANS has even returned.
+fn DreamcastMachine.pio_server(mut m: DreamcastMachine, read: |mut GdromDisc, u32, u32| -> Option<Vec<u8>>)
+    fails { bc_core.MmuFault }
+{
+    while m.gdc.pio_pending[1] != 0u32 {
+        let addr = m.gdc.pio_pending[0]
+        let chunk = if m.ram.mmu.enabled() { std.num.min(m.gdc.pio_pending[1], 1024u32 - (addr & 1023u32)) }
+            else { m.gdc.pio_pending[1] }
+        let phys = m.ram.mmu.translate(addr, 1u32, .Write, m.cpu.md_flag())?
+        if !m.transfer(phys, chunk, false, read) {
+            m.gdc.pio_pending = [0u32; 2]
+            m.gdc.status = BIOS_ERROR
+            m.gdc.error = 5u32
+            return
+        }
+        m.gdc.pio_pending[0] = addr.wrapping_add(chunk)
+        m.gdc.pio_pending[1] = m.gdc.pio_pending[1] - chunk
+    }
+    m.gdc.pio_pending[0] = 0u32
+}
+
+fn DreamcastMachine.gdrom(mut m: DreamcastMachine, a: u32, b: u32, args: [u32; 4],
     read: |mut GdromDisc, u32, u32| -> Option<Vec<u8>>) -> u32
 {
     let op = m.cpu.r[7]
-    let a = m.cpu.r[4]
-    let b = m.cpu.r[5]
     let _ = m.sync_playhead()
     // Disc type 0x80 is a GD-ROM, 0x20 a CD-ROM XA. Guests choose the TOC by it.
     let drive = [7u32, 0u32]
@@ -365,7 +466,7 @@ fn DreamcastMachine.gdrom(mut m: DreamcastMachine,
     if m.cpu.r[6] != 0u32 { return BIOS_ERROR }
     match op {
         0u32 => {
-            let id = m.gdc.request(m.ram, a, b)
+            let id = m.gdc.request(a, args)
             if m.rt.tracing() { m.rt.note("cmd ${a} ${hx(m.gdc.args[0])} ${hx(m.gdc.args[1])} ${hx(m.gdc.args[2])}") }
             return id
         }
@@ -387,10 +488,16 @@ fn DreamcastMachine.gdrom(mut m: DreamcastMachine,
         }
         11u32 => m.gdc.pio_callback = [a, b]
         6u32 | 12u32 => {
-            if a != m.gdc.id || m.gdc.status != STREAMING || !guest_range(b, 8u32) { return BIOS_ERROR }
-            let addr = get(m.ram, b)
-            let size = get(m.ram, b + 4u32)
-            if !m.transfer(addr, size, op == 6u32, read) { return BIOS_ERROR }
+            if a != m.gdc.id || m.gdc.status != STREAMING || !guest_range(b, 8u32) ||
+                m.gdc.pio_pending[1] != 0u32 { return BIOS_ERROR }
+            // Katana's physical transfers have a synchronous callback.
+            // A virtual buffer can require multiple guest page faults.
+            if op == 12u32 && m.ram.mmu.enabled() && m.gdc.pio_callback[0] != 0u32 {
+                if args[1] == 0u32 || args[1] > m.gdc.remaining || args[1].to_u64() > bc_core.RAM_SIZE { return BIOS_ERROR }
+                m.gdc.pio_pending = [args[0], args[1]]
+                return 0u32
+            }
+            if !m.transfer(args[0], args[1], op == 6u32, read) { return BIOS_ERROR }
             let callback = if op == 6u32 { m.gdc.dma_callback } else { m.gdc.pio_callback }
             if callback[0] != 0u32 {
                 m.cpu.pc = callback[0]
@@ -404,6 +511,7 @@ fn DreamcastMachine.gdrom(mut m: DreamcastMachine,
         8u32 => {
             if a != m.gdc.id || m.gdc.status == 0u32 { return BIOS_ERROR }
             m.gdc.status = BIOS_ERROR
+            m.gdc.pio_pending = [0u32; 2]
             m.gdc.error = 11u32
             m.gdc.remaining = 0u32
         }

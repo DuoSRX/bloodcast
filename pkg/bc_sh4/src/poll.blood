@@ -19,6 +19,7 @@ priv fn poll_safe(cpu: bc_core.CpuState, inst: Inst) -> bool {
 pub fn poll_period(cpu: bc_core.CpuState, mut ram: bc_core.GuestRam,
     snapshot: Option<(u32, u32)> = .None) -> u64
 {
+    if ram.mmu.enabled() { return 0u64 }
     let probe = cpu.clone()
     provide { bc_core.StubHw } {
         for _ in 0u64..32u64 {

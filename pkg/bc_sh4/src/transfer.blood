@@ -1,5 +1,16 @@
 namespace bc_sh4
 
+// RAM prefixes retire before MMIO. A delayed load may still have a
+// branch cycle outstanding, as can a caller batching interpreter steps.
+@inline
+fn data_address(cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, addr: u32, size: u32, access: bc_core.Access) -> u32
+    needs { bc_core.Bus } fails { bc_core.MmuFault }
+{
+    let phys = ram.mmu.translate(addr, size, access, cpu.md_flag())?
+    if (phys & 0x1FFF_FFC0u32) == 0x1FD8_0000u32 { bc_core.Bus.sync_tmu(cpu.cycles) }
+    phys
+}
+
 @overflow(wrap)
 fn address(cpu: bc_core.CpuState, addr: Address, size: u32) -> u32 {
     match addr {
@@ -27,12 +38,13 @@ fn load_signed(ram: bc_core.GuestRam, addr: u32, width: Width) -> u32
 }
 
 @overflow(wrap)
-fn load_reg(mut cpu: bc_core.CpuState, ram: bc_core.GuestRam, width: Width, addr: Address, n: u8)
+fn load_reg(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, width: Width, addr: Address, n: u8)
     needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio }
-    fails { bc_core.GuestTrap }
+    fails { bc_core.GuestTrap, bc_core.MmuFault }
 {
     let ptr = address(cpu, addr, width.bytes())
-    let value = load_signed(ram, ptr, width)?
+    let phys = data_address(cpu, mut ram, ptr, width.bytes(), .Read)?
+    let value = load_signed(ram, phys, width)?
     if addr is .PostInc(m) {
         if m != n { cpu.r[m.to_u64()] = ptr + width.bytes() }
     }
@@ -41,14 +53,15 @@ fn load_reg(mut cpu: bc_core.CpuState, ram: bc_core.GuestRam, width: Width, addr
 
 fn store_reg(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, width: Width, addr: Address, m: u8)
     needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
-    fails { bc_core.GuestTrap }
+    fails { bc_core.GuestTrap, bc_core.MmuFault }
 {
     let ptr = address(cpu, addr, width.bytes())
+    let phys = data_address(cpu, mut ram, ptr, width.bytes(), .Write)?
     let value = cpu.r[m.to_u64()]
     match width {
-        .Byte => bc_core.mem_write_u8(mut ram, ptr, value.to_u8())?
-        .Word => bc_core.mem_write_u16(mut ram, ptr, value.to_u16())?
-        .Long => bc_core.mem_write_u32(mut ram, ptr, value)?
+        .Byte => bc_core.mem_write_u8(mut ram, phys, value.to_u8())?
+        .Word => bc_core.mem_write_u16(mut ram, phys, value.to_u16())?
+        .Long => bc_core.mem_write_u32(mut ram, phys, value)?
     }
     if addr is .PreDec(n) { cpu.r[n.to_u64()] = ptr }
 }
@@ -56,9 +69,13 @@ fn store_reg(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, width: Width,
 @overflow(wrap)
 fn logic_imm(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, op: Logic, imm: u8, memory: bool)
     needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio }
-    fails { bc_core.GuestTrap }
+    fails { bc_core.GuestTrap, bc_core.MmuFault }
 {
     let addr = cpu.gbr + cpu.r[0]
+    if memory {
+        let access: bc_core.Access = if op is .Tst { .Read } else { .Write }
+        addr = data_address(cpu, mut ram, addr, 1u32, access)?
+    }
     let a = if memory { bc_core.mem_read_u8(ram, addr)?.to_u32() } else { cpu.r[0] }
     let b = imm.to_u32()
     let result = match op {
@@ -114,13 +131,14 @@ fn write_special(mut cpu: bc_core.CpuState, reg: Special, value: u32) {
 }
 
 @overflow(wrap)
-fn load_special(mut cpu: bc_core.CpuState, ram: bc_core.GuestRam, m: u8, reg: Special, memory: bool)
+fn load_special(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, m: u8, reg: Special, memory: bool)
     needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio }
-    fails { bc_core.GuestTrap }
+    fails { bc_core.GuestTrap, bc_core.MmuFault }
 {
     let src = cpu.r[m.to_u64()]
     if memory {
-        let value = bc_core.mem_read_u32(ram, src)?
+        let phys = data_address(cpu, mut ram, src, 4u32, .Read)?
+        let value = bc_core.mem_read_u32(ram, phys)?
         // Increment the old bank before a potential SR.RB switch.
         cpu.r[m.to_u64()] = src + 4u32
         write_special(mut cpu, reg, value)
@@ -132,12 +150,13 @@ fn load_special(mut cpu: bc_core.CpuState, ram: bc_core.GuestRam, m: u8, reg: Sp
 @overflow(wrap)
 fn store_special(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, n: u8, reg: Special, memory: bool)
     needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
-    fails { bc_core.GuestTrap }
+    fails { bc_core.GuestTrap, bc_core.MmuFault }
 {
     let value = read_special(cpu, reg)
     if memory {
         let ptr = cpu.r[n.to_u64()] - 4u32
-        bc_core.mem_write_u32(mut ram, ptr, value)?
+        let phys = data_address(cpu, mut ram, ptr, 4u32, .Write)?
+        bc_core.mem_write_u32(mut ram, phys, value)?
         cpu.r[n.to_u64()] = ptr
     } else {
         cpu.r[n.to_u64()] = value

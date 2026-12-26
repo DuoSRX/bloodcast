@@ -1,0 +1,225 @@
+namespace bc_core
+
+// Keep translation state beside the store queues. A speculative poll copies
+// CpuState frequently, but never copies or mutates the TLB.
+@derive(Copy, Eq)
+pub struct TlbEntry {
+    pub pteh: u32 = 0u32
+    pub ptel: u32 = 0u32
+    pub ptea: u32 = 0u32
+}
+
+pub struct Mmu {
+    pub pteh: u32 = 0u32
+    pub ptel: u32 = 0u32
+    pub ttb: u32 = 0u32
+    pub tea: u32 = 0u32
+    pub mmucr: u32 = 0u32
+    pub tra: u32 = 0u32
+    pub expevt: u32 = 0u32
+    pub ptea: u32 = 0u32
+    pub utlb: [TlbEntry; 64] = [TlbEntry {}; 64]
+    pub itlb: [TlbEntry; 4] = [TlbEntry {}; 4]
+}
+
+@derive(Copy, Eq)
+pub enum Access { Fetch, Read, Write, Flush }
+
+@derive(Copy, Eq)
+pub struct MmuFault {
+    pub addr: u32
+    pub event: u32
+}
+
+priv const VALID: u32 = 0x100u32
+priv const DIRTY: u32 = 4u32
+priv const HI_MASK: u32 = 0xFFFF_FCFFu32
+priv const LO_MASK: u32 = 0x1FFF_FDFFu32
+priv const INSTR_MASK: u32 = 0x1FFF_FDDAu32
+
+@inline
+pub fn Mmu.enabled(m: Mmu) -> bool { (m.mmucr & 1u32) != 0u32 }
+
+priv fn TlbEntry.mask(e: TlbEntry) -> u32 {
+    match e.ptel & 0x90u32 {
+        0u32 => 0xFFFF_FC00u32
+        16u32 => 0xFFFF_F000u32
+        128u32 => 0xFFFF_0000u32
+        _ => 0xFFF0_0000u32
+    }
+}
+
+priv fn TlbEntry.matches(e: TlbEntry, addr: u32, asid: u32, single: bool) -> bool {
+    (e.ptel & VALID) != 0u32 && ((addr ^ e.pteh) & e.mask()) == 0u32 &&
+        (single || (e.ptel & 2u32) != 0u32 || ((asid ^ e.pteh) & 255u32) == 0u32)
+}
+
+priv fn Mmu.advance(mut m: Mmu) {
+    let next = ((m.mmucr >> 10u32) + 1u32) & 63u32
+    let boundary = (m.mmucr >> 18u32) & 63u32
+    m.mmucr = (m.mmucr & 0xFFFF_03FFu32) | if next == boundary { 0u32 } else { next << 10u32 }
+}
+
+priv fn Mmu.invalidate_code(mut m: Mmu, tag: u32) {
+    let single = (m.mmucr & 256u32) != 0u32
+    for e in mut m.itlb {
+        if e.matches(tag, tag, single) { e.ptel = e.ptel & 0xFFFF_FEFFu32 }
+    }
+}
+
+pub fn Mmu.ldtlb(mut m: Mmu) {
+    let i = ((m.mmucr >> 10u32) & 63u32).to_u64()
+    let old = m.utlb[i]
+    if (old.ptel & VALID) != 0u32 { m.invalidate_code(old.pteh) }
+    let tag = m.pteh & HI_MASK
+    m.invalidate_code(tag)
+    m.utlb[i] = TlbEntry { pteh: tag, ptel: m.ptel & LO_MASK, ptea: m.ptea & 15u32 }
+    m.advance()
+}
+
+// Array index bits are 13:8 (ITLB 9:8). Bit 23 selects data array 2.
+// V and D in the address array alias the bits in data array 1.
+priv fn TlbEntry.read(e: TlbEntry, addr: u32, code: bool) -> u32 {
+    if (addr & 0x0100_0000u32) != 0u32 {
+        if (addr & 0x0080_0000u32) != 0u32 { return e.ptea }
+        return e.ptel & if code { INSTR_MASK } else { LO_MASK }
+    }
+    e.pteh | (e.ptel & VALID) | if code { 0u32 } else { (e.ptel & DIRTY) << 7u32 }
+}
+
+fn Mmu.read(m: Mmu, offset: u32) -> Option<u32> {
+    match offset {
+        0u32 => .Some(m.pteh)
+        4u32 => .Some(m.ptel)
+        8u32 => .Some(m.ttb)
+        12u32 => .Some(m.tea)
+        16u32 => .Some(m.mmucr)
+        32u32 => .Some(m.tra)
+        36u32 => .Some(m.expevt)
+        52u32 => .Some(m.ptea)
+        _ => match offset & 0xFE00_0000u32 {
+            0xF200_0000u32 => .Some(m.itlb[((offset >> 8u32) & 3u32).to_u64()].read(offset, true))
+            0xF600_0000u32 => .Some(m.utlb[((offset >> 8u32) & 63u32).to_u64()].read(offset, false))
+            _ => .None
+        }
+    }
+}
+
+priv fn TlbEntry.flags(mut e: TlbEntry, value: u32, code: bool) {
+    e.ptel = (e.ptel & 0xFFFF_FEFBu32) | (value & VALID)
+    if !code { e.ptel = e.ptel | ((value >> 7u32) & DIRTY) }
+}
+
+priv fn TlbEntry.write(mut e: TlbEntry, addr: u32, value: u32, code: bool) {
+    if (addr & 0x0100_0000u32) == 0u32 {
+        e.pteh = value & HI_MASK
+        e.flags(value, code)
+    } else if (addr & 0x0080_0000u32) != 0u32 { e.ptea = value & 15u32 }
+    else { e.ptel = value & if code { INSTR_MASK } else { LO_MASK } }
+}
+
+fn Mmu.write(mut m: Mmu, offset: u32, value: u32) -> bool {
+    match offset {
+        0u32 => m.pteh = value & HI_MASK
+        4u32 => m.ptel = value & LO_MASK
+        8u32 => m.ttb = value
+        12u32 => m.tea = value
+        16u32 => {
+            if (value & 4u32) != 0u32 {
+                for e in mut m.utlb { e.ptel = e.ptel & 0xFFFF_FEFFu32 }
+                for e in mut m.itlb { e.ptel = e.ptel & 0xFFFF_FEFFu32 }
+            }
+            m.mmucr = value & 0xFCFC_FF01u32
+        }
+        32u32 => m.tra = value & 0x3FCu32
+        36u32 => m.expevt = value & 0xFFFu32
+        52u32 => m.ptea = value & 15u32
+        _ => {
+            let bank = offset & 0xFE00_0000u32
+            if bank != 0xF200_0000u32 && bank != 0xF600_0000u32 { return false }
+            if (offset & 0x0100_0080u32) == 128u32 {
+                let single = (m.mmucr & 256u32) != 0u32
+                if bank == 0xF600_0000u32 {
+                    for e in mut m.utlb {
+                        if e.matches(value, value, single) { e.flags(value, false) }
+                    }
+                }
+                for e in mut m.itlb {
+                    if e.matches(value, value, single) { e.flags(value, true) }
+                }
+            } else if bank == 0xF200_0000u32 { m.itlb[((offset >> 8u32) & 3u32).to_u64()].write(offset, value, true) }
+            else { m.utlb[((offset >> 8u32) & 63u32).to_u64()].write(offset, value, false) }
+        }
+    }
+    true
+}
+
+// Six pairwise ordering bits in LRUI. Each access changes just the three
+// comparisons involving the hit way. Reset (all zero) replaces way 3 first.
+priv fn Mmu.touch(mut m: Mmu, i: u64) {
+    let keep = [7u32, 57u32, 62u32, 63u32]
+    let set = [0u32, 32u32, 20u32, 11u32]
+    m.mmucr = (m.mmucr & ((keep[i] << 26u32) | 0x03FF_FFFFu32)) | (set[i] << 26u32)
+}
+
+priv fn Mmu.lookup(mut m: Mmu, addr: u32, single: bool, fetch: bool, write: bool) -> TlbEntry fails { MmuFault } {
+    let way = 4u64
+    if fetch {
+        for i in 0u64..4u64 {
+            if m.itlb[i].matches(addr, m.pteh, single) {
+                if way != 4u64 { fail MmuFault { addr, event: 0x140u32 } }
+                way = i
+            }
+        }
+        if way != 4u64 {
+            m.touch(way)
+            return m.itlb[way]
+        }
+    }
+    m.advance()
+    let entry = TlbEntry {}
+    for e in m.utlb {
+        if e.matches(addr, m.pteh, single) {
+            if (entry.ptel & VALID) != 0u32 { fail MmuFault { addr, event: 0x140u32 } }
+            entry = e
+        }
+    }
+    if (entry.ptel & VALID) == 0u32 { fail MmuFault { addr, event: if write { 0x60u32 } else { 0x40u32 } } }
+    if fetch {
+        let lru = m.mmucr >> 26u32
+        way = if (lru & 56u32) == 56u32 { 0u64 } else if (lru & 38u32) == 6u32 { 1u64 }
+            else if (lru & 21u32) == 1u32 { 2u64 } else { 3u64 }
+        entry.ptel = entry.ptel & INSTR_MASK
+        m.itlb[way] = entry
+        m.touch(way)
+    }
+    entry
+}
+
+/// Translate CPU accesses only. DMA and host loading always use physical
+/// memory. SQ stores check permissions but stage locally until PREF.
+@inline
+pub fn Mmu.translate(mut m: Mmu, addr: u32, size: u32, access: Access, privileged: bool) -> u32 fails { MmuFault } {
+    if !m.enabled() { return addr }
+    m.translate_enabled(addr, size, access, privileged)?
+}
+
+priv fn Mmu.translate_enabled(mut m: Mmu, addr: u32, size: u32, access: Access, privileged: bool) -> u32 fails { MmuFault } {
+    let sq = (addr & 0xFC00_0000u32) == 0xE000_0000u32
+    let fetch = access is .Fetch
+    let write = access is .Write | .Flush
+    if size == 0u32 || (addr & (size - 1u32)) != 0u32 || (sq && (size < 4u32 || fetch)) ||
+        (!privileged && addr >= 0x8000_0000u32 && (!sq || (m.mmucr & 512u32) != 0u32)) {
+        fail MmuFault { addr, event: if write { 0x100u32 } else { 0xE0u32 } }
+    }
+    if (addr >= 0x8000_0000u32 && addr < 0xC000_0000u32) || addr >= 0xE400_0000u32 { return addr }
+    let single = privileged && (m.mmucr & 256u32) != 0u32
+    let e = m.lookup(addr, single, fetch, write)?
+    if (!privileged && (e.ptel & 64u32) == 0u32) || (write && (e.ptel & 32u32) == 0u32) {
+        fail MmuFault { addr, event: if write { 0xC0u32 } else { 0xA0u32 } }
+    }
+    if write && (e.ptel & DIRTY) == 0u32 { fail MmuFault { addr, event: 0x80u32 } }
+    if sq && !(access is .Flush) { return addr }
+    let mask = e.mask()
+    (e.ptel & mask & 0x1FFF_FFFFu32) | (addr & (mask ^ 0xFFFF_FFFFu32))
+}

@@ -464,7 +464,7 @@ pub fn run_fast_slice_with_ta(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestR
 {
     let start = cpu.cycles
     let last = bc_core.StepExit.Continue
-    if budget > 0u64 && (cpu.in_delay_slot || cpu.delay_target != 0u32) { return step(mut cpu, mut ram)? }
+    if budget > 0u64 && (ram.mmu.enabled() || cpu.in_delay_slot || cpu.delay_target != 0u32) { return step(mut cpu, mut ram)? }
     while cpu.cycles - start < budget {
         let pc = cpu.pc
         if !direct(pc, 2u32) || pc - bios_stub < 48u32 { break }

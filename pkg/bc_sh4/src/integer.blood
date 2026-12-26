@@ -145,14 +145,16 @@ fn unary(mut cpu: bc_core.CpuState, op: Unary, n: u8) {
 }
 
 @overflow(wrap)
-fn mac(mut cpu: bc_core.CpuState, ram: bc_core.GuestRam, width: Width, m: u8, n: u8)
+fn mac(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, width: Width, m: u8, n: u8)
     needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio }
-    fails { bc_core.GuestTrap }
+    fails { bc_core.GuestTrap, bc_core.MmuFault }
 {
     let first = cpu.r[n.to_u64()]
     let second = if m == n { first + width.bytes() } else { cpu.r[m.to_u64()] }
-    let a = load_signed(ram, first, width)?.to_i32().to_i64()
-    let b = load_signed(ram, second, width)?.to_i32().to_i64()
+    let left = data_address(cpu, mut ram, first, width.bytes(), .Read)?
+    let right = data_address(cpu, mut ram, second, width.bytes(), .Read)?
+    let a = load_signed(ram, left, width)?.to_i32().to_i64()
+    let b = load_signed(ram, right, width)?.to_i32().to_i64()
     cpu.r[n.to_u64()] = first + width.bytes()
     cpu.r[m.to_u64()] = second + width.bytes()
     let acc = (cpu.mach.to_u64() << 32u64) | cpu.macl.to_u64()

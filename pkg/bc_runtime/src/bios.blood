@@ -76,6 +76,9 @@ priv fn sysinfo(mut ram: bc_core.GuestRam, flash: [u8]) {
 
 fn install_bios(mut ram: bc_core.GuestRam, flash: [u8]) {
     sysinfo(mut ram, flash)
+    // WinCE also calls the fixed GD-ROM entry at 8C0010F0. BRA to the
+    // same GD-ROM vector stub at 8C001018, preserving the caller’s PR.
+    put(mut ram, 0x10F0u32, 0x0009_AF92u32)
     put(mut ram, 0u32, 0x0009_000Bu32)
     put(mut ram, 0xACu32, 0x8C00_0000u32)
     for i in 0u64..6u64 {
@@ -116,6 +119,50 @@ priv fn flashrom(mut flash: Vec<u8>, mut ram: bc_core.GuestRam, op: u32, a: u32,
     BIOS_ERROR
 }
 
+// HLE services receive virtual CPU pointers too. Resolve small parameter
+// buffers before committing the call. The guest can fill missing entries
+// and retry at the BIOS stub. Never follow a noncontiguous mapping into
+// unrelated physical memory or translate a DMA bus address.
+fn DreamcastMachine.bios_buffer(mut m: DreamcastMachine, addr: u32, size: u32, access: bc_core.Access) -> u32
+    fails { bc_core.MmuFault }
+{
+    if addr == 0u32 || size == 0u32 { return addr }
+    if size > 131072u32 || addr > std.u32.MAX - size { return BIOS_ERROR }
+    let phys = m.ram.mmu.translate(addr, 1u32, access, m.cpu.md_flag())?
+    if !guest_range(phys, size) { return BIOS_ERROR }
+    let pos = 1024u32 - (addr & 1023u32)
+    while pos < size {
+        if m.ram.mmu.translate(addr + pos, 1u32, access, m.cpu.md_flag())? != phys + pos { return BIOS_ERROR }
+        pos = pos + 1024u32
+    }
+    phys
+}
+
+priv fn DreamcastMachine.bios_args(mut m: DreamcastMachine, code: u32, op: u32, mut a: u32, mut b: u32, n: u32)
+    fails { bc_core.MmuFault }
+{
+    if code == 0xB8u32 && op < 3u32 {
+        let size = if op == 0u32 { 8u32 } else { n }
+        b = m.bios_buffer(b, size, if op == 2u32 { .Read } else { .Write })?
+    } else if code == 0xB0u32 && op == 2u32 {
+        b = m.bios_buffer(b, 704u32, .Write)?
+    } else if code == 0xBCu32 || code == 0xC0u32 {
+        if n == BIOS_ERROR && op >= 1u32 && op <= 3u32 {
+            a = m.bios_buffer(a, if op == 3u32 { 8u32 } else { 16u32 }, if op == 1u32 { .Read } else { .Write })?
+        } else if n == 0u32 {
+            match op {
+                0u32 => b = m.bios_buffer(b, 16u32, .Read)?
+                1u32 => b = m.bios_buffer(b, 16u32, .Write)?
+                4u32 => a = m.bios_buffer(a, 8u32, .Write)?
+                6u32 | 12u32 => b = m.bios_buffer(b, 8u32, .Read)?
+                7u32 | 13u32 => b = m.bios_buffer(b, 4u32, .Write)?
+                10u32 => a = m.bios_buffer(a, 16u32, .Read)?
+                _ => {}
+            }
+        }
+    }
+}
+
 fn DreamcastMachine.bios_call(mut m: DreamcastMachine, code: u32,
     read: |mut GdromDisc, u32, u32| -> Option<Vec<u8>>) -> bc_core.StepExit
 {
@@ -123,6 +170,16 @@ fn DreamcastMachine.bios_call(mut m: DreamcastMachine, code: u32,
     let a = m.cpu.r[4]
     let b = m.cpu.r[5]
     let n = m.cpu.r[6]
+    let args = [0u32; 4]
+    let drive = (code == 0xBCu32 || code == 0xC0u32) && n == 0u32
+    let pio = drive && op == 2u32 && m.gdc.pio_pending[1] != 0u32
+    try {
+        if m.ram.mmu.enabled() { m.bios_args(code, op, mut a, mut b, n)? }
+        if pio { m.pio_server(read)? }
+        else if drive { args = m.command_args(op, a, b)? }
+    } catch {
+        bc_core.MmuFault { addr, event } => return bc_sh4.mmu_exception(mut m.cpu, mut m.ram, addr, event)
+    }
     m.bios_calls = m.bios_calls + 1u64
     m.cpu.pc = m.cpu.pc + 2u32
     if m.rt.tracing() { m.rt.note("bios ${hx(code)} ${hx(op)} ${hx(a)} ${hx(b)} ${hx(n)} pr ${hx(m.cpu.pr)} @${m.cpu.cycles}") }
@@ -141,13 +198,17 @@ fn DreamcastMachine.bios_call(mut m: DreamcastMachine, code: u32,
         }
         0xB4u32 => if op == 0u32 { 0x0010_0000u32 } else { 0u32 }
         0xB8u32 => m.rt.flash_call(mut m.ram, op, a, b, n)
-        0xBCu32 | 0xC0u32 => m.gdrom(read)
+        0xBCu32 | 0xC0u32 => m.gdrom(a, b, args, read)
         0xE0u32 if op == BIOS_ERROR => return .Halt
         0xE0u32 if op <= 2u32 => {
             if op == 2u32 { m.cpu.vbr = a }
             0u32
         }
         _ => BIOS_ERROR
+    }
+    if pio && m.gdc.status != BIOS_ERROR && m.gdc.pio_callback[0] != 0u32 {
+        m.cpu.pc = m.gdc.pio_callback[0]
+        m.cpu.r[4] = m.gdc.pio_callback[1]
     }
     m.cpu.r[0] = result
     .Continue

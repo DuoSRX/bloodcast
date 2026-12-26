@@ -74,7 +74,7 @@ priv fn maple_chain(rt: Runtime, mut ram: bc_core.GuestRam, dma_addr: u32, pads:
             let port = (tag >> 16u32) & 3u32
             let rx = dst & 0x00FF_FFE0u32
             if port == 0u32 && (req & 0xC100u32) == 0x0100u32 {
-                rt.access({ mut s => s.vmu.reply(mut ram, rx, req, pos + 12u32, len, func) })
+                rt.access({ mut s => s.vmu.reply(mut ram, rx, req, pos + 12u32, len, func, s.rtc) })
             } else { maple_reply(mut ram, rx, req, func, pads[port.to_u64()], port)? }
             pos = pos + 8u32 + len * 4u32
         }

@@ -31,6 +31,7 @@ pub service Bus default Bus.Stub {
     fn write32(addr: u32, val: u32) fails { GuestTrap }
     fn sq_burst(dest_addr: u32, words: [u32; 8]) fails { GuestTrap }
     fn vblank_poll() -> bool
+    fn sync_tmu(cycles: u64)
 }
 
 /// PowerVR2 CLX2 Tile Accelerator, VRAM, and display effect.
@@ -71,6 +72,7 @@ pub layer Bus.Stub: Bus {
     fn write32(_addr: u32, _val: u32) {}
     fn sq_burst(_dest_addr: u32, _words: [u32; 8]) {}
     fn vblank_poll() -> bool { false }
+    fn sync_tmu(_cycles: u64) {}
 }
 
 pub layer Pvr.Stub: Pvr {
@@ -220,7 +222,7 @@ pub fn mem_read_u32(ram: GuestRam, addr: u32) -> u32
                 ram.qacr0
             } else if offset == SH4_QACR1_OFF {
                 ram.qacr1
-            } else {
+            } else if ram.mmu.read(offset) is .Some(word) { word } else {
                 Bus.read32(addr)?
             }
         }
@@ -352,7 +354,7 @@ pub fn mem_write_u32(mut ram: GuestRam, addr: u32, val: u32)
                 ram.qacr0 = val
             } else if offset == SH4_QACR1_OFF {
                 ram.qacr1 = val
-            } else {
+            } else if !ram.mmu.write(offset, val) {
                 Bus.write32(addr, val)?
             }
         }
@@ -369,7 +371,6 @@ pub fn is_polygon_fifo(dest: u32) -> bool {
 
 /// Executes SH-4 `PREF @Rn`: if `addr` lies in the Store Queue window (`0xE000_0000..0xE3FF_FFFF`),
 /// flushes the 32-byte burst to the destination selected by QACR0/QACR1.
-@overflow(wrap)
 pub fn mem_pref(mut ram: GuestRam, addr: u32)
     needs { Bus, Pvr }
     fails { GuestTrap }
@@ -378,6 +379,14 @@ pub fn mem_pref(mut ram: GuestRam, addr: u32)
         return
     }
     let dest = ram.sq_target_addr(addr)
+    mem_sq_flush(mut ram, addr, dest)?
+}
+
+@overflow(wrap)
+pub fn mem_sq_flush(mut ram: GuestRam, addr: u32, dest: u32)
+    needs { Bus, Pvr }
+    fails { GuestTrap }
+{
     let words = ram.sq_words(addr)
     match classify_addr(dest) {
         AddrSpace.TaFifo { .. } => {

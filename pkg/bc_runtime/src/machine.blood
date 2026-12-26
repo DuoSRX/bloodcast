@@ -10,6 +10,8 @@ pub linear struct DreamcastMachine {
     pub bios_calls: u64 = 0u64
     disc: Option<GdromDisc> = .None
     gdc: Gdc = Gdc {}
+    boot_crc: u32 = 0u32
+    patch: WidePatch = WidePatch {}
     bios: bool = false
     pub cpu: bc_core.CpuState
     pub ram: bc_core.GuestRam
@@ -61,13 +63,19 @@ pub fn DreamcastMachine.load_binary(mut m: DreamcastMachine, binary: bc_core.Bin
         let fresh = RuntimeState.new()
         std.mem.swap(mut fresh.vmu.data, mut s.vmu.data)
         fresh.vmu.dirty = s.vmu.dirty
+        fresh.vmu.lcd_rev = s.vmu.lcd_rev.wrapping_add(1u64)
         // A host may have cached this revision for the previous program.
         fresh.pvr.revision = s.pvr.revision.wrapping_add(1u64)
         s = move fresh
         s.pads = pads
         if bios { install_bios(mut ram, s.flash) }
     })
+    m.patch = WidePatch {}
     m.ram = move ram
+    m.boot_crc = if binary.format is .GdiDisc && binary.segments.len() == 1u64 {
+        std.hash.crc32(binary.segments[0].data)
+    } else { 0u32 }
+    m.select_patch()
 }
 
 pub fn DreamcastMachine.load_bytes(mut m: DreamcastMachine, name: str, bytes: [u8])
@@ -164,9 +172,13 @@ priv fn DreamcastMachine.step_using(mut m: DreamcastMachine, budget: u64,
     audio_read: |mut Option<GdromDisc>, u32, u32| -> Option<Vec<u8>>, full_period: bool = false)
     -> bc_core.StepExit fails { bc_core.GuestTrap, E }
 {
+    m.sync_widescreen()
+    defer m.sync_widescreen()
     let hz = m.frame_hz()
     let schedule = m.rt.access({ mut s =>
         s.fps = hz
+        s.timer_origin = m.cpu.cycles
+        s.timer_elapsed = 0u64
         Schedule { asleep: s.asleep }
     })
     m.presented = false
@@ -189,15 +201,18 @@ priv fn DreamcastMachine.step_using(mut m: DreamcastMachine, budget: u64,
                     break
                 }
             } else if mode is .Custom | .DiscCustom {
-                outcome = dispatch(mut m.cpu, mut m.ram, m.rt, 1u64, 0u64)?
-                if outcome is .FallbackInterp { pc } {
-                    m.cpu.pc = pc
-                    outcome = bc_sh4.step(mut m.cpu, mut m.ram)?
+                if m.ram.mmu.enabled() { outcome = bc_sh4.step(mut m.cpu, mut m.ram)? }
+                else {
+                    outcome = dispatch(mut m.cpu, mut m.ram, m.rt, 1u64, 0u64)?
+                    if outcome is .FallbackInterp { pc } {
+                        m.cpu.pc = pc
+                        outcome = bc_sh4.step(mut m.cpu, mut m.ram)?
+                    }
                 }
             } else {
                 let limit = std.num.min(schedule.deadline, budget - (before - start))
                 let probe = next_probe.saturating_sub(before - start)
-                let fallback = !(mode is .Lifted) || m.cpu.in_delay_slot || m.cpu.delay_target != 0u32 ||
+                let fallback = !(mode is .Lifted) || m.ram.mmu.enabled() || m.cpu.in_delay_slot || m.cpu.delay_target != 0u32 ||
                     m.cpu.pc - BIOS_STUB < 48u32
                 if !fallback {
                     while m.cpu.cycles - before < limit && m.cpu.pc - BIOS_STUB >= 48u32 {

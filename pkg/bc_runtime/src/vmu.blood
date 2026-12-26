@@ -2,6 +2,8 @@ namespace bc_runtime
 
 // The wire word 0x00000002 is seen byte-reversed by the SH-4.
 pub const FT1_STORAGE: u32 = 0x0200_0000u32
+pub const FT2_LCD: u32 = 0x0400_0000u32
+pub const FT3_CLOCK: u32 = 0x0800_0000u32
 const VMU_SIZE: u64 = 131072u64
 priv const ROOT: u64 = 255u64 * 512u64
 priv const FAT: u64 = 254u64 * 512u64
@@ -12,6 +14,10 @@ priv const GEOMETRY: [u16; 12] = [
 struct Vmu {
     data: Vec<u8>
     dirty: bool = false
+    lcd: [u8; 192] = [0u8; 192]
+    lcd_active: bool = false
+    lcd_rev: u64 = 0u64
+    clock_delta: u32 = 0u32
     block: u32 = 0u32
     next_phase: u32 = 0u32
     pending: [u8; 512] = [0u8; 512]
@@ -39,7 +45,11 @@ pub fn DreamcastMachine.vmu_bytes(m: DreamcastMachine) -> Vec<u8> {
 
 pub fn DreamcastMachine.set_vmu_bytes(mut m: DreamcastMachine, data: [u8]) -> bool {
     if data.len() != VMU_SIZE { return false }
-    m.rt.access({ mut s => s.vmu = Vmu { data: std.slice.to_vec(data) } })
+    m.rt.access({ mut s =>
+        s.vmu.data = std.slice.to_vec(data)
+        s.vmu.dirty = false
+        s.vmu.next_phase = 0u32
+    })
     true
 }
 
@@ -59,16 +69,17 @@ pub fn DreamcastMachine.save_vmu_file(mut m: DreamcastMachine, path: str) needs 
 
 // All addresses are aligned Maple words. Mask each access individually so
 // the entire transfer can straddle the 16 MiB mirror, even for bad guests.
-fn Vmu.reply(mut card: Vmu, mut ram: bc_core.GuestRam, dst: u32, req: u32, src: u32, len: u32, func: u32) {
+fn Vmu.reply(mut card: Vmu, mut ram: bc_core.GuestRam, dst: u32, req: u32, src: u32, len: u32, func: u32, rtc: u32) {
     let address = 0x0001_0000u32 | ((req >> 8u32) & 0xFF00u32)
     let cmd = req & 255u32
     if cmd == 1u32 {
         put(mut ram, dst, address | 0x1C00_0005u32)
-        put(mut ram, dst + 4u32, FT1_STORAGE)
-        // 512-byte blocks, four write phases, one read phase.
-        put(mut ram, dst + 8u32, 0x0041_0F00u32)
-        put(mut ram, dst + 12u32, 0u32)
-        put(mut ram, dst + 16u32, 0u32)
+        // Katana titles only send LCD data to the complete VMU profile.
+        // Function descriptors follow the set bits from highest to lowest.
+        put(mut ram, dst + 4u32, FT1_STORAGE | FT2_LCD | FT3_CLOCK)
+        put(mut ram, dst + 8u32, 0x403F_7E7Eu32)
+        put(mut ram, dst + 12u32, 0x0010_0500u32) // LCD, one 192-byte phase
+        put(mut ram, dst + 16u32, 0x0041_0F00u32) // 512-byte blocks, four write phases
         put(mut ram, dst + 20u32, 255u32)
         maple_text(mut ram, dst + 22u32, 30u32, b"Visual Memory")
         maple_text(mut ram, dst + 52u32, 60u32, b"Produced By or Under License From SEGA ENTERPRISES,LTD.")
@@ -78,6 +89,36 @@ fn Vmu.reply(mut card: Vmu, mut ram: bc_core.GuestRam, dst: u32, req: u32, src: 
     if cmd == 3u32 || cmd == 4u32 {
         card.next_phase = 0u32
         put(mut ram, dst, address | 7u32)
+        return
+    }
+    if func == FT3_CLOCK {
+        let ok = card.clock_reply(mut ram, dst, address, cmd, src, len, rtc)
+        if !ok { put(mut ram, dst, address | 253u32) }
+        return
+    }
+    if func == FT2_LCD {
+        if len < 2u32 || get(ram, src) != 0u32 {
+            put(mut ram, dst, address | 253u32)
+        } else if cmd == 10u32 && len == 2u32 {
+            put(mut ram, dst, address | 0x0200_0008u32)
+            put(mut ram, dst + 4u32, func)
+            // Width and height minus one, monochrome, two padding lines.
+            put(mut ram, dst + 8u32, 0x0210_1F2Fu32)
+        } else if cmd == 11u32 && len == 2u32 {
+            put(mut ram, dst, address | 0x3200_0008u32)
+            put(mut ram, dst + 4u32, func)
+            put(mut ram, dst + 8u32, 0u32)
+            for i in 0u32..48u32 {
+                put(mut ram, dst + 12u32 + i * 4u32, std.bytes.load_u32_le(card.lcd, i.to_u64() * 4u64))
+            }
+        } else if cmd == 12u32 && len == 50u32 {
+            for i in 0u32..48u32 {
+                std.bytes.store_u32_le_slice(mut card.lcd, i.to_u64() * 4u64, get(ram, src + 4u32 + i * 4u32))
+            }
+            card.lcd_active = true
+            card.lcd_rev = card.lcd_rev.wrapping_add(1u64)
+            put(mut ram, dst, address | 7u32)
+        } else { put(mut ram, dst, address | 253u32) }
         return
     }
     if func != FT1_STORAGE {
@@ -127,4 +168,81 @@ fn Vmu.reply(mut card: Vmu, mut ram: bc_core.GuestRam, dst: u32, req: u32, src: 
         13u32 => put(mut ram, dst, address | 7u32)
         _ => put(mut ram, dst, address | 253u32)
     }
+}
+
+pub fn DreamcastMachine.vmu_lcd_raw(m: DreamcastMachine) -> [u8; 192] {
+    m.rt.access({ mut s => s.vmu.lcd })
+}
+
+pub fn DreamcastMachine.vmu_lcd_active(m: DreamcastMachine) -> bool {
+    m.rt.access({ mut s => s.vmu.lcd_active })
+}
+
+pub fn DreamcastMachine.vmu_lcd_revision(m: DreamcastMachine) -> u64 {
+    m.rt.access({ mut s => s.vmu.lcd_rev })
+}
+
+/// Controller A1 faces the player upside down. Reverse the byte order and
+/// unpack low bit first to return 48x32 row-major pixels, 1 for dark.
+pub fn DreamcastMachine.vmu_lcd_pixels(m: DreamcastMachine) -> Vec<u8> {
+    let raw = m.vmu_lcd_raw()
+    let pixels = std.Vec.with_capacity_u8(1536u64)
+    for i in 0u64..192u64 {
+        let byte = raw[191u64 - i]
+        for bit in 0u8..8u8 { pixels.push((byte >> bit) & 1u8) }
+    }
+    pixels
+}
+
+// VMU calendar follows emulated time, independently adjustable from the
+// console RTC. Its 32-bit seconds since 1950 span 1950 through early 2086.
+priv fn month_days(year: u32, month: u32) -> u32 {
+    if month == 2u32 && year % 4u32 == 0u32 { return 29u32 }
+    [31u32,28u32,31u32,30u32,31u32,30u32,31u32,31u32,30u32,31u32,30u32,31u32][month.to_u64() - 1u64]
+}
+
+priv fn Vmu.clock_reply(mut card: Vmu, mut ram: bc_core.GuestRam, dst: u32, address: u32, cmd: u32,
+    src: u32, len: u32, rtc: u32) -> bool
+{
+    if cmd == 14u32 && len == 2u32 {
+        put(mut ram, dst, address | 7u32) // acknowledge buzzer control
+        return true
+    }
+    if len < 2u32 || get(ram, src) != 0u32 { return false }
+    let seconds = rtc.wrapping_add(card.clock_delta)
+    let days = seconds / 86400u32
+    if cmd == 11u32 && len == 2u32 {
+        let y = 1950u32
+        let m = 1u32
+        while days >= month_days(y, m) {
+            days = days - month_days(y, m)
+            m = m + 1u32
+            if m == 13u32 { y = y + 1u32; m = 1u32 }
+        }
+        put(mut ram, dst, address | 0x0300_0008u32)
+        put(mut ram, dst + 4u32, FT3_CLOCK)
+        put(mut ram, dst + 8u32, y | (m << 16u32) | ((days + 1u32) << 24u32))
+        put(mut ram, dst + 12u32, (seconds / 3600u32 % 24u32) |
+            ((seconds / 60u32 % 60u32) << 8u32) | ((seconds % 60u32) << 16u32))
+        return true
+    }
+    if cmd != 12u32 || len != 4u32 { return false }
+    let date = get(ram, src + 4u32)
+    let time = get(ram, src + 8u32)
+    let year = date & 65535u32
+    let month = (date >> 16u32) & 255u32
+    let day = date >> 24u32
+    let h = time & 255u32
+    let min = (time >> 8u32) & 255u32
+    let sec = (time >> 16u32) & 255u32
+    if year < 1950u32 || year > 2086u32 || month < 1u32 || month > 12u32 ||
+        day < 1u32 || day > month_days(year, month) || h >= 24u32 || min >= 60u32 || sec >= 60u32 { return false }
+    days = day - 1u32
+    for y in 1950u32..year { days = days + if y % 4u32 == 0u32 { 366u32 } else { 365u32 } }
+    for m in 1u32..month { days = days + month_days(year, m) }
+    let stamp = days.to_u64() * 86400u64 + (h * 3600u32 + min * 60u32 + sec).to_u64()
+    if stamp > 0xFFFF_FFFFu64 { return false }
+    card.clock_delta = stamp.to_u32().wrapping_sub(rtc)
+    put(mut ram, dst, address | 7u32)
+    true
 }

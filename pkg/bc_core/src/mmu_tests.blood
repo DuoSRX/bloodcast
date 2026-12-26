@@ -1,0 +1,52 @@
+namespace bc_core
+
+test "SH4 TLB arrays alias address and data flags and honor associative invalidation" {
+    let r = GuestRam.new()
+    provide { StubHw } {
+        for base in [0xF600_3F00u32, 0xF200_0300u32] {
+            mem_write_u32(mut r, base, 0x1234_532Au32)?
+            mem_write_u32(mut r, base + 0x0100_0000u32, 0x0C01_017Cu32)?
+            mem_write_u32(mut r, base + 0x0180_0000u32, 13u32)?
+            let code = base < 0xF600_0000u32
+            assert mem_read_u32(r, base)? == if code { 0x1234_512Au32 } else { 0x1234_532Au32 }
+            assert mem_read_u32(r, base + 0x0100_0000u32)? == if code { 0x0C01_0158u32 } else { 0x0C01_017Cu32 }
+            assert mem_read_u32(r, base + 0x0180_0000u32)? == 13u32
+        }
+        mem_write_u32(mut r, 0xF600_0080u32, 0x1234_502Bu32)?
+        assert mem_read_u32(r, 0xF600_3F00u32)? == 0x1234_532Au32
+        mem_write_u32(mut r, 0xF600_0080u32, 0x1234_502Au32)?
+        assert mem_read_u32(r, 0xF600_3F00u32)? == 0x1234_502Au32
+        assert mem_read_u32(r, 0xF200_0300u32)? == 0x1234_502Au32
+        mem_write_u32(mut r, 0xF200_0300u32, 0x1234_512Au32)?
+        mem_write_u32(mut r, 0xF200_0080u32, 0x1234_502Au32)?
+        assert mem_read_u32(r, 0xF200_0300u32)? == 0x1234_502Au32
+        mem_write_u32(mut r, 0xF200_0300u32, 0x1234_512Au32)?
+        mem_write_u32(mut r, 0xF600_3F00u32, 0x1234_532Au32)?
+        mem_write_u32(mut r, 0xFF00_0010u32, 5u32)?
+        assert mem_read_u32(r, 0x1F00_0010u32)? == 1u32
+        assert mem_read_u32(r, 0xF600_3F00u32)? == 0x1234_522Au32
+        assert mem_read_u32(r, 0xF200_0300u32)? == 0x1234_502Au32
+    }
+}
+
+test "SH4 variable pages ASID SV shared and ITLB refill" {
+    for (sz, offset) in [(0u32,1020u32), (16u32,4092u32), (128u32,65532u32), (144u32,1048572u32)] {
+        let m = Mmu { mmucr: 1u32, pteh: 0x1230_0042u32, ptel: 0x0C00_0164u32 | sz }
+        m.ldtlb()
+        let addr = 0x1230_0000u32 + offset
+        let target = 0x0C00_0000u32 + offset
+        assert m.translate(addr, 4u32, .Read, false)? == target
+        assert m.translate(addr, 2u32, .Fetch, false)? == target
+        assert (m.itlb[3].ptel & 256u32) != 0u32
+        let control = m.mmucr
+        assert m.translate(addr, 2u32, .Fetch, false)? == target && m.mmucr == control
+        assert (try m.translate(addr + 4u32, 4u32, .Read, true)) is .Err(_)
+        m.pteh = 43u32
+        assert (try m.translate(addr, 4u32, .Read, false)) is .Err(_)
+        m.mmucr = m.mmucr | 256u32
+        assert m.translate(addr, 4u32, .Read, true)? == target
+        assert (try m.translate(addr, 4u32, .Read, false)) is .Err(_)
+        m.utlb[0].ptel = m.ptel | 2u32
+        assert m.translate(addr, 4u32, .Read, false)? == target
+    }
+}

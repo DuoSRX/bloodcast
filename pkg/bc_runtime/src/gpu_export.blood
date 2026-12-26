@@ -279,7 +279,9 @@ pub fn DreamcastMachine.extract_gpu_scene_limited(m: DreamcastMachine, max_calls
                 let draws = DrawList { list }
                 while !builder.overflowed {
                     let .Some((i, new_call)) = draws.next(s.pvr, mut remaining) else { break }
-                    builder.add(mut frame, s, s.pvr.scene[i], new_call)
+                    if size.inset != 0u32 {
+                        builder.add(mut frame, s, s.pvr.scene[i].widescreen(s.pvr.anamorphic), new_call)
+                    } else { builder.add(mut frame, s, s.pvr.scene[i], new_call) }
                 }
             }
             if builder.overflowed {

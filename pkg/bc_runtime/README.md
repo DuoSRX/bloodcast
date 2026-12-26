@@ -39,8 +39,9 @@ let samples = m.mix_audio_frames(48000u64 / m.frame_hz())
 - Set `m.enhancements` live. RGBA8 rows are tightly packed from the top left.
   Widescreen centers the 640×480 coordinate space in 854×480 before scaling
   by 1, 2 or 4. Any other `res_scale` renders at 1. Geometry outside the
-  original horizontal bounds can become visible. A direct framebuffer keeps its
-  aspect ratio with side borders.
+  original horizontal bounds can become visible. Full-screen tile clips
+  expand to the viewport. Partial clips keep their centered coordinates.
+  A direct framebuffer keeps its aspect ratio with side borders.
   Use `m.render_into(mut pixels)` to reuse a vector or `m.framebuffer_png()?`
   for PNG bytes. A scene may fill 512 screens of clipped triangle bounding
   boxes, several times the hardware's rate. Triangles past that are dropped.
@@ -61,6 +62,18 @@ m.load_binary(image)?
 m.attach_disc(.Some(move disc))
 let exit = m.step_disc_frame(3333334u64)?
 ```
+
+Read the mounted IP.BIN with `m.game_id()` and `m.game_title()`. Both return
+empty strings when the information is unavailable. Use
+`m.set_widescreen(enabled)` for an immediate change while paused. Changes
+through `m.enhancements.widescreen_16_9` take effect at the next step.
+`m.widescreen_patch_name()` identifies a matched retail executable.
+`m.widescreen_patch_active()` becomes true once the guest initializes every
+expected word. The profiles cover US Sonic Adventure v1.005, Crazy Taxi
+v1.004, Power Stone v1.001 and Soulcalibur v1.000. These games pack the wider
+camera into the original viewport, so the renderer stretches that viewport
+and may also scale HUD elements. A renderer cannot reconstruct geometry a
+game omitted. Other revisions use the universal viewport expansion alone.
 
 If the image is already loaded, call `m.attach_disc_path(path)?`. The existing
 `m.attach_gdi(path)?` accepts either extension. For a differential CHD, use
@@ -92,18 +105,40 @@ The HLE uses synthetic settings, volatile flash and blank font and icon data.
 The drive handles command and transfer status, DMA and PIO reads, TOCs,
 sessions and subcode. CD audio plays from raw 2352-byte
 tracks at 75 sectors per second, with silence for pregaps missing from the
-dump. Port 0 holds a VMU with storage only. Load and save its 128 KiB image
-with `load_vmu_file` and `save_vmu_file`, and write it when `vmu_dirty()`.
+dump.
+
+## VMU and snapshots
+
+Port 0 holds a VMU in slot A1 with storage, LCD and clock. Load and save its
+128 KiB flash image with `load_vmu_file` and `save_vmu_file`, and write it
+when `vmu_dirty()`. LCD updates leave the flash dirty flag alone. Poll
+`m.vmu_lcd_revision()` for changes, including reset and state restore.
+`m.vmu_lcd_active()` indicates whether a complete bitmap has arrived.
+`m.vmu_lcd_pixels()` returns 1,536 bytes in display order, 48 per row,
+starting at the top left. One means dark and zero means off.
+`m.vmu_lcd_raw()` returns the original 192 Maple bytes.
 
 `save_state` captures the whole machine except the disc, which must have the
 same track layout on `load_state`. A refused state leaves the machine alone.
 Loading a state with a different memory card marks the card dirty, since it
-no longer matches the host's file.
+no longer matches the host's file. BCSS v2 stores the MMU, TLBs, VMU
+LCD and VMU clock offset. V1 snapshots still load with reset defaults for
+those fields. Saved RAM contains original projection words. The machine
+checks the signatures again on restore.
 
 `m.bios_calls` and `m.sectors_read` report guest activity since load.
 `m.presented` distinguishes a present or VBlank from a short cycle slice.
 Enable optional diagnostics with `m.rt.enable_trace()` and drain them with
 `m.rt.take_trace()` after each frame.
+
+To repeat the retail checks, set `BC_RETAIL_DISC` to one of the four
+supported US disc images. The test uses a new in-memory card and checks
+the Sonic Adventure main save's allocation chain and checksum.
+
+```sh
+BC_RETAIL_DISC="/path/to/disc.chd" BLOOD_NO_VERDICT_CACHE=1 \
+  blood test --release --timeout 180 pkg/bc_runtime -k "retail VMU"
+```
 
 ## Lifted blocks and hardware services
 
@@ -124,10 +159,21 @@ let exit = m.step_frame_with(budget, { mut cpu, mut ram, rt =>
 })?
 ```
 
-Maple runs inside the core memory write. Channel 2 DMA drains at retirement
-because the bus service has no RAM argument. End a lifted block after starting
-DMA or before polling it. Hosts stepping the CPU manually can use
-`rt.tick(ram, cycles)` to drain DMA and advance timers and raster status.
+When `m.ram.mmu.enabled()` is true, the machine uses the SH-4 interpreter
+for translated fetches and data accesses. CPU translation faults enter the
+guest handler at VBR + 0x400 for misses or VBR + 0x100 for other faults.
+DMA and host memory helpers use physical addresses. The HLE BIOS resolves
+small, physically contiguous CPU buffers and leaves DMA addresses untouched.
+With translation enabled, streamed PIO callbacks run from EXEC_SERVER and
+can resume a transfer after the kernel fills a missing page.
+
+Maple runs inside the core memory write. Other DMA requests drain at
+instruction retirement in the machine runner. End a lifted block after
+starting DMA or before polling it. The four auto-request SH-4 channels
+transfer up to one 16 MiB RAM traversal per request. G2 targets AICA wave
+memory. Unbacked expansion addresses raise an error. Hosts stepping the CPU
+manually can use `rt.tick(ram, cycles)` for channel 2 submissions, timers
+and raster status. Transfers that write main RAM require the machine runner.
 A Maple descriptor or receive address outside main RAM stops the chain and sets
 the illegal-address bit in `SB_ISTERR`. A chain without an end marker fails with
 `GuestTrap.HostFault`. Channel 2 DMA from outside main RAM moves no data.

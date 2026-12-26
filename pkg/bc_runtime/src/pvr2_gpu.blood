@@ -600,7 +600,7 @@ priv fn finish_volume(mut shadows: [u8], mut touched: Vec<u32>, mode: u32) {
 
 priv fn draw_rows(pvr: PvrState, size: FrameSize, wireframe: bool, mut pixels: [u8], limit: u64, first: u32,
     max_calls: u32 = ALL_CALLS) {
-    let fill = limit
+    let fill = if size.inset != 0u32 && limit == SCENE_FILL { 512u64 * 854u64 * 480u64 } else { limit }
     let count = pixels.len() / 4u64
     let end = first + count.to_u32() / size.width
     let clear = background(pvr)
@@ -635,7 +635,12 @@ priv fn draw_rows(pvr: PvrState, size: FrameSize, wireframe: bool, mut pixels: [
                 mode = next
                 volume = t.mat.tcw
             }
-            rasterize(t, pvr, size, wireframe, mut depth, mut pixels, mut shadows, mut touched, mut accum, mut fill, first, end)
+            if size.inset != 0u32 {
+                rasterize(t.widescreen(pvr.anamorphic), pvr, size, wireframe, mut depth, mut pixels,
+                    mut shadows, mut touched, mut accum, mut fill, first, end)
+            } else {
+                rasterize(t, pvr, size, wireframe, mut depth, mut pixels, mut shadows, mut touched, mut accum, mut fill, first, end)
+            }
         }
         if modifier && shadows.len() != 0u64 {
             finish_volume(mut shadows, mut touched, mode)

@@ -1,0 +1,115 @@
+namespace bc_runtime
+
+// Every profile is tied to an IP.BIN product/version and the CRC32 of the
+// exact loaded executable. The projection globals are initialized by game
+// code after boot. Do not write until the entire signature is live.
+@derive(Copy)
+struct PatchWord {
+    addr: u32 = 0u32
+    expected: u32 = 0u32
+    replacement: u32 = 0u32
+    original: u32 = 0u32
+}
+
+struct WidePatch {
+    name: str = ""
+    words: Vec<PatchWord> = []
+    applied: bool = false
+}
+
+fn widescreen_profile(product: str, version: str, crc: u32) -> WidePatch {
+    // US retail revisions. Projection targets follow Flycast's widescreen
+    // table. Original values were sampled in live RAM after initialization.
+    if product == "MK-51000" && version == "V1.005" && crc == 4138261225u32 {
+        return WidePatch { name: "Sonic Adventure (USA v1.005)", words: [
+            PatchWord { addr: 0x88F5E8u32, expected: 0x4420_0000u32, replacement: 0x43F0_0000u32 },
+            PatchWord { addr: 0x88F61Cu32, expected: 0x3F80_0000u32, replacement: 0x3FAA_AAABu32 }
+        ] }
+    }
+    if product == "MK-51035" && version == "V1.004" && crc == 1025235483u32 {
+        return WidePatch { name: "Crazy Taxi (USA v1.004)", words: [
+            PatchWord { addr: 0x2B08B0u32, expected: 0x43A0_0000u32, replacement: 0x4370_0000u32 }
+        ] }
+    }
+    if product == "T1201N" && version == "V1.001" && crc == 3387101311u32 {
+        return WidePatch { name: "Power Stone (USA v1.001)", words: [
+            PatchWord { addr: 0x7FCEE8u32, expected: 0x43A0_0000u32, replacement: 0x4370_0000u32 }
+        ] }
+    }
+    if product == "T1401N" && version == "V1.000" && crc == 973065699u32 {
+        return WidePatch { name: "Soulcalibur (USA v1.000)", words: [
+            PatchWord { addr: 0x266C28u32, expected: 0x3F80_0000u32, replacement: 0x3F40_0000u32 }
+        ] }
+    }
+    WidePatch {}
+}
+
+fn WidePatch.restore(mut patch: WidePatch, mut ram: bc_core.GuestRam) {
+    if !patch.applied { return }
+    for w in patch.words {
+        // Leave subsequent guest writes alone, including overlay loads.
+        if get(ram, w.addr) == w.replacement { put(mut ram, w.addr, w.original) }
+    }
+    patch.applied = false
+}
+
+fn WidePatch.sync(mut patch: WidePatch, mut ram: bc_core.GuestRam, enabled: bool) {
+    if patch.words.is_empty() { return }
+    if !enabled { patch.restore(mut ram); return }
+    if patch.applied {
+        for w in patch.words {
+            if get(ram, w.addr) != w.replacement { patch.restore(mut ram); break }
+        }
+        if patch.applied { return }
+    }
+    for w in patch.words {
+        if w.addr > 0x00FF_FFFCu32 || (w.addr & 3u32) != 0u32 || get(ram, w.addr) != w.expected { return }
+    }
+    for w in mut patch.words {
+        w.original = get(ram, w.addr)
+        put(mut ram, w.addr, w.replacement)
+    }
+    patch.applied = true
+}
+
+fn DreamcastMachine.select_patch(mut m: DreamcastMachine) {
+    m.patch.restore(mut m.ram)
+    m.rt.access({ mut s => s.pvr.anamorphic = false })
+    m.patch = WidePatch {}
+    if m.disc is .Some(d) { m.patch = widescreen_profile(d.product, d.version, m.boot_crc) }
+    m.sync_widescreen()
+}
+
+// The public enhancements struct can be changed directly between frames.
+// Also expose an immediate setter for paused debuggers.
+fn DreamcastMachine.sync_widescreen(mut m: DreamcastMachine) {
+    let old = m.patch.applied
+    m.patch.sync(mut m.ram, m.enhancements.widescreen_16_9)
+    if old != m.patch.applied {
+        m.rt.access({ mut s =>
+            s.pvr.anamorphic = m.patch.applied
+            s.pvr.changed()
+        })
+    }
+}
+
+pub fn DreamcastMachine.set_widescreen(mut m: DreamcastMachine, enabled: bool) {
+    m.enhancements.widescreen_16_9 = enabled
+    m.sync_widescreen()
+}
+
+pub fn DreamcastMachine.game_id(m: DreamcastMachine) -> str {
+    if m.disc is .Some(d) { return d.product.clone() }
+    ""
+}
+
+pub fn DreamcastMachine.game_title(m: DreamcastMachine) -> str {
+    if m.disc is .Some(d) { return d.title.clone() }
+    ""
+}
+
+pub fn DreamcastMachine.widescreen_patch_name(m: DreamcastMachine) -> str { m.patch.name.clone() }
+
+pub fn DreamcastMachine.widescreen_patch_active(m: DreamcastMachine) -> bool {
+    m.enhancements.widescreen_16_9 && m.patch.applied
+}
