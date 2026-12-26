@@ -24,6 +24,11 @@ priv fn DiscTrace.copy_page(mut t: DiscTrace, ram: bc_core.GuestRam, addr: u32, 
     t.pages.insert(addr, bc_lift.MappedCodeRegion { vaddr: addr, bytes: std.slice.to_vec(ram.data[offset..end]) })
 }
 
+// The live guest's pages win, within the same limit as a trace.
+fn DiscTrace.keep(mut t: DiscTrace, page: bc_lift.MappedCodeRegion) {
+    if t.pages.len() < MAX_PAGES || t.pages.contains(page.vaddr) { t.pages.insert(page.vaddr, page.clone()) }
+}
+
 // Include non-executed literal pools and jump tables. Probe a private MMU
 // so reads never warm guest translations or change URC, LRUI or the ITLB.
 fn DiscTrace.capture(mut t: DiscTrace, ram: bc_core.GuestRam, pc: u32) {

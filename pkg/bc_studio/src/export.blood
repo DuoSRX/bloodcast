@@ -215,7 +215,7 @@ fn trace_program(mut m: bc_runtime.DreamcastMachine, image: bc_core.BinaryImage,
 {
     let trace = DiscTrace {}
     trace.run(mut m, 600u64, true)?
-    for page in mapped.values_view() { trace.pages.insert(page.vaddr, page.clone()) }
+    for page in mapped.values_view() { trace.keep(page) }
     let (graph, seeds) = trace.recover(image, m.ram, live)?
     (move graph, move seeds, !trace.pages.is_empty())
 }

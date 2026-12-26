@@ -385,7 +385,7 @@ typedef struct {
     NSMutableArray *textures;
     id<MTLSamplerState> samplers[SamplerCount];
     id<MTLDepthStencilState> depths[DepthCount];
-    uint32_t uploads;
+    uint32_t uploads, folds;
 } Renderer;
 
 static id<MTLTexture> texture(Renderer *r, uint32_t w, uint32_t h, MTLPixelFormat format,
@@ -468,7 +468,7 @@ void bc_metal_begin(uint64_t handle) {
     NSMutableDictionary *empty = r->previous;
     r->previous = r->current;
     r->current = empty;
-    r->uploads = 0;
+    r->uploads = r->folds = 0;
     r->sorting = false;
 }
 
@@ -478,6 +478,11 @@ uint32_t bc_metal_sorted(uint64_t handle) {
 
 uint32_t bc_metal_uploads(uint64_t handle) {
     return ((Renderer *)(uintptr_t)handle)->uploads;
+}
+
+// Two-volume mask folds in this frame, a measure of redundant masking.
+uint32_t bc_metal_folds(uint64_t handle) {
+    return ((Renderer *)(uintptr_t)handle)->folds;
 }
 
 // Bytes held for spilled translucent layers.
@@ -773,6 +778,7 @@ static bool foldVolume(Renderer *r, id<MTLRenderCommandEncoder> enc, bool accum,
     id<MTLDepthStencilState> fold = depthState(r, kind, 0, true);
     id<MTLDepthStencilState> clear = depthState(r, DepthClearParity, 0, true);
     if (!p || !fold || !clear) return false;
+    r->folds += dual;
     [enc setRenderPipelineState:p];
     [enc setCullMode:MTLCullModeNone];
     [enc setDepthStencilState:fold];
@@ -796,6 +802,8 @@ static bool shadowPass(Renderer *r, id<MTLRenderCommandEncoder> enc, bool accum)
     return true;
 }
 
+enum { VertexFloats = 13, TriangleFloats = 3 * VertexFloats };
+
 static void geometry(id<MTLRenderCommandEncoder> enc, const Draw *d) {
     unsigned cull = (d->isp >> 27) & 3;
     [enc setCullMode:cull == 2 ? MTLCullModeBack : cull == 3 ? MTLCullModeFront : MTLCullModeNone];
@@ -803,31 +811,66 @@ static void geometry(id<MTLRenderCommandEncoder> enc, const Draw *d) {
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:d->first vertexCount:d->count];
 }
 
+// Pixels a call can cover, widened by the rasterizer's snapping. Vertices
+// have been sanitized, but can still lie far outside the picture.
+static MTLScissorRect bounds(Renderer *r, const Screen *s, const Draw *d) {
+    const float *v = (const float *)r->vertices.contents + (size_t)d->first * VertexFloats;
+    float x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
+    for (uint32_t i = 0; i < d->count; ++i, v += VertexFloats) {
+        x0 = fminf(x0, v[0]); x1 = fmaxf(x1, v[0]);
+        y0 = fminf(y0, v[1]); y1 = fmaxf(y1, v[1]);
+    }
+    float w = r->depth.width, h = r->depth.height;
+    x0 = fminf(fmaxf(floorf((x0 + s->inset) / s->pixelW) - 1.f, 0.f), w);
+    y0 = fminf(fmaxf(floorf(y0 / s->pixelH) - 1.f, 0.f), h);
+    x1 = fminf(fmaxf(ceilf((x1 + s->inset) / s->pixelW) + 1.f, x0), w);
+    y1 = fminf(fmaxf(ceilf(y1 / s->pixelH) + 1.f, y0), h);
+    return (MTLScissorRect){x0, y0, x1 - x0, y1 - y0};
+}
+
+static bool overlaps(MTLScissorRect a, MTLScissorRect b) {
+    return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+}
+
 // ISP order places each modifier list after its receivers. Replay that
 // list once per pair against tile-local receiver Z, even with Z writes off.
 // Coplanar strips can share a pair. A debugger prefix may omit the list.
-static bool dualMask(Renderer *r, id<MTLRenderCommandEncoder> enc, const Draw *receiver,
-                     const Draw *volumes, size_t count, bool accum) {
+// A character is thousands of small pairs. Confine each to its own pixels
+// and to the volumes over them, or every fold would cover the whole screen.
+static bool dualMask(Renderer *r, id<MTLRenderCommandEncoder> enc, const Screen *s, const Draw *receiver,
+                     const Draw *volumes, const MTLScissorRect *boxes, size_t count, bool accum) {
+    MTLScissorRect box = bounds(r, s, receiver);
+    if (!box.width || !box.height) return true;
     id<MTLRenderPipelineState> pre = pipeline(r, Receiver, false, 0, accum, true, false);
     id<MTLDepthStencilState> reset = depthState(r, DepthReceiver, 0, true);
     if (!pre || !reset) return false;
+    [enc setScissorRect:box];
     [enc setRenderPipelineState:pre];
     [enc setDepthStencilState:reset];
     geometry(enc, receiver);
     id<MTLRenderPipelineState> cross = pipeline(r, Crossing, false, 0, accum, true, false);
     if (!cross) return false;
+    bool crossed = false;
     for (size_t i = 0; i < count; ++i) {
         const Draw *v = volumes + i;
         unsigned mode = v->isp >> 29;
-        bool open = !(v->pcw & 64) && mode != 0;
-        id<MTLDepthStencilState> depth = depthState(r, open ? DepthCrossingOpen : DepthCrossing, 0, true);
-        if (!depth) return false;
-        [enc setRenderPipelineState:cross];
-        [enc setDepthStencilState:depth];
-        [enc setStencilReferenceValue:2];
-        geometry(enc, v);
-        if ((mode || i + 1 == count) && !foldVolume(r, enc, accum, mode == 2, true)) return false;
+        if (overlaps(box, boxes[i])) {
+            bool open = !(v->pcw & 64) && mode != 0;
+            id<MTLDepthStencilState> depth = depthState(r, open ? DepthCrossingOpen : DepthCrossing, 0, true);
+            if (!depth) return false;
+            [enc setRenderPipelineState:cross];
+            [enc setDepthStencilState:depth];
+            [enc setStencilReferenceValue:2];
+            geometry(enc, v);
+            crossed = true;
+        }
+        // Without a crossing there is no parity to fold or clear.
+        if (crossed && (mode || i + 1 == count)) {
+            if (!foldVolume(r, enc, accum, mode == 2, true)) return false;
+            crossed = false;
+        }
     }
+    [enc setScissorRect:(MTLScissorRect){0, 0, r->depth.width, r->depth.height}];
     return true;
 }
 
@@ -844,6 +887,7 @@ static bool encode(Renderer *r, id<MTLRenderCommandEncoder> enc, const Screen *s
     }
     const Draw *volumes[2] = {NULL, NULL};
     size_t counts[2] = {0, 0};
+    MTLScissorRect *boxes[2] = {NULL, NULL};
     if (r->receiver) {
         for (size_t i = 0; i < n; ++i) {
             if (draws[i].list != 1 && draws[i].list != 3) continue;
@@ -851,6 +895,14 @@ static bool encode(Renderer *r, id<MTLRenderCommandEncoder> enc, const Screen *s
             if (!counts[slot]) volumes[slot] = draws + i;
             counts[slot]++;
         }
+        size_t total = counts[0] + counts[1];
+        // Freed with the frame's autorelease pool, whichever way this returns.
+        MTLScissorRect *all = total ? [NSMutableData dataWithLength:total * sizeof(*all)].mutableBytes : NULL;
+        if (total && !all) return false;
+        boxes[0] = all;
+        boxes[1] = all + counts[0];
+        for (int slot = 0; slot < 2; ++slot)
+            for (size_t i = 0; i < counts[slot]; ++i) boxes[slot][i] = bounds(r, s, volumes[slot] + i);
     }
     bool translucentLists = false;
     bool pendingVolume = false;
@@ -868,7 +920,7 @@ static bool encode(Renderer *r, id<MTLRenderCommandEncoder> enc, const Screen *s
         if (pass == Volume && !(s->shadow & 256)) continue;
         if (d->stencilMode == 1) {
             unsigned slot = d->list == 2;
-            if (!dualMask(r, enc, d, volumes[slot], counts[slot], accum)) return false;
+            if (!dualMask(r, enc, s, d, volumes[slot], boxes[slot], counts[slot], accum)) return false;
         }
         unsigned volMode = d->isp >> 29;
         bool openVol = pass == Volume && !(d->pcw & 64) && volMode != 0;
@@ -907,8 +959,6 @@ static bool encode(Renderer *r, id<MTLRenderCommandEncoder> enc, const Screen *s
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     return true;
 }
-
-enum { VertexFloats = 13, TriangleFloats = 3 * VertexFloats };
 
 // Guests submit broken triangles and the software renderer skips them one by
 // one. Do the same here, so one bad vertex cannot cost the whole frame.
