@@ -36,38 +36,55 @@ mixing and exclude PNG capture. Other disc checks ran concurrently.
 
 ## Standalone native exports on Apple M4 Max
 
-All nine US discs above were re-exported with Blood 0.0.23 and built with
+The standalone checks cover all 12 titles across 13 discs, including both
+Resident Evil 2 discs. The CLI and Studio exports used Blood 0.0.23 and
 `sh build.sh` (`--release --opt 3 --lto thin`). Sonic Adventure used GDI
-and the other eight used CHD. Static counts come from `bloodcast inspect`.
+and the other 12 discs used CHD. Static counts come from `bloodcast inspect`.
 [CLI exports](../bc_cli/README.md#exporting-unpacked-or-relocated-code)
-used `--trace-frames 600 --press-start 80` without extra seeds. The live
-counts describe the recovered graph at the end of that specific trace.
+used `--trace-frames 600 --press-start 80` without extra seeds. The second
+function count is the full graph recovered from live RAM or, for WinCE,
+from the boot image and captured mappings. It includes virtual entry points.
 
 The generated CLI player ran `--frames 600 --press-start 80` from boot with
 direct calls and again with `--interpret`. FPS is the median of three
-wall-clock runs per engine, alternating which ran first in each pair. Runs
-include process startup, disc access and audio mixing. PNG captures ran
-separately. Entries and cycles count only work retired by lifted code.
+wall-clock runs per engine, including process startup, disc access and audio
+mixing. The Sega Rally 2 timings from Wave 1B include saving the last PNG.
+All other rows used alternating engine order and separate PNG captures.
+Entries and cycles count only work retired by lifted code.
 The SHA-256 column shows the first 12 hex digits of the matching frame-600
 PNGs. Every pair passed both a full digest comparison and a byte comparison.
 
-| Game | Static → live functions | Lifted block entries | Lifted cycles | Lifted FPS | Interpreter FPS | PNG SHA-256 | Signed app |
+| Game | Static → live/mapped functions | Lifted block entries | Lifted cycles | Lifted FPS | Interpreter FPS | PNG SHA-256 | Signed app |
 | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
 | Metropolis Street Racer Rev A | 555 → 1,603 | 101,740,479 | 873,817,842 | 198.7 | 151.0 | `13690a13a0a3` | Pass |
 | Jet Grind Radio | 895 → 1,632 | 21,666,617 | 111,577,098 | 448.5 | 408.5 | `5fbd76be7634` | Pass |
 | Shenmue Disc 1 | 1 → 1,883 | 47,416,133 | 186,380,120 | 466.3 | 382.3 | `b6c0fc69122d` | Pass |
 | Marvel vs. Capcom 2 | 618 → 1,256 | 47,794,849 | 266,446,879 | 130.3 | 125.8 | `f5c000dd2df7` | Pass |
-| Sega Rally 2 | 1 → 171 | 40,318,665 | 40,988,181 | 33.6 | 37.1 | `3405b8aa9253` | Pass |
+| Sega Rally 2 | 1 → 9,511 | 225,086,621 | 1,011,512,745 | 32.97 | 31.99 | `3405b8aa9253` | Pass |
 | Sonic Adventure | 1,235 → 2,248 | 37,234,539 | 354,157,465 | 391.6 | 317.0 | `5cd835c35dfe` | Pass |
 | Crazy Taxi | 1 → 1,109 | 126,354,360 | 515,706,622 | 328.9 | 229.0 | `23c3029f1216` | Pass |
 | Power Stone | 3 → 1,766 | 48,364,571 | 283,525,461 | 551.2 | 411.1 | `f07136c49500` | Pass |
 | Soulcalibur | 636 → 1,291 | 16,614,894 | 115,221,354 | 554.1 | 504.0 | `2f021e17f988` | Pass |
+| Rez (Japan) | 1,200 → 2,045 | 1,069,233 | 2,684,916 | 147.62 | 136.92 | `e55047b51730` | Pass |
+| Ikaruga (Japan) | 906 → 1,248 | 710,050 | 1,830,306 | 147.04 | 148.16 | `498c3c239f04` | Pass |
+| Resident Evil 2 (Disc 1) | 1 → 11,652 | 150,008,018 | 762,538,832 | 35.77 | 35.51 | `908ac6412cef` | Pass |
+| Resident Evil 2 (Disc 2) | 1 → 11,655 | 149,436,383 | 759,733,036 | 36.37 | 35.92 | `41de19103155` | Pass |
 
-For MSR, Jet Grind Radio, Shenmue, Marvel vs. Capcom 2 and Sega Rally 2,
-separate copies of the CLI hosts also saved a PNG after each frame. All
-3,000 pairs matched byte for byte and by SHA-256.
+The four new benchmarks ran one at a time on a shared host. Rez varied from
+141.11 to 154.19 FPS lifted and 98.22 to 153.00 FPS interpreted. The
+overlap makes a consistent speedup hard to establish from these three pairs.
 
-Each ad hoc signed [Studio export](../bc_studio/README.md) passed
+Each Resident Evil 2 trace captured 668 mapped pages. Disc 1 recovered
+11,167 virtual entries and Disc 2 recovered 11,169. Dispatches that began
+at a translated PC accounted for 731,727,260 and 728,907,131 lifted cycles,
+respectively. Those cycles are included in the totals above.
+
+Separate copies of the CLI players saved a PNG after every frame. All
+2,400 pairs for Rez, Ikaruga and both Resident Evil 2 discs matched byte
+for byte and by SHA-256. The original sweep also matched all 3,000 pairs
+for MSR, Jet Grind Radio, Shenmue, Marvel vs. Capcom 2 and Sega Rally 2.
+
+Each [Studio export](../bc_studio/README.md) used an ad hoc signature and passed
 `codesign --verify --deep --strict` before and after launch. The executable
 in `Contents/MacOS` ran from outside the project with a
 fresh VMU and `--cpu-render --snapshot 600 frame.png`. Its PNG, cycles,
@@ -75,6 +92,8 @@ BIOS calls and sector counts matched a second run with `--interpret`.
 Studio uses full frame periods and no Start pulse for these snapshots.
 The CLI can end a frame upon presentation, so comparisons are within each
 player. Both require the original disc at the path in `disc.path`.
+Studio gives both Resident Evil 2 projects the same name. Move the first
+export before generating the second to keep their disc paths separate.
 
 Shenmue starts with one statically visible function. With the unpacked
 program in RAM the trace recovered 1,883 functions, and the exported
@@ -82,15 +101,27 @@ player ran 22% faster than its interpreter over this boot sequence.
 
 ## WinCE boot and race loading
 
+With the [MMU-aware dispatcher](../bc_lift/README.md#wince-virtual-code)
+in `1650cf5`, Sega Rally 2 continued to execute lifted blocks after
+translation began. The 600-frame trace captured 693 mapped pages and
+9,007 virtual entries. The same export matched the interpreter's PNG at
+both frame counts in separate runs from boot. For dispatches starting at
+a translated PC with `MMUCR.AT` set, mapped coverage estimates the share
+of active cycles retired by lifted code. Idle skips are excluded.
+
+| Sega Rally 2 frames | Mapped lifted cycles | Estimated mapped coverage | Lifted FPS | Interpreter FPS | PNG SHA-256 |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 600 | 611,806,160 | 93.66% | 32.97 | 31.99 | `3405b8aa9253` |
+| 1,200 | 1,430,356,919 | 93.1% | 56.04 | 50.50 | `37930bad7726` |
+
 - The native exporters pack the kernel, its 2,048-byte header and the
   32 KiB bootstrap into identical `guest.bin` files. Describing the bootstrap
   at `0xAC008000` puts the uncached entry inside its executable segment for
   static lifting. Its physical address and bytes are unchanged.
-- Both CLI engines first showed `MMUCR.AT` set at the end of frame 89,
-  at PC `0x8C02D068`. All 40,988,181 lifted cycles had retired by then.
-  The runtime bypassed direct calls while translation was enabled and
-  used the SH-4 interpreter's software TLB through frame 600. The lifted
-  player was 9.3% slower on this boot sequence.
+- In the original flat export, both CLI engines first showed `MMUCR.AT`
+  set at the end of frame 89, at PC `0x8C02D068`. All 40,988,181 lifted
+  cycles had retired by then. That player used the SH-4 interpreter's
+  software TLB through frame 600.
 - On this disc the final peripheral digit at IP.BIN offset `0x3E` is `1`.
   Offset `0x37` is a space. The loader additionally checks the GD media and
   the `0WINCEOS.BIN` name. The [BIOS handoff](https://github.com/flyinghead/flycast/blob/master/core/reios/reios.cpp)
