@@ -9,30 +9,32 @@ priv fn start_driver(mut a: Aica) {
     a.ram.put_u32_le(0xC8u64, 0x13400u32)
     a.ram.put_u32_le(0xCCu64, 0x14000u32)
     a.ram.put_u32_le(0xD0u64, 0x13200u32)
-    a.write(0x2C00u32, 0u32)
+    a.start_fallback()
     for i in 0u64..2u64 {
         a.ram.put_u32_le(0x14180u64 + i * 8u64, 0x18000u32 + 64u32 * i.to_u32())
         a.ram.put_u32_le(0x14184u64 + i * 8u64, 64u32)
     }
 }
 
-test "AICA reset leaves unknown ARM code alone and starts a fresh GM workspace" {
+test "AICA fallback recognizes the GM directory only while ARM reset is asserted" {
     let a = Aica.new()
     a.ram.put_u32_le(0x24u64, 0x204D_4720u32)
     a.ram.put_u32_le(0x13400u64, 0xFFFFFFFFu32)
     a.ram.put_u32_le(0x13A18u64, 0x4147_4553u32)
     a.ram[0x18000] = 99u8
     a.write(0x2C00u32, 1u32)
-    a.write(0x2C00u32, 0u32)
+    a.start_fallback()
     a.driver.advance(mut a.ram, 200000u64)
     assert std.bytes.load_u32_le(a.ram, 0x13400u64) == 0xFFFFFFFFu32
     start_driver(mut a)
     assert std.bytes.load_u32_le(a.ram, 0x13A18u64) == 0u32
     assert std.bytes.load_u32_le(a.ram, 0x13408u64) == 0x18000u32 && a.ram[0x18000] == 99u8
-    a.write(0x2C00u32, 1u32)
+    a.write(0x2C00u32, 0u32)
     a.ram[0x13400] = 1u8
+    assert !a.driver.active
+    a.start_fallback()
     a.driver.advance(mut a.ram, 200000u64)
-    assert a.ram[0x13400] == 1u8
+    assert !a.driver.active && a.ram[0x13400] == 1u8
 }
 
 test "guest time consumes the sound mailbox and advances both stream reports without mixing" {

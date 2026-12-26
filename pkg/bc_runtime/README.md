@@ -136,12 +136,31 @@ Textures may be twiddled, linear, VQ, paletted or mipmapped, and
 always sample the top mip level. The YUV converter writes planar 4:2:0 input
 to linear UYVY textures. Linear textures support programmable row stride.
 
-When the guest releases ARM reset with a recognized Katana GM driver directory
-in wave RAM, the runtime initializes its mailbox and tracks PCM stream commands
-and positions on the guest clock. This lets guests refill buffers and detect
-stream completion even without a host audio callback. It does not synthesize
-the driver's music or speech.
-
 The runtime does not implement bump maps, render-to-texture,
-dual-volume shading, order-independent transparency, the AICA ARM processor or
-its effects DSP.
+dual-volume shading or order-independent transparency.
+
+## AICA audio
+
+The sound CPU starts in reset. Clearing bit 0 at SH-4 address `0x00702C00`
+starts the uploaded ARM program at address zero in SVC mode. The ARM7DI
+interpreter executes 32-bit ARM instructions. It budgets 68 instructions per
+44.1 kHz sample, an approximation of throughput with shared wave RAM. The
+three timers run on the sample clock. Interrupts reach the ARM through FIQ
+and the SH-4 through Holly. The uploaded driver owns its mailbox and stream
+reports even if the host never drains the mixer. The old Katana mailbox
+simulation requires explicit activation while reset is asserted.
+
+The 64 slots support signed PCM16, signed PCM8 and Yamaha ADPCM, loop
+predictors, pitch, amplitude envelopes and the direct stereo send. The
+effects DSP, filter envelopes, LFO and Thumb instructions are outside this
+model. The mixer applies a stereo limiter and converts 44.1 kHz to 48 kHz
+with linear interpolation. Its queue retains the newest 8192 stereo frames.
+An underrun while the ARM is running produces silence for the missing
+frames. With the ARM held in reset, clients that program the slots directly
+can also pull samples without running a guest.
+
+For fixed-period disc playback at 60 Hz, run
+`m.step_disc_frame(3333334u64, true)?` and drain `m.mix_audio_frames(800u64)`
+once per period. At 120 Hz use 1666667 cycles and 400 samples per channel.
+When stopping early for presentation, size audio requests from elapsed guest
+cycles. Calling the mixer never executes ARM instructions.

@@ -1,0 +1,466 @@
+namespace bc_runtime
+
+// Encode the test program in wave RAM, including instruction fetches.
+priv fn execute_arm(mut a: Aica, op: u32) {
+    a.ram.put_u32_le(a.arm.r[15].to_u64(), op)
+    a.arm_step()
+}
+
+test "ARM7 conditions, failed instructions and pipeline PC" {
+    let a = Aica.new()
+    let expected = [false, true, true, false, true, false, false, true,
+        true, false, false, true, false, true, true, false]
+    for i in 0u32..16u32 { assert arm_condition(i, 0xA0000013u32) == expected[i.to_u64()] }
+    execute_arm(mut a, 0xE1A0000Fu32) // MOV r0,pc
+    assert a.arm.r[0] == 8u32
+    execute_arm(mut a, 0xE3500008u32) // CMP r0,#8
+    execute_arm(mut a, 0x13A00000u32) // MOVNE
+    execute_arm(mut a, 0x02801001u32) // ADDEQ
+    assert a.arm.r[0] == 8u32 && a.arm.r[1] == 9u32
+    execute_arm(mut a, 0xE1A0221Fu32) // MOV r2,pc,LSL r2
+    assert a.arm.r[2] == 28u32
+    a.arm.r[3] = 0x100u32
+    execute_arm(mut a, 0xE583F000u32) // STR pc,[r3]
+    assert a.arm_load(0x100u32, 4u32) == 32u32
+}
+
+test "ARM7 barrel shifter zero, register multiples, boundary carry and RRX" {
+    let c = 0x20000000u32
+    let x = 0x80000001u32
+    for kind in 0u32..4u32 { assert arm_shift(x, kind, 0u32, false, c) == (x, c) }
+    assert arm_shift(x, 0u32, 0u32, true, 0u32) == (x, 0u32)
+    assert arm_shift(x, 1u32, 0u32, true, 0u32) == (0u32, c)
+    assert arm_shift(x, 2u32, 0u32, true, 0u32) == (std.u32.MAX, c)
+    assert arm_shift(x, 3u32, 0u32, true, c) == (0xC0000000u32, c)
+    assert arm_shift(x, 0u32, 1u32, false, 0u32) == (2u32, c)
+    assert arm_shift(x, 0u32, 32u32, false, 0u32) == (0u32, c)
+    assert arm_shift(x, 0u32, 33u32, false, c) == (0u32, 0u32)
+    assert arm_shift(x, 1u32, 32u32, false, 0u32) == (0u32, c)
+    assert arm_shift(x, 1u32, 33u32, false, c) == (0u32, 0u32)
+    assert arm_shift(x, 2u32, 255u32, false, 0u32) == (std.u32.MAX, c)
+    assert arm_shift(x, 3u32, 64u32, false, 0u32) == (x, c)
+    assert arm_shift(x, 3u32, 33u32, false, 0u32) == (0xC0000000u32, c)
+    let a = Aica.new()
+    execute_arm(mut a, 0xE3B00102u32) // MOVS r0,#0x80000000
+    assert a.arm.r[0] == 0x80000000u32 && a.arm.cpsr == 0xA00000D3u32
+    a.arm.r[1] = 0x120u32
+    execute_arm(mut a, 0xE1B02130u32) // MOVS r2,r0,LSR r1
+    assert a.arm.r[2] == 0u32 && a.arm.cpsr == 0x600000D3u32
+}
+
+test "ARM7 all data processing opcodes and NZCV" {
+    let a = Aica.new()
+    a.arm.r[0] = 9u32
+    a.arm.r[1] = 3u32
+    let expected = [1u32, 10u32, 6u32, 0xFFFFFFFAu32, 12u32, 13u32, 6u32, 0xFFFFFFFAu32,
+        77u32, 77u32, 77u32, 77u32, 11u32, 3u32, 8u32, 0xFFFFFFFCu32]
+    for i in 0u32..16u32 {
+        a.arm.cpsr = 0x200000D3u32
+        a.arm.r[2] = 77u32
+        execute_arm(mut a, 0xE0102001u32 | (i << 21u32))
+        assert a.arm.r[2] == expected[i.to_u64()]
+    }
+    a.arm.r[0] = 0x7FFFFFFFu32
+    execute_arm(mut a, 0xE2900001u32)
+    assert a.arm.r[0] == 0x80000000u32 && a.arm.cpsr == 0x900000D3u32
+    execute_arm(mut a, 0xE2500001u32)
+    assert a.arm.r[0] == 0x7FFFFFFFu32 && a.arm.cpsr == 0x300000D3u32
+    a.arm.r[0] = std.u32.MAX
+    execute_arm(mut a, 0xE2B00000u32) // ADCS with carry
+    assert a.arm.r[0] == 0u32 && a.arm.cpsr == 0x600000D3u32
+    execute_arm(mut a, 0xE2500001u32)
+    execute_arm(mut a, 0xE2D00000u32) // SBCS with borrow
+    assert a.arm.r[0] == 0xFFFFFFFEu32 && a.arm.cpsr == 0xA00000D3u32
+}
+
+test "ARM7 multiply and signed and unsigned long accumulation" {
+    let a = Aica.new()
+    a.arm.r[0] = 0xFFFFFFFEu32
+    a.arm.r[1] = 3u32
+    execute_arm(mut a, 0xE0020190u32) // MUL
+    assert a.arm.r[2] == 0xFFFFFFFAu32
+    execute_arm(mut a, 0xE0232190u32) // MLA
+    assert a.arm.r[3] == 0xFFFFFFF4u32
+    execute_arm(mut a, 0xE0854190u32) // UMULL
+    assert a.arm.r[5] == 2u32 && a.arm.r[4] == 0xFFFFFFFAu32
+    execute_arm(mut a, 0xE0A54190u32) // UMLAL
+    assert a.arm.r[5] == 5u32 && a.arm.r[4] == 0xFFFFFFF4u32
+    execute_arm(mut a, 0xE0D54190u32) // SMULLS
+    assert a.arm.r[5] == std.u32.MAX && a.arm.r[4] == 0xFFFFFFFAu32
+    assert a.arm.cpsr == 0x800000D3u32
+    execute_arm(mut a, 0xE0E54190u32) // SMLAL
+    assert a.arm.r[5] == std.u32.MAX && a.arm.r[4] == 0xFFFFFFF4u32
+}
+
+test "ARM7 aligned stores, rotated loads, indexing, halfword sign extension and swap" {
+    let a = Aica.new()
+    a.arm.r[0] = 0x204000u32
+    a.arm.r[1] = 0x0180FF44u32
+    a.arm.r[2] = 1u32
+    execute_arm(mut a, 0xE7A01102u32) // STR r1,[r0,r2,LSL #2]!
+    assert a.arm.r[0] == 0x204004u32 && a.arm_load(0x4004u32, 4u32) == a.arm.r[1]
+    execute_arm(mut a, 0xE5903001u32)
+    assert a.arm.r[3] == 0x440180FFu32
+    execute_arm(mut a, 0xE1D040D1u32) // LDRSB
+    execute_arm(mut a, 0xE1D050F0u32) // LDRSH
+    execute_arm(mut a, 0xE1D060B0u32) // LDRH
+    assert a.arm.r[4] == std.u32.MAX && a.arm.r[5] == 0xFFFFFF44u32 && a.arm.r[6] == 0xFF44u32
+    execute_arm(mut a, 0xE1407092u32) // SWPB
+    assert a.arm.r[7] == 0x44u32
+    execute_arm(mut a, 0xE1008092u32) // SWP
+    assert a.arm.r[8] == 0x0180FF01u32
+    execute_arm(mut a, 0xE10060B2u32) // STRH r6,[r0,-r2] (aligned down)
+    assert a.arm_load(0x4002u32, 2u32) == 0xFF44u32
+    execute_arm(mut a, 0xE4401002u32) // STRB r1,[r0],#-2
+    execute_arm(mut a, 0xE5D09002u32)
+    assert a.arm.r[0] == 0x204002u32 && a.arm.r[9] == 0x44u32
+}
+
+test "ARM7 block transfer directions and user bank under FIQ" {
+    let a = Aica.new()
+    let starts = [0xFCu32, 0x100u32, 0xF8u32, 0x104u32]
+    for mode in 0u32..4u32 {
+        a.arm.r[0] = 0x100u32
+        a.arm.r[1] = 1u32
+        a.arm.r[3] = 3u32
+        execute_arm(mut a, 0xE820000Au32 | (mode << 23u32))
+        let at = starts[mode.to_u64()]
+        assert a.arm_load(at, 4u32) == 1u32 && a.arm_load(at + 4u32, 4u32) == 3u32
+        assert a.arm.r[0] == (if (mode & 1u32) == 0u32 { 0xF8u32 } else { 0x108u32 })
+        execute_arm(mut a, 0xE8300014u32 | ((mode ^ 3u32) << 23u32))
+        assert a.arm.r[0] == 0x100u32 && a.arm.r[2] == 1u32 && a.arm.r[4] == 3u32
+    }
+    a.arm.status(0x1Fu32)
+    a.arm.r[8] = 88u32
+    a.arm.r[13] = 130u32
+    a.arm.status(0x11u32)
+    execute_arm(mut a, 0xE8C02100u32) // STMIA r0,{r8,r13}^
+    assert a.arm_load(256u32, 4u32) == 88u32 && a.arm_load(260u32, 4u32) == 130u32
+    a.arm_store(256u32, 4u32, 99u32)
+    execute_arm(mut a, 0xE8D02100u32)
+    assert a.arm.r[8] == 0u32 && a.arm.r[13] == 0u32
+    a.arm.spsr = 0x10u32
+    execute_arm(mut a, 0xE8D08000u32) // LDMIA r0,{pc}^
+    assert a.arm.cpsr == 0x10u32 && a.arm.r[15] == 96u32 && a.arm.r[8] == 99u32
+}
+
+test "ARM7 B BL BX, SWI, masked PSR writes and exception return" {
+    let a = Aica.new()
+    execute_arm(mut a, 0xEB000002u32)
+    assert a.arm.r[14] == 4u32 && a.arm.r[15] == 16u32
+    execute_arm(mut a, 0xE12FFF1Eu32)
+    assert a.arm.r[15] == 4u32
+    execute_arm(mut a, 0xEAFFFFFDu32)
+    assert a.arm.r[15] == 0u32
+    a.arm.r[0] = 0xAABBCCDDu32
+    execute_arm(mut a, 0xE166F000u32) // MSR SPSR_xs,r0
+    execute_arm(mut a, 0xE14F1000u32)
+    assert a.arm.r[1] == 0x00BBCC00u32
+    execute_arm(mut a, 0xE328F102u32) // MSR CPSR_f,#0x80000000
+    execute_arm(mut a, 0xE321F010u32) // MSR CPSR_c,#USR
+    execute_arm(mut a, 0xE10F2000u32)
+    assert a.arm.r[2] == 0x80000010u32
+    execute_arm(mut a, 0xE321F013u32)
+    assert a.arm.cpsr == 0x80000010u32
+    execute_arm(mut a, 0xEF000000u32)
+    assert a.arm.cpsr == 0x80000093u32 && a.arm.r[15] == 8u32 && a.arm.r[14] == 28u32
+    execute_arm(mut a, 0xE1B0F00Eu32)
+    assert a.arm.cpsr == 0x80000010u32 && a.arm.r[15] == 28u32
+}
+
+test "ARM7 IRQ FIQ entry, nested return and independent privileged stacks" {
+    let a = Aica.new()
+    a.arm.interrupt(.Fiq)
+    a.arm.interrupt(.Irq)
+    assert a.arm.r[15] == 0u32
+    let modes = [0x11u32, 0x12u32, 0x13u32, 0x17u32, 0x1Bu32]
+    for mode in modes {
+        a.arm.status(mode)
+        a.arm.r[13] = mode
+        a.arm.r[14] = mode + 1u32
+        a.arm.spsr = mode + 2u32
+    }
+    for mode in modes {
+        a.arm.status(mode)
+        assert a.arm.r[13] == mode && a.arm.r[14] == mode + 1u32 && a.arm.spsr == mode + 2u32
+    }
+    a.arm.status(0x10u32)
+    a.arm.r[15] = 0x100u32
+    a.arm.interrupt(.Irq)
+    assert a.arm.cpsr == 0x92u32 && a.arm.r[14] == 0x104u32 && a.arm.r[15] == 24u32
+    a.arm.interrupt(.Fiq)
+    assert a.arm.cpsr == 0xD1u32 && a.arm.r[14] == 28u32 && a.arm.r[15] == 28u32
+    execute_arm(mut a, 0xE25EF004u32)
+    assert a.arm.cpsr == 0x92u32 && a.arm.r[15] == 24u32
+    execute_arm(mut a, 0xE25EF004u32)
+    assert a.arm.cpsr == 0x10u32 && a.arm.r[15] == 0x100u32
+}
+
+test "ARM7 reset gates execution and program owns the sound mailbox" {
+    let a = Aica.new()
+    a.ram.put_u32_le(0u64, 0xE59F0008u32) // LDR r0, [pc,#8]
+    a.ram.put_u32_le(4u64, 0xE3A01000u32)
+    a.ram.put_u32_le(8u64, 0xE5C01000u32) // STRB r1,[r0]
+    a.ram.put_u32_le(12u64, 0xEAFFFFFEu32)
+    a.ram.put_u32_le(16u64, 0x13400u32)
+    a.ram.put_u32_le(0x13400u64, 0x12345601u32)
+    a.advance(5000u64)
+    assert a.arm.instructions == 0u64 && a.ram[0x13400] == 1u8
+    a.write(0x2C00u32, 0u32)
+    a.advance(5000u64)
+    assert a.arm_load(0x13400u32, 4u32) == 0x12345600u32 && !a.driver.active
+    assert a.arm.r[15] == 12u32 && a.arm.undefined == 0u64
+    a.write(0x2C00u32, 0u32)
+    assert a.arm.r[15] == 12u32
+    a.write(0x2C00u32, 1u32)
+    a.write(0x2C00u32, 0u32)
+    assert a.arm.r[15] == 0u32 && a.arm.cpsr == 0xD3u32 && a.arm.instructions == 0u64
+}
+
+test "ARM7 wave memory mirrors, register byte enables and unmapped reads" {
+    let a = Aica.new()
+    a.arm_store(0x7FFFFCu32, 4u32, 0x12345678u32)
+    assert a.arm_load(0x3FFFFFu32, 1u32) == 0x12u32
+    assert a.arm_load(0x1FFFFEu32, 2u32) == 0x1234u32
+    a.arm_store(0x800024u32, 4u32, 0x12345678u32)
+    a.arm_store(0x800025u32, 1u32, 0xA5u32)
+    a.arm_store(0x800026u32, 2u32, 0xABCDu32)
+    assert a.arm_load(0x800024u32, 4u32) == 0xABCDA578u32
+    assert a.arm_load(0x800025u32, 1u32) == 0xA5u32
+    a.arm_store(0x808000u32, 1u32, 0x99u32)
+    assert a.arm_load(0x808000u32, 1u32) == 0u32
+}
+
+test "AICA prescaled timer overflow and independent sound and Holly interrupt clears" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    provide { Audio.Live(m.rt), Bus.Live(m.rt) } {
+        bc_core.Audio.reg_write(0x2890u32, 0xFFu32)?
+        bc_core.Audio.reg_write(0x2894u32, 0x1FFu32)?
+        bc_core.Audio.reg_write(0x2898u32, 0x2FFu32)?
+        bc_core.Audio.reg_write(0x28B4u32, 0x40u32)?
+        let _ = m.rt.tick(m.ram, 4535u32)
+        assert bc_core.Audio.reg_read(0x28A0u32)? == 0u32
+        let _ = m.rt.tick(m.ram, 1u32)
+        assert bc_core.Audio.reg_read(0x28A0u32)? == 0x440u32
+        assert (bc_core.Bus.read32(SB_ISTEXT)? & 2u32) != 0u32
+        bc_core.Audio.reg_write(0x28A4u32, 0x40u32)?
+        assert bc_core.Audio.reg_read(0x28B8u32)? == 0x440u32
+        bc_core.Audio.reg_write(0x28BCu32, 0x40u32)?
+        assert (bc_core.Bus.read32(SB_ISTEXT)? & 2u32) == 0u32
+        let _ = m.rt.tick(m.ram, 4536u32)
+        assert bc_core.Audio.reg_read(0x28A0u32)? == 0x480u32
+        let _ = m.rt.tick(m.ram, 9071u32)
+        assert bc_core.Audio.reg_read(0x28A0u32)? == 0x580u32
+        assert bc_core.Audio.reg_read(0x2890u32)? == 3u32
+        assert bc_core.Audio.reg_read(0x2894u32)? == 0x101u32
+        assert bc_core.Audio.reg_read(0x2898u32)? == 0x200u32
+    }
+}
+
+test "AICA FIQ level priority, timer handler reload, clear and exception return" {
+    let a = Aica.new()
+    a.write(0x28ACu32, 0x40u32) // Timer A level 2
+    a.write(0x28B0u32, 0x20u32) // software level 4
+    a.write(0x289Cu32, 0x60u32)
+    a.write(0x2890u32, 0xFFu32)
+    a.advance(4536u64)
+    assert a.arm_load(0x802D00u32, 4u32) == 2u32
+    a.write(0x28A0u32, 0x20u32)
+    assert a.arm_load(0x8028B4u32, 1u32) == 4u32
+    a.arm_store(0x8028B4u32, 1u32, 1u32)
+    assert a.level == 0u32
+    a.write(0x28A4u32, 0x20u32)
+    assert a.level == 2u32
+    a.ram.put_u32_le(0u64, 0xE321F013u32) // MSR CPSR_c,#SVC (enable FIQ)
+    a.ram.put_u32_le(4u64, 0xEAFFFFFEu32)
+    a.ram.put_u32_le(28u64, 0xE5901000u32) // LDR r1,[r0] (L)
+    a.ram.put_u32_le(32u64, 0xE3A02040u32)
+    a.ram.put_u32_le(36u64, 0xE5802004u32) // STR r2,[r0,#4] (M)
+    a.ram.put_u32_le(40u64, 0xE5832000u32) // SCIRE
+    a.ram.put_u32_le(44u64, 0xE3A020D4u32)
+    a.ram.put_u32_le(48u64, 0xE5842000u32) // TIMA
+    a.ram.put_u32_le(52u64, 0xE25EF004u32)
+    a.write(0x2C00u32, 0u32)
+    a.arm.r[0] = 0x802D00u32
+    a.arm.r[3] = 0x8028A4u32
+    a.arm.r[4] = 0x802890u32
+    a.advance(4536u64)
+    assert a.arm.r[1] == 2u32 && a.arm.r[15] == 4u32 && a.arm.cpsr == 0x13u32
+    assert a.level == 0u32 && a.arm_load(0x802890u32, 1u32) == 0xD4u32
+}
+
+priv fn program_slot(mut a: Aica, slot: u32, format: u32, addr: u32) {
+    let base = slot * 128u32
+    a.write(base, 0x4200u32 | (format << 7u32))
+    a.write(base + 4u32, addr)
+    a.write(base + 12u32, 4u32)
+    a.write(base + 16u32, 31u32)
+    a.write(base + 20u32, 0x3C1Fu32)
+    a.write(base + 36u32, 0x0F00u32)
+}
+
+test "AICA KYONEX latches all slots, PCM16 and PCM8 with live CA and sticky LP" {
+    let a = Aica.new()
+    a.ram.put_u32_le(256u64, 0x40004000u32)
+    a.ram[512] = 0xC0u8
+    program_slot(mut a, 0u32, 0u32, 256u32)
+    program_slot(mut a, 63u32, 1u32, 512u32)
+    a.write(0x24u32, 0xF1Fu32)
+    a.write(0x1FA4u32, 0xF0Fu32)
+    a.write(0x1F88u32, 1u32)
+    a.write(0x280Cu32, 0x3F00u32)
+    assert a.active == 0u64
+    a.write(0u32, 0xC200u32)
+    assert a.active == 0x8000000000000001u64 && a.regs[0] == 0x4200u32
+    a.advance(4536u64)
+    let b = a.mix_audio_frames(1u64)
+    assert b.samples[0] > 0.45f32 && b.samples[1] < -0.45f32
+    assert a.arm_load(0x802814u32, 2u32) == 1u32
+    a.write(0u32, 0xC200u32) // already playing - no retrigger
+    a.advance(13607u64)
+    assert a.arm_load(0x802814u32, 2u32) == 1u32
+    assert a.arm_load(0x802810u32, 1u32) == 0u32
+    assert a.arm_load(0x802810u32, 2u32) == 0xC000u32
+    assert a.arm_load(0x802810u32, 2u32) == 0x4000u32
+    a.write(0x280Cu32, 0u32)
+    assert a.arm_load(0x802814u32, 4u32) == 0u32
+    assert a.arm_load(0x802811u32, 1u32) == 0xC0u32
+}
+
+test "AICA Yamaha ADPCM nibble order, clamp, skipped nibbles and loop predictor" {
+    for format in [2u32, 3u32] {
+        let a = Aica.new()
+        a.ram.put_u32_le(256u64, 0x0000F187u32)
+        program_slot(mut a, 1u32, format, 256u32)
+        a.write(0x88u32, 1u32)
+        a.write(0u32, 0x8000u32)
+        let b = a.mix_audio_frames(9u64)
+        assert b.samples[0] == 238.0f32 / 32768.0f32
+        assert b.samples[4] == 200.0f32 / 32768.0f32
+        assert b.samples[6] == 302.0f32 / 32768.0f32
+        assert b.samples[8] < 0.0f32
+        for i in 2u64..5u64 { assert b.samples[i * 2u64] == b.samples[(i + 3u64) * 2u64] }
+        a.write(0x98u32, 0x1000u32)
+        let fast = a.mix_audio_frames(3u64)
+        assert fast.samples[0] == b.samples[6] && fast.samples[2] == b.samples[8] && fast.samples[4] == b.samples[4]
+    }
+    let a = Aica.new()
+    for i in 0u64..16u64 { a.ram[i] = 0x77u8 }
+    for i in 16u64..32u64 { a.ram[i] = 0xFFu8 }
+    program_slot(mut a, 1u32, 2u32, 0u32)
+    a.write(0x8Cu32, 64u32)
+    a.write(0u32, 0x8000u32)
+    let b = a.mix_audio_frames(68u64)
+    assert b.samples[40] == 32767.0f32 / 32768.0f32 && b.samples[120] == -1.0f32
+}
+
+test "AICA envelope stages, KRS, loop link, attenuation and release" {
+    let a = Aica.new()
+    program_slot(mut a, 1u32, 0u32, 256u32)
+    a.write(0x88u32, 2u32)
+    a.write(0x90u32, 0x7DFu32) // instant attack, fastest D1R
+    a.write(0x94u32, 0x7C3Fu32) // linked, KRS off, DL=1 and RR=31
+    a.write(0x280Cu32, 0x100u32)
+    a.write(0u32, 0x8000u32)
+    a.advance(9071u64)
+    assert a.arm_load(0x802810u32, 2u32) == 0u32
+    a.advance(4536u64)
+    assert a.arm_load(0x802810u32, 2u32) == 0x2000u32
+    a.advance(40000u64)
+    let sustain = a.arm_load(0x802810u32, 2u32)
+    assert (sustain & 0x6000u32) == 0x4000u32 && (sustain & 0x1FFFu32) >= 256u32
+    a.write(0x80u32, 0x200u32)
+    a.write(0u32, 0x8000u32)
+    assert (a.arm_load(0x802810u32, 2u32) & 0x6000u32) == 0x6000u32
+    assert a.active == 2u64
+    a.advance(800000u64)
+    assert a.active == 0u64
+    for i in 0u64..4u64 { a.ram.put_u16_le(256u64 + i * 2u64, 16384u16) }
+    program_slot(mut a, 1u32, 0u32, 256u32)
+    a.write(0x90u32, 18u32)
+    a.write(0x94u32, 0x3800u32) // KRS boosts AR to instantaneous
+    a.write(0xA8u32, 0x1000u32)
+    a.write(0x2800u32, 13u32)
+    a.write(0u32, 0x8000u32)
+    let _ = a.mix_audio_frames(a.queued)
+    let value = a.mix_audio_frames(1u64).samples[0]
+    assert value > 0.124f32 && value < 0.127f32
+}
+
+test "AICA guest timing, exact Q18 pitch, 48 kHz ring wrap and linked limiter" {
+    let a = Aica.new()
+    a.ram.put_u32_le(0u64, 0xEAFFFFFEu32)
+    a.write(0x2C00u32, 0u32)
+    for j in 0u64..4u64 { a.ram.put_u16_le(256u64 + j * 2u64, 32767u16) }
+    for i in 0u32..64u32 {
+        program_slot(mut a, i, 0u32, 256u32)
+        a.write(i * 128u32 + 24u32, 0x7A00u32) // 3/4 rate
+        a.write(i * 128u32 + 36u32, 0x0F12u32)
+    }
+    a.write(0u32, 0xC200u32)
+    a.advance(3333334u64)
+    assert a.active == std.u64.MAX && a.queued == 800u64
+    assert a.arm_load(0x802814u32, 2u32) == 3u32
+    let buffer = a.mix_audio_frames(800u64)
+    assert buffer.all_finite() && buffer.sample_rate == 48000u32
+    assert buffer.samples[40] > 0.95f32 && buffer.samples[40] < 1.0f32
+    assert buffer.samples[41] > 0.49f32 && buffer.samples[41] < 0.51f32
+    let count = a.arm.instructions
+    for x in a.mix_audio_frames(64u64).samples { assert x == 0.0f32 }
+    assert count == a.arm.instructions && a.arm_load(0x802814u32, 2u32) == 3u32
+    a.advance(40000000u64)
+    assert a.queued == 8192u64
+    a.write(0x2800u32, 0u32)
+    a.advance(3333334u64)
+    let wrapped = a.mix_audio_frames(8192u64)
+    assert wrapped.samples[0] > 0.95f32 && wrapped.samples[16383] == 0.0f32
+}
+
+test "AICA uploaded ARM program plays PCM through DreamcastMachine without host stepping" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    provide { Audio.Live(m.rt) } {
+        // A tiny ARM program sets LEA, AR, direct send, SA and KYONEX.
+        let code = [
+            0xE3A00502u32, // MOV r0,#0x800000
+            0xE3A01002u32, 0xE580100Cu32,
+            0xE3A0101Fu32, 0xE5801010u32,
+            0xE3A01C0Fu32, 0xE5801024u32,
+            0xE3A01C01u32, 0xE5801004u32,
+            0xE3A01CC2u32, 0xE5801000u32,
+            0xEAFFFFFEu32
+        ]
+        for i in 0u64..code.len() { bc_core.Audio.ram_write32(i.to_u32() * 4u32, code[i])? }
+        bc_core.Audio.ram_write32(256u32, 0xC0004000u32)?
+        bc_core.Audio.reg_write(0x2C00u32, 0u32)?
+        let _ = m.rt.tick(m.ram, 3333334u32)
+        assert bc_core.Audio.reg_read(0u32)? == 0x4200u32
+        let b = m.mix_audio_frames(800u64)
+        assert b.all_finite() && b.samples[2] > 0.4f32 && b.samples[4] < -0.2f32
+        assert (bc_core.Audio.reg_read(0x2810u32)? & 0x8000u32) != 0u32
+        for x in m.mix_audio_frames(8u64).samples { assert x == 0.0f32 }
+    }
+}
+
+test "AICA split guest clocks preserve pitch, D2R termination and sample history" {
+    let full = Aica.new()
+    for i in 0u64..4u64 { full.ram.put_u16_le(256u64 + i * 2u64, (8192u64 * i).to_u16()) }
+    program_slot(mut full, 1u32, 0u32, 256u32)
+    full.write(0x90u32, 0xF81Fu32) // instant attack, DL=0 and fastest decay 2
+    full.write(0x98u32, 0x7945u32)
+    full.write(0u32, 0x8000u32)
+    let split = full.clone()
+    full.advance(3333334u64)
+    split.advance(4535u64)
+    split.advance(298708u64)
+    assert split.active == 2u64
+    split.advance(3030091u64)
+    assert full.active == 0u64 && split.active == 0u64
+    assert full.queued == 800u64 && split.queued == full.queued
+    assert full.arm_load(0x802890u32, 4u32) == split.arm_load(0x802890u32, 4u32)
+    let x = full.mix_audio_frames(800u64)
+    let y = split.mix_audio_frames(800u64)
+    for i in 0u64..1600u64 { assert x.samples[i] == y.samples[i] }
+    assert x.samples[4] > 0.1f32 && x.samples[1599] == 0.0f32
+}

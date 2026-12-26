@@ -10,7 +10,10 @@ priv struct Decoder {
 priv struct Voice {
     playing: bool = false
     index: u32 = 0u32
-    phase: f32 = 0.0f32
+    phase: u32 = 0u32
+    looped: bool = false
+    stage: u32 = 3u32
+    eg: f32 = 1023.0f32
     decoder: Decoder = Decoder {}
     restart: Decoder = Decoder {}
     decoded: bool = false
@@ -18,33 +21,106 @@ priv struct Voice {
 
 pub struct Aica {
     pub ram: Vec<u8>
+    arm: Arm7 = Arm7 {}
+    sample_phase: u64 = 0u64
+    dividers: [u32; 3] = [0u32; 3]
+    level: u32 = 0u32
     driver: SoundDriver = SoundDriver {}
     regs: Vec<u32>
     voices: Vec<Voice>
+    active: u64 = 0u64
+    ring: Vec<f32>
+    head: u64 = 0u64
+    queued: u64 = 0u64
+    last_l: f32 = 0.0f32
+    last_r: f32 = 0.0f32
+    resample: u32 = 147u32
+    direct: (f32, f32)
+    direct_phase: u32 = 160u32
 }
 
 pub fn Aica.new() -> Aica {
-    Aica {
+    let a = Aica {
         ram: std.Vec.filled(2097152u64, 0u8),
         regs: std.Vec.filled(16384u64, 0u32),
+        direct: (0.0f32, 0.0f32),
+        ring: std.Vec.filled(RING_FRAMES * 2u64, 0.0f32),
         voices: std.Vec.filled(64u64, Voice {})
     }
+    a.regs[0xB00] = 1u32
+    a.regs[0xA00] = 15u32
+    a
 }
 
 fn Aica.write(mut a: Aica, offset: u32, val: u32) {
-    let word = ((offset & 65535u32) >> 2u32).to_u64()
+    a.write_register(offset, val, 0xFFFF_FFFFu32, false)
+}
+
+fn Aica.read_register(mut a: Aica, offset: u32, mask: u32, arm: bool) -> u32 {
+    let reg = offset & 0xFFFCu32
     let shift = (offset & 3u32) * 8u32
-    let low = (1u32 << shift) - 1u32
-    if word == 0xB00u64 && shift == 0u32 && ((a.regs[word] ^ val) & 1u32) != 0u32 {
-        a.arm_reset((val & 1u32) != 0u32)
+    let val = a.regs[(reg >> 2u32).to_u64()]
+    if reg == 0x2810u32 || reg == 0x2814u32 {
+        let i = ((a.regs[0xA03] >> 8u32) & 63u32).to_u64()
+        let v = a.voices[i]
+        if reg == 0x2814u32 { val = v.index & 65535u32 }
+        else {
+            val = (v.stage << 13u32) | (v.eg.to_u32() << 3u32)
+            if v.looped { val = val | 0x8000u32 }
+            if ((mask << shift) & 0x8000u32) != 0u32 { a.voices[i].looped = false }
+        }
     }
-    a.regs[word] = (a.regs[word] & low) | (val << shift)
+    if reg == 0x2D00u32 || (arm && reg == 0x28B4u32 && a.level != 0u32) { val = a.level }
+    if reg == 0x2808u32 { val = val | 0x900u32 } // MIDI input and output empty
+    (val >> shift) & mask
+}
+
+fn Aica.write_register(mut a: Aica, offset: u32, val: u32, mask: u32, arm: bool) {
+    let reg = offset & 0xFFFCu32
+    let word = (reg >> 2u32).to_u64()
+    let shift = (offset & 3u32) * 8u32
+    let old = a.regs[word]
+    let bits = (val & mask) << shift
+    let data = (old & ((mask << shift) ^ 0xFFFF_FFFFu32)) | bits
+    if reg == 0x2C00u32 && ((old ^ data) & 1u32) != 0u32 {
+        a.driver = SoundDriver {}
+        if (data & 1u32) == 0u32 { a.arm = Arm7 {} }
+    }
+    // L/M are at 2D00/2D04. Also accept the ARM-side INTCLR alias
+    // while an interrupt is active. SH-4 accesses to 28B4 always see MCIEB.
+    if reg == 0x2D04u32 || (arm && reg == 0x28B4u32 && a.level != 0u32) {
+        a.level = 0u32
+        return
+    }
+    if reg >= 0x2890u32 && reg <= 0x2898u32 {
+        a.dividers[word - TIMA] = 0u32
+    }
+    if reg == 0x28A4u32 || reg == 0x28BCu32 {
+        a.regs[word - 1u64] = a.regs[word - 1u64] & (bits ^ 0xFFFF_FFFFu32)
+    } else if reg == 0x28A0u32 || reg == 0x28B8u32 {
+        a.regs[word] = old | (bits & 32u32)
+    } else { a.regs[word] = data }
+    if reg >= 0x289Cu32 && reg <= 0x28B0u32 { a.update_level() }
     // KYONEX latches KYONB on *all* 64 slots in one write.
     if word >= 2048u64 || word % 32u64 != 0u64 || (a.regs[word] & 0x8000u32) == 0u32 { return }
     a.regs[word] = a.regs[word] & 0xFFFF_7FFFu32
+    a.direct_phase = 160u32
     for i in 0u64..64u64 {
         let on = (a.regs[i * 32u64] & 0x4000u32) != 0u32
-        if a.voices[i].playing != on { a.voices[i] = Voice { playing: on } }
+        // Some SH-4-only clients leave both envelope words untouched.
+        let direct = (a.regs[0xB00] & 1u32) != 0u32 &&
+            a.regs[i * 32u64 + 4u64] == 0u32 && a.regs[i * 32u64 + 5u64] == 0u32
+        if on && a.voices[i].stage == 3u32 {
+            a.voices[i] = if direct { Voice { playing: true, stage: 2u32, eg: 0.0f32 } }
+                else { Voice { playing: true, stage: 0u32 } }
+            a.active = a.active | (1u64 << i)
+        } else if !on && a.voices[i].playing {
+            a.voices[i].stage = 3u32
+            if direct {
+                a.voices[i].stop()
+                a.active = a.active & ((1u64 << i) ^ std.u64.MAX)
+            }
+        }
     }
 }
 
@@ -80,47 +156,178 @@ priv fn Voice.sample(mut v: Voice, ram: [u8], base: u32, format: u32) -> f32 {
     v.decoder.sample.to_f32() / 32768.0f32
 }
 
-priv fn mix_voice(mut v: Voice, regs: [u32], ram: [u8], mut out: [f32]) {
+// AEG transition times in ms from the AICA sound-block manual. Rates 0
+// and 1 hold, rates 62 and 63 have instantaneous attack.
+priv const ATTACK_MS: [f32; 64] = [
+    0.0f32, 0.0f32, 8100.0f32, 6900.0f32, 6000.0f32, 4800.0f32, 4000.0f32, 3400.0f32,
+    3000.0f32, 2400.0f32, 2000.0f32, 1700.0f32, 1500.0f32, 1200.0f32, 1000.0f32, 860.0f32,
+    760.0f32, 600.0f32, 500.0f32, 430.0f32, 380.0f32, 300.0f32, 250.0f32, 220.0f32,
+    190.0f32, 150.0f32, 130.0f32, 110.0f32, 95.0f32, 76.0f32, 63.0f32, 55.0f32,
+    47.0f32, 38.0f32, 31.0f32, 27.0f32, 24.0f32, 19.0f32, 15.0f32, 13.0f32,
+    12.0f32, 9.4f32, 7.9f32, 6.8f32, 6.0f32, 4.7f32, 3.8f32, 3.4f32,
+    3.0f32, 2.4f32, 2.0f32, 1.8f32, 1.6f32, 1.3f32, 1.1f32, 0.93f32,
+    0.85f32, 0.65f32, 0.53f32, 0.44f32, 0.40f32, 0.35f32, 0.0f32, 0.0f32
+]
+priv const DECAY_MS: [f32; 64] = [
+    0.0f32, 0.0f32, 118200.0f32, 101300.0f32, 88600.0f32, 70900.0f32, 59100.0f32, 50700.0f32,
+    44300.0f32, 35500.0f32, 29600.0f32, 25300.0f32, 22200.0f32, 17700.0f32, 14800.0f32, 12700.0f32,
+    11100.0f32, 8900.0f32, 7400.0f32, 6300.0f32, 5500.0f32, 4400.0f32, 3700.0f32, 3200.0f32,
+    2800.0f32, 2200.0f32, 1800.0f32, 1600.0f32, 1400.0f32, 1100.0f32, 920.0f32, 790.0f32,
+    690.0f32, 550.0f32, 460.0f32, 390.0f32, 340.0f32, 270.0f32, 230.0f32, 200.0f32,
+    170.0f32, 140.0f32, 110.0f32, 98.0f32, 85.0f32, 68.0f32, 57.0f32, 49.0f32,
+    43.0f32, 34.0f32, 28.0f32, 25.0f32, 22.0f32, 18.0f32, 14.0f32, 12.0f32,
+    11.0f32, 8.5f32, 7.1f32, 6.1f32, 5.4f32, 4.3f32, 3.6f32, 3.1f32
+]
+
+priv fn effective_rate(rate: u32, krs: u32, pitch: u32) -> u64 {
+    let r = (rate & 31u32).to_i32() * 2i32
+    if krs != 15u32 {
+        let oct = (((pitch >> 11u32) & 15u32) ^ 8u32).to_i32() - 8i32
+        r = r + (krs.to_i32() + oct) * 2i32 + ((pitch >> 9u32) & 1u32).to_i32()
+    }
+    std.num.clamp(r, 0i32, 63i32).to_u64()
+}
+
+priv fn Voice.envelope(mut v: Voice, regs: [u32]) {
+    let rates = regs[4]
+    let control = regs[5]
+    let krs = (control >> 10u32) & 15u32
+    if v.stage == 0u32 {
+        let ar = effective_rate(rates, krs, regs[6])
+        if ar >= 62u64 { v.eg = 0.0f32 }
+        else if ar >= 2u64 {
+            // A curved attack in attenuation space, reaching full scale at
+            // the tabulated time. Decay and release have constant dB slopes.
+            let t = 1.0f32 / (44.1f32 * ATTACK_MS[ar])
+            v.eg = std.f32.max(0.0f32, v.eg - (v.eg + 1.0f32) * 6.931472f32 * t)
+        }
+        let linked = (control & 0x4000u32) != 0u32
+        if (!linked && v.eg == 0.0f32) || (linked && v.index >= (regs[2] & 65535u32)) { v.stage = 1u32 }
+        return
+    }
+    let raw = match v.stage {
+        1u32 => rates >> 6u32
+        2u32 => rates >> 11u32
+        _ => control
+    }
+    let rate = effective_rate(raw, krs, regs[6])
+    if rate >= 2u64 { v.eg = v.eg + 1024.0f32 / (44.1f32 * DECAY_MS[rate]) }
+    if v.stage == 1u32 && v.eg >= (control & 0x3E0u32).to_f32() { v.stage = 2u32 }
+    if v.eg >= 1024.0f32 { v.stop() }
+}
+
+priv fn Voice.stop(mut v: Voice) {
+    v.playing = false
+    v.stage = 3u32
+    v.eg = 1023.0f32
+}
+
+priv fn Voice.tick(mut v: Voice, regs: [u32], ram: [u8]) -> f32 {
     let base = ((regs[0] & 31u32) << 16u32) | (regs[1] & 65535u32)
     let format = (regs[0] >> 7u32) & 3u32
     let start = regs[2] & 65535u32
     let end = regs[3] & 65535u32
     let looping = (regs[0] & 512u32) != 0u32 && start < end
-    let oct = (((regs[6] >> 11u32) & 15u32) ^ 8u32).to_f32() - 8.0f32
-    let rate = 0.91875f32 * std.f32.exp2(oct) * (1.0f32 + (regs[6] & 1023u32).to_f32() / 1024.0f32)
-    let level = ((regs[9] >> 8u32) & 15u32).to_f32()
-    let tl = ((regs[10] >> 8u32) & 255u32).to_f32()
-    let gain = if level == 0.0f32 { 0.0f32 } else { std.f32.exp2((level - 15.0f32) * 0.5f32 - tl / 16.0f32) }
-    let pan = regs[9] & 15u32
-    let atten = if pan == 15u32 { 0.0f32 } else { std.f32.exp2(-0.5f32 * pan.to_f32()) }
-    let left = if (regs[9] & 16u32) == 0u32 { gain * atten } else { gain }
-    let right = if (regs[9] & 16u32) != 0u32 { gain * atten } else { gain }
-    for frame in 0u64..(out.len() / 2u64) {
-        if v.index >= end {
-            v.playing = false
-            break
+    if v.index >= end {
+        v.stop()
+        return 0.0f32
+    }
+    v.envelope(regs)
+    if !v.playing { return 0.0f32 }
+    let gain = std.f32.exp2(-v.eg * 0.01557154f32)
+    let sample = v.sample(ram, base, format)
+    if v.phase != 0u32 && (v.index + 1u32 < end || looping) {
+        // Look ahead without consuming the next ADPCM nibble.
+        let peek = v
+        peek.index = peek.index + 1u32
+        peek.decoded = false
+        if peek.index == end {
+            peek.index = start
+            peek.decoder = peek.restart
         }
-        let sample = v.sample(ram, base, format)
-        out[frame * 2u64] = out[frame * 2u64] + sample * left
-        out[frame * 2u64 + 1u64] = out[frame * 2u64 + 1u64] + sample * right
-        v.phase = v.phase + rate
-        while v.phase >= 1.0f32 {
-            v.phase = v.phase - 1.0f32
-            v.index = v.index + 1u32
-            v.decoded = false
-            if v.index == start { v.restart = v.decoder }
-            if v.index >= end {
-                if !looping {
-                    v.playing = false
-                    return
-                }
-                v.index = start
-                if format == 2u32 { v.decoder = v.restart }
+        let next = peek.sample(ram, base, format)
+        sample = sample + (next - sample) * (v.phase.to_f32() / 262144.0f32)
+    }
+    // Q18 represents all combinations of signed OCT and FNS exactly.
+    let shift = ((regs[6] >> 11u32) & 15u32) ^ 8u32
+    v.phase = v.phase + ((1024u32 + (regs[6] & 1023u32)) << shift)
+    while v.phase >= 262144u32 {
+        v.phase = v.phase - 262144u32
+        v.index = v.index + 1u32
+        v.decoded = false
+        if v.index == start { v.restart = v.decoder }
+        if v.index >= end {
+            v.looped = true
+            if !looping {
+                v.stop()
+                break
             }
-            // Decode skipped nibbles when the pitch advances multiple samples.
-            if format >= 2u32 && v.phase >= 1.0f32 { let _ = v.sample(ram, base, format) }
+            v.index = start
+            v.decoder = v.restart
+        }
+        if format >= 2u32 && v.phase >= 262144u32 { let _ = v.sample(ram, base, format) }
+    }
+    sample * gain
+}
+
+// A level of zero disconnects the bus. Other levels are 3 dB apart.
+// TL and EG use 0.375 dB and 0.09375 dB steps respectively.
+priv fn send_gain(level: u32) -> f32 {
+    if level == 0u32 { 0.0f32 } else { std.f32.exp2((level.to_f32() - 15.0f32) * 0.4982892f32) }
+}
+
+priv fn Aica.render_tick(mut a: Aica) -> (f32, f32) {
+    let left = 0.0f32
+    let right = 0.0f32
+    let slots = a.active
+    while slots != 0u64 {
+        let i = slots.trailing_zeros()
+        slots = slots & (slots - 1u64)
+        let base = i * 32u64
+        let pan = a.regs[base + 9u64]
+        let tl = (a.regs[base + 10u64] >> 8u32) & 255u32
+        let sample = a.voices[i].tick(a.regs[base..base + 32u64], a.ram)
+        let gain = send_gain((pan >> 8u32) & 15u32)
+        let atten = send_gain(15u32 - (pan & 15u32))
+        let value = sample * gain * std.f32.exp2(-tl.to_f32() * 0.06228615f32)
+        left = left + if (pan & 16u32) == 0u32 { value * atten } else { value }
+        right = right + if (pan & 16u32) != 0u32 { value * atten } else { value }
+        if !a.voices[i].playing {
+            a.active = a.active ^ (1u64 << i)
+            a.regs[base] = a.regs[base] & 0xFFFF_BFFFu32
         }
     }
+    let master = send_gain(a.regs[0xA00] & 15u32)
+    (left * master, right * master)
+}
+
+priv const RING_FRAMES: u64 = 8192u64
+
+priv fn Aica.enqueue(mut a: Aica, left: f32, right: f32) {
+    let at = (a.head + a.queued) % RING_FRAMES
+    a.ring[2u64 * at] = left
+    a.ring[2u64 * at + 1u64] = right
+    if a.queued == RING_FRAMES { a.head = (a.head + 1u64) % RING_FRAMES }
+    else { a.queued = a.queued + 1u64 }
+}
+
+priv fn Aica.publish(mut a: Aica) {
+    let mix = a.render_tick()
+    // Stereo-linked soft knee leaves quiet signals and the pan ratio intact.
+    let peak = std.f32.max(std.f32.abs(mix.0), std.f32.abs(mix.1))
+    let scale = if peak <= 0.8f32 { 1.0f32 } else { (1.0f32 - 0.04f32 / (peak - 0.6f32)) / peak }
+    let left = mix.0 * scale
+    let right = mix.1 * scale
+    // Exact 160/147 conversion. Interpolate over the just-finished source
+    // interval, carrying both history and phase across all guest slices.
+    while a.resample <= 160u32 {
+        let t = a.resample.to_f32() / 160.0f32
+        a.enqueue(a.last_l + (left - a.last_l) * t, a.last_r + (right - a.last_r) * t)
+        a.resample = a.resample + 147u32
+    }
+    a.resample = a.resample - 160u32
+    a.last_l = left
+    a.last_r = right
 }
 
 // One call mixes at most a minute. A host catching up on wall-clock time
@@ -129,28 +336,43 @@ pub const MAX_MIX_FRAMES: u64 = 2_880_000u64
 
 pub fn Aica.mix_audio_frames(mut a: Aica, frames: u64) -> audio.Buffer {
     let buf = audio.Buffer.silent(audio.SR, std.num.min(frames, MAX_MIX_FRAMES))
-    for i in 0u64..64u64 {
-        if !a.voices[i].playing { continue }
-        let base = i * 32u64
-        mix_voice(mut a.voices[i], a.regs[base..base + 32u64], a.ram, mut buf.samples)
-        if !a.voices[i].playing { a.regs[base] = a.regs[base] & 0xFFFF_BFFFu32 }
+    for i in 0u64..buf.frames() {
+        if a.queued != 0u64 {
+            buf.samples[2u64 * i] = a.ring[2u64 * a.head]
+            buf.samples[2u64 * i + 1u64] = a.ring[2u64 * a.head + 1u64]
+            a.head = (a.head + 1u64) % RING_FRAMES
+            a.queued = a.queued - 1u64
+        } else {
+            // Bare register-driven clients can play without running a CPU.
+            // Never advance an uploaded program or its voices on host time.
+            if (a.regs[0xB00] & 1u32) == 0u32 { break }
+            if a.direct_phase >= 160u32 {
+                if a.active == 0u64 { break }
+                a.direct = a.render_tick()
+                a.direct_phase = a.direct_phase - 160u32
+            }
+            buf.samples[2u64 * i] = std.f32.clamp(a.direct.0, -1.0f32, 1.0f32)
+            buf.samples[2u64 * i + 1u64] = std.f32.clamp(a.direct.1, -1.0f32, 1.0f32)
+            a.direct_phase = a.direct_phase + 147u32
+        }
     }
-    for x in mut buf.samples { x = std.f32.clamp(x, -1.0f32, 1.0f32) }
     buf
 }
 
 pub layer Audio.Live(rt: view Runtime): bc_core.Audio {
     fn reg_read(offset: u32) -> u32 {
         rt.access({ mut s =>
-            let val = s.aica.regs[((offset & 65535u32) >> 2u32).to_u64()]
+            let val = s.aica.read_register(offset, 0xFFFF_FFFFu32, false)
             s.log("ar", offset, val)
             val
         })
     }
     fn reg_write(offset: u32, val: u32) {
+        rt.invalidate()
         rt.access({ mut s =>
             s.log("aw", offset, val)
             s.aica.write(offset, val)
+            s.sound_irq()
         })
     }
     fn ram_read32(offset: u32) -> u32 {
@@ -158,5 +380,65 @@ pub layer Audio.Live(rt: view Runtime): bc_core.Audio {
     }
     fn ram_write32(offset: u32, val: u32) {
         rt.access({ mut s => std.bytes.store_u32_le_slice(mut s.aica.ram, (offset & 0x1F_FFFCu32).to_u64(), val) })
+    }
+}
+
+// Indices into the 32-bit register file.
+priv const TIMA: u64 = 0xA24u64
+priv const SCIEB: u64 = 0xA27u64
+priv const SCIPD: u64 = 0xA28u64
+priv const SCILV: u64 = 0xA2Au64
+priv const MCIEB: u64 = 0xA2Du64
+priv const MCIPD: u64 = 0xA2Eu64
+
+priv fn Aica.update_level(mut a: Aica) {
+    let pending = a.regs[SCIEB] & a.regs[SCIPD] & 0x7FFu32
+    a.level = 0u32
+    while pending != 0u32 {
+        // Sources 7 through 10 share a single priority field.
+        let source = 1u32 << std.num.min(7u32, pending.trailing_zeros())
+        let level = 0u32
+        for i in 0u64..3u64 {
+            if (a.regs[SCILV + i] & source) != 0u32 { level = level | (1u32 << i.to_u32()) }
+        }
+        a.level = std.num.max(a.level, level)
+        pending = pending & (pending - 1u32)
+    }
+}
+
+priv fn Aica.clock_timers(mut a: Aica) {
+    let events = 0x400u32
+    for i in 0u64..3u64 {
+        let timer = a.regs[TIMA + i]
+        a.dividers[i] = a.dividers[i] + 1u32
+        if a.dividers[i] >= (1u32 << ((timer >> 8u32) & 7u32)) {
+            a.dividers[i] = 0u32
+            let count = ((timer & 255u32) + 1u32) & 255u32
+            a.regs[TIMA + i] = (timer & 0x700u32) | count
+            if count == 0u32 { events = events | (64u32 << i.to_u32()) }
+        }
+    }
+    a.regs[SCIPD] = a.regs[SCIPD] | events
+    a.regs[MCIPD] = a.regs[MCIPD] | events
+    if (a.regs[SCIPD] & a.regs[SCIEB]) != 0u32 { a.update_level() }
+}
+
+fn Aica.main_interrupt(a: Aica) -> bool { (a.regs[MCIPD] & a.regs[MCIEB]) != 0u32 }
+fn Aica.can_interrupt(a: Aica) -> bool { (a.regs[MCIEB] & 0x5E0u32) != 0u32 }
+
+fn Aica.advance(mut a: Aica, cycles: u64) {
+    if a.driver.active { a.driver.advance(mut a.ram, cycles) }
+    a.sample_phase = a.sample_phase + cycles * 44100u64
+    while a.sample_phase >= CPU_HZ {
+        a.sample_phase = a.sample_phase - CPU_HZ
+        a.publish()
+        a.clock_timers()
+        if (a.regs[0xB00] & 1u32) == 0u32 {
+            // Approximate effective throughput with wave RAM contention.
+            for _ in 0u32..68u32 {
+                if a.level != 0u32 { a.arm.interrupt(.Fiq) }
+                a.arm_step()
+            }
+        }
     }
 }
