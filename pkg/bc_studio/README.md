@@ -64,7 +64,8 @@ to return. You can also use `--theater` with `--headless-render`.
 Choose **Trace & Re-lift** after a game has unpacked its code. Studio traces
 eight frames on a copy of the guest and collects direct and indirect call
 targets and possible tail calls. For discs, it also samples up to 40 boot
-frames to find early loader transfers. Repeated traces accumulate targets
+frames to find early loader transfers. A faulted guest is lifted from the
+targets already known. Repeated traces accumulate targets
 until you open another guest. Studio rebuilds the coverage map, function
 list and split view from the current RAM without advancing the live guest.
 
@@ -73,7 +74,8 @@ through that row on either CPU or Metal. The step buttons move by one or
 ten draws. **All** restores the whole frame. The texture list always covers
 the entire frame, even while scrubbing. Select a texture to see its decoded
 base level. Stepping a frame refreshes the inspector when new video arrives.
-**Code** restores full rendering and stays paused. Play leaves the inspector.
+**Code** restores full rendering and stays paused. Play and Theater leave
+the inspector.
 
 ## Rendering and saves
 
@@ -82,8 +84,10 @@ the active renderer. Choose CPU or Metal in the right rail, or start with
 `--cpu-render`. Direct framebuffer display uses the runtime's scanout pixels.
 Studio switches to software rendering if Metal is unavailable.
 
-Metal samples the guest's mip levels with the per-draw LOD bias and shades
-bump textures using the polygon's offset color. In autosort mode, Metal
+Metal picks one mip level per pixel from the texel footprint and the
+per-draw adjustment. The two trilinear passes carry their own weights, so
+their sum blends adjacent levels. Bump textures are shaded using the
+polygon's offset color. In autosort mode, Metal
 sorts translucent fragments by reciprocal W at each pixel, preserving scene
 order for equal depths. It keeps two layers in tile memory and spills up to
 16 layers total per pixel into a pool capped at 128 MiB. Overflow replays
@@ -126,7 +130,8 @@ compressed snapshots every 15 guest frames, switching to 30 when saving
 takes longer than 5 ms. It retains up to 120 snapshots (about 30 seconds
 at 60 FPS with the default interval) within a 128 MiB memory budget.
 Large snapshots shorten the history. Rewind silences audio and keeps the
-live VMU. Reset, opening another game and loading a slot clear the history.
+live VMU and the current display settings. It also works while paused and
+after a fault. Reset, opening another game and loading a slot clear the history.
 
 ## Sound
 

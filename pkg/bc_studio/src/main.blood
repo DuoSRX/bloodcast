@@ -235,6 +235,8 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
             if state.controls.open { shell.every("controls", std.time.nanos(33333333u64), Msg.Tick) }
             else if state.rewind.held() { shell.every("rewind", std.time.nanos(66666667u64), Msg.RewindTick) }
             else if state.playing { shell.every("frame", std.time.nanos(1000000000u64 / hz), Msg.Tick) }
+            // A paused guest does not read the pad, but its rewind button works.
+            else if state.pad_rewinds() { shell.every("pad", std.time.nanos(33333333u64), Msg.Tick) }
             shell.on_change({ info => Msg.Resized(info.w, info.h) })
             if state.notice is .Some(_) { shell.every("notice ${state.notices}", std.time.seconds(5i64), Msg.DismissNotice) }
         },

@@ -56,17 +56,23 @@ priv fn read_preview(path: str) -> Option<image.Image> needs { std.sys.Fs } {
     .Some(move pic)
 }
 
-// Metal presents an external texture and can leave no CPU pixels. Only on
-// an explicit save, render the same guest frame without the display CRT pass.
-priv fn StudioState.save_preview(mut s: StudioState, m: bc_runtime.DreamcastMachine, path: str) -> image.Image
+// Metal presents an external texture and can leave no CPU pixels, and the
+// inspector may show a draw prefix. Only on an explicit save, render the same
+// guest frame whole and without the display CRT pass. The picture ends up
+// 128 pixels wide, so 1x is plenty. At 4x this would stall the game.
+priv fn StudioState.save_preview(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, path: str) -> image.Image
     needs { std.sys.Fs } fails { image.Error, std.sys.IoError }
 {
+    let redraw = s.metal || s.debug.max_calls.is_some()
+    let chosen = m.enhancements
+    if redraw { m.enhancements.res_scale = 1u8 }
     let size = bc_runtime.frame_size(m.enhancements)
-    let pixels = if s.metal { m.framebuffer_rgba() } else { std.mem.replace(mut s.viewport.rgba, []) }
+    let pixels = if redraw { m.framebuffer_rgba() } else { std.mem.replace(mut s.viewport.rgba, []) }
     let source = image.Image { w: size.width, h: size.height, pixels: move pixels }
     let h = (128u32 * source.h + source.w / 2u32) / source.w
     let result = try image.resize(source, 128u32, h)
-    if !s.metal { s.viewport.rgba = move source.pixels }
+    m.enhancements = chosen
+    if !redraw { s.viewport.rgba = move source.pixels }
     let pic = match move result { .Ok(pic) => move pic, .Err(err) => fail err }
     std.sys.Fs.write_atomic(path, image.png_encode(pic)?)?
     move pic
@@ -106,7 +112,7 @@ fn StudioState.refresh_slots(mut s: StudioState) needs { std.sys.Fs } {
     }
 }
 
-fn StudioState.quick_save(mut s: StudioState, m: bc_runtime.DreamcastMachine) needs { std.sys.Fs } {
+fn StudioState.quick_save(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) needs { std.sys.Fs } {
     let path = slot_path(s.program.image.name, s.save_slot)
     try {
         std.sys.Fs.make_dir_all("saves")?
@@ -117,7 +123,7 @@ fn StudioState.quick_save(mut s: StudioState, m: bc_runtime.DreamcastMachine) ne
         let png = preview_path(s.program.image.name, s.save_slot)
         s.previews[i].changed = true
         s.previews[i].picture = .None
-        let preview: Option<image.Image> = try s.save_preview(m, png)
+        let preview: Option<image.Image> = try s.save_preview(mut m, png)
         let .Some(pic) = move preview else {
             // A stale picture would claim the wrong moment after a re-save.
             let removed = try {

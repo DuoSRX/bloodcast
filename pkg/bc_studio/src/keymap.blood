@@ -216,6 +216,8 @@ fn KeyMap.map_pad(map: KeyMap, raw: bc_core.PadState) -> bc_core.PadState {
     pad
 }
 
+fn StudioState.pad_rewinds(s: StudioState) -> bool { s.gamepad_count > 0u32 && s.keymap.pad[REWIND_ROW] != REWIND_ROW }
+
 // Listen for a fresh edge so a held button cannot fill successive rows.
 // Preserve full trigger precision when routing a trigger to another trigger.
 fn StudioState.poll_pad(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, next: Option<bc_core.PadState>) needs { std.sys.Fs } {

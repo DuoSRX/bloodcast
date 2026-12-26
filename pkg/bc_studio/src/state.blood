@@ -493,6 +493,8 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
         }
         .SetSlot(slot) => if slot >= 1u8 && slot <= 5u8 { s.save_slot = slot }
         .ToggleTheater => {
+            // The inspector stays behind, and so would its partial frame.
+            s.set_debug(m, false)
             s.theater = !s.theater
             s.hover = .None
         }
@@ -512,7 +514,7 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
             s.cut_sound()
             if s.fault is .None { s.advance(mut m, 1u64) }
         }
-        .QuickSave => s.quick_save(m)
+        .QuickSave => s.quick_save(mut m)
         .QuickLoad => s.quick_load(mut m)
         .ToggleFullscreen => {} // The window shell owns AppKit.
         .SetCrt(on) => if s.crt != on {
@@ -612,10 +614,12 @@ fn StudioState.relift(mut s: StudioState, m: bc_runtime.DreamcastMachine) needs 
         s.notify(.Failure, if err is .DiscMismatch { "The disc changed since opening" } else { "Could not snapshot the current guest for tracing" })
         return
     } }
-    let seeds = bc_cli.trace_disc_calls(mut sample, 8u64, .None, 16384u64) catch { trap => {
-        s.notify(.Failure, trap_text(trap))
-        return
-    } }
+    // A guest that faulted, or is about to, keeps the targets found so far.
+    let seeds: Vec<u32> = []
+    for _ in 0u64..8u64 {
+        let found: Option<Vec<u32>> = try bc_cli.trace_disc_calls(mut sample, 1u64, .None, 16384u64)
+        if found is .Some(calls) { seeds.append_copy(calls) } else { break }
+    }
     // A packed executable may have erased its boot code by now. Include
     // early loader transfers once, so the current menu is not the only root.
     let boot_frames = 40u64
@@ -639,7 +643,7 @@ fn StudioState.relift(mut s: StudioState, m: bc_runtime.DreamcastMachine) needs 
         return
     } }
     if graph.functions.is_empty() {
-        s.notify(.Failure, ExportError.NoFunctions.text())
+        s.notify(.Failure, "No functions found in live RAM")
         return
     }
     let pc = if s.selected < s.program.graph.functions.len() { s.program.graph.functions[s.selected].entry_pc } else { m.cpu.pc }

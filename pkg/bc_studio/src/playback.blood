@@ -30,11 +30,12 @@ fn Pace.due(mut p: Pace, now: u64, hz: u64, speed: u8 = 1u8) -> u64 {
     std.num.min(frames, MAX_CATCH_UP * speed.to_u64())
 }
 
-/// The largest whole-point picture of this shape that fits the stage.
+/// The largest whole-point picture of this shape that fits the stage. A
+/// sliver thinner than a point gives up its shape rather than leave the stage.
 fn fit_picture(w: f32, h: f32, size: bc_runtime.FrameSize) -> ui.Size {
     let ratio = size.height.to_f32() / size.width.to_f32()
     let fit = std.f32.max(std.f32.min(w, h / ratio), 1.0f32)
-    ui.Size { w: std.f32.max(std.f32.round(fit), 1.0f32), h: std.f32.max(std.f32.round(fit * ratio), 1.0f32) }
+    ui.Size { w: std.f32.max(std.f32.round(fit), 1.0f32), h: std.f32.max(std.f32.round(std.f32.min(fit * ratio, h)), 1.0f32) }
 }
 
 /// Centers the picture on whole points. A half point would blend every pair of

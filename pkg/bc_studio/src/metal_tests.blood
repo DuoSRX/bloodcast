@@ -573,3 +573,130 @@ test "Metal samples every uploaded mip level with D adjustment and reuses the ch
         }
     }
 }
+
+test "Metal bump angles close the circle like the CPU for every S, R and Q extreme" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let pixels: Vec<u8> = []
+        provide { bc_runtime.Pvr.Live(m.rt) } {
+            // K1 lifts the cosine off its clamp so both signs are visible.
+            for sr in [0x00FFu32, 0x0000u32, 0x00C0u32, 0x80FEu32, 0xC3FFu32, 0xFFFFu32] {
+                for i in 0u32..32u32 { bc_core.Pvr.vram_write32(i * 4u32, sr | (sr << 16u32))? }
+                for q in [0u32, 0x3Fu32, 0xC0u32, 0xFFu32] {
+                    surface(0x0200_000Eu32, 0xC000_0000u32, 0x9490_0040u32, 0xFFFF_FFFFu32,
+                        1.0f32, 1.0f32, [0u32, 0u32, 0x8010_7F00u32 | q], 0x2000_0000u32)?
+                    check_pixels(m, gpu, mut pixels)?
+                }
+            }
+            // R = Q = 255 is the same angle, so K3 arrives undiminished.
+            for i in 0u32..32u32 { bc_core.Pvr.vram_write32(i * 4u32, 0x00C0_00C0u32)? }
+            surface(0x0200_000Eu32, 0xC000_0000u32, 0x9490_0040u32, 0xFFFF_FFFFu32,
+                1.0f32, 1.0f32, [0u32, 0u32, 0x8000_FF00u32], 0x2000_0000u32)?
+            check_pixels(m, gpu, mut pixels)?
+            // K1 is 128 and cos(270 degrees) adds nothing.
+            assert pixels[0] >= 127u8 && pixels[0] <= 129u8
+        }
+    }
+}
+
+test "Metal picks one mip level and weighs both trilinear passes like the CPU" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let pixels: Vec<u8> = []
+        provide { bc_runtime.Pvr.Live(m.rt) } {
+            // A flat color per level of a 256 texel RGB565 chain.
+            let colors: [u32; 9] = [0xF800u32, 0x07E0u32, 0x001Fu32, 0xFFFFu32, 0xF81Fu32, 0x07FFu32, 0xFFE0u32, 0x8410u32, 0u32]
+            for level in 0u32..9u32 {
+                let side = 256u32 >> level
+                let first = 3u32 + (side * side - 1u32) / 3u32
+                let color = colors[level.to_u64()]
+                if side == 1u32 { bc_core.Pvr.vram_write32(4u32, color << 16u32)? }
+                else { for i in 0u32..side * side / 2u32 { bc_core.Pvr.vram_write32((first + i * 2u32) * 2u32, color | (color << 16u32))? } }
+            }
+            // The surface spans 128 pixels, so D is half the adjustment.
+            for adjust in [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 9u32, 15u32] {
+                for filter in 0u32..4u32 {
+                    let tsp = 0x0080_0028u32 | (filter << 13u32) | (adjust << 8u32)
+                    for list in [0u32, 0x0400_0000u32] {
+                        surface(list | 8u32, 0xE000_0000u32, tsp, 0u32, 1.0f32, 1.0f32, [0u32; 3], 0x8800_0000u32)?
+                        check_pixels(m, gpu, mut pixels)?
+                    }
+                }
+                // The guest adds pass B to pass A, here in perspective.
+                for filter in [2u32, 3u32] {
+                    surface(0x0200_0008u32, 0xC000_0000u32, 0x2480_0028u32 | (filter << 13u32) | (adjust << 8u32),
+                        0u32, 1.0f32, 5.0f32, [0u32; 3], 0x8800_0000u32)?
+                }
+                check_pixels(m, gpu, mut pixels)?
+                assert gpu.sorted()
+            }
+        }
+    }
+}
+
+test "Metal keeps submission order between flat translucent layers of different shapes" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let pixels: Vec<u8> = []
+        provide { bc_runtime.Pvr.Live(m.rt) } {
+            for z in [0.1f32, 0.0037f32, 1.7f32] {
+                for i in 0u32..5u32 {
+                    let grow = i.to_f32() * 37.3f32
+                    bc_core.Pvr.ta_submit_32([0x8200_0000u32, 0xC000_0000u32, 0x9490_0000u32, 0u32, 0u32, 0u32, 0u32, 0u32])?
+                    for (x, y, end) in [(0.0f32, 0.0f32, 0xE000_0000u32), (201.7f32 + grow, 3.1f32, 0xE000_0000u32), (1.3f32, 340.9f32 - grow, 0xF000_0000u32)] {
+                        bc_core.Pvr.ta_submit_32([end, std.f32.to_bits(x), std.f32.to_bits(y), std.f32.to_bits(z), 0u32, 0u32,
+                            0x8000_0000u32 | (0xFFu32 << (i % 3u32 * 8u32)), 0u32])?
+                    }
+                    bc_core.Pvr.ta_submit_32([0u32; 8])?
+                }
+                bc_core.Pvr.reg_write(bc_runtime.PVR_STARTRENDER, 1u32)?
+                assert gpu.present(m, mut pixels) && gpu.sorted()
+                let reference = m.framebuffer_rgba()
+                // Every layer covers this block. The two rasterizers may
+                // disagree about single pixels along fractional edges.
+                for y in 8u64..100u64 { for x in 4u64..120u64 { for c in 0u64..3u64 {
+                    let i = (y * 640u64 + x) * 4u64 + c
+                    assert std.f32.abs(pixels[i].to_f32() - reference[i].to_f32()) <= 2.0f32
+                } } }
+            }
+        }
+    }
+}
+
+test "Metal frees the transparency spill pool when the picture changes size" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let m = bc_runtime.DreamcastMachine.new(bc_core.Enhancements { res_scale: 4u8 })
+        defer m.release()
+        let pixels: Vec<u8> = []
+        provide { bc_runtime.Pvr.Live(m.rt) } {
+            surface(0x0200_0000u32, 0xC000_0000u32, 0x9490_0000u32, 0x80FF_0000u32)?
+            bc_core.Pvr.reg_write(bc_runtime.PVR_STARTRENDER, 1u32)?
+        }
+        assert gpu.present(m, mut pixels) && gpu.sorted()
+        // Two spilled layers per pixel would take 157 MB at 4x.
+        assert MetalHost.spill(gpu.handle) == 134217728u64
+        m.enhancements.res_scale = 1u8
+        let scene = m.extract_gpu_scene()
+        scene.translucent_autosort = false
+        assert gpu.render(scene, mut pixels) && !gpu.sorted()
+        assert MetalHost.spill(gpu.handle) == 0u64
+        scene.translucent_autosort = true
+        assert gpu.render(scene, mut pixels) && gpu.sorted()
+        assert MetalHost.spill(gpu.handle) == 640u64 * 480u64 * 32u64
+    }
+}

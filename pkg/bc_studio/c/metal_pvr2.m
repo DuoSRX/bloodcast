@@ -71,6 +71,32 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
         return mix(float(word >> 8), float(word & 255), float(bits & 0x7ffff) / 524288.f) / 255.f;
     }
 
+    // Bump angles count in steps of 1/256, except that byte 255 means 256.
+    inline float turn(float value) {
+        float steps = value * 255.f;
+        return (steps + max(0.f, steps - 254.f)) / 256.f;
+    }
+    // The hardware takes D, the longer screen-space texel step, and reads one
+    // level: its exponent. Trilinear pass A scales that level by one minus the
+    // fraction of D, pass B the next level by the fraction, and the guest adds
+    // them. A mip filter here would blend both levels in both passes.
+    // U/W and V/W are linear on screen, so this quotient rule is exact.
+    // Returns the level and the weight of the finished color.
+    inline float2 mipLevel(Interpolants v, constant Draw &d, float2 size) {
+        float w = 1.f / max(v.invW, 1.e-20f);
+        float2 st = v.uv * v.invW;
+        float2 dx = (dfdx(st) - v.uv * dfdx(v.invW)) * w * size;
+        float2 dy = (dfdy(st) - v.uv * dfdy(v.invW)) * w * size;
+        // Interpolation can leave an exact power of two a few ulps short.
+        float D = sqrt(max(dot(dx,dx), dot(dy,dy))) * float(d.mipAdjust) * (0.25f * 1.0005f);
+        uint bits = D >= 1.f ? as_type<uint>(D) : 0x3f800000u;
+        float level = float((bits >> 23) - 127);
+        float part = float(bits & 0x7fffff) / 8388608.f;
+        // Punch-through polygons cannot blend two passes.
+        uint filter = d.list == 4 ? 0 : (d.tsp >> 13) & 3;
+        return filter == 2 ? float2(level, 1.f - part) : filter == 3 ? float2(level + 1.f, part) : float2(level, 1.f);
+    }
+
     inline float4 shade(Interpolants v, constant Screen &s, constant Draw &d,
                         texture2d<float> tex, sampler smp) {
         uint mode = (d.pcw >> 16) & 3;
@@ -84,14 +110,20 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
         if (!(d.tsp & 0x100000)) c.a = 1;
         uint fog = (d.tsp >> 22) & 3;
         if (fog == 3) c = float4(argb(s.fogRam).rgb, fogFactor(v.invW, s));
+        float weight = 1.f;
         if (d.texture >= 0) {
-            float lodBias = log2(float(max(d.mipAdjust, 1u)) * 0.25f);
-            float4 t = tex.sample(smp, clamp(v.uv, -65536.f, 65536.f), bias(lodBias));
+            float mip = 0.f;
+            if (tex.get_num_mip_levels() > 1) {
+                float2 choice = mipLevel(v, d, float2(tex.get_width(), tex.get_height()));
+                mip = choice.x;
+                weight = choice.y;
+            }
+            float4 t = tex.sample(smp, clamp(v.uv, -65536.f, 65536.f), level(mip));
             if (d.bump) {
-                // The high byte spans a quadrant, the low byte is one of
-                // 256 azimuth bins. The offset word holds K1/K2/K3/Q.
-                float elevation = t.r * M_PI_2_F;
-                float delta = (t.g * (255.f / 256.f) - v.offset.b) * (2.f * M_PI_F);
+                // The high byte spans a quadrant, the low byte a full turn.
+                // The offset word holds K1/K2/K3/Q. R and Q share an encoding.
+                float elevation = turn(t.r) * M_PI_2_F;
+                float delta = (turn(t.g) - turn(v.offset.b)) * (2.f * M_PI_F);
                 float intensity = v.offset.a + v.offset.r * sin(elevation)
                                 + v.offset.g * cos(elevation) * cos(delta);
                 t = float4(1, 1, 1, saturate(intensity));
@@ -108,6 +140,7 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
         if (d.tsp & 0x200000) c = min(argb(s.clampMax), max(argb(s.clampMin), c));
         if (fog == 0) c.rgb = mix(c.rgb, argb(s.fogRam).rgb, fogFactor(v.invW, s));
         if (fog == 1 && (d.pcw & 12) == 12) c.rgb = mix(c.rgb, argb(s.fogVert).rgb, saturate(v.offset.a));
+        c *= weight;
         if (d.list == 4) {
             if (c.a < float(d.cutoff) / 255.f) discard_fragment();
             c.a = 1.f;
@@ -410,6 +443,11 @@ uint32_t bc_metal_uploads(uint64_t handle) {
     return ((Renderer *)(uintptr_t)handle)->uploads;
 }
 
+// Bytes held for spilled translucent layers.
+uint64_t bc_metal_spill(uint64_t handle) {
+    return ((Renderer *)(uintptr_t)handle)->nodes.length;
+}
+
 uint32_t bc_metal_texture(uint64_t handle, uint64_t hash, uint32_t w, uint32_t h, uint32_t levels,
                           const uint8_t *pixels, size_t length) {
     @autoreleasepool {
@@ -460,7 +498,8 @@ static id<MTLSamplerState> sampler(Renderer *r, uint32_t tsp) {
         d.sAddressMode = addressMode(tsp, 0x10000, 0x40000);
         d.tAddressMode = addressMode(tsp, 0x8000, 0x20000);
         d.minFilter = d.magFilter = (key & 16) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
-        d.mipFilter = (key & 16) ? MTLSamplerMipFilterLinear : MTLSamplerMipFilterNearest;
+        // The shader picks the level. Blending two belongs to the guest.
+        d.mipFilter = MTLSamplerMipFilterNearest;
         r->samplers[key] = [r->device newSamplerStateWithDescriptor:d];
         [d release];
     }
@@ -623,8 +662,21 @@ static bool targets(Renderer *r, uint32_t w, uint32_t h, uint32_t outW, uint32_t
         [r->depth release];
         r->depth = texture(r, w, h, format, MTLStorageModePrivate, MTLTextureUsageRenderTarget);
     }
-    if (accum && (r->accum.width != w || r->accum.height != h)) {
+    // The sorter's spill pool alone reaches 128 MiB. Do not keep it at an old
+    // size for a scene that no longer sorts.
+    if (r->layers[0] && (r->layers[0].width != w || r->layers[0].height != h)) {
+        [r->nodes release];
+        r->nodes = nil;
+        for (int i = 0; i < 2; ++i) {
+            [r->layers[i] release];
+            r->layers[i] = nil;
+        }
+    }
+    if (r->accum && (r->accum.width != w || r->accum.height != h)) {
         [r->accum release];
+        r->accum = nil;
+    }
+    if (accum && !r->accum) {
         r->accum = texture(r, w, h, MTLPixelFormatRGBA8Unorm, MTLStorageModePrivate, MTLTextureUsageRenderTarget);
     }
     return (!crt || r->beam) && r->depth && (!accum || r->accum);
