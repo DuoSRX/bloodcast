@@ -1,0 +1,112 @@
+namespace bc_runtime
+
+test "snapshot full machine round trip" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.cpu.r_bank[1] = 12u32
+    m.ram.sq1[7] = 42u8
+    let bytes = m.save_state()
+    m.cpu.r_bank[1] = 15u32
+    m.ram.sq1[7] = 4u8
+    m.load_state(bytes)?
+    assert m.cpu.r_bank[1] == 12u32 && m.ram.sq1[7] == 42u8
+    assert std.bytes.eq(bytes, m.save_state())
+}
+
+priv fn card_request(mut m: DreamcastMachine, cmd: u32, id: u32, fill: u32 = 0u32) -> u32 fails { bc_core.GuestTrap } {
+    let count = match cmd { 1u32 => 0u32, 12u32 => 34u32, _ => 2u32 }
+    put(mut m.ram, 0x1000u32, 0x8000_0000u32 | count)
+    put(mut m.ram, 0x1004u32, 0x0C00_2000u32)
+    put(mut m.ram, 0x1008u32, cmd | 256u32 | (count << 24u32))
+    put(mut m.ram, 0x100Cu32, FT1_STORAGE)
+    put(mut m.ram, 0x1010u32, id)
+    for i in 0u32..32u32 { put(mut m.ram, 0x1014u32 + 4u32 * i, fill + i) }
+    provide { Input.Live(m.rt) } { bc_core.Input.maple_dma(mut m.ram, 0x0C00_1000u32)? }
+    get(m.ram, 0x2000u32)
+}
+
+test "VMU formatted root FAT chain and Maple A1 geometry" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    let data = m.vmu_bytes()
+    assert data.len() == 131072u64 && !m.vmu_dirty()
+    for i in 0u64..256u64 {
+        let next = std.bytes.load_u16_le(data, 254u64 * 512u64 + i * 2u64)
+        if i < 241u64 { assert next == 0xFFFCu16 }
+        else if i >= 242u64 && i <= 253u64 { assert next.to_u64() == i - 1u64 }
+        else { assert next == 0xFFFAu16 }
+    }
+    for i in (241u64 * 512u64)..(254u64 * 512u64) { assert data[i] == 0u8 }
+    assert card_request(mut m, 1u32, 0u32)? == 0x1C01_0005u32
+    assert get(m.ram, 0x2004u32) == FT1_STORAGE && get(m.ram, 0x2008u32) == 0x0041_0F00u32
+    assert card_request(mut m, 10u32, 0u32)? == 0x0701_0008u32
+    for i in 0u64..9u64 {
+        let word = std.bytes.load_u16_le(m.ram.data, 0x2008u64 + i * 2u64)
+        assert word == [255u16, 0u16, 255u16, 254u16, 1u16, 253u16, 13u16, 0u16, 200u16][i]
+        assert word == std.bytes.load_u16_le(data, 255u64 * 512u64 + 64u64 + i * 2u64)
+    }
+    assert card_request(mut m, 11u32, 0xFF00_0000u32)? == 0x8201_0008u32
+    assert get(m.ram, 0x2008u32) == 0xFF00_0000u32
+    for i in 0u32..16u32 { assert m.ram.read_ram_u8(0x200Cu32 + i) == 0x55u8 }
+    assert get(m.ram, 0x203Cu32) == 0x0101_0020u32
+    assert card_request(mut m, 11u32, 0x0001_0000u32)? == 0x0001_00FCu32
+    assert card_request(mut m, 11u32, 1u32)? == 0x0001_00FCu32
+}
+
+test "VMU phased writes are atomic across save restore reset and file reload" {
+    provide { std.sys.MemFs } {
+        let m = DreamcastMachine.new()
+        defer m.release()
+        let id = 0xC700_0000u32
+        assert card_request(mut m, 12u32, id | 768u32)? == 0x0001_00FDu32
+        for phase in 0u32..4u32 {
+            assert card_request(mut m, 12u32, id | (phase << 8u32), 1000u32 + phase * 32u32)? == 0x0001_0007u32
+            if phase == 1u32 {
+                m.save_state_file("/before.bcss")?
+                m.load_bytes("reset.bin", [9u8, 0u8])?
+                m.load_state_file("/before.bcss")?
+            }
+            if phase < 3u32 {
+                assert !m.vmu_dirty()
+                assert m.vmu_bytes()[199u64 * 512u64] == 0u8
+            }
+        }
+        assert card_request(mut m, 13u32, id | 1024u32)? == 0x0001_0007u32
+        assert m.vmu_dirty()
+        let data = m.vmu_bytes()
+        assert !m.set_vmu_bytes([0u8]) && m.vmu_dirty()
+        m.load_bytes("reset.bin", [9u8, 0u8])?
+        assert m.vmu_dirty() && std.bytes.eq(m.vmu_bytes(), data)
+        m.save_vmu_file("/A1.bin")?
+        assert !m.vmu_dirty()
+        assert m.set_vmu_bytes(std.Vec.filled(131072u64, 0u8))
+        m.load_vmu_file("/A1.bin")?
+        assert std.bytes.eq(m.vmu_bytes(), data)
+        assert card_request(mut m, 11u32, id)? == 0x8201_0008u32
+        for i in 0u32..128u32 { assert get(m.ram, 0x200Cu32 + 4u32 * i) == 1000u32 + i }
+    }
+}
+
+test "snapshot validates header zlib and payload before touching live machine" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.cpu.pc = 32u32
+    let bytes = m.save_state()
+    m.cpu.pc = 55u32
+    bytes[0] = 0u8
+    assert (try { m.load_state(bytes)?
+        false } catch { SavestateError.BadMagic => true, _ => ? })
+    bytes[0] = 'B'
+    bytes[4] = 99u8
+    assert (try { m.load_state(bytes)?
+        false } catch { SavestateError.UnsupportedVersion => true, _ => ? })
+    bytes[4] = 1u8
+    bytes[9] = 0u8
+    assert (try { m.load_state(bytes)?
+        false } catch { SavestateError.Corrupt => true, _ => ? })
+    bytes.truncate(8u64)
+    bytes.push_bytes(std.compress.deflate.deflate_zlib([0u8; 10]))
+    assert (try { m.load_state(bytes)?
+        false } catch { SavestateError.Corrupt => true, _ => ? })
+    assert m.cpu.pc == 55u32
+}

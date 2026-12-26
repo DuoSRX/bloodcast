@@ -1,0 +1,485 @@
+namespace bc_runtime
+
+@derive(Copy, Eq)
+pub enum SavestateError { BadMagic, UnsupportedVersion, Corrupt, DiscMismatch }
+
+priv const STATE_VERSION: u32 = 1u32
+// Two TA lists of 262144 triangles plus fixed hardware memory and logs.
+priv const MAX_STATE: u64 = 144u64 * 1024u64 * 1024u64
+
+// A single schema, traversed in the same order for save and restore. All
+// scalars are little endian, floats retain their IEEE bits. On read, short
+// fields latch an error and leave the scratch machine safe to discard.
+priv struct StateIo {
+    bytes: Vec<u8>
+    reading: bool = false
+    pos: u64 = 0u64
+    bad: bool = false
+}
+
+priv fn StateIo.available(mut io: StateIo, n: u64) -> bool {
+    if n > io.bytes.len() - io.pos { io.bad = true }
+    !io.bad
+}
+
+priv fn StateIo.byte(mut io: StateIo, mut v: u8) {
+    if !io.reading { io.bytes.push(v) }
+    else if io.available(1u64) {
+        v = io.bytes[io.pos]
+        io.pos = io.pos + 1u64
+    }
+}
+
+priv fn StateIo.flag(mut io: StateIo, mut v: bool) {
+    let b = if v { 1u8 } else { 0u8 }
+    io.byte(mut b)
+    if b > 1u8 { io.bad = true }
+    if io.reading { v = b == 1u8 }
+}
+
+priv fn StateIo.half(mut io: StateIo, mut v: u16) {
+    if !io.reading { io.bytes.push_u16_le(v) }
+    else if io.available(2u64) {
+        v = std.bytes.load_u16_le(io.bytes, io.pos)
+        io.pos = io.pos + 2u64
+    }
+}
+
+priv fn StateIo.word(mut io: StateIo, mut v: u32) {
+    if !io.reading { io.bytes.push_u32_le(v) }
+    else if io.available(4u64) {
+        v = std.bytes.load_u32_le(io.bytes, io.pos)
+        io.pos = io.pos + 4u64
+    }
+}
+
+priv fn StateIo.wide(mut io: StateIo, mut v: u64) {
+    if !io.reading { io.bytes.push_u64_le(v) }
+    else if io.available(8u64) {
+        v = std.bytes.load_u64_le(io.bytes, io.pos)
+        io.pos = io.pos + 8u64
+    }
+}
+
+priv fn StateIo.float(mut io: StateIo, mut v: f32) {
+    let bits = std.f32.to_bits(v)
+    io.word(mut bits)
+    if io.reading { v = std.f32.from_bits(bits) }
+}
+
+priv fn StateIo.signed(mut io: StateIo, mut v: i32) {
+    let bits = v.to_u32()
+    io.word(mut bits)
+    if io.reading { v = bits.to_i32() }
+}
+
+priv fn StateIo.words(mut io: StateIo, mut v: [u32]) {
+    for x in mut v { io.word(mut x) }
+}
+
+priv fn StateIo.raw(mut io: StateIo, mut v: [u8]) {
+    if !io.reading { io.bytes.push_bytes(v) }
+    else if io.available(v.len()) {
+        let end = io.pos + v.len()
+        let _ = std.slice.copy_bytes(mut v, io.bytes[io.pos..end])
+        io.pos = end
+    }
+}
+
+priv fn StateIo.count(mut io: StateIo, n: u64, limit: u64) -> u64 {
+    let size = n.to_u32()
+    io.word(mut size)
+    if size.to_u64() > limit { io.bad = true }
+    if io.bad { 0u64 } else { size.to_u64() }
+}
+
+priv fn StateIo.blob(mut io: StateIo, mut bytes: Vec<u8>, max_len: u64) {
+    let n = io.count(bytes.len(), max_len)
+    if io.reading { bytes.resize_u8(n, 0u8) }
+    io.raw(mut bytes)
+}
+
+priv fn StateIo.string(mut io: StateIo, mut s: str) {
+    let n = io.count(s.len(), 1048704u64)
+    if !io.reading { io.bytes.push_bytes(s) }
+    else if io.available(n) {
+        let value = std.bytes.to_str(io.bytes[io.pos..io.pos + n]) ?? ""
+        if value.len() != n { io.bad = true }
+        s = move value
+        io.pos = io.pos + n
+    }
+}
+
+priv fn StateIo.cpu(mut io: StateIo, mut c: bc_core.CpuState) {
+    io.words(mut c.r)
+    io.words(mut c.r_bank)
+    io.words(mut c.fr)
+    io.words(mut c.xf)
+    io.word(mut c.pc)
+    io.word(mut c.pr)
+    io.word(mut c.gbr)
+    io.word(mut c.vbr)
+    io.word(mut c.sr)
+    io.word(mut c.ssr)
+    io.word(mut c.spc)
+    io.word(mut c.sgr)
+    io.word(mut c.dbr)
+    io.word(mut c.mach)
+    io.word(mut c.macl)
+    io.word(mut c.fpscr)
+    io.word(mut c.fpul)
+    io.flag(mut c.in_delay_slot)
+    io.word(mut c.delay_target)
+    io.wide(mut c.cycles)
+}
+
+priv fn StateIo.drive(mut io: StateIo, mut g: Gdc) {
+    io.word(mut g.id)
+    io.word(mut g.status)
+    io.word(mut g.cmd)
+    io.words(mut g.args)
+    io.word(mut g.drive)
+    io.word(mut g.fad)
+    io.word(mut g.bytes)
+    io.word(mut g.remaining)
+    io.word(mut g.error)
+    io.words(mut g.data_type)
+    io.words(mut g.mode)
+    io.words(mut g.params)
+    io.words(mut g.dma_callback)
+    io.words(mut g.pio_callback)
+    if g.bytes > std.u32.MAX - g.remaining { io.bad = true }
+}
+
+priv fn StateIo.color(mut io: StateIo, mut c: Color) {
+    io.float(mut c.r)
+    io.float(mut c.g)
+    io.float(mut c.b)
+    io.float(mut c.a)
+}
+
+priv fn StateIo.vertex(mut io: StateIo, mut v: Vertex) {
+    io.float(mut v.x)
+    io.float(mut v.y)
+    io.float(mut v.z)
+    io.float(mut v.u)
+    io.float(mut v.v)
+    io.color(mut v.color)
+    io.color(mut v.offset)
+}
+
+priv fn StateIo.material(mut io: StateIo, mut m: Material) {
+    io.word(mut m.pcw)
+    io.word(mut m.isp)
+    io.word(mut m.tsp)
+    io.word(mut m.tcw)
+    io.word(mut m.list)
+    io.words(mut m.clip)
+    for x in m.clip { if x > 63u32 { io.bad = true } }
+}
+
+priv fn StateIo.triangles(mut io: StateIo, mut items: Vec<Triangle>) {
+    let n = io.count(items.len(), 262144u64)
+    if io.reading && !io.available(n * 192u64) { return }
+    for i in 0u64..n {
+        if io.reading { items.push(Triangle { a: Vertex {}, b: Vertex {}, c: Vertex {}, mat: Material {} }) }
+        io.vertex(mut items[i].a)
+        io.vertex(mut items[i].b)
+        io.vertex(mut items[i].c)
+        io.material(mut items[i].mat)
+    }
+}
+
+priv fn StateIo.pvr(mut io: StateIo, mut p: PvrState) {
+    io.raw(mut p.vram)
+    io.wide(mut p.revision)
+    io.words(mut p.regs)
+    io.word(mut p.line)
+    io.material(mut p.ta.mat)
+    io.color(mut p.ta.face)
+    io.color(mut p.ta.offset)
+    io.words(mut p.ta.clip)
+    let open = p.ta.open ?? 255u32
+    io.word(mut open)
+    if io.reading && open != 255u32 { p.ta.open = .Some(open) }
+    let partial = p.ta.first.is_some()
+    io.flag(mut partial)
+    if partial {
+        let first = p.ta.first ?? [0u32; 8]
+        io.words(mut first)
+        if io.reading { p.ta.first = .Some(first) }
+    }
+    io.wide(mut p.ta.count)
+    for v in mut p.ta.prev { io.vertex(mut v) }
+    io.triangles(mut p.ta.triangles)
+    io.triangles(mut p.scene)
+    let n = io.count(p.translucent.len(), p.scene.len())
+    for i in 0u64..n {
+        if io.reading { p.translucent.push(0u64) }
+        io.wide(mut p.translucent[i])
+        if (p.translucent[i] & 0xFFFF_FFFFu64) >= p.scene.len() { io.bad = true }
+    }
+    io.flag(mut p.accumulation)
+    io.flag(mut p.rendered)
+    if p.line > 1023u32 || p.ta.count > 0xFFFF_FFFFu64 { io.bad = true }
+    for x in p.ta.clip { if x > 63u32 { io.bad = true } }
+}
+
+priv fn StateIo.aica(mut io: StateIo, mut a: Aica) {
+    io.raw(mut a.ram)
+    io.word(mut a.cdda.status)
+    io.word(mut a.cdda.first)
+    io.word(mut a.cdda.end)
+    io.word(mut a.cdda.fad)
+    io.word(mut a.cdda.repeats)
+    io.blob(mut a.cdda.pcm, 9408u64)
+    io.wide(mut a.cdda.pos)
+    if a.cdda.status < CD_PLAY || a.cdda.status > CD_IDLE || a.cdda.pos > a.cdda.pcm.len() ||
+        a.cdda.pos % 4u64 != 0u64 || a.cdda.pcm.len() % 2352u64 != 0u64 ||
+        (a.cdda.status != CD_IDLE && (a.cdda.fad < a.cdda.first || a.cdda.fad >= a.cdda.end)) { io.bad = true }
+    io.words(mut a.arm.r)
+    io.word(mut a.arm.cpsr)
+    io.word(mut a.arm.spsr)
+    for bank in mut a.arm.banks { io.words(mut bank) }
+    io.words(mut a.arm.other)
+    io.wide(mut a.arm.instructions)
+    io.wide(mut a.arm.undefined)
+    io.wide(mut a.sample_phase)
+    io.words(mut a.dividers)
+    io.word(mut a.level)
+    io.flag(mut a.driver.active)
+    io.wide(mut a.driver.phase)
+    for c in mut a.driver.streams {
+        io.word(mut c.length)
+        io.word(mut c.position)
+        io.word(mut c.loops)
+        io.wide(mut c.rate)
+        io.wide(mut c.fraction)
+        if c.rate >= 67108864u64 || c.fraction >= 262144u64 { io.bad = true }
+    }
+    io.words(mut a.regs)
+    for x in mut a.dsp.temp { io.signed(mut x) }
+    for x in mut a.dsp.mems { io.signed(mut x) }
+    for x in mut a.dsp.mixs { io.signed(mut x) }
+    io.word(mut a.dsp.dec)
+    if a.dsp.dec > 65536u32 { io.bad = true }
+    if io.reading { a.dsp.program(a.regs) }
+    for v in mut a.voices {
+        io.flag(mut v.playing)
+        io.word(mut v.index)
+        io.word(mut v.phase)
+        io.flag(mut v.looped)
+        io.word(mut v.stage)
+        io.float(mut v.eg)
+        io.signed(mut v.decoder.sample)
+        io.signed(mut v.decoder.step)
+        io.signed(mut v.restart.sample)
+        io.signed(mut v.restart.step)
+        for d in [v.decoder, v.restart] {
+            if d.step < 127i32 || d.step > 24576i32 || d.sample < -32768i32 || d.sample > 32767i32 { io.bad = true }
+        }
+        io.flag(mut v.decoded)
+        // A stopped voice can retain the unused fraction of a multi-sample step.
+        if v.index > 65535u32 || v.phase >= 67108864u32 || (v.playing && v.phase >= 262144u32) || v.stage > 3u32 ||
+            !(v.eg >= 0.0f32 && v.eg <= 1024.0f32) { io.bad = true }
+    }
+    io.wide(mut a.active)
+    for v in mut a.ring { io.float(mut v) }
+    io.wide(mut a.head)
+    io.wide(mut a.queued)
+    io.float(mut a.last_l)
+    io.float(mut a.last_r)
+    io.word(mut a.resample)
+    io.float(mut a.direct.0)
+    io.float(mut a.direct.1)
+    io.word(mut a.direct_phase)
+    if a.head >= 8192u64 || a.queued > 8192u64 || a.resample > 147u32 || a.direct_phase > 307u32 ||
+        a.sample_phase >= CPU_HZ || a.driver.phase >= CPU_HZ * 44u64 { io.bad = true }
+    for x in a.dividers { if x >= 128u32 { io.bad = true } }
+}
+
+priv fn StateIo.runtime(mut io: StateIo, mut s: RuntimeState) {
+    io.flag(mut s.log_state.enabled)
+    io.string(mut s.log_state.lines)
+    io.string(mut s.log_state.prev)
+    io.word(mut s.log_state.value)
+    io.word(mut s.log_state.addr)
+    io.wide(mut s.log_state.repeats)
+    io.raw(mut s.yuv)
+    io.wide(mut s.yuv_used)
+    io.flag(mut s.g2_pending)
+    io.word(mut s.rtc)
+    io.wide(mut s.rtc_cycles)
+    io.raw(mut s.flash)
+    io.pvr(mut s.pvr)
+    io.aica(mut s.aica)
+    io.raw(mut s.vmu.data)
+    io.flag(mut s.vmu.dirty)
+    io.word(mut s.vmu.block)
+    io.word(mut s.vmu.next_phase)
+    io.raw(mut s.vmu.pending)
+    for pad in mut s.pads {
+        io.half(mut pad.buttons)
+        io.byte(mut pad.l_trigger)
+        io.byte(mut pad.r_trigger)
+        io.byte(mut pad.joy_x)
+        io.byte(mut pad.joy_y)
+    }
+    io.words(mut s.irq)
+    io.words(mut s.c2)
+    io.words(mut s.dmac2)
+    io.word(mut s.ipra)
+    io.word(mut s.intevt)
+    io.word(mut s.tstr)
+    io.words(mut s.tmu)
+    let n = io.count(s.registers.len(), 65536u64)
+    if io.reading {
+        s.registers.clear()
+        for _ in 0u64..n {
+            let k = 0u32
+            let v = 0u32
+            io.word(mut k)
+            io.word(mut v)
+            s.registers.insert(k, v)
+        }
+        if s.registers.len() != n { io.bad = true }
+    } else {
+        let keys = s.registers.keys()
+        keys.sort_unstable()
+        for k in keys {
+            io.bytes.push_u32_le(k)
+            io.bytes.push_u32_le(s.registers.lookup(k) ?? 0u32)
+        }
+    }
+    io.blob(mut s.serial, 65536u64)
+    io.wide(mut s.head)
+    for phase in mut s.timer_phase {
+        io.wide(mut phase)
+        if phase >= 4096u64 { io.bad = true }
+    }
+    io.wide(mut s.line_phase)
+    io.wide(mut s.fps)
+    io.flag(mut s.vblank)
+    io.flag(mut s.presented)
+    io.word(mut s.priority)
+    io.word(mut s.event)
+    io.words(mut s.fifo)
+    io.flag(mut s.asleep)
+    if s.yuv_used >= 384u64 || s.yuv_used % 32u64 != 0u64 || s.rtc_cycles >= CPU_HZ ||
+        s.line_phase >= CPU_HZ || (s.fps != 60u64 && s.fps != 120u64) ||
+        s.head >= 65536u64 || s.head > s.serial.len() || s.vmu.block >= 256u32 || s.vmu.next_phase > 3u32 { io.bad = true }
+}
+
+// Disc images stay mounted on the host. Verify the TOC rather than trusting
+// paths from a snapshot or making a pure restore open files on the host.
+priv fn disc_layout(disc: Option<GdromDisc>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if disc is .Some(d) {
+        out.push_u32_le(d.leadout)
+        out.push_u32_le(d.cd_leadout)
+        for track in d.disc.tracks() {
+            out.push_u32_le(track.lba)
+            out.push_u32_le(track.ctrl)
+            out.push_u32_le(track.sector_size)
+            out.push_u32_le(d.audio_ends[track.track_num.to_u64() - 1u64])
+        }
+    }
+    out
+}
+
+priv struct MachineFields {
+    cpu: bc_core.CpuState = bc_core.CpuState {}
+    gdc: Gdc = Gdc {}
+    enh: bc_core.Enhancements = bc_core.Enhancements {}
+    presented: bool = false
+    sectors: u64 = 0u64
+    calls: u64 = 0u64
+    bios: bool = false
+    dirty: bool = false
+    sq0: [u8; 32] = [0u8; 32]
+    sq1: [u8; 32] = [0u8; 32]
+    qacr0: u32 = 0u32
+    qacr1: u32 = 0u32
+}
+
+priv fn StateIo.machine(mut io: StateIo, mut f: MachineFields) {
+    io.cpu(mut f.cpu)
+    io.drive(mut f.gdc)
+    io.flag(mut f.enh.widescreen_16_9)
+    io.byte(mut f.enh.res_scale)
+    io.half(mut f.enh.fps_cap)
+    io.flag(mut f.enh.wireframe)
+    io.flag(mut f.presented)
+    io.wide(mut f.sectors)
+    io.wide(mut f.calls)
+    io.flag(mut f.bios)
+    io.flag(mut f.dirty)
+    io.raw(mut f.sq0)
+    io.raw(mut f.sq1)
+    io.word(mut f.qacr0)
+    io.word(mut f.qacr1)
+}
+
+pub fn DreamcastMachine.save_state(m: DreamcastMachine) -> Vec<u8> {
+    let io = StateIo { bytes: std.Vec.with_capacity_u8(28u64 * 1024u64 * 1024u64) }
+    let layout = disc_layout(m.disc)
+    io.blob(mut layout, 1600u64)
+    let f = MachineFields {
+        cpu: m.cpu.clone(), gdc: m.gdc.clone(), enh: m.enhancements, presented: m.presented,
+        sectors: m.sectors_read, calls: m.bios_calls, bios: m.bios, dirty: m.rt.is_dirty(),
+        sq0: m.ram.sq0, sq1: m.ram.sq1, qacr0: m.ram.qacr0, qacr1: m.ram.qacr1
+    }
+    io.machine(mut f)
+    io.bytes.push_bytes(m.ram.data)
+    m.rt.access({ mut s => io.runtime(mut s) })
+    let out: Vec<u8> = []
+    out.push_bytes(b"BCSS")
+    out.push_u32_le(STATE_VERSION)
+    out.push_bytes(std.compress.deflate.deflate_zlib_level(io.bytes, 1u8))
+    out
+}
+
+pub fn DreamcastMachine.load_state(mut m: DreamcastMachine, bytes: [u8]) fails { SavestateError } {
+    if bytes.len() < 8u64 || !std.bytes.eq(bytes[..4], b"BCSS") { fail .BadMagic }
+    if std.bytes.load_u32_le(bytes, 4u64) != STATE_VERSION { fail .UnsupportedVersion }
+    let raw = std.compress.deflate.inflate_zlib(bytes[8..],
+        std.compress.deflate.Options { max_out: MAX_STATE, size_hint: bc_core.RAM_SIZE }) ?? fail .Corrupt
+    let io = StateIo { bytes: move raw, reading: true }
+    let layout: Vec<u8> = []
+    io.blob(mut layout, 1600u64)
+    if io.bad { fail .Corrupt }
+    if !std.bytes.eq(layout, disc_layout(m.disc)) { fail .DiscMismatch }
+    let f = MachineFields {}
+    io.machine(mut f)
+    if !io.available(bc_core.RAM_SIZE) { fail .Corrupt }
+    let ram_start = io.pos
+    io.pos = ram_start + bc_core.RAM_SIZE
+    let restored = RuntimeState.new()
+    io.runtime(mut restored)
+    if io.bad || io.pos != io.bytes.len() { fail .Corrupt }
+    m.ram.data.copy_from_slice(0u64, io.bytes, ram_start, bc_core.RAM_SIZE)
+    m.ram.sq0 = f.sq0
+    m.ram.sq1 = f.sq1
+    m.ram.qacr0 = f.qacr0
+    m.ram.qacr1 = f.qacr1
+    m.presented = f.presented
+    m.sectors_read = f.sectors
+    m.bios_calls = f.calls
+    m.bios = f.bios
+    m.enhancements = f.enh
+    m.cpu = move f.cpu
+    m.gdc = move f.gdc
+    m.rt.dirty.store(if f.dirty { 1u32 } else { 0u32 }, .Relaxed)
+    m.rt.access({ mut s => std.mem.swap(mut s, mut restored) })
+}
+
+pub fn DreamcastMachine.save_state_file(m: DreamcastMachine, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, m.save_state())?
+}
+
+pub fn DreamcastMachine.load_state_file(mut m: DreamcastMachine, path: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, SavestateError }
+{
+    if std.sys.Fs.stat(path)?.len > MAX_STATE + 1048576u64 { fail .Corrupt }
+    m.load_state(std.sys.Fs.read(path)?)?
+}

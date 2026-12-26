@@ -3,17 +3,18 @@ namespace bc_runtime
 // Maple payload words are big-endian on the wire, observed in little-endian RAM.
 pub const FT0_CONTROLLER: u32 = 0x0100_0000u32
 
-priv fn maple_text(mut ram: bc_core.GuestRam, addr: u32, size: u32, value: [u8]) {
+fn maple_text(mut ram: bc_core.GuestRam, addr: u32, size: u32, value: [u8]) {
     for i in 0u32..size {
         let c = if i.to_u64() < value.len() { value[i.to_u64()] } else { 32u8 }
         ram.write_ram_u8(addr + i, c)
     }
 }
 
-priv fn maple_reply(mut ram: bc_core.GuestRam, dst: u32, request: u32, function: u32, pad: bc_core.PadState)
+priv fn maple_reply(mut ram: bc_core.GuestRam, dst: u32, request: u32, function: u32, pad: bc_core.PadState, port: u32)
     fails { bc_core.GuestTrap }
 {
     let address = ((request & 0xFF00u32) << 8u32) | ((request >> 8u32) & 0xFF00u32)
+    if port == 0u32 { address = address | 0x0001_0000u32 }
     if (request & 0x3F00u32) != 0x2000u32 {
         ram.write_ram_u32(dst, 0xFFFF_FFFFu32)?
         return
@@ -55,7 +56,7 @@ fn main_ram(addr: u32) -> bool { (addr & 0x1C00_0000u32) == 0x0C00_0000u32 }
 // Each normal descriptor includes a receive address, frame header and N
 // payload words. Control descriptors (NOP/reset) consist of the tag alone.
 // Report false for an address outside main RAM, before writing through it.
-priv fn maple_chain(mut ram: bc_core.GuestRam, dma_addr: u32, pads: [bc_core.PadState; 4]) -> bool
+priv fn maple_chain(rt: Runtime, mut ram: bc_core.GuestRam, dma_addr: u32, pads: [bc_core.PadState; 4]) -> bool
     fails { bc_core.GuestTrap }
 {
     if !main_ram(dma_addr) { return false }
@@ -71,7 +72,10 @@ priv fn maple_chain(mut ram: bc_core.GuestRam, dma_addr: u32, pads: [bc_core.Pad
             let len = tag & 255u32
             let func = if len > 0u32 { ram.read_ram_u32(pos + 8u32)? } else { 0u32 }
             let port = (tag >> 16u32) & 3u32
-            maple_reply(mut ram, dst & 0x00FF_FFE0u32, req, func, pads[port.to_u64()])?
+            let rx = dst & 0x00FF_FFE0u32
+            if port == 0u32 && (req & 0xC100u32) == 0x0100u32 {
+                rt.access({ mut s => s.vmu.reply(mut ram, rx, req, pos + 12u32, len, func) })
+            } else { maple_reply(mut ram, rx, req, func, pads[port.to_u64()], port)? }
             pos = pos + 8u32 + len * 4u32
         }
         if (tag & 0x8000_0000u32) != 0u32 { return true }
@@ -89,7 +93,7 @@ pub layer Input.Live(rt: view Runtime): bc_core.Input {
         rt.invalidate()
         let pads = rt.access({ mut s => s.pads })
         defer rt.access({ mut s => s.store(bc_core.HOLLY_SB_MDST, 0u32) })
-        let done = maple_chain(mut ram, dma_addr, pads)?
+        let done = maple_chain(rt, mut ram, dma_addr, pads)?
         rt.access({ mut s =>
             if done { s.raise_irq(0x1000u32) } else {
                 let errors = s.get(SB_ISTERR)

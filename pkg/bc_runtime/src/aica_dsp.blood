@@ -1,0 +1,128 @@
+namespace bc_runtime
+
+// Shared four-byte register slots. The low halfwords of COEF, MADRS, MPRO,
+// EFREG and EXTS live directly in Aica.regs, shared by the ARM and SH-4.
+priv const COEF: u64 = 0x3000u64 / 4u64
+priv const MADRS: u64 = 0x3200u64 / 4u64
+priv const MPRO: u64 = 0x3400u64 / 4u64
+const EFREG: u64 = 0x4580u64 / 4u64
+const EXTS: u64 = 0x45C0u64 / 4u64
+
+struct AicaDsp {
+    temp: [i32; 128] = [0i32; 128]
+    mems: [i32; 32] = [0i32; 32]
+    mixs: [i32; 16] = [0i32; 16]
+    dec: u32 = 1u32
+    steps: u64 = 0u64
+}
+
+// Recompute the active tail only when the program changes. An empty MPRO
+// needs no per-sample scans, sends, effects mixing or ring memory accesses.
+fn AicaDsp.program(mut d: AicaDsp, regs: [u32]) {
+    let end = 512u64
+    while end != 0u64 && (regs[MPRO + end - 1u64] & 65535u32) == 0u32 { end = end - 1u64 }
+    d.steps = (end + 3u64) / 4u64
+}
+
+fn AicaDsp.read(d: AicaDsp, reg: u32) -> u32 {
+    let index = ((reg - 0x4000u32) >> 3u32).to_u64()
+    let value = if index < 128u64 { d.temp[index] } else if index < 160u64 { d.mems[index - 128u64] }
+        else { d.mixs[index - 160u64] }
+    let shift = if index < 160u64 { 8u32 } else { 4u32 }
+    if (reg & 4u32) == 0u32 { value.to_u32() & ((1u32 << shift) - 1u32) }
+    else { (value.to_u32() >> shift) & 65535u32 }
+}
+
+fn AicaDsp.write(mut d: AicaDsp, reg: u32, value: u32) {
+    let index = ((reg - 0x4000u32) >> 3u32).to_u64()
+    let shift = if index < 160u64 { 8i32 } else { 4i32 }
+    let hi = (reg & 4u32) != 0u32
+    let other = d.read(reg ^ 4u32)
+    let top = if hi { value } else { other }
+    let low = if hi { other } else { value }
+    let data = (top.to_i16().to_i32() << shift) | (low.to_i32() & ((1i32 << shift) - 1i32))
+    if index < 128u64 { d.temp[index] = data }
+    else if index < 160u64 { d.mems[index - 128u64] = data }
+    else { d.mixs[index - 160u64] = data }
+}
+
+// AICA delay samples have a sign, four-bit exponent (redundant sign
+// bits) and eleven mantissa bits. Exponents 12..15 denote denormals.
+fn dsp_pack(x: i32) -> u16 {
+    let magnitude = (x ^ (x >> 31i32)).to_u32() & 0x7FFFFFu32
+    let exponent = std.num.min(12u32, magnitude.leading_zeros() - 9u32)
+    let mantissa = (x.to_u32() >> (11u32 - std.num.min(11u32, exponent))) & 2047u32
+    ((x.to_u32() >> 16u32 & 0x8000u32) | (exponent << 11u32) | mantissa).to_u16()
+}
+
+fn dsp_unpack(word: u16) -> i32 {
+    let exponent = ((word >> 11u16) & 15u16).to_i32()
+    let sign = word.to_i16().to_i32() >> 15i32
+    let leading = if exponent < 12i32 { (sign << 23i32) | ((sign ^ 1i32) & 1i32) << 22i32 }
+        else { sign << 22i32 }
+    (leading | ((word.to_i32() & 2047i32) << 11i32)) >> std.num.min(11i32, exponent)
+}
+
+// Each microstep routes the previous accumulator through the shifter
+// while the multiplier and adder produce the next 26-bit result.
+@overflow(wrap)
+fn AicaDsp.run(mut d: AicaDsp, mut regs: [u32], mut ram: [u8]) {
+    let ring = regs[0xA01]
+    let base = (ring & 4095u32) << 11u32
+    let mask = (8192u32 << ((ring >> 13u32) & 3u32)) - 1u32
+    let acc = 0i32
+    let frac = 0i32
+    let yreg = 0i32
+    let address = 0u32
+    let pipeline = [0i32; 4]
+    let dec = d.dec
+    for step in 0u64..d.steps {
+        let pc = MPRO + step * 4u64
+        let t = regs[pc] & 65535u32
+        let source = regs[pc + 1u64] & 65535u32
+        let op = regs[pc + 2u64] & 65535u32
+        let input = ((source >> 7u32) & 63u32).to_u64()
+        let bus = if input < 32u64 { d.mems[input] }
+            else if input < 48u64 { (d.mixs[input - 32u64] << 12i32) >> 8i32 }
+            else if input < 50u64 { regs[EXTS + input - 48u64].to_i16().to_i32() << 8i32 }
+            else { 0i32 }
+        if (source & 64u32) != 0u32 { d.mems[((source >> 1u32) & 31u32).to_u64()] = pipeline[step & 3u64] }
+        let temp = d.temp[(((t >> 9u32) + dec) & 127u32).to_u64()]
+        let x = if (source & 0x8000u32) != 0u32 { bus } else { temp }
+        let y = match (source >> 13u32) & 3u32 {
+            0u32 => frac
+            1u32 => regs[COEF + step].to_i16().to_i32() >> 3i32
+            2u32 => yreg >> 11i32
+            _ => (yreg >> 4i32) & 4095i32
+        }
+        if (op & 8u32) != 0u32 { yreg = bus }
+        let b = if (op & 2u32) != 0u32 { 0i32 } else if (op & 1u32) != 0u32 { acc } else { temp }
+        if (op & 4u32) != 0u32 { b = -b }
+        let mode = (op >> 4u32) & 3u32
+        let out = if mode == 1u32 || mode == 2u32 { acc * 2i32 } else { acc }
+        out = if mode < 2u32 { std.num.clamp(out, -8388608i32, 8388607i32) } else { (out << 8i32) >> 8i32 }
+        acc = (((x.to_i64() * y.to_i64() >> 12i64).to_i32() + b) << 6i32) >> 6i32
+        if (t & 256u32) != 0u32 { d.temp[(((t >> 1u32) + dec) & 127u32).to_u64()] = out }
+        if (op & 64u32) != 0u32 { frac = if mode == 3u32 { out & 4095i32 } else { out >> 11i32 } }
+        // Odd steps own the wave bus. MRD is visible to IWT two steps later.
+        if (step & 1u64) != 0u64 && (op & 0x6000u32) != 0u32 {
+            let mem = regs[pc + 3u64]
+            let offset = regs[MADRS + ((mem >> 9u32) & 63u32).to_u64()] & 65535u32
+            if (mem & 256u32) != 0u32 { offset = offset + (address & 4095u32) }
+            offset = offset + ((mem >> 7u32) & 1u32)
+            offset = if (op & 0x8000u32) == 0u32 { (offset + dec) & mask } else { offset & 65535u32 }
+            let at = ((base + offset * 2u32) & bc_core.AICA_RAM_MASK).to_u64()
+            let linear = (mem & 0x8000u32) != 0u32
+            if (op & 0x2000u32) != 0u32 {
+                let raw = std.bytes.load_u16_le(ram, at)
+                pipeline[(step + 2u64) & 3u64] = if linear { raw.to_i16().to_i32() << 8i32 } else { dsp_unpack(raw) }
+            }
+            if (op & 0x4000u32) != 0u32 {
+                std.bytes.store_u16_le_slice(mut ram, at, if linear { (out >> 8i32).to_u16() } else { dsp_pack(out) })
+            }
+        }
+        if (op & 128u32) != 0u32 { address = (if mode == 3u32 { out >> 12i32 } else { bus >> 16i32 }).to_u32() }
+        if (op & 0x1000u32) != 0u32 { regs[EFREG + ((op >> 8u32) & 15u32).to_u64()] = (out >> 8i32).to_u16().to_u32() }
+    }
+    d.dec = if dec <= 1u32 { mask + 1u32 } else { dec - 1u32 }
+}

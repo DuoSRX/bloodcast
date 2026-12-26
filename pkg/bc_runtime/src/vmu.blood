@@ -1,0 +1,129 @@
+namespace bc_runtime
+
+// The wire word 0x00000002 is seen byte-reversed by the SH-4.
+pub const FT1_STORAGE: u32 = 0x0200_0000u32
+const VMU_SIZE: u64 = 131072u64
+priv const ROOT: u64 = 255u64 * 512u64
+priv const FAT: u64 = 254u64 * 512u64
+priv const GEOMETRY: [u16; 12] = [
+    255u16, 0u16, 255u16, 254u16, 1u16, 253u16, 13u16, 0u16, 200u16, 31u16, 0u16, 0u16
+]
+
+struct Vmu {
+    data: Vec<u8>
+    dirty: bool = false
+    block: u32 = 0u32
+    next_phase: u32 = 0u32
+    pending: [u8; 512] = [0u8; 512]
+}
+
+fn Vmu.new() -> Vmu {
+    let data = std.Vec.filled(VMU_SIZE, 0u8)
+    for i in 0u64..16u64 { data[ROOT + i] = 0x55u8 }
+    // Saturday, 2000-01-01 00:00:00, matching the deterministic RTC.
+    data.copy_from_slice(ROOT + 48u64, [0x20u8, 0u8, 1u8, 1u8, 0u8, 0u8, 0u8, 5u8], 0u64, 8u64)
+    for i in 0u64..GEOMETRY.len() { data.put_u16_le(ROOT + 64u64 + i * 2u64, GEOMETRY[i]) }
+    for i in 0u64..256u64 {
+        let next = if i < 241u64 { 0xFFFCu16 } else if i > 241u64 && i <= 253u64 { (i - 1u64).to_u16() }
+            else { 0xFFFAu16 }
+        data.put_u16_le(FAT + i * 2u64, next)
+    }
+    Vmu { data: move data }
+}
+
+pub fn DreamcastMachine.vmu_bytes(m: DreamcastMachine) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    m.rt.access({ mut s => bytes = s.vmu.data.clone() })
+    bytes
+}
+
+pub fn DreamcastMachine.set_vmu_bytes(mut m: DreamcastMachine, data: [u8]) -> bool {
+    if data.len() != VMU_SIZE { return false }
+    m.rt.access({ mut s => s.vmu = Vmu { data: std.slice.to_vec(data) } })
+    true
+}
+
+pub fn DreamcastMachine.vmu_dirty(m: DreamcastMachine) -> bool { m.rt.access({ mut s => s.vmu.dirty }) }
+pub fn DreamcastMachine.clear_vmu_dirty(mut m: DreamcastMachine) { m.rt.access({ mut s => s.vmu.dirty = false }) }
+
+pub fn DreamcastMachine.load_vmu_file(mut m: DreamcastMachine, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.stat(path)?.len != VMU_SIZE || !m.set_vmu_bytes(std.sys.Fs.read(path)?) {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+}
+
+pub fn DreamcastMachine.save_vmu_file(mut m: DreamcastMachine, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, m.vmu_bytes())?
+    m.clear_vmu_dirty()
+}
+
+// All addresses are aligned Maple words. Mask each access individually so
+// the entire transfer can straddle the 16 MiB mirror, even for bad guests.
+fn Vmu.reply(mut card: Vmu, mut ram: bc_core.GuestRam, dst: u32, req: u32, src: u32, len: u32, func: u32) {
+    let address = 0x0001_0000u32 | ((req >> 8u32) & 0xFF00u32)
+    let cmd = req & 255u32
+    if cmd == 1u32 {
+        put(mut ram, dst, address | 0x1C00_0005u32)
+        put(mut ram, dst + 4u32, FT1_STORAGE)
+        // 512-byte blocks, four write phases, one read phase.
+        put(mut ram, dst + 8u32, 0x0041_0F00u32)
+        put(mut ram, dst + 12u32, 0u32)
+        put(mut ram, dst + 16u32, 0u32)
+        put(mut ram, dst + 20u32, 255u32)
+        maple_text(mut ram, dst + 22u32, 30u32, b"Visual Memory")
+        maple_text(mut ram, dst + 52u32, 60u32, b"Produced By or Under License From SEGA ENTERPRISES,LTD.")
+        put(mut ram, dst + 112u32, 0x0082_007Cu32)
+        return
+    }
+    if cmd == 3u32 || cmd == 4u32 {
+        card.next_phase = 0u32
+        put(mut ram, dst, address | 7u32)
+        return
+    }
+    if func != FT1_STORAGE {
+        put(mut ram, dst, address | 254u32)
+        return
+    }
+    let id = if len >= 2u32 { get(ram, src) } else { 0u32 }
+    let block = id >> 24u32
+    let phase = (id >> 8u32) & 255u32
+    let start = block.to_u64() * 512u64
+    if (id & 0x00FF_00FFu32) != 0u32 {
+        put(mut ram, dst, address | 252u32)
+        return
+    }
+    match cmd {
+        10u32 => {
+            put(mut ram, dst, address | 0x0700_0008u32)
+            put(mut ram, dst + 4u32, func)
+            for i in 0u64..6u64 {
+                let value = GEOMETRY[i * 2u64].to_u32() | (GEOMETRY[i * 2u64 + 1u64].to_u32() << 16u32)
+                put(mut ram, dst + 8u32 + i.to_u32() * 4u32, value)
+            }
+        }
+        11u32 if len == 2u32 && phase == 0u32 => {
+            put(mut ram, dst, address | 0x8200_0008u32)
+            put(mut ram, dst + 4u32, func)
+            put(mut ram, dst + 8u32, id)
+            for i in 0u32..128u32 {
+                put(mut ram, dst + 12u32 + i * 4u32, std.bytes.load_u32_le(card.data, start + i.to_u64() * 4u64))
+            }
+        }
+        12u32 if len == 34u32 && phase < 4u32 &&
+            (phase == 0u32 || (block == card.block && phase == card.next_phase)) => {
+            card.block = block
+            card.next_phase = (phase + 1u32) % 4u32
+            for i in 0u32..32u32 {
+                let at = (phase * 128u32 + i * 4u32).to_u64()
+                std.bytes.store_u32_le_slice(mut card.pending, at, get(ram, src + 4u32 + i * 4u32))
+            }
+            if phase == 3u32 {
+                card.data.copy_from_slice(start, card.pending, 0u64, 512u64)
+                card.dirty = true
+            }
+            put(mut ram, dst, address | 7u32)
+        }
+        13u32 => put(mut ram, dst, address | 7u32)
+        _ => put(mut ram, dst, address | 253u32)
+    }
+}

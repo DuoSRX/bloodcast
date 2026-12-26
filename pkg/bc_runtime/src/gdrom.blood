@@ -3,6 +3,7 @@ namespace bc_runtime
 pub struct GdromDisc {
     disc: bc_loader.GdiReader
     cd_leadout: u32
+    audio_ends: Vec<u32>
     leadout: u32
 }
 
@@ -30,7 +31,14 @@ pub fn GdromDisc.open(path: str) -> GdromDisc needs { std.sys.Fs }
             break
         }
     }
-    GdromDisc { disc: move disc, cd_leadout, leadout: end }
+    // A raw audio file can stop before the next track's LBA (pregap).
+    // Never request a partial final batch past EOF, or cross into a data track.
+    let audio_ends: Vec<u32> = []
+    for t in tracks {
+        let last = if t.ctrl == 0u32 { leadout(t) ?? 0u32 } else { 0u32 }
+        audio_ends.push(last)
+    }
+    GdromDisc { disc: move disc, cd_leadout, leadout: end, audio_ends: move audio_ends }
 }
 
 pub fn GdromDisc.read(d: GdromDisc, fad: u32, count: u32) -> Vec<u8>
@@ -53,6 +61,7 @@ pub fn GdromDisc.boot_image(d: GdromDisc, scrambled: bool = false) -> bc_core.Bi
 }
 
 pub fn DreamcastMachine.attach_disc(mut m: DreamcastMachine, move disc: Option<GdromDisc>) {
+    m.reset_audio_disc()
     m.disc = move disc
     m.gdc = Gdc {}
 }
@@ -198,12 +207,12 @@ priv fn DreamcastMachine.transfer(mut m: DreamcastMachine, dst: u32, size: u32, 
     true
 }
 
-priv fn Gdc.subcode(g: Gdc, d: GdromDisc, mut ram: bc_core.GuestRam, size: u32, dst: u32) -> bool {
+priv fn Gdc.subcode(g: Gdc, status: u32, d: GdromDisc, mut ram: bc_core.GuestRam, size: u32, dst: u32) -> bool {
     if size < 14u32 || size > 100u32 || !guest_range(dst, size) { return false }
     let number = d.track_at(g.fad)
     let t: view bc_loader.GdiTrack = d.disc.tracks()[number.to_u64() - 1u64]
     for i in 0u32..size { ram.write_ram_u8(dst + i, 0u8) }
-    ram.write_ram_u8(dst + 1u32, if g.drive == 3u32 { 0x11u8 } else { 0x12u8 })
+    ram.write_ram_u8(dst + 1u32, status.to_u8())
     ram.write_ram_u8(dst + 3u32, size.to_u8())
     ram.write_ram_u8(dst + 4u32, ((t.ctrl << 4u32) | 1u32).to_u8())
     ram.write_ram_u8(dst + 5u32, number.to_u8())
@@ -230,6 +239,8 @@ priv fn DreamcastMachine.execute_command(mut m: DreamcastMachine,
     match cmd {
         16u32 | 17u32 | 28u32 | 37u32 | 38u32 | 39u32 => {
             if p[1] == 0u32 || p[1] > 0x1FFFFFu32 { return false }
+            m.reset_audio_disc()
+            m.gdc.drive = 2u32
             m.gdc.remaining = p[1] * 2048u32
             if cmd <= 17u32 || (cmd == 28u32 && guest_range(p[2], m.gdc.remaining)) {
                 let size = m.gdc.remaining
@@ -243,23 +254,40 @@ priv fn DreamcastMachine.execute_command(mut m: DreamcastMachine,
             if !d.toc(mut m.ram, if legacy { 0u32 } else { p[0] }, addr) { return false }
             m.gdc.bytes = 408u32
         }
-        20u32 => {
-            if p[0] == 0u32 || p[0].to_u64() > d.disc.tracks().len() { return false }
-            m.gdc.fad = d.disc.tracks()[p[0].to_u64() - 1u64].lba + 150u32
+        20u32 | 21u32 => {
+            let first = p[0] & 0xFFFFFFu32
+            let end = p[1] & 0xFFFFFFu32
+            if cmd == 20u32 {
+                let last = if end == 0u32 { first } else { end }
+                if first == 0u32 || last < first || last.to_u64() > d.disc.tracks().len() { return false }
+                end = d.track_end(last)
+                first = d.disc.tracks()[first.to_u64() - 1u64].lba + 150u32
+            } else if end == 0u32 { end = d.track_end(d.track_at(first)) }
+            if first < 150u32 || first >= end || end > d.leadout { return false }
+            m.gdc.fad = first
             m.gdc.drive = 3u32
+            m.rt.access({ mut s =>
+                s.aica.cdda = Cdda { status: CD_PLAY, first, fad: first, end, repeats: p[2] & 15u32 }
+            })
         }
-        21u32 | 27u32 => {
-            m.gdc.fad = p[0] & 0xFFFFFFu32
-            m.gdc.drive = if cmd == 21u32 { 3u32 } else { 1u32 }
+        22u32 | 23u32 => {
+            m.rt.access({ mut s =>
+                if cmd == 22u32 && s.aica.cdda.status == CD_PLAY { s.aica.cdda.status = CD_PAUSE }
+                if cmd == 23u32 && s.aica.cdda.status == CD_PAUSE { s.aica.cdda.status = CD_PLAY }
+            })
+            let _ = m.sync_playhead()
         }
-        22u32 => m.gdc.drive = 1u32
-        23u32 => m.gdc.drive = 3u32
-        24u32 | 33u32 => m.gdc.drive = 2u32
+        24u32 | 27u32 | 33u32 => {
+            m.reset_audio_disc()
+            if cmd == 27u32 { m.gdc.fad = p[0] & 0xFFFFFFu32 }
+            m.gdc.drive = if cmd == 27u32 { 1u32 } else { 2u32 }
+        }
         25u32 | 29u32 => {}
         30u32 => return write_words(mut m.ram, p[0], m.gdc.mode) == 0u32
         31u32 => m.gdc.mode = p
         34u32 => {
-            if !m.gdc.subcode(d, mut m.ram, p[1], p[2]) { return false }
+            let status = m.sync_playhead()
+            if !m.gdc.subcode(status, d, mut m.ram, p[1], p[2]) { return false }
             m.gdc.bytes = p[1]
         }
         35u32 => {
@@ -286,10 +314,12 @@ fn DreamcastMachine.gdrom(mut m: DreamcastMachine,
     let op = m.cpu.r[7]
     let a = m.cpu.r[4]
     let b = m.cpu.r[5]
+    let _ = m.sync_playhead()
     let drive = if m.disc.is_some() { [m.gdc.drive, 128u32] } else { [7u32, 0u32] }
     if m.cpu.r[6] == BIOS_ERROR {
         return match op {
             0u32 => {
+                m.reset_audio_disc()
                 m.gdc = Gdc {}
                 0u32
             }
@@ -316,7 +346,10 @@ fn DreamcastMachine.gdrom(mut m: DreamcastMachine,
                 m.gdc.error = if m.disc.is_none() { 2u32 } else { 5u32 }
             }
         }
-        3u32 | 9u32 => m.gdc = Gdc {}
+        3u32 | 9u32 => {
+            m.reset_audio_disc()
+            m.gdc = Gdc {}
+        }
         4u32 => return write_words(mut m.ram, a, drive)
         5u32 => {
             m.rt.access({ mut s => s.write(SB_ISTNRM, 1u32 << 14u32, 0xFFFF_FFFFu32) })
@@ -354,4 +387,93 @@ fn DreamcastMachine.gdrom(mut m: DreamcastMachine,
         _ => return BIOS_ERROR
     }
     0u32
+}
+
+// CD-DA owns its playhead independently of command completion. The BIOS
+// polls it, while the AICA consumes exactly 588 stereo pairs per sector.
+const CD_PLAY: u32 = 0x11u32
+const CD_PAUSE: u32 = 0x12u32
+const CD_END: u32 = 0x13u32
+const CD_ERROR: u32 = 0x14u32
+const CD_IDLE: u32 = 0x15u32
+
+struct Cdda {
+    status: u32 = CD_IDLE
+    first: u32 = 0u32
+    end: u32 = 0u32
+    fad: u32 = 0u32
+    repeats: u32 = 0u32
+    pcm: Vec<u8> = []
+    pos: u64 = 0u64
+}
+
+priv fn GdromDisc.track_end(d: GdromDisc, track: u32) -> u32 {
+    let tracks = d.disc.tracks()
+    let t: view bc_loader.GdiTrack = tracks[track.to_u64() - 1u64]
+    let limit = if t.lba < 45000u32 { d.cd_leadout } else { d.leadout }
+    let audio_end = d.audio_ends[track.to_u64() - 1u64]
+    if audio_end != 0u32 { limit = std.num.min(limit, audio_end) }
+    if track.to_u64() < tracks.len() { limit = std.num.min(limit, tracks[track.to_u64()].lba + 150u32) }
+    limit
+}
+
+fn GdromDisc.audio_sectors(d: GdromDisc, fad: u32, count: u32) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError, bc_loader.LoadError }
+{
+    let track = d.track_at(fad)
+    let t: view bc_loader.GdiTrack = d.disc.tracks()[track.to_u64() - 1u64]
+    let end = d.track_end(track)
+    if t.ctrl != 0u32 || t.sector_size != 2352u32 || fad < t.lba + 150u32 || fad >= end { fail .MalformedGdi }
+    let start = t.offset + (fad - t.lba - 150u32).to_u64() * 2352u64
+    let len = std.num.min(4u32, std.num.min(count, end - fad)).to_u64() * 2352u64
+    let fd = std.sys.Fs.open(t.filename, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    let used = 0u64
+    while used < len {
+        let n = std.sys.Fs.read_at(fd, start + used, len - used, mut bytes)?
+        if n == 0u64 { fail .TooShort }
+        used = used + n
+    }
+    bytes.into_vec()
+}
+
+fn Cdda.sample(mut c: Cdda, mut regs: [u32], read: |u32, u32| -> Option<Vec<u8>>) {
+    if c.pos == c.pcm.len() {
+        let .Some(data) = read(c.fad, c.end - c.fad) else {
+            c.status = CD_ERROR
+            regs[EXTS] = 0u32
+            regs[EXTS + 1u64] = 0u32
+            return
+        }
+        c.pcm = move data
+        c.pos = 0u64
+    }
+    regs[EXTS] = std.bytes.load_u16_le(c.pcm, c.pos).to_u32()
+    regs[EXTS + 1u64] = std.bytes.load_u16_le(c.pcm, c.pos + 2u64).to_u32()
+    c.pos = c.pos + 4u64
+    if c.pos % 2352u64 != 0u64 { return }
+    if c.fad + 1u32 < c.end { c.fad = c.fad + 1u32 }
+    else if c.repeats == 0u32 { c.status = CD_END }
+    else {
+        if c.repeats < 15u32 { c.repeats = c.repeats - 1u32 }
+        c.fad = c.first
+    }
+}
+
+priv fn DreamcastMachine.reset_audio_disc(mut m: DreamcastMachine) {
+    m.rt.access({ mut s =>
+        s.aica.cdda = Cdda {}
+        s.aica.regs[EXTS] = 0u32
+        s.aica.regs[EXTS + 1u64] = 0u32
+    })
+}
+
+priv fn DreamcastMachine.sync_playhead(mut m: DreamcastMachine) -> u32 {
+    let state = m.rt.access({ mut s => [s.aica.cdda.status, s.aica.cdda.fad] })
+    if state[0] != CD_IDLE {
+        m.gdc.fad = state[1]
+        m.gdc.drive = match state[0] { CD_PLAY => 3u32, CD_PAUSE => 1u32, _ => 2u32 }
+    }
+    state[0]
 }

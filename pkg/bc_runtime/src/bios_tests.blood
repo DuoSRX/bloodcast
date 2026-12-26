@@ -380,3 +380,57 @@ test "SPG status polls observe the same scanline transition as single stepping" 
         }
     }
 }
+
+priv fn cdda_cmd(mut m: DreamcastMachine, cmd: u32, args: [u32]) needs { std.sys.Fs } fails { bc_core.GuestTrap } {
+    let id = submit_cmd(mut m, cmd, args)?
+    assert syscall(mut m, 0xBCu32, 1u32, id, BUF)? == COMPLETE
+}
+
+test "CDDA raw sectors feed stereo EXTS, pause resume and GETSCD at 75 Hz" {
+    provide { std.sys.MemFs } {
+        let raw = std.Vec.filled(6u64 * 2352u64 + 7u64, 0u8)
+        for i in 0u64..(6u64 * 588u64) {
+            raw.put_u16_le(7u64 + 4u64 * i, 0x4000u16 + (i / 588u64).to_u16())
+            raw.put_u16_le(9u64 + 4u64 * i, 0xE000u16)
+        }
+        std.sys.write_text("/music.gdi", "2\n1 0 4 2048 cd.iso 0\n2 100 0 2352 audio.raw 7\n")?
+        std.sys.Fs.write("/audio.raw", raw)?
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.load_bytes("loop.bin", [0xFEu8, 0xAFu8, 9u8, 0u8])?
+        m.attach_gdi("/music.gdi")?
+        let dst = BUF + 128u32
+        cdda_cmd(mut m, 20u32, [2u32, 2u32, 0u32])?
+        let _ = m.step_disc_frame(2700000u64, true)?
+        assert m.rt.access({ mut s => s.aica.cdda.pcm.len() }) == 9408u64
+        assert m.rt.access({ mut s => s.aica.regs[EXTS] }) == 0x4001u32
+        let buf = m.mix_audio_frames(8u64)
+        assert buf.samples[4] == 0.5f32 && buf.samples[5] == -0.25f32
+        cdda_cmd(mut m, 34u32, [1u32, 14u32, dst])?
+        assert m.ram.read_ram_u8(dst + 1u32) == 0x11u8 && m.ram.read_ram_u8(dst + 5u32) == 2u8
+        assert m.ram.read_ram_u8(dst + 6u32) == 1u8 && m.ram.read_ram_u8(dst + 9u32) == 1u8
+        assert m.ram.read_ram_u8(dst + 13u32) == 251u8
+        cdda_cmd(mut m, 22u32, [])?
+        let pos = m.rt.access({ mut s => s.aica.cdda.pos })
+        let _ = m.step_disc_frame(18000u64)?
+        assert m.rt.access({ mut s => s.aica.cdda.pos }) == pos
+        cdda_cmd(mut m, 34u32, [1u32, 14u32, dst])?
+        assert m.ram.read_ram_u8(dst + 1u32) == 0x12u8
+        cdda_cmd(mut m, 23u32, [])?
+        let state = m.save_state()
+        let _ = m.step_disc_frame(12000u64)?
+        assert m.rt.access({ mut s => s.aica.cdda.pos }) > pos
+        m.load_state(state)?
+        assert m.rt.access({ mut s => s.aica.cdda.pos }) == pos
+        cdda_cmd(mut m, 33u32, [])?
+        cdda_cmd(mut m, 34u32, [1u32, 14u32, dst])?
+        assert m.ram.read_ram_u8(dst + 1u32) == 0x15u8
+        cdda_cmd(mut m, 21u32, [254u32, 255u32, 1u32])?
+        let _ = m.step_disc_frame(2700000u64, true)?
+        assert m.rt.access({ mut s => s.aica.cdda.status }) == CD_PLAY
+        assert m.rt.access({ mut s => s.aica.regs[EXTS] }) == 0x4004u32
+        let _ = m.step_disc_frame(2700000u64, true)?
+        cdda_cmd(mut m, 34u32, [1u32, 14u32, dst])?
+        assert m.ram.read_ram_u8(dst + 1u32) == 0x13u8
+    }
+}

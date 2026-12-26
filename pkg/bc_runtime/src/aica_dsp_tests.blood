@@ -1,0 +1,46 @@
+namespace bc_runtime
+
+test "AICA DSP sends MIXS into a delayed MAC and pans EFREG to the left" {
+    let a = Aica.new()
+    a.ram.put_u16_le(0u64, 16384u16)
+    a.write(12u32, 1u32)
+    a.write(0x20u32, 0xF2u32) // full send into MIXS2, direct mix disabled
+    a.write(0u32, 0xC200u32)
+    assert a.dsp.steps == 0u64
+    a.write(0x3000u32, 0x4000u32) // +0.5 in signed Q15
+    a.write(0x3404u32, 0xB100u32) // X = MIXS2, Y = COEF0
+    a.write(0x3408u32, 2u32) // zero B
+    a.write(0x3410u32, 0x0104u32) // TWT to TEMP[2+DEC]
+    a.write(0x3418u32, 0x1300u32) // EWT to EFREG3
+    a.write(0x200Cu32, 0x0F1Fu32)
+    let sound = a.mix_audio_frames(1u64)
+    assert sound.samples[0] == 0.25f32 && sound.samples[1] == 0.0f32
+    assert a.read_register(0x458Cu32, 65535u32, false) == 8192u32
+    assert a.read_register(0x401Cu32, 65535u32, false) == 8192u32
+    assert a.read_register(0x4514u32, 65535u32, false) == 16384u32
+    for addr in [0x3404u32, 0x3408u32, 0x3410u32, 0x3418u32] { a.write(addr, 0u32) }
+    assert a.dsp.steps == 0u64
+    // The resampler repeats its first 44.1 kHz sample once at 48 kHz.
+    assert a.mix_audio_frames(2u64).samples[2] == 0.0f32
+}
+
+test "AICA DSP ring wrap reads before write and commits MEMS two steps later" {
+    let a = Aica.new()
+    a.write(0x2804u32, 2u32)
+    a.write(0x3200u32, 8191u32)
+    a.ram.put_u16_le(4096u64, 0xC000u16)
+    a.write(0x4404u32, 0x4000u32)
+    a.write(0x3000u32, 0x4000u32)
+    a.write(0x3404u32, 0xA000u32)
+    a.write(0x3418u32, 0x6000u32)
+    a.write(0x341Cu32, 0x8000u32)
+    a.write(0x3434u32, 0x0042u32)
+    a.advance(4536u64)
+    assert std.bytes.load_u16_le(a.ram, 4096u64) == 8192u16
+    assert a.read_register(0x440Cu32, 65535u32, false) == 0xC000u32
+    assert a.dsp.dec == 8192u32
+    assert dsp_pack(0i32) == 0x6000u16
+    for x in [-8388608i32, -4194304i32, -1i32, 0i32, 1i32, 2047i32, 2097152i32, 4194304i32] {
+        assert dsp_unpack(dsp_pack(x)) == x
+    }
+}

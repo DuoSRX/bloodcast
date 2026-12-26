@@ -111,14 +111,14 @@ test "Maple DMA chained info, GetCondition and Reset" {
         assert bc_core.Bus.read32(bc_core.HOLLY_SB_MDST)? == 0u32
         assert bc_core.Bus.read32(SB_ISTNRM)? == 0x1000u32
     }
-    assert m.ram.read_ram_u32(0x2000u32)? == 0x1C20_0005u32
+    assert m.ram.read_ram_u32(0x2000u32)? == 0x1C21_0005u32
     assert m.ram.read_ram_u32(0x2004u32)? == FT0_CONTROLLER
     assert m.ram.read_ram_u32(0x2008u32)? == 0xFE06_0F00u32
-    assert m.ram.read_ram_u32(0x2100u32)? == 0x0320_0008u32
+    assert m.ram.read_ram_u32(0x2100u32)? == 0x0321_0008u32
     assert m.ram.read_ram_u32(0x2104u32)? == FT0_CONTROLLER
     assert m.ram.read_ram_u32(0x2108u32)? == 0x0B40_FFF3u32
     assert m.ram.read_ram_u32(0x210Cu32)? == 0x8080_CD03u32
-    assert m.ram.read_ram_u32(0x2120u32)? == 0x0020_0007u32
+    assert m.ram.read_ram_u32(0x2120u32)? == 0x0021_0007u32
 }
 
 test "AICA looping PCM16, key off and finite stereo" {
@@ -525,4 +525,113 @@ test "STARTRENDER in a delayed call presents before the destination executes" {
     let exit = m.step_frame(500u64)?
     assert m.presented && exit == bc_core.StepExit.Call { target: base + 70u32, ret_pc: base + 68u32 }
     assert m.cpu.pc == base + 70u32 && m.cpu.r[2] == 0u32 && m.cpu.cycles == 34u64
+}
+
+test "GPU export preserves projection, strip order, clips and content-based texture IDs" {
+    let m = DreamcastMachine.new(bc_core.Enhancements { res_scale: 4u8, widescreen_16_9: true, wireframe: true })
+    defer m.release()
+    provide { Pvr.Live(m.rt) } {
+        texture()?
+        bc_core.Pvr.ta_submit_32([0x2000_0000u32, 0u32, 0u32, 0u32, 1u32, 2u32, 3u32, 4u32])?
+        let packets = strip()
+        packets[0][0] = packets[0][0] | 0x20000u32
+        for packet in packets { bc_core.Pvr.ta_submit_32(packet)? }
+        bc_core.Pvr.reg_write(PVR_STARTRENDER, 1u32)?
+        let frame = m.extract_gpu_scene()
+        assert frame.width == 3416u32 && frame.height == 1920u32 && frame.wireframe
+        assert frame.x_offset == 107.0f32 && frame.logical_w == 854.0f32 && frame.logical_h == 480.0f32
+        assert frame.direct_fb.is_none() && frame.vertices.len() == 6u64
+        assert frame.vertices[0].r == 1.0f32 && frame.vertices[2].b == 1.0f32
+        assert frame.calls.len() == 1u64 && frame.calls[0].vertex_count == 6u32 && frame.calls[0].tex_index == 0i32
+        assert frame.calls[0].has_clip && frame.calls[0].clip_x0 == 32u32 && frame.calls[0].clip_y1 == 160u32
+        assert frame.textures.len() == 1u64 && frame.textures[0].width == 8u32
+        assert std.bytes.load_u32_le(frame.textures[0].rgba, 0u64) == 0xFFFF_0000u32
+        let id = frame.textures[0].id
+        bc_core.Pvr.vram_write32(128u32, 1u32)?
+        assert m.extract_gpu_scene().textures[0].id == id
+        bc_core.Pvr.vram_write32(0u32, 0u32)?
+        assert m.extract_gpu_scene().textures[0].id != id
+        assert std.bytes.load_u32_le(frame.textures[0].rgba, 0u64) == 0xFFFF_0000u32
+    }
+}
+
+test "GPU export uses software scanout and the prepared translucent order" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    provide { Pvr.Live(m.rt) } {
+        bc_core.Pvr.reg_write(PVR_FB_R_CTRL, 5u32)?
+        bc_core.Pvr.vram_write32(0u32, 0x001F_F800u32)?
+        let frame = m.extract_gpu_scene()
+        assert frame.vertices.len() == 0u64 && frame.calls.len() == 0u64
+        assert std.bytes.eq(frame.direct_fb ?? [], m.framebuffer_rgba())
+        for list in [2u32, 4u32, 0u32] {
+            let packets = strip()
+            packets[0][0] = 0x8000_0000u32 | (list << 24u32)
+            for packet in packets { bc_core.Pvr.ta_submit_32(packet)? }
+        }
+        bc_core.Pvr.reg_write(PVR_STARTRENDER, 1u32)?
+        let scene = m.extract_gpu_scene()
+        assert scene.calls.len() == 3u64 && scene.calls[0].list_type == 0u8
+        assert scene.calls[1].list_type == 4u8 && scene.calls[2].list_type == 2u8
+        assert scene.calls[2].tex_index == -1i32 && scene.calls[2].first_vertex == 12u32
+    }
+}
+
+test "snapshot replay preserves partially submitted TA strips, DSP and guest scheduler" {
+    let m = DreamcastMachine.new(bc_core.Enhancements { widescreen_16_9: true, fps_cap: 120u16 })
+    defer m.release()
+    m.load_bytes("loop.bin", [0xFEu8, 0xAFu8, 9u8, 0u8])?
+    m.set_pad(0u8, bc_core.PadState { buttons: 0xFFF7u16 })
+    m.ram.qacr1 = 0x10u32
+    m.cpu.xf[15] = 0xFFC0_0001u32
+    let packets = strip()
+    provide { Pvr.Live(m.rt), Audio.Live(m.rt), Bus.Live(m.rt) } {
+        texture()?
+        for packet in packets { bc_core.Pvr.ta_submit_32(packet)? }
+        bc_core.Pvr.reg_write(PVR_STARTRENDER, 1u32)?
+        for i in 0u64..3u64 { bc_core.Pvr.ta_submit_32(packets[i])? }
+        bc_core.Bus.write32(0xFF00_0040u32, 1u32)?
+        bc_core.Bus.write32(0xFF00_0010u32, 2u32)?
+        bc_core.Audio.ram_write32(0u32, 0x2000_4000u32)?
+        bc_core.Audio.reg_write(12u32, 2u32)?
+        bc_core.Audio.reg_write(0x20u32, 0xF0u32)?
+        bc_core.Audio.reg_write(0x3000u32, 0x4000u32)?
+        bc_core.Audio.reg_write(0x3404u32, 0xB000u32)?
+        bc_core.Audio.reg_write(0x3418u32, 0x1000u32)?
+        bc_core.Audio.reg_write(0x2000u32, 0xF00u32)?
+        bc_core.Audio.reg_write(0u32, 0xC200u32)?
+    }
+    let _ = m.step_frame(12345u64)?
+    let state = m.save_state()
+    let after: Vec<u8> = []
+    let rgba_out: Vec<u8> = []
+    let samples: Vec<f32> = []
+    for pass in 0u32..2u32 {
+        if pass == 1u32 {
+            m.load_bytes("clean.bin", [9u8, 0u8])?
+            m.enhancements = bc_core.Enhancements {}
+            m.set_pad(0u8, bc_core.PadState {})
+            m.load_state(state)?
+            assert m.cpu.xf[15] == 0xFFC0_0001u32 && m.ram.qacr1 == 0x10u32
+            assert m.extract_gpu_scene().vertices.len() == 6u64
+        }
+        provide { Pvr.Live(m.rt), Input.Live(m.rt) } {
+            assert bc_core.Input.poll_pad(0u8).buttons == 0xFFF7u16
+            for i in 3u64..6u64 { bc_core.Pvr.ta_submit_32(packets[i])? }
+            bc_core.Pvr.reg_write(PVR_STARTRENDER, 1u32)?
+        }
+        assert m.extract_gpu_scene().vertices.len() == 6u64
+        for _ in 0u32..60u32 { let _ = m.step_frame(1000u64)? }
+        let sound = m.mix_audio_frames(10u64)
+        if pass == 0u32 {
+            after = m.save_state()
+            rgba_out = m.framebuffer_rgba()
+            assert sound.samples[0] > 0.0f32
+            samples = move sound.samples
+        } else {
+            assert std.bytes.eq(after, m.save_state())
+            assert std.bytes.eq(rgba_out, m.framebuffer_rgba())
+            for i in 0u64..samples.len() { assert samples[i] == sound.samples[i] }
+        }
+    }
 }
