@@ -177,10 +177,12 @@ priv fn code_head(mut v: ui.View<Msg>, s: StudioState, func: bc_core.FunctionIr,
         let font = sans(14.0f32, ui.FACE_SEMIBOLD)
         let name = s.program.display_name(func)
         let editing = s.renaming.is_some()
-        let draft = s.renaming ?? name.clone()
+        // Leave room for the entry point, Rename and one chip.
+        let room = width - if func.has_unresolved || func.has_indirect_jump { 300.0f32 } else { 212.0f32 }
+        let draft = s.renaming ?? fit_label(mut v, name, room, font)
         let style = v.style(if editing { field_style(mono(PT_BODY), PT_BODY, draft.is_empty()) }
             else { ui.Style { pad: control_pad(FIELD_H, 14.0f32), caret_ink: .Some(ink(RUBY)), ..text_style(TEXT, font) } })
-        let size = if editing { ui.Sizing.Fill } else { fixed(std.f32.min(v.measure_text(name, font) + 4.0f32, width - 330.0f32)) }
+        let size = if editing { ui.Sizing.Fill } else { fixed(v.measure_text(draft, font) + 4.0f32) }
         v.field("name", "Empty restores original", draft, ui.FieldSpec { w: size, h: fixed(FIELD_H), style }, { move text => Msg.EditName(move text) })
         v.on_key(.Enter, ui.Mods {}, Msg.CommitName)
         v.on_key(.Escape, ui.Mods {}, Msg.CancelName)

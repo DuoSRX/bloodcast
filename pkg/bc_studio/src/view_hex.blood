@@ -128,7 +128,10 @@ fn hex_inspector(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
     let h: view HexEditor = s.memory
     let cell = (at.code_w - 224.0f32) / 16.0f32
     let patched = std.Set.new<u32>()
+    let end = h.top + h.bytes.len().to_u32()
     for p in h.patches {
+        // A loaded file can hold thousands of edits outside this window.
+        if p.offset + p.width <= h.top || p.offset >= end { continue }
         for i in 0u32..p.width { let _ = patched.insert(p.offset + i) }
     }
     hex_toolbar(mut v, s)

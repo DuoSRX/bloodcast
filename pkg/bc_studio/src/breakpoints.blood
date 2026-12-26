@@ -1,11 +1,17 @@
 namespace bc_studio
 
+// The machine's own clock granularity while its CPU sleeps.
+priv const IDLE_CYCLES: u64 = 512u64
+
 struct Debugger {
     points: std.Set<u32> = std.Set.new<u32>()
     focus: u32 = 0u32
     hit: Option<u32> = .None
     branch: Option<bc_core.CpuState> = .None
     remaining: u64 = 0u64
+    // Only known while watching. SLEEP holds PC on an instruction that has
+    // not been reached yet, so it is no place to stop.
+    asleep: bool = false
 }
 
 fn Debugger.clear(mut d: Debugger) {
@@ -57,6 +63,62 @@ priv fn Debugger.preview_slot(mut d: Debugger, mut cpu: bc_core.CpuState, ram: b
     true
 }
 
+// The instruction at `pc` was just fetched, so its page is still in the
+// instruction TLB. Copying the whole MMU on every step would be far slower.
+priv fn fetched_from(mmu: bc_core.Mmu, pc: u32) -> Option<u32> {
+    if !mmu.enabled() || (pc >= 0x8000_0000u32 && pc < 0xC000_0000u32) { return .Some(pc) }
+    for e in mmu.itlb {
+        let mask = match e.ptel & 0x90u32 {
+            0u32 => 0xFFFF_FC00u32
+            0x10u32 => 0xFFFF_F000u32
+            0x80u32 => 0xFFFF_0000u32
+            _ => 0xFFF0_0000u32
+        }
+        let shared = (e.ptel & 2u32) != 0u32 || (mmu.mmucr & 0x100u32) != 0u32 || ((e.pteh ^ mmu.pteh) & 255u32) == 0u32
+        if (e.ptel & 0x100u32) != 0u32 && shared && ((pc ^ e.pteh) & mask) == 0u32 {
+            return .Some((e.ptel & mask & 0x1FFF_FFFFu32) | (pc & (mask ^ 0xFFFF_FFFFu32)))
+        }
+    }
+    .None
+}
+
+// SLEEP is privileged, so user code is never waiting on one.
+priv fn is_sleep(cpu: bc_core.CpuState, ram: bc_core.GuestRam, pc: u32) -> bool {
+    if !cpu.md_flag() { return false }
+    let addr = fetched_from(ram.mmu, pc) ?? return false
+    if !bc_core.is_main_ram(addr) { return false }
+    let raw = ram.read_ram_u16(addr) ?? return false
+    raw == 0x001Bu16
+}
+
+/// Run to a presentation, the cycle budget or a debugger stop. A one-cycle
+/// machine budget reaches MMU and BIOS paths that bypass custom dispatch.
+/// The predicate runs before retirement and receives the unspent budget.
+/// A sleeping CPU rests on the instruction after SLEEP without running it.
+/// Ask again only once an interrupt has moved it, and idle in the machine's
+/// own steps so the wake-up lands on the same cycle as in normal playback.
+priv fn step_until(mut m: bc_runtime.DreamcastMachine, budget: u64, disc: bool, mut asleep: bool,
+    stop: |mut bc_core.CpuState, bc_core.GuestRam, u64| -> bool)
+    -> bc_core.StepExit needs { std.sys.Fs } fails { bc_core.GuestTrap }
+{
+    let start = m.cpu.cycles
+    let presented = false
+    let exit = bc_core.StepExit.Continue
+    while m.cpu.cycles.wrapping_sub(start) < budget {
+        let remaining = budget - m.cpu.cycles.wrapping_sub(start)
+        if !asleep && stop(mut m.cpu, m.ram, remaining) { break }
+        let pc = m.cpu.pc
+        exit = m.step_disc_frame(if asleep { std.num.min(IDLE_CYCLES, remaining) } else { 1u64 }, disc)?
+        // An idle step leaves PC alone. Only a branch to itself does the same.
+        asleep = exit is .Continue && (m.cpu.pc == pc && (asleep || is_sleep(m.cpu, m.ram, pc.wrapping_sub(2u32))) ||
+            m.cpu.pc == pc.wrapping_add(2u32) && is_sleep(m.cpu, m.ram, pc))
+        presented = presented || m.presented
+        if exit is .Halt | .Trap { .. } || (presented && !disc) { break }
+    }
+    m.presented = presented
+    exit
+}
+
 // Resume only the stopped instruction. A loop back to it is a fresh hit.
 fn Debugger.run(mut d: Debugger, mut m: bc_runtime.DreamcastMachine, budget: u64, disc: bool)
     -> bc_core.StepExit needs { std.sys.Fs } fails { bc_core.GuestTrap }
@@ -69,8 +131,12 @@ fn Debugger.run(mut d: Debugger, mut m: bc_runtime.DreamcastMachine, budget: u64
     }
     let limit = if d.remaining == 0u64 { budget } else { std.num.min(d.remaining, budget) }
     d.remaining = 0u64
-    if d.points.is_empty() { return m.step_disc_frame(limit, disc)? }
-    step_until(mut m, limit, disc, { mut cpu, ram, remaining =>
+    if d.points.is_empty() {
+        d.asleep = false
+        return m.step_disc_frame(limit, disc)?
+    }
+    let asleep = d.asleep
+    let exit = step_until(mut m, limit, disc, mut asleep, { mut cpu, ram, remaining =>
         if (!resume && d.points.contains(cpu.pc)) || (!from_slot && d.preview_slot(mut cpu, ram)) {
             d.hit = .Some(cpu.pc)
             d.remaining = remaining
@@ -80,6 +146,8 @@ fn Debugger.run(mut d: Debugger, mut m: bc_runtime.DreamcastMachine, budget: u64
         resume = false
         false
     })?
+    d.asleep = asleep
+    exit
 }
 
 fn StudioState.break_at(mut s: StudioState, m: bc_runtime.DreamcastMachine, pc: u32) {

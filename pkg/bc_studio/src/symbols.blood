@@ -11,12 +11,22 @@ fn Program.symbol_at(p: Program, pc: u32) -> Option<str> {
     p.names.lookup(pc)
 }
 
+// Thousands of names. Anything larger is not a symbol file.
+priv const SYMBOL_FILE_LIMIT: u64 = 1048576u64
+
 fn valid_symbol(name: str) -> bool {
     if name.is_empty() || name.len() > 32u64 { return false }
     for i in 0u64..name.len() {
         if !is_word(name.byte(i)) { return false }
     }
     true
+}
+
+// Trace & Re-lift can recover `fn_XXXXXXXX` at any address later on. A
+// custom name must not claim to be one of those.
+priv fn borrows_address(name: str, pc: u32) -> bool {
+    if name.len() != 11u64 || !name.starts_with("fn_") { return false }
+    parse_hex(name[3..]) is .Some(other) && other != pc
 }
 
 fn Program.symbol_file(p: Program) -> str { save_path(p.image.name, "symbols.txt") }
@@ -32,14 +42,25 @@ fn symbol_text(symbols: std.Map<u32, str>) -> str {
 }
 
 fn Program.load_symbols(mut p: Program) needs { std.sys.Fs } {
-    let data = std.sys.Fs.read_text(p.symbol_file()) ?? return
+    let path = p.symbol_file()
+    p.symbols_locked = true
+    let bytes = try {
+        if std.sys.Fs.stat(path)?.len > SYMBOL_FILE_LIMIT { return }
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => []
+        std.sys.IoError { .. } => return
+    }
+    p.symbols_locked = false
     let taken = std.Set.new<str>()
     for func in p.graph.functions { let _ = taken.insert(func.name.clone()) }
+    // A damaged byte spoils its own line, not the whole file.
+    let data = std.text.from_utf8_lossy(bytes)
     for line in data.lines() {
         let pair = std.text.split_whitespace(line)
         if pair.len() != 2u64 || !valid_symbol(pair[1]) { continue }
         let .Some(pc) = parse_hex(pair[0]) else { continue }
-        if pc & 1u32 != 0u32 || p.symbols.contains(pc) || !taken.insert(pair[1].clone()) { continue }
+        if pc & 1u32 != 0u32 || p.symbols.contains(pc) || borrows_address(pair[1], pc) || !taken.insert(pair[1].clone()) { continue }
         p.symbols.insert(pc, pair[1].clone())
     }
 }
@@ -49,6 +70,15 @@ fn StudioState.begin_rename(mut s: StudioState, m: bc_runtime.DreamcastMachine) 
     s.show_code(m)
     s.release_pad()
     s.renaming = .Some(s.program.display_name(s.program.graph.functions[s.selected]))
+}
+
+// The title is always a text field. Typing into a shortened title starts
+// from the full name instead of saving the ellipsis.
+fn StudioState.edit_name(mut s: StudioState, move text: str) {
+    if s.selected >= s.program.graph.functions.len() { return }
+    s.renaming = .Some(if s.renaming.is_none() && text.contains("…") {
+        s.program.display_name(s.program.graph.functions[s.selected])
+    } else { move text })
 }
 
 fn StudioState.commit_rename(mut s: StudioState, m: bc_runtime.DreamcastMachine) needs { std.sys.Fs } {
@@ -62,6 +92,10 @@ fn StudioState.commit_rename(mut s: StudioState, m: bc_runtime.DreamcastMachine)
             s.notify(.Failure, "Use up to 32 ASCII letters, digits or underscores")
             return
         }
+        if borrows_address(name, pc) {
+            s.notify(.Failure, "That name belongs to the function at another address")
+            return
+        }
         if s.program.index_of(name) is .Some(i) && i != s.selected || symbols.values().contains(name) {
             s.notify(.Failure, "Another function already uses that name")
             return
@@ -69,6 +103,10 @@ fn StudioState.commit_rename(mut s: StudioState, m: bc_runtime.DreamcastMachine)
         symbols.insert(pc, name.clone())
     }
     let path = s.program.symbol_file()
+    if s.program.symbols_locked {
+        s.notify(.Failure, "Could not read $path. Move it and open the game again.")
+        return
+    }
     try {
         std.sys.Fs.make_dir_all("saves")?
         std.sys.Fs.write_atomic(path, symbol_text(symbols))?

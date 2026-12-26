@@ -374,6 +374,7 @@ priv fn StudioState.run_frames(mut s: StudioState, mut m: bc_runtime.DreamcastMa
     // The normal path keeps the runtime's batched fast interpreter. Only
     // an armed breakpoint or a partially completed frame needs the debugger.
     let watching = !s.debugger.points.is_empty() || s.debugger.remaining != 0u64
+    if !watching { s.debugger.asleep = false }
     let presented = false
     for i in 0u64..count {
         if i > 0u64 && std.perf.now_ns() >= yield_at { break }
@@ -403,7 +404,7 @@ priv fn StudioState.run_frames(mut s: StudioState, mut m: bc_runtime.DreamcastMa
                 if live { s.rewind.capture(m, s.frame) }
                 // The very last instruction can have landed on a watched
                 // address at the same time as a presentation or VBlank.
-                if watching && s.debugger.points.contains(m.cpu.pc) {
+                if watching && !s.debugger.asleep && s.debugger.points.contains(m.cpu.pc) {
                     s.break_at(m, m.cpu.pc)
                     return presented
                 }
@@ -604,7 +605,7 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
         }
         .ToggleMute => s.muted = !s.muted
         .Rename => s.begin_rename(m)
-        .EditName(text) => if s.selected < s.program.graph.functions.len() { s.renaming = .Some(move text) }
+        .EditName(text) => s.edit_name(move text)
         .CommitName => s.commit_rename(m)
         .CancelName => s.renaming = .None
         .Navigate(forward) => s.navigate(forward, m)
@@ -743,6 +744,7 @@ fn StudioState.relift(mut s: StudioState, m: bc_runtime.DreamcastMachine) needs 
     s.boot_traced = s.boot_traced || traced_boot
     let program = Program.index(s.program.image.clone(), move graph)
     std.mem.swap(mut program.symbols, mut s.program.symbols)
+    program.symbols_locked = s.program.symbols_locked
     s.program = move program
     s.hover = .None
     s.filter_functions()
