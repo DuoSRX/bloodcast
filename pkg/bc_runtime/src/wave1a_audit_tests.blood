@@ -375,6 +375,33 @@ test "a snapshot tells the discs of a set apart even with identical tracks" {
     }
 }
 
+test "BCSS distinguishes unnumbered media with identical geometry and IP fields" {
+    provide { std.sys.MemFs } {
+        disc_file("one", "1234 GD-ROM     ", 1u8)?
+        disc_file("two", "1234 GD-ROM     ", 1u8)?
+        disc_file("three", "1234 GD-ROM     ", 1u8)?
+        let data = std.sys.Fs.read("/two.iso")?
+        data[16u64 * 2048u64 + 40u64] = '2'
+        std.sys.Fs.write("/two.iso", data)?
+        // The third disc has the same descriptor as the second, but a
+        // different bootstrap byte outside the fixed IP fields.
+        data[256] = 3u8
+        std.sys.Fs.write("/three.iso", data)?
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.attach_disc_path("/one.gdi")?
+        m.swap_disc_path("/two.gdi")?
+        let state = m.save_state()
+        assert std.bytes.load_u32_le(state, 4u64) == 4u32
+        m.attach_disc_path("/one.gdi")?
+        assert verdict(mut m, state) == .Some(.DiscMismatch)
+        m.attach_disc_path("/three.gdi")?
+        assert verdict(mut m, state) == .Some(.DiscMismatch)
+        m.attach_disc_path("/two.gdi")?
+        m.load_state(state)?
+    }
+}
+
 test "an older state inside a two-volume strip finishes it in place" {
     let m = DreamcastMachine.new()
     defer m.release()

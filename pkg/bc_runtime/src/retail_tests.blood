@@ -1,6 +1,45 @@
 namespace bc_runtime
 
-// Optional regression using one user-provided US disc. The only writable
+// Shared startup pulses accept the new A1 save and skip publisher logos.
+// Button masks are active low, and the timings count full 60 Hz periods.
+priv fn gameplay_pad(id: str, i: u64) -> u16 {
+    let start = 0xFFF7u16
+    let a = 0xFFFBu16
+    let idle = 0xFFFFu16
+    if (i >= 240u64 && i < 248u64) || (i >= 550u64 && i < 558u64) { return start }
+    if i >= 400u64 && i < 407u64 { return a }
+    if id == "T38706M" {
+        // Game Start, Normal, full game. Fire and steer through Chapter 1.
+        if i >= 700u64 && i < 710u64 { return start }
+        if i >= 820u64 && i < 1900u64 && (i - 820u64) % 120u64 < 10u64 { return a }
+        if i < 1900u64 { return idle }
+        if (i >= 2150u64 && i < 2180u64) || (i >= 2800u64 && i < 2850u64) { return a & 0xFF7Fu16 }
+        if i >= 2330u64 && i < 2380u64 { return a & 0xFFBFu16 }
+        if i >= 2550u64 && i < 2560u64 { return a & 0xFFFDu16 }
+        return a
+    }
+    if (i >= 700u64 && i < 708u64) || (i >= 850u64 && i < 858u64) ||
+        (i >= 990u64 && i < 1000u64) || (i >= 1110u64 && i < 1120u64) { return a }
+    if id == "HDR-0178" {
+        // Play, Area 1, then hold and release to fire.
+        if i >= 1210u64 && i < 1220u64 { return start }
+        for at in [1350u64, 1490u64, 1640u64, 1790u64, 1940u64, 2090u64, 2250u64] {
+            if i >= at && i < at + 12u64 { return a }
+        }
+        if (i >= 2400u64 && i < 2440u64) || (i >= 2520u64 && i < 2560u64) { return a }
+    } else {
+        // RE2 defaults to Load. Move down to Original Game, accept
+        // Normal with Start, then skip the movies before entering town.
+        if i >= 1210u64 && i < 1225u64 { return start }
+        if i >= 1350u64 && i < 1360u64 { return 0xFFDFu16 }
+        if i >= 1420u64 && i < 1780u64 && (i - 1420u64) % 120u64 < 12u64 { return start }
+        if i >= 1840u64 && i < 3000u64 && (i - 1840u64) % 200u64 < 14u64 { return start }
+        if i >= 3390u64 && i < 3490u64 { return 0xFFEFu16 }
+    }
+    idle
+}
+
+// Optional regression using one user-provided disc. The only writable
 // memory card is the machine's freshly formatted, in-memory A1.
 test "retail VMU artwork save and widescreen profile" {
     let m = DreamcastMachine.new()
@@ -13,15 +52,20 @@ test "retail VMU artwork save and widescreen profile" {
             m.load_binary(image)?
             m.attach_disc(.Some(move disc))
             let id = m.game_id()
-            let wince = id == "MK-51019"
+            let wince = id == "MK-51019" || id == "T1205N"
+            let gameplay = id == "HDR-0178" || id == "T38706M" || id == "T1205N"
+            let wide = !wince && !gameplay
             assert !id.is_empty() && !m.game_title().is_empty()
-            assert wince || !m.widescreen_patch_name().is_empty()
-            m.set_widescreen(!wince)
+            assert m.widescreen_patch_name().is_empty() == !wide
+            m.set_widescreen(wide)
             let art = false
             let sound = false
             let rev = m.vmu_lcd_revision()
             // The MVC2 projection signature is only complete in a match.
             let frames = match id {
+                "HDR-0178" => 2600u64
+                "T38706M" => 3300u64
+                "T1205N" => 3600u64
                 "T1212N" => 18000u64
                 "MK-51058" => 4200u64
                 "MK-51059" => 2400u64
@@ -37,13 +81,18 @@ test "retail VMU artwork save and widescreen profile" {
                         else if i >= 510u64 && i < 520u64 { 0xFFBFu16 }
                         else if i >= 465u64 && (i - 465u64) % 95u64 < 10u64 { 0xFFFBu16 } else { 0xFFFFu16 }
                 }
-                if wince && i >= 775u64 {
+                if gameplay { buttons = gameplay_pad(id, i) }
+                else if wince && i >= 775u64 {
                     buttons = if (i - 775u64) % 88u64 < 15u64 { 0xFFFBu16 } else { 0xFFFFu16 }
                 }
                 m.set_pad(0u8, bc_core.PadState { buttons })
                 let exit = m.step_disc_frame(3333334u64, true)?
                 assert !(exit is .Halt | .Trap { .. })
                 let audio = m.mix_audio_frames(800u64)
+                if gameplay {
+                    assert audio.all_finite() && m.bios_calls < 100000u64
+                    if i == frames - 60u64 { sound = false }
+                }
                 if !sound {
                     for sample in audio.samples { if sample != 0.0f32 { sound = true; break } }
                 }
@@ -56,8 +105,19 @@ test "retail VMU artwork save and widescreen profile" {
             }
             std.sys.Stdio.eprintln("$id, $frames periods, ${m.pvr_rtt_count()} texture renders")
             assert sound && art && m.vmu_lcd_active()
-            assert m.widescreen_patch_active() == !wince
-            if wince { assert m.ram.mmu.enabled() && m.rt.access({ mut s => s.pvr.scene.len() > 100u64 }) }
+            assert m.widescreen_patch_active() == wide
+            if wince || gameplay { assert m.ram.mmu.enabled() && m.rt.access({ mut s => s.pvr.scene.len() > 100u64 }) }
+            if gameplay {
+                assert m.rt.access({ mut s => s.pvr.scene.len() > 1000u64 && s.pvr.translucent.len() > 100u64 })
+                if id == "HDR-0178" { assert m.pvr_rtt_count() > 0u64 && m.vmu_dirty() }
+                if id == "T38706M" {
+                    assert m.rt.access({ mut s =>
+                        if !s.pvr.translucent_autosort { return false }
+                        for t in s.pvr.scene { if (t.mat.list & 1u32) != 0u32 { return true } }
+                        false
+                    })
+                }
+            }
             if id == "MK-51000" {
                 assert m.vmu_dirty() && sonic_save_valid(m.vmu_bytes())
             }
@@ -133,6 +193,97 @@ test "retail Sonic 60 FPS gameplay cadence from a shared Chaos 0 checkpoint" {
                 assert audible == 600u64
                 assert if enabled { renders >= 599u64 && renders <= 600u64 } else { renders == 300u64 }
             }
+        }
+    }
+}
+
+// Pause an actual title after the first VMU artwork. Issue the drive
+// requests through the installed BIOS stubs, using scratch space below
+// IP.BIN. Preserve the game's registers and bytes around the probe.
+priv fn retail_command(mut m: DreamcastMachine, cmd: u32, args: [u32], error: u32 = 0u32)
+    needs { std.sys.Fs } fails { bc_core.GuestTrap }
+{
+    let buf = 0x8C00_6000u32
+    assert write_words(mut m.ram, buf, args) == 0u32
+    let id = syscall(mut m, 0xBCu32, 0u32, cmd, buf)?
+    assert id != 0u32
+    assert syscall(mut m, 0xBCu32, 2u32)? == 0u32
+    let status = syscall(mut m, 0xBCu32, 1u32, id, buf)?
+    assert status == (if error == 0u32 { COMPLETE } else { BIOS_ERROR })
+    assert get(m.ram, buf) == error
+}
+
+test "retail live disc swap checks both media and the replacement TOC" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    assert !m.disc_tray_open() && m.disc.is_none() && !m.gdc.changed
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BC_RETAIL_DISC2") is .Some(next) {
+            let path = std.sys.Env.var("BC_RETAIL_DISC") ?? ""
+            let first = GdromDisc.open(path)?
+            let second = GdromDisc.open(next)?
+            let ip1 = first.read(45150u32, 2u32)?
+            let ip2 = second.read(45150u32, 2u32)?
+            assert first.product == second.product && first.version == second.version
+            assert ip1[43] == '1' && ip2[43] == '2' && ip1 != ip2
+            let key1 = std.hash.crc32(ip1[..256])
+            let key2 = std.hash.crc32(ip2[..256])
+            assert key1 != key2 && first.volume == .Some(key1) && second.volume == .Some(key2)
+            std.sys.Stdio.eprintln("${first.product} disc keys ${hx(key1)} and ${hx(key2)}")
+            m.load_binary(first.boot_image()?)?
+            m.attach_disc(.Some(move first))
+            for _ in 0u64..600u64 {
+                let exit = m.step_disc_frame(3333334u64, true)?
+                assert !(exit is .Halt | .Trap { .. })
+                let _ = m.mix_audio_frames(800u64)
+            }
+            assert m.vmu_lcd_active() && m.gdc.status == 0u32 && m.sectors_read > 0u64
+            let cpu = m.cpu.clone()
+            let ram = m.ram.data.clone()
+            let vram = m.rt.access({ mut s => s.pvr.vram.clone() })
+            let card = m.vmu_bytes()
+            let lcd = m.vmu_lcd_raw()
+            let reads = m.sectors_read
+            let old = m.save_state()
+            let dst = 0x8C00_6400u32
+            m.open_disc_tray()
+            assert m.disc_tray_open() && m.cpu == cpu && m.ram.data == ram
+            assert m.rt.access({ mut s => s.pvr.vram == vram }) && m.vmu_bytes() == card && m.vmu_lcd_raw() == lcd
+            m.cpu.set_sr(m.cpu.sr | bc_core.SR_MD | bc_core.SR_BL)
+            retail_command(mut m, 16u32, [45150u32, 2u32, dst], 2u32)?
+            m.ram.data.copy_from_slice(0x6000u64, ram, 0x6000u64, 16u64)
+            let before = m.cpu.clone()
+            m.swap_disc_path(next)?
+            assert !m.disc_tray_open() && m.cpu == before && m.ram.data == ram
+            assert m.rt.access({ mut s => s.pvr.vram == vram }) && m.vmu_bytes() == card && m.vmu_lcd_raw() == lcd
+            assert verdict(mut m, old) == .Some(.DiscMismatch)
+            let pending = m.save_state()
+            assert std.bytes.load_u32_le(pending, 4u64) == 4u32
+            m.load_state(pending)?
+            retail_command(mut m, 16u32, [45150u32, 2u32, dst], 6u32)?
+            assert m.sectors_read == reads && std.bytes.eq(m.ram.data[0x6400..0x7400], ram[0x6400..0x7400])
+            assert syscall(mut m, 0xBCu32, 3u32)? == 0u32
+            retail_command(mut m, 19u32, [1u32, dst])?
+            let tracks = second.disc.tracks()
+            for t in tracks {
+                let word = get(m.ram, dst + (t.track_num - 1u32) * 4u32)
+                if t.lba < 45000u32 { assert word == BIOS_ERROR }
+                else { assert word == ((t.ctrl << 28u32) | 0x0100_0000u32 | (t.lba + 150u32)) }
+            }
+            assert get(m.ram, dst + 396u32) == 0x4103_0000u32
+            assert (get(m.ram, dst + 400u32) >> 16u32 & 255u32) == tracks.len().to_u32()
+            assert (get(m.ram, dst + 404u32) & 0xFFFFFFu32) == second.leadout
+            retail_command(mut m, 16u32, [45150u32, 2u32, dst])?
+            assert m.sectors_read == reads + 2u64 && std.bytes.eq(m.ram.data[0x6400..0x7400], ip2)
+            let elapsed = m.cpu.cycles
+            m.cpu = move cpu
+            m.cpu.cycles = elapsed
+            m.ram.data.copy_from_slice(0x6000u64, ram, 0x6000u64, 0x1400u64)
+            let exit = m.step_disc_frame(3333334u64, true)?
+            assert !(exit is .Halt | .Trap { .. })
+            m.attach_disc_path(path)?
+            assert verdict(mut m, pending) == .Some(.DiscMismatch)
+            m.load_state(old)?
         }
     }
 }

@@ -70,7 +70,7 @@ through `m.enhancements.widescreen_16_9` take effect at the next step.
 `m.widescreen_patch_name()` identifies a matched retail executable.
 `m.widescreen_patch_active()` becomes true once the guest initializes every
 expected word. The [retail compatibility notes](RETAIL.md) list the tested
-US revisions. The profiles use targets from the
+US and Japanese revisions. The profiles use targets from the
 [Flycast widescreen table](https://github.com/flyinghead/flycast/blob/master/core/cheats.cpp)
 with checks against the loaded executable and live RAM. These games pack the wider
 camera into the original viewport, so the renderer stretches that viewport
@@ -177,17 +177,17 @@ with tray and media-change status, the 60 FPS setting, the RTT counter,
 the display clear color and secondary TA attributes, including partial
 strips. Machines without extended state still write v3. An open-tray
 snapshot requires an ejected drive. A closed-tray snapshot needs the
-corresponding disc mounted before restore. For a game on several discs,
-every version also records which one was mounted. States from earlier
-builds lack that check.
+corresponding disc mounted before restore. Numbered disc sets and
+unnumbered boot images also record a [media checksum](RETAIL.md#live-disc-1-to-disc-2-changes).
+Older states with no checksum still match by layout.
 
 `m.bios_calls` and `m.sectors_read` report guest activity since load.
 `m.presented` distinguishes a present or VBlank from a short cycle slice.
 Enable optional diagnostics with `m.rt.enable_trace()` and drain them with
 `m.rt.take_trace()` after each frame.
 
-To repeat the retail checks, set `BC_RETAIL_DISC` to one of the nine
-tested US disc images. The test uses a new in-memory card, checks audio
+To repeat the retail checks, set `BC_RETAIL_DISC` to one of the 13
+[verified disc images](RETAIL.md). The test uses a new in-memory card, checks audio
 and LCD activity, and verifies the Sonic Adventure main save's allocation
 chain and checksum. Allow several minutes for WinCE or Marvel vs. Capcom 2.
 

@@ -2,6 +2,9 @@ namespace bc_runtime
 
 const BIOS_ERROR: u32 = 0xFFFF_FFFFu32
 const BIOS_STUB: u32 = 0x8C00_1000u32
+// The last halfword of the ROMFONT stub follows the RTS delay slot.
+// Keep the BIOS mutex here so install_bios clears it and BCSS saves it.
+priv const FONT_LOCK: u32 = BIOS_STUB + 14u32
 const VECTORS: [u32; 6] = [0xB0u32, 0xB4u32, 0xB8u32, 0xBCu32, 0xC0u32, 0xE0u32]
 priv const PART_START: [u32; 5] = [0x1A000u32, 0x18000u32, 0x1C000u32, 0x10000u32, 0u32]
 priv const PART_SIZE: [u32; 5] = [8192u32, 8192u32, 16384u32, 32768u32, 65536u32]
@@ -163,10 +166,29 @@ priv fn DreamcastMachine.bios_args(mut m: DreamcastMachine, code: u32, op: u32, 
     }
 }
 
+priv fn romfont(mut ram: bc_core.GuestRam, op: u32) -> u32 {
+    match op {
+        // P2 bypasses the guest TLB. Glyphs start after the 32-byte ROM header.
+        0u32 => 0xA010_0020u32
+        1u32 => {
+            if ram.read_ram_u8(FONT_LOCK) != 0u8 { return BIOS_ERROR }
+            ram.write_ram_u8(FONT_LOCK, 1u8)
+            0u32
+        }
+        2u32 => {
+            ram.write_ram_u8(FONT_LOCK, 0u8)
+            0u32
+        }
+        _ => BIOS_ERROR
+    }
+}
+
 fn DreamcastMachine.bios_call(mut m: DreamcastMachine, code: u32,
     read: |mut GdromDisc, u32, u32| -> Option<Vec<u8>>) -> bc_core.StepExit
 {
-    let op = m.cpu.r[7]
+    // ROMFONT alone selects its function in r1. Rez leaves r7 at zero
+    // while retrying LOCK and tests r0 for success after every call.
+    let op = if code == 0xB4u32 { m.cpu.r[1] } else { m.cpu.r[7] }
     let a = m.cpu.r[4]
     let b = m.cpu.r[5]
     let n = m.cpu.r[6]
@@ -196,7 +218,7 @@ fn DreamcastMachine.bios_call(mut m: DreamcastMachine, code: u32,
             3u32 => 0x8C00_0068u32
             _ => BIOS_ERROR
         }
-        0xB4u32 => if op == 0u32 { 0x0010_0000u32 } else { 0u32 }
+        0xB4u32 => romfont(mut m.ram, op)
         0xB8u32 => m.rt.flash_call(mut m.ram, op, a, b, n)
         0xBCu32 | 0xC0u32 => m.gdrom(a, b, args, read)
         0xE0u32 if op == BIOS_ERROR => return .Halt

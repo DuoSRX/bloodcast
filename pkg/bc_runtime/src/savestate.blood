@@ -429,9 +429,8 @@ priv fn disc_layout(disc: Option<GdromDisc>) -> Vec<u8> {
             out.push_u32_le(track.sector_size)
             out.push_u32_le(d.audio_ends[track.track_num.to_u64() - 1u64])
         }
-        // Discs of one set are often padded to the same geometry, and they
-        // share an executable. Only these need more than the TOC.
-        if d.volume != 0u32 { out.push_u32_le(d.volume) }
+        // Discs can share both a TOC and the same boot executable.
+        if d.volume is .Some(checksum) { out.push_u32_le(checksum) }
     }
     out
 }

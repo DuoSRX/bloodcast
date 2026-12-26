@@ -1,4 +1,6 @@
-# US retail disc checks
+# Retail disc checks
+
+## Original US releases
 
 These checks used the native release build with Blood 0.0.19, a fresh in-memory
 A1 and a 60 Hz controller script. Each frame ran a full 3,333,334-cycle period
@@ -229,3 +231,101 @@ so these figures measure emulator throughput separately from game cadence.
 
 Both changes were within the variation on a shared host. Neither boot
 sequence showed a consistent slowdown.
+
+## Rez, Ikaruga and Resident Evil 2
+
+Blood 0.0.23 native release runs used the interpreter, the original 4:3
+viewport, CHDs and a newly formatted A1. Each period ran 3,333,334 cycles
+and drained 800 stereo frames. The [retail test](src/retail_tests.blood)
+starts from boot. All four runs reached gameplay with translation enabled,
+finite mixer samples and nonzero PCM during the final second. None halted
+or trapped. The longer observations below used in-memory cards and local
+checkpoints. LCD gives the first nonuniform 48×32 image. RTT counts texture
+passes through the end of the scripted run.
+
+| Disc | Revision | Test periods | RTT | LCD | Inspected gameplay |
+| --- | --- | ---: | ---: | ---: | --- |
+| Rez Japan | HDR-0178 V1.003 | 2,600 | 434 | 30 | Area 1, targeting and firing at flying enemies |
+| Ikaruga Japan | T38706M V1.002 | 3,300 | 0 | 43 | Normal, Chapter 01, polarity changes and bullet waves through 4,700 |
+| Resident Evil 2 USA Disc 1 | T1205N V1.001 | 3,600 | 0 | 146 | Leon moving among zombies near the burning wreck through 4,500 |
+| Resident Evil 2 USA Disc 2 | T1205N V1.001 | 3,600 | 0 | 146 | Claire crossing to the camera by the ARUKAS storefront through 4,400 |
+
+The nine original retail checks also passed. Crazy Taxi issued three
+texture renders. The other eight issued none in those test windows.
+
+### Rez and the ROM font
+
+At period 4, the call through `0x8C0000B4` entered `0x8C001008` with
+`r1 = 1`, `r7 = 0` and PR `0x8C02E728`. The old handler returned
+`0x00100000` on every attempt. The caller tested r0 and retried on
+nonzero. At this point r4 held that address, r5 was `0x8C4C64E0` and
+r6 was 1. [ROMFONT_LOCK](https://mc.pp.se/dc/syscalls.html) takes no
+buffer. It selects the function with r1 and returns zero on acquisition
+or −1 when busy. The mutex lives after the stub's delay slot and travels
+with RAM in a snapshot.
+
+The subsequent font reads in both Japanese games need an address outside
+the translated user area. ROMFONT_ADDRESS returns the uncached P2 pointer
+[`0xA0100020`](https://github.com/flyinghead/flycast/blob/master/core/reios/reios.cpp).
+The HLE still supplies blank ROM glyphs. Rez rendered its save confirmation,
+logos, title animation, Play menu and Area 1 selection. The HUD and targeting
+reticle stayed visible through the explosions. The VMU displayed the Rez logo.
+
+### PVR2 and WinCE observations
+
+Ikaruga showed Game Start at period 800, difficulty selection at 1,000
+and combat by 2,000. The VMU changed from the 斑鳩 logo to a live chain
+counter. At 3,300 the scene had 5,781 triangles, including 662 autosorted
+translucent triangles and 28 modifier triangles. No receiver had the shadow
+bit set in that capture. The PNGs exercised CPU triangle sorting. Per-pixel
+OIT and modifier shadow behavior have separate synthetic tests in the web
+and runtime suites.
+
+Both WinCE discs accepted Start, Down to Original Game, then Start to
+confirm Normal. The eye on the VMU gave way to handgun ammunition and
+health. At period 3,300 each character appeared against the burning street.
+The inspected PNGs showed zombies passing in front of Leon and Claire
+moving behind foreground cars. The guest submitted presorted translucent
+geometry with depth writes. Most triangles used the always-pass comparison,
+so submission order also matters for these scenes.
+
+No new projection or timing profile is enabled. Rez had multiple possible
+scales in live RAM without a verified camera signature. The disabled
+[Ikaruga entry](https://github.com/flyinghead/flycast/blob/master/core/cheats.cpp)
+at offset `0xC0CFA0` changed between gameplay captures. Ikaruga uses a
+vertical playfield, and RE2 relies on alignment with authored backgrounds.
+
+### Live Disc 1 to Disc 2 changes
+
+The swap test runs Disc 1 for 600 periods, pauses the game and calls the
+installed BIOS vectors. It compares the CPU, main RAM, VRAM, A1 storage
+and LCD across eject and insertion. An open-tray read returned NOT READY
+(2). After `swap_disc_path`, the same request returned UNIT ATTENTION (6).
+Neither read touched the destination. GDROM_INIT followed by GETTOC2
+returned Disc 2's high-density track positions and lead-out. Two sectors
+at FAD 45150 matched a separate read of Disc 2. Each guest resumed after
+the probe. This exercises live drive changes outside a story-driven disc
+prompt.
+
+| Set | IP.BIN numbers | Disc 1 CRC32 | Disc 2 CRC32 |
+| --- | --- | --- | --- |
+| Shenmue USA V1.003 | 1/4 → 2/4 | `79af8eea` | `1a3ca23d` |
+| Resident Evil 2 USA V1.001 | 1/2 → 2/2 | `dedde59b` | `bd4ec94c` |
+
+Both sets rejected cross-disc snapshots in both directions. A BCSS v4
+snapshot taken before acknowledging the change restored on Disc 2.
+Numbered sets use the first 256 IP.BIN bytes, including the disc number,
+product, version and title. For an unnumbered IP.BIN, the checksum covers
+the full first boot sector and the ISO volume descriptor at session offset
+16 when readable. The synthetic test holds the TOC and fixed header
+constant and varies each of those blocks independently. Images identical
+in all sampled bytes can still match. Explicit GD-ROM1/1 media and legacy
+states without a checksum retain layout-only matching.
+
+Run this once for each pair of images.
+
+```sh
+BC_RETAIL_DISC="/path/to/Disc 1.chd" BC_RETAIL_DISC2="/path/to/Disc 2.chd" \
+  BLOOD_NO_VERDICT_CACHE=1 blood test --release --timeout 650 --show-output \
+  pkg/bc_runtime -k "retail live disc swap"
+```

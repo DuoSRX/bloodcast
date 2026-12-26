@@ -20,7 +20,7 @@ priv fn syscall(mut m: DreamcastMachine, vector: u32, op: u32, a: u32 = 0u32, b:
     m.cpu.r[0]
 }
 
-test "BIOS vectors restore SYSINFO, expose ROMFONT and leave guest TRAPA alone" {
+test "BIOS vectors restore SYSINFO and leave guest TRAPA alone" {
     provide { std.sys.MemFs } {
         let m = DreamcastMachine.new()
         defer m.release()
@@ -36,16 +36,44 @@ test "BIOS vectors restore SYSINFO, expose ROMFONT and leave guest TRAPA alone" 
         assert syscall(mut m, 0xB0u32, 3u32)? == 0x8C00_0068u32
         assert m.ram.read_ram_u32(0x68u32)? != 0u32 && m.ram.read_ram_u8(0x7Du32) == 1u8
         assert syscall(mut m, 0xB0u32, 2u32, 5u32, BUF)? == 704u32
-        assert syscall(mut m, 0xB4u32, 0u32)? == 0x0010_0000u32
-        assert syscall(mut m, 0xB4u32, 1u32)? == 0u32
-        assert syscall(mut m, 0xB4u32, 2u32)? == 0u32
-        provide { Bus.Live(m.rt) } { assert bc_core.Bus.read32(0xA010_0000u32)? == 0u32 }
         assert syscall(mut m, 0xE0u32, 2u32, 0x8C03_0000u32)? == 0u32
         assert m.step_frame(1u64)? is .Trap { code: 0xB0u8 }
         assert m.cpu.pc == 0x8C03_0100u32
         m.cpu.pc = m.ram.read_ram_u32(0xE0u32)?
         m.cpu.r[7] = BIOS_ERROR
         assert m.step_frame(3u64)? is .Halt
+    }
+}
+
+test "ROMFONT uses r1 with an untranslated table pointer and a saved BIOS mutex" {
+    provide { std.sys.MemFs } {
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.load_bytes("font.bin", [9u8, 0u8])?
+        m.ram.mmu.mmucr = 1u32
+        // Deliberately disagree with r7. The table must be readable with
+        // translation enabled and no guest TLB entry for Area 0.
+        m.cpu.r[1] = 0u32
+        let font = syscall(mut m, 0xB4u32, 1u32)?
+        assert font == 0xA010_0020u32
+        let glyph = m.ram.mmu.translate(font + 36u32, 4u32, .Read, true)?
+        provide { Bus.Live(m.rt) } { assert bc_core.Bus.read32(glyph)? == 0u32 }
+        // Rez loops at 8C02E728 until LOCK returns zero.
+        m.cpu.r[1] = 1u32
+        assert syscall(mut m, 0xB4u32, 0u32, font, 0x8C4C_64E0u32, 1u32)? == 0u32
+        let locked = m.save_state()
+        assert syscall(mut m, 0xB4u32, 0u32)? == BIOS_ERROR
+        m.cpu.r[1] = 2u32
+        assert syscall(mut m, 0xB4u32, 0u32)? == 0u32
+        m.cpu.r[1] = 1u32
+        assert syscall(mut m, 0xB4u32, 0u32)? == 0u32
+        m.load_bytes("font.bin", [9u8, 0u8])?
+        m.cpu.r[1] = 1u32
+        assert syscall(mut m, 0xB4u32, 0u32)? == 0u32
+        m.cpu.r[1] = 2u32
+        assert syscall(mut m, 0xB4u32, 0u32)? == 0u32
+        m.load_state(locked)?
+        assert syscall(mut m, 0xB4u32, 0u32)? == BIOS_ERROR
     }
 }
 

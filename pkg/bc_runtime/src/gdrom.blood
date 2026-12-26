@@ -4,8 +4,8 @@ pub struct GdromDisc {
     product: str = ""
     version: str = ""
     title: str = ""
-    // IP.BIN checksum of one disc in a set, zero for a game on a single disc.
-    volume: u32 = 0u32
+    // BCSS identity for numbered sets and boots without a disc count.
+    volume: Option<u32> = .None
     disc: bc_loader.DiscStream
     cd_leadout: u32
     audio_ends: Vec<u32>
@@ -64,9 +64,19 @@ pub fn GdromDisc.from_stream(move disc: bc_loader.DiscStream) -> GdromDisc needs
             d.product = info.product_number.clone()
             d.version = info.version.clone()
             d.title = info.title.clone()
-            // Device information, "xxxx GD-ROM2/3".
-            if std.bytes.eq(sector[37..43], b"GD-ROM") && sector[44] == '/' && sector[45] > '1' && sector[45] <= '9' {
-                d.volume = std.hash.crc32(sector[..256])
+            // Keep the existing BCSS keys for "xxxx GD-ROM2/3" sets and
+            // the layout-only format for explicitly single-disc games.
+            if std.bytes.eq(sector[37..43], b"GD-ROM") && sector[44] == '/' &&
+                sector[45] > '1' && sector[45] <= '9' && sector[43] >= '1' && sector[43] <= sector[45] {
+                d.volume = .Some(std.hash.crc32(sector[..256]))
+            } else if !std.bytes.eq(sector[37..46], b"GD-ROM1/1") {
+                // Unnumbered pressings can share the fixed IP fields and
+                // track lengths. Include the rest of the boot sector and
+                // the ISO volume descriptor when available. Hash logical
+                // blocks so repacking the same image does not change it.
+                let descriptor = d.disc.read_blocks(lba.to_u64() + 16u64, 1u64) ?? []
+                sector.push_bytes(descriptor)
+                d.volume = .Some(std.hash.crc32(sector))
             }
         }
     }
