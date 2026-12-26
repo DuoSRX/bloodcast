@@ -1,0 +1,73 @@
+# Changelog
+
+All notable changes to Bloodcast are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-26
+
+Inaugural release of Bloodcast, a Sega Dreamcast (SH-4) static binary recompiler and desktop workbench written in `unsafe`-free Blood `0.0.23`.
+
+### Recompiler & Lifter
+
+- Implemented a full 16-bit SH-4 instruction decoder and 65,536-opcode reference oracle in `pkg/bc_sh4`.
+- Added a batched SH-4 interpreter with a 1 KiB software-TLB fast-path for translated guest pages.
+- Defined bounds-checked 16 MiB guest RAM, SH-4 CPU and MMU state, and effect-typed hardware services (`Bus`, `Pvr`, `Audio`, `Input`) in `pkg/bc_core`.
+- Added static control-flow graph, delay-slot, and bounded jump-table recovery in `pkg/bc_lift`.
+- Added direct-call `.blood` code generation with balanced dispatch trees and up to 32 levels of native `BSR`/`JSR`/`RTS` call nesting.
+- Added live-RAM trace lifting (`--trace-frames`, `⌘G`) for unpacked Katana binaries with per-block opcode guards that fall back to the interpreter on overlays.
+- Added Windows CE virtual-page capture and MMU-aware `.blood` emission (`emit_counted_disc_mmu`) to run translated U0/P0 and P3 code natively after `MMUCR.AT` is enabled.
+
+### Loaders & Disc Formats
+
+- Added zero-FFI loaders in `pkg/bc_loader` for little-endian SH-4 `ELF32` binaries and plain or MIL-CD scrambled `1ST_READ.BIN` executables.
+- Added multi-track `.gdi` disc loading across 2048-byte cooked and 2352-byte raw Mode 1 and Mode 2 data tracks.
+- Implemented streaming MAME `.chd` v5 disc reading with CD Deflate, LZMA, and FLAC decompression, CRC-16 hunk verification, and a 48-hunk cache.
+- Added ISO9660 boot discovery for Katana executables (`0x8C010000`) and Windows CE `IP.BIN` + `0WINCEOS.BIN` discs (`0xAC008300`) without external extraction.
+- Added live GD-ROM tray open and multi-disc swap (`⇧⌘O`) with `NOT READY` and `UNIT ATTENTION` drive transitions while preserving guest state.
+
+### Dreamcast Hardware Runtime
+
+- Modeled the SH-4 MMU (UTLB/ITLB replacement, ASIDs, and VBR fault vectors), store queues, TMU timers, and SCIF serial output in `pkg/bc_runtime`.
+- Implemented Holly, G2, and hardware/software-triggered Maple DMA controllers alongside scanline and VBlank interrupts.
+- Added HLE BIOS vector services (`SYSINFO`, `ROMFONT`, `FLASHROM`, `GD-ROM`, `SYSTEM`) supporting DMA/PIO sector reads, CD-DA audio, and virtual-memory command packets.
+- Built a deterministic PowerVR2 Tile Accelerator and software rasterizer for opaque, punch-through, and autosorted translucent display lists.
+- Added PowerVR2 twiddled, VQ, and paletted mipmap chains, planar YUV420-to-UYVY conversion, and spherical offset-color bump mapping.
+- Added single- and dual-volume PowerVR2 modifier shading plus synchronous Render-to-Texture (`FB_W_SOF1` bit 24) across 7 framebuffer pack formats.
+- Implemented the AICA audio subsystem with a 32-bit ARM7DI CPU interpreter, 64-voice PCM16/PCM8/Yamaha ADPCM mixer, 128-step effects DSP, and 48 kHz stereo output.
+- Added 4-port Maple pad input, persistent 128 KiB Port A1 VMU flash storage with live 48×32 LCD bitmaps, and compressed `BCSS` v4 machine savestates.
+- Added signature-verified 16:9 camera frustum patches (`⌘9`, `--widescreen`) across 8 US retail Katana titles.
+- Added a verified 60 FPS gameplay timing patch (`⌘6`, `--fps60-patch`) for Sonic Adventure (USA v1.005) that doubles display renders from 300 to 599 over 10s.
+
+### Recompiler Studio & Metal GPU
+
+- Built a zero-copy Apple Silicon Metal renderer in `pkg/bc_studio` that binds sRGB render targets directly to the window without CPU pixel readback.
+- Added 16-layer per-pixel order-independent transparency, 16× anisotropic filtering (`⌘Y`), mipmaps, bump mapping, and a display-resolution CRT shader (`⌘T`) on Metal.
+- Added stencil-culled dual-volume modifier shading on Metal with per-receiver screen-space bounding boxes (21× faster volume culling, 0 leaks).
+- Created a split SH-4 disassembly and lifted `.blood` workbench with clickable cross-references, 64-entry jump history (`⌥⌘←` / `⌥⌘→`), and persistent symbol renaming (`⇧⌘R`).
+- Added live SH-4 instruction breakpoints (`⌘B`, `--break`) and non-destructive live-RAM trace re-lifting (`⌘G`, `--relift`).
+- Added an interactive 16 MiB RAM hex inspector and undoable patch editor (`⌘3`, `--hex`) with persistent patch files.
+- Added a PVR2 frame and texture debugger (`⌘D`, `--pvr`) to scrub individual ISP draw calls and inspect decoded VRAM textures on CPU or Metal.
+- Added 5-slot thumbnail savestates (`⌘S` / `⌘L`, `⌥⌘1–5`) and a compressed hold-to-rewind ring buffer (`Backspace`).
+- Added Theater mode (`⌘\`), 1×/2×/4× speed cycling (`⌘]`), 1×/2×/4× render scaling (`⌘1` / `⌘2` / `⌘4`), and clean viewport PNG capture (`⌘P` → `screenshots/`).
+- Added auto-detected USB and Bluetooth gamepad input with persistent keyboard and controller remapping (`⌘K`).
+
+### Standalone Native & WebGPU Exports
+
+- Built the `bloodcast` CLI (`pkg/bc_cli`) with `inspect`, `disasm`, `lift`, `trace`, `run`, `make-demo`, `export-native`, and `export-wasm` subcommands.
+- Added standalone native workspace exports (`export-native`, `⌘E`, `--export native`) that compile lifted titles into CLI executables and ad-hoc signed ARM64 / x86_64 macOS `.app` bundles.
+- Added a zero-import, 889 KB `wasm32-unknown-unknown` exporter (`export-wasm`) pairing WebGPU scene rendering with 48 kHz WebAudio playback.
+- Implemented per-pixel OIT, stencil-masked dual-volume modifiers, spherical bump maps, explicit mipmap selection, and a CRT post-process pass in the WebGPU renderer.
+- Included a zero-header browser UI supporting drag-and-drop `ELF32` and scrambled `BIN` loading, live 48×32 VMU LCD output, `.vmu` flash import/export, and `.bcss` savestates.
+- Included an MIT-licensed freestanding SH-4 homebrew demo (`fixtures/kos_demo.elf`) assembled directly by `bloodcast make-demo` without external SDK or BIOS files.
+
+### Verification & Retail Compatibility
+
+- Verified 649/649 unit, integration, and `pkg/verify` differential tests with 0 lint findings across all 7 packages on Blood `0.0.23` (`--release --opt 3 --lto thin`).
+- Verified 133/133 Metal API and shader validation tests with 0 resource leaks.
+- Added automated Node and headless Chromium WebGPU verification (`./pkg/bc_cli/verify.sh`) for the 889 KB, 0-import `.wasm` module.
+- Verified 11 booting retail Dreamcast titles (Katana and Windows CE 2.0) with live 48×32 VMU LCD artwork, including Resident Evil 2 (USA, Disc 2 — WinCE 2.0), Ikaruga (Japan), and Shenmue (Disc 2).
+- Benchmarked 9 retail titles to gameplay on an Apple M4 Max at up to 554.1 FPS and +44% over the interpreter (Soulcalibur 554.1 FPS, Power Stone 551.2 FPS, Shenmue Disc 1 466.3 FPS, Jet Grind Radio 448.5 FPS, Sonic Adventure 391.6 FPS, Crazy Taxi 328.9 FPS, MSR 198.7 FPS, Marvel vs. Capcom 2 130.3 FPS, and Sega Rally 2 26.8 FPS).
+- Confirmed 100% byte-identical 600-frame PNG renders against the SH-4 interpreter across all 9 standalone native CLI and ad-hoc signed macOS `.app` exports.
+- Verified native lifted execution of mapped Windows CE 2.0 pages in Sega Rally 2, retiring 36.7M translated cycles (`8,872` virtual entries at 600f and `11,325` through Desert SS1 at 125 mph) with byte-exact PNG parity at 600 and 1,200 frames.

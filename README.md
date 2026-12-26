@@ -118,6 +118,7 @@ cd exports/<game>-native && sh build.sh
 
 ## Documentation
 
+- [CHANGELOG.md](CHANGELOG.md) — release history and `v0.1.0` notes
 - [CONVENTIONS.md](CONVENTIONS.md) — Blood `0.0.23` language conventions, toolchain commands, and lint rules
 - [pkg/bc_runtime/RETAIL.md](pkg/bc_runtime/RETAIL.md) — per-game retail compatibility notes and verification steps
 - [pkg/bc_lift/README.md](pkg/bc_lift/README.md) — CFG recovery, live-RAM and mapped-WinCE lifting, and direct-call code generation
