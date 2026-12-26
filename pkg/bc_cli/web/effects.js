@@ -7,11 +7,12 @@ struct Layer { invW: f32, rgba: u32, order: u32 }
 @group(2) @binding(1) var<storage, read_write> layers: array<Layer>;
 @group(2) @binding(2) var opaqueDepth: texture_depth_2d;
 @group(2) @binding(3) var<storage, read> overflow: u32;
+override slack: f32 = 0;
 
 @fragment fn gather(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
   let c = shade(v, front, true);
   let xy = vec2u(v.pos.xy);
-  if (v.pos.z < textureLoad(opaqueDepth, vec2i(xy), 0)) { discard; }
+  if (v.pos.z + slack < textureLoad(opaqueDepth, vec2i(xy), 0)) { discard; }
   let size = textureDimensions(opaqueDepth);
   let k = arrayLength(&layers) / (size.x * size.y);
   let pixel = xy.y * size.x + xy.x;

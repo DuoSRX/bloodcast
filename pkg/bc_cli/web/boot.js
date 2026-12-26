@@ -334,10 +334,11 @@ function fileControls(e, id, restored, fail) {
     const size = bytes.byteLength;
     const ptr = e.blood_alloc(size, 16) >>> 0;
     if (!ptr) throw new Error('File allocation failed');
-    try {
-      new Uint8Array(e.memory.buffer, ptr, size).set(bytes);
-      if (!loadFile(id, ptr, size, ...options)) throw new Error('File refused. Check the format and guest.');
-    } finally { e.blood_free(ptr, size); }
+    new Uint8Array(e.memory.buffer, ptr, size).set(bytes);
+    const loaded = loadFile(id, ptr, size, ...options);
+    // Only a trap skips this. It abandons the whole instance, allocator included.
+    e.blood_free(ptr, size);
+    if (!loaded) throw new Error('File refused. Check the format and guest.');
   }
   function restore(bytes) {
     load(bytes, e.bc_load_state);
