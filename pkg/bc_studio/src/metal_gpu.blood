@@ -3,6 +3,7 @@ namespace bc_studio
 // Only the linear owner calls the host. The bridge copies every borrowed
 // slice before returning and waits for the GPU before exposing scanout.
 extern service MetalHost {
+    fn supported() -> u32 = "bc_metal_supported"
     fn open() -> u64 = "bc_metal_open"
     fn close(handle: u64) = "bc_metal_close"
     fn begin(handle: u64) = "bc_metal_begin"

@@ -18,7 +18,7 @@ priv fn say(text: str) needs { std.sys.Stdio } {
 }
 
 // Loads the requested guest, or the demo, and applies the command line.
-priv fn start(o: Options, mut m: bc_runtime.DreamcastMachine) -> Option<StudioState>
+fn start(o: Options, mut m: bc_runtime.DreamcastMachine) -> Option<StudioState>
     needs { std.sys.Fs, std.sys.Stdio }
 {
     m.enhancements = bc_core.Enhancements {
@@ -29,12 +29,12 @@ priv fn start(o: Options, mut m: bc_runtime.DreamcastMachine) -> Option<StudioSt
         complain("the built-in demo guest failed to load: ${err.text()}")
         return .None
     } }
-    if o.binary is .None {
-        mount_vmu(mut m, state.program.image.name) catch { std.sys.IoError { .. } => {
-            complain("Could not read the demo VMU")
-            return .None
-        } }
-    }
+    // The window stays on the demo when the requested guest does not open, so
+    // the demo always needs its own card. Its first write replaces the file.
+    mount_vmu(mut m, state.program.image.name) catch { std.sys.IoError { .. } => {
+        complain("Could not read the demo VMU")
+        return .None
+    } }
     if o.binary is .Some(path) {
         state.open(mut m, path)
         if state.notice is .Some(notice) && notice.tone == NoticeTone.Failure {

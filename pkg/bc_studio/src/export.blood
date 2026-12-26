@@ -26,6 +26,15 @@ pub fn ExportError.text(err: ExportError) -> str {
 
 priv const TOOLKIT: [str; 5] = ["bc_core", "bc_sh4", "bc_loader", "bc_lift", "bc_runtime"]
 
+// Words the compiler refuses as a namespace, then packages a project vendors
+// or depends on. `Loop.elf` must not export a project that cannot compile.
+priv const RESERVED: [str; 44] = [
+    "break", "const", "continue", "else", "enum", "false", "fn", "for", "if", "let", "loop", "match", "move", "mut",
+    "namespace", "priv", "provide", "recur", "region", "return", "self", "std", "struct", "test", "true", "try", "while",
+    "abi", "audio", "bc_cli", "bc_core", "bc_lift", "bc_loader", "bc_runtime", "bc_sh4", "bc_studio", "blood", "color",
+    "gpu", "image", "main", "shader", "ui", "verify"
+]
+
 /// A valid Blood namespace for `name`: `Sonic 2.elf` becomes `sonic_2`.
 pub fn namespace_for(name: str) -> str {
     let stem = std.text.ascii_lower_str(name)
@@ -48,7 +57,11 @@ pub fn namespace_for(name: str) -> str {
     }
     let joined = out.finish()
     let clean = if joined.ends_with("_") { joined[..joined.len() - 1u64].clone() } else { joined }
-    if clean.len() == 0u64 { "guest" } else { clean }
+    if clean.len() == 0u64 { return "guest" }
+    for word in RESERVED {
+        if clean == word { return "guest_$clean" }
+    }
+    clean
 }
 
 // Text safe inside a Blood string, an HTML title and a comment.
@@ -196,6 +209,21 @@ priv fn disc_source(image: bc_core.BinaryImage, path: str, ns: str, mut w: Write
     bc_lift.emit_compact(graph, "$ns.lifted", true)
 }
 
+// A project may be exported again over an older one. Every source file in the
+// folder compiles, so drop generated ones this export might not replace.
+priv fn Writer.clear_generated(w: Writer) needs { std.sys.Fs } fails { ExportError } {
+    let source = std.path.join(w.root, "src")
+    let stale: Vec<str> = []
+    for name in TOOLKIT { stale.push(std.path.join(w.root, "vendor/$name")) }
+    if std.sys.Fs.exists(source) ?? false {
+        let entries = std.sys.Fs.list(source) catch { _ => fail .WriteFailed { path: move source } }
+        for entry in entries {
+            if entry.name.starts_with("lifted") && entry.name.ends_with(".blood") { stale.push(std.path.join(source, entry.name)) }
+        }
+    }
+    for path in stale { std.sys.Fs.remove_tree(path) catch { _ => fail .WriteFailed { path: path.clone() } } }
+}
+
 // Stay below the compiler's per-file limit. Blank lines in the compact
 // emitter occur between definitions, never between an annotation and its fn.
 priv fn Writer.lifted(mut w: Writer, source: str, ns: str) needs { std.sys.Fs } fails { ExportError } {
@@ -228,6 +256,7 @@ pub fn export_project(program: Program, ram: bc_core.GuestRam, target: ExportTar
     let guest = guest_source(program.image, ns, title, mut packed)
     let source = if disc { disc_source(program.image, disc_path, ns, mut w)? }
         else { bc_lift.emit_program(program.graph, ram, "$ns.lifted") }
+    w.clear_generated()?
     w.put("workspace.blood", WORKSPACE)?
     w.put("package.lock", project_lock(toolkit, native)?)?
     w.put("package.blood", fill_template(if native { NATIVE_PACKAGE } else { WASM_PACKAGE }, ns, title))?

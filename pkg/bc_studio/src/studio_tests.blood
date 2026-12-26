@@ -152,6 +152,56 @@ test "virtual rows window, clamp and reveal" {
     assert far <= 1600.0f32 && far + 100.0f32 >= 1620.0f32
 }
 
+test "the stage grows with the window without starving the code or the console" {
+    for (width, height) in [(1240.0f32, 760.0f32), (1440.0f32, 900.0f32), (1920.0f32, 800.0f32)] {
+        assert Layout.of(width, height).stage_w == STAGE_W
+    }
+    let big = Layout.of(1920.0f32, 1200.0f32)
+    assert big.stage_w == STAGE_MAX_W && big.stage_h == STAGE_MAX_W * 0.75f32
+    for (width, height) in [(1600.0f32, 1000.0f32), (1920.0f32, 1080.0f32), (1920.0f32, 1200.0f32), (4096.0f32, 4096.0f32)] {
+        let at = Layout.of(width, height)
+        assert at.code_w >= Layout.of(1440.0f32, 900.0f32).code_w && at.console_h >= CONSOLE_MIN_H
+        assert std.f32.abs(at.stage_h - at.stage_w * 0.75f32) <= 1.0f32
+    }
+}
+
+test "the narrowest status bar fits a fault, a controller and every hint" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = StudioState.demo(mut m, 1240.0f32, 760.0f32)?
+        s.gamepad_count = 4u32
+        s.frame = 1234567u64
+        s.fault = .Some(trap_text(.IllegalInstruction { pc: 0x8C88_8888u32, raw: 0xDDDDu16 }))
+        let w = ui.Window.open(1240.0f32, 760.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+        defer w.close()
+        let scene = ui.Scene.open<Msg>(4096u64, 1240.0f32, 760.0f32)
+        defer scene.close()
+        scene.prefer(.Instant)
+        for _ in 0u64..2u64 { let _ = scene.step_host_with(s, mut w, { s, mut v => studio_view(mut v, s) }) }
+        let bar = node(["root", "page", "status"])
+        let edge = 18.0f32
+        for key in ["state", "frame", "pad", "play", "step", "mute", "save", "load", "walk", "open"] {
+            let Option.Some(at) = scene.rect_of(bar.child(key)) else { assert false; return }
+            assert at.x >= edge && at.w > 20.0f32
+            edge = at.x + at.w + 16.0f32
+        }
+        assert edge <= 1240.0f32
+    }
+}
+
+test "a guest that fails to open leaves the demo with its own memory card" {
+    provide { std.sys.Stdio.Null, std.sys.MemFs } {
+        let card = std.Vec.filled<u8>(131072u64, 7u8)
+        std.sys.Fs.make_dir_all("saves")?
+        std.sys.Fs.write("saves/bloodcast_demo.vmu", card)?
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let Option.Some(s) = start(Options { binary: .Some("/missing.gdi") }, mut m) else { assert false; return }
+        assert s.program.image.name == DEMO_NAME && m.vmu_bytes() == card
+    }
+}
+
 test "enhancements change the picture at once" {
     provide { std.sys.MemFs } {
         let m = bc_runtime.DreamcastMachine.new()
@@ -384,10 +434,33 @@ test "export writes a complete project for each target" {
     }
 }
 
+test "exporting again removes generated sources the new project does not have" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        for name in TOOLKIT {
+            std.sys.Fs.make_dir_all("/kit/pkg/$name")?
+            std.sys.write_text("/kit/pkg/$name/package.blood", "Package { name: \"$name\" }")?
+        }
+        std.sys.write_text("/kit/package.lock", "Lock { deps: [] }")?
+        let first = export_project(s.program, m.ram, .Native, "/out", "/kit/pkg")?
+        let stale = ["src/lifted_0.blood", "src/lifted_12.blood", "vendor/bc_core/gone.blood"]
+        for file in stale { std.sys.write_text("${first.dir}/$file", "namespace old")? }
+        std.sys.write_text("${first.dir}/src/mine.blood", "namespace mine")?
+        let again = export_project(s.program, m.ram, .Native, "/out", "/kit/pkg")?
+        for file in stale { assert !std.sys.Fs.exists("${again.dir}/$file")? }
+        assert std.sys.Fs.exists("${again.dir}/src/lifted.blood")? && std.sys.Fs.exists("${again.dir}/src/mine.blood")?
+        assert std.sys.Fs.exists("${again.dir}/vendor/bc_core/package.blood")?
+    }
+}
+
 test "export names are valid and quoting is safe" {
     assert namespace_for("Sonic Adventure 2.elf") == "sonic_adventure_2"
     assert namespace_for("1ST_READ.BIN") == "guest_1st_read"
     assert namespace_for("***") == "guest"
+    assert namespace_for("Loop.elf") == "guest_loop" && namespace_for("bc_core.elf") == "guest_bc_core"
+    assert namespace_for("Loops.elf") == "loops"
     assert plain_title(r#"a"b$c\d<e>"#) == "a_b_c_d_e_"
 }
 
@@ -1012,6 +1085,29 @@ test "VMU autosaves after frames, survives reset and stays isolated when switchi
         s.open(mut m, "/Game B.elf")
         assert s.notice is .Some(n) && n.tone == NoticeTone.Failure
         assert s.program.image.name == "Game A.elf" && m.vmu_bytes()[3584] == 44u8
+    }
+}
+
+test "quickload keeps the memory card, so later in-game saves survive" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        let path = "saves/bloodcast_demo.vmu"
+        dirty_card(mut m, 1u32)?
+        s.advance(mut m, 1u64)
+        update(mut s, mut m, Msg.QuickSave)
+        dirty_card(mut m, 2u32)?
+        s.advance(mut m, 1u64)
+        update(mut s, mut m, Msg.QuickLoad)
+        assert s.frame == 1u64 && m.vmu_bytes()[3584] == 2u8 && !m.vmu_dirty()
+        assert std.sys.Fs.read(path)? == m.vmu_bytes()
+        // A state taken with an unsaved card must not mark this one dirty.
+        dirty_card(mut m, 3u32)?
+        update(mut s, mut m, Msg.QuickSave)
+        s.advance(mut m, 1u64)
+        update(mut s, mut m, Msg.QuickLoad)
+        assert m.vmu_bytes()[3584] == 3u8 && !m.vmu_dirty() && std.sys.Fs.read(path)?[3584] == 3u8
     }
 }
 
