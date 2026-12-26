@@ -90,11 +90,14 @@ test "RTT ignores reversed clips, reserved formats and incomplete pixels at the 
     s.pvr_write(PVR_STARTRENDER, 1u32)
     s.pvr_write(PVR_FB_X_CLIP, 7u32 << 16u32)
     s.pvr_write(PVR_FB_Y_CLIP, 7u32 << 16u32)
-    for mode in [7u32, 6u32, 3u32] {
-        s.pvr_write(PVR_FB_W_CTRL, mode)
+    // The start address counts 32-bit words, so exactly one RGB888 pixel
+    // fits, then one KRGB8888 pixel.
+    for mode in [7u32, 4u32, 5u32] {
+        s.pvr_write(PVR_FB_W_CTRL, 0x7700u32 | mode)
+        assert s.pvr.vram[8388607] == 0u8
         s.pvr_write(PVR_STARTRENDER, 1u32)
     }
-    assert s.pvr.vram[0] == 77u8 && s.pvr.vram[8388607] == 0u8 && !s.pvr.rendered && !s.presented
+    assert s.pvr.vram[0] == 77u8 && s.pvr.vram[8388607] == 0x77u8 && !s.pvr.rendered && !s.presented
 }
 
 priv fn dual_strip(mut s: RuntimeState, list: u32, mode: u32, textured: bool, uv16: bool) {

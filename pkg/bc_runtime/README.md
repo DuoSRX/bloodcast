@@ -95,8 +95,10 @@ the tested scene and how to repeat the comparison.
 
 ### Changing media
 
-For a running game, call `m.open_disc_tray()` to eject the disc, cancel
-transfers and stop CD audio. `m.disc_tray_open()` then returns true.
+For a running game, call `m.open_disc_tray()` to eject the disc, fail
+the command in flight and stop CD audio. Its caller sees NOT READY, or
+UNIT ATTENTION after a direct swap. A finished command keeps its result,
+and the lid stays open across `load_binary`. `m.disc_tray_open()` then returns true.
 Both BIOS drive status paths report 6 (open). Media commands complete
 with NOT READY (2). Initializing the drive while open leaves the lid open.
 
@@ -175,7 +177,9 @@ with tray and media-change status, the 60 FPS setting, the RTT counter,
 the display clear color and secondary TA attributes, including partial
 strips. Machines without extended state still write v3. An open-tray
 snapshot requires an ejected drive. A closed-tray snapshot needs the
-corresponding disc mounted before restore.
+corresponding disc mounted before restore. For a game on several discs,
+every version also records which one was mounted. States from earlier
+builds lack that check.
 
 `m.bios_calls` and `m.sectors_read` report guest activity since load.
 `m.presented` distinguishes a present or VBlank from a short cycle slice.
@@ -280,8 +284,11 @@ the sampled pixels.
 
 Clip endpoints are inclusive. Row pitch uses eight-byte units, with tight
 packing for a zero stride. The pack modes are KRGB1555, RGB565, ARGB4444,
-thresholded ARGB1555, RGB888, KRGB8888 and ARGB8888. Writes stop at the
-row and VRAM boundaries. The texture path does not emulate output
+thresholded ARGB1555, RGB888, KRGB8888 and ARGB8888. The start address
+counts 32-bit words. The surround has the alpha of the background plane
+when its TSP enables it. Writes stop at the row and VRAM boundaries. All
+passes between two VBlanks share one scene's fill limit. Past it, a pass
+still completes and raises its interrupt without drawing. The texture path does not emulate output
 dithering or video field scaling.
 
 ### Draw inspection

@@ -483,6 +483,7 @@ priv fn RuntimeState.advance(mut s: RuntimeState, cycles: u64, read_audio: |u32,
         s.pvr.line = line
         if line == (blank & 1023u32) % lines {
             s.vblank = true
+            s.pvr.rtt_fill = 0u64
             s.presented = true
         }
         if line == ((blank >> 16u32) & 1023u32) % lines { s.vblank = false }

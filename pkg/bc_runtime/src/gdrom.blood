@@ -4,6 +4,8 @@ pub struct GdromDisc {
     product: str = ""
     version: str = ""
     title: str = ""
+    // IP.BIN checksum of one disc in a set, zero for a game on a single disc.
+    volume: u32 = 0u32
     disc: bc_loader.DiscStream
     cd_leadout: u32
     audio_ends: Vec<u32>
@@ -62,6 +64,10 @@ pub fn GdromDisc.from_stream(move disc: bc_loader.DiscStream) -> GdromDisc needs
             d.product = info.product_number.clone()
             d.version = info.version.clone()
             d.title = info.title.clone()
+            // Device information, "xxxx GD-ROM2/3".
+            if std.bytes.eq(sector[37..43], b"GD-ROM") && sector[44] == '/' && sector[45] > '1' && sector[45] <= '9' {
+                d.volume = std.hash.crc32(sector[..256])
+            }
         }
     }
     d
@@ -105,22 +111,35 @@ pub fn DreamcastMachine.attach_disc(mut m: DreamcastMachine, move disc: Option<G
     m.gdc = Gdc {}
 }
 
-/// Eject the medium and invalidate outstanding DMA, PIO and CD-DA work.
+// The BIOS keeps its request sequence, sector mode and callbacks in guest
+// RAM, out of reach of the lid. A command cut short has to report a failure:
+// a forgotten handle would read as idle, and its caller could then use a
+// buffer which was never filled. One already complete keeps its result.
+priv fn DreamcastMachine.change_medium(mut m: DreamcastMachine, move disc: Option<GdromDisc>) {
+    let open = disc.is_none()
+    let g = m.gdc.clone()
+    m.attach_disc(move disc)
+    if g.status == BUSY || g.status == STREAMING {
+        g.status = BIOS_ERROR
+        g.error = if open { NOT_READY } else { UNIT_ATTENTION }
+    }
+    g.remaining = 0u32
+    g.pio_pending = [0u32; 2]
+    g.drive = 2u32
+    g.fad = 150u32
+    g.tray_open = open
+    g.changed = true
+    m.gdc = move g
+}
+
+/// Eject the medium and fail outstanding DMA, PIO and CD-DA work.
 /// Keep the request sequence so a stale handle cannot read the next disc.
 pub fn DreamcastMachine.open_disc_tray(mut m: DreamcastMachine) {
-    if m.gdc.tray_open { return }
-    let id = m.gdc.id
-    m.attach_disc(.None)
-    m.gdc.id = id
-    m.gdc.tray_open = true
-    m.gdc.changed = true
+    if !m.gdc.tray_open { m.change_medium(.None) }
 }
 
 pub fn DreamcastMachine.swap_disc(mut m: DreamcastMachine, move disc: GdromDisc) {
-    let id = m.gdc.id
-    m.attach_disc(.Some(move disc))
-    m.gdc.id = id
-    m.gdc.changed = true
+    m.change_medium(.Some(move disc))
 }
 
 pub fn DreamcastMachine.swap_disc_path(mut m: DreamcastMachine, path: str)

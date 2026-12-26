@@ -181,6 +181,8 @@ pub struct PvrState {
     rendered: bool = false
     display_clear: Option<u32> = .None
     rtt_count: u64 = 0u64
+    // Fill spent on texture passes this field. Host accounting only.
+    rtt_fill: u64 = 0u64
     display_count: u64 = 0u64
 }
 
@@ -201,7 +203,7 @@ pub fn PvrState.new() -> PvrState {
 fn PvrState.changed(mut p: PvrState) { p.revision = p.revision.wrapping_add(1u64) }
 
 fn PvrState.set(mut p: PvrState, offset: u32, val: u32) { p.regs[((offset & 8191u32) >> 2u32).to_u64()] = val }
-priv fn PvrState.vram_word(p: PvrState, at: u32) -> u32 { std.bytes.load_u32_le(p.vram, (at & 0x7F_FFFCu32).to_u64()) }
+fn PvrState.vram_word(p: PvrState, at: u32) -> u32 { std.bytes.load_u32_le(p.vram, (at & 0x7F_FFFCu32).to_u64()) }
 fn PvrState.reg(p: PvrState, offset: u32) -> u32 { p.regs[((offset & 8191u32) >> 2u32).to_u64()] }
 
 // Type 2 region arrays override ISP_FEED_CFG with a presort bit per tile.
@@ -368,6 +370,16 @@ priv fn intensity(c: Color, factor: f32) -> Color {
 priv fn Vertex.uv16(mut vertex: Vertex, pair: u32) {
     vertex.u = real(pair & 0xFFFF_0000u32)
     vertex.v = real(pair << 16u32)
+}
+
+// States older than v4 can stop inside a two-volume strip without recording
+// its second volume. Finish that strip with the surface of the first one.
+fn TileAccelerator.adopt_strip(mut ta: TileAccelerator) {
+    if ta.has_secondary || !ta.mat.two_volume() { return }
+    ta.mat.tsp1 = ta.mat.tsp
+    ta.mat.tcw1 = ta.mat.tcw
+    ta.face1 = ta.face
+    ta.prev1 = ta.prev
 }
 
 priv fn TileAccelerator.emit(mut ta: TileAccelerator, a: Vertex, b: Vertex, c: Vertex) {

@@ -70,17 +70,29 @@ fn background(p: PvrState) -> u32 {
     live_background(p)
 }
 
-fn live_background(p: PvrState) -> u32 {
+fn live_background(p: PvrState) -> u32 { rgba(argb(background_word(p) | 0xFF00_0000u32)) }
+
+// A texture keeps the alpha of its background plane, which is how a guest
+// gets a transparent surround. TSP bit 20 enables it, as for any polygon.
+priv fn target_background(p: PvrState) -> u32 {
+    let tsp = p.vram_word(background_plane(p) + 4u32)
+    let opaque = p.reg(0x8Cu32) == 0u32 || (tsp & 0x0010_0000u32) == 0u32
+    rgba(argb(background_word(p) | if opaque { 0xFF00_0000u32 } else { 0u32 }))
+}
+
+priv fn background_plane(p: PvrState) -> u32 {
+    (p.reg(0x20u32) & bc_core.VRAM_MASK) + ((p.reg(0x8Cu32) & 0x00FF_FFF8u32) >> 1u32)
+}
+
+priv fn background_word(p: PvrState) -> u32 {
     let tag = p.reg(0x8Cu32)
     let rgb = p.reg(PVR_BKG_COLOR)
     if p.rendered && tag != 0u32 {
         // ISP_BACKGND_T points at a three-word ISP/TSP/TCW header, then
         // screen vertices. KOS uses an untextured constant-color plane.
-        let base = p.reg(0x20u32) & bc_core.VRAM_MASK
-        let at = (base + ((tag & 0x00FF_FFF8u32) >> 1u32) + 24u32) & 0x7F_FFFCu32
-        rgb = std.bytes.load_u32_le(p.vram, at.to_u64())
+        rgb = p.vram_word(background_plane(p) + 24u32)
     }
-    rgba(argb(rgb | 0xFF00_0000u32))
+    rgb
 }
 
 // Expand 5:5:5 / 5:6:5 directly into the little-endian RGBA target.
@@ -423,27 +435,30 @@ priv fn unit_sprite(t: Triangle, tex: Sampler, scale: u32, grid: bool) -> bool {
 // blending, at their own Z (even for translucent layers with Z writes
 // disabled). Bin crossings by pixel only for scenes using this feature.
 @derive(Copy)
-priv struct Crossing {
+struct Crossing {
     z: f32
     group: u32
     previous: u32
     open: bool
 }
 
-priv struct DualStencil {
+struct DualStencil {
     heads: Vec<u32> = []
     hits: Vec<Crossing> = []
     modes: Vec<u32> = []
     limit: u64 = 0u64
+    // Deep crossing lists under many receiver layers multiply. Bound the
+    // whole frame's walk, not just the one of each sample.
+    steps: u64 = 0u64
 }
 
-priv fn DualStencil.record(mut d: DualStencil, index: u64, z: f32, open: bool) {
+fn DualStencil.record(mut d: DualStencil, index: u64, z: f32, open: bool) {
     if d.hits.len() >= d.limit { return }
     d.hits.push(Crossing { z, group: d.modes.len().to_u32() - 1u32, previous: d.heads[index], open })
     d.heads[index] = d.hits.len().to_u32()
 }
 
-priv fn DualStencil.contains(d: DualStencil, index: u64, z: f32) -> bool {
+fn DualStencil.contains(mut d: DualStencil, index: u64, z: f32) -> bool {
     if d.heads.is_empty() { return false }
     // Newest first. The last covering inclusion/exclusion wins. Within
     // a group a set operation makes all earlier parity changes irrelevant.
@@ -453,6 +468,8 @@ priv fn DualStencil.contains(d: DualStencil, index: u64, z: f32) -> bool {
     let fixed = false
     let budget = 256u32
     while at != 0u32 && budget != 0u32 {
+        if d.steps == 0u64 { return false }
+        d.steps -= 1u64
         budget -= 1u32
         let hit = d.hits[at.to_u64() - 1u64]
         at = hit.previous
@@ -619,7 +636,7 @@ fn render_limited(pvr: PvrState, enh: bc_core.Enhancements, mut rgba_out: Vec<u8
     let size = frame_size(enh)
     let count = size.width.to_u64() * size.height.to_u64()
     rgba_out.resize_u8(count * 4u64, 0u8)
-    draw_rows(pvr, size, enh.wireframe, mut rgba_out, limit, 0u32, max_calls)
+    let _ = draw_rows(pvr, size, enh.wireframe, mut rgba_out, limit, 0u32, max_calls)
     if !pvr.rendered { scanout(pvr, size, mut rgba_out) }
 }
 
@@ -637,7 +654,7 @@ fn render_parallel(pvr: PvrState, enh: bc_core.Enhancements, mut pixels: Vec<u8>
     pixels.resize_u8(stride * size.height.to_u64(), 0u8)
     let rows = 30u64 * size.scale.to_u64()
     std.tasks.par_for_chunks_mut(mut pixels, rows * stride, { i, mut band =>
-        draw_rows(pvr, size, enh.wireframe, mut band, SCENE_FILL, (i * rows).to_u32())
+        let _ = draw_rows(pvr, size, enh.wireframe, mut band, SCENE_FILL, (i * rows).to_u32())
     })
 }
 
@@ -657,11 +674,10 @@ priv fn finish_volume(mut shadows: [u8], mut touched: Vec<u32>, mode: u32) {
 
 // Collect the corresponding modifier list within the same debugger
 // prefix. Never allocate the extra depth lists on a single-volume frame.
-priv fn collect_modifiers(p: PvrState, size: FrameSize, list: u32, first: u32, end: u32, calls: u32,
+priv fn collect_modifiers(p: PvrState, size: FrameSize, list: u32, first: u32, end: u32, calls: u32, mut fill: u64,
     mut depth: [f32], mut pixels: [u8], mut shadows: [u8], mut touched: Vec<u32>, mut accum: [u32]) -> DualStencil {
     let d = DualStencil {}
     let remaining = calls
-    let fill = SCENE_FILL
     let mode = 0u32
     let volume = 0u32
     for current in ISP_ORDER {
@@ -692,14 +708,18 @@ priv fn collect_modifiers(p: PvrState, size: FrameSize, list: u32, first: u32, e
     d
 }
 
+// Returns the work it spent on surfaces, modifiers and crossings. Each has
+// the whole limit to itself, so the sum can exceed it.
 priv fn draw_rows(pvr: PvrState, size: FrameSize, wireframe: bool, mut pixels: [u8], limit: u64, first: u32,
-    max_calls: u32 = ALL_CALLS, texture_target: bool = false) {
+    max_calls: u32 = ALL_CALLS, texture_target: bool = false) -> u64 {
     let fill = if size.inset != 0u32 && limit == SCENE_FILL { 512u64 * 854u64 * 480u64 } else { limit }
+    let modifier_fill = fill
+    let allowed = fill
     let count = pixels.len() / 4u64
     let end = first + count.to_u32() / size.width
-    let clear = if texture_target { live_background(pvr) } else { background(pvr) }
+    let clear = if texture_target { target_background(pvr) } else { background(pvr) }
     for i in 0u64..count { std.bytes.store_u32_le_slice(mut pixels, i * 4u64, clear) }
-    if !pvr.rendered || max_calls == 0u32 { return }
+    if !pvr.rendered || max_calls == 0u32 { return 0u64 }
     let depth = std.Vec.filled(count, 0.0f32)
     let accum: Vec<u32> = []
     if pvr.accumulation { accum = std.Vec.filled(count, 0u32) }
@@ -707,15 +727,17 @@ priv fn draw_rows(pvr: PvrState, size: FrameSize, wireframe: bool, mut pixels: [
     let touched: Vec<u32> = []
     // In single-volume mode FPU_SHAD_SCALE controls the attenuation.
     if (pvr.reg(0x74u32) & 256u32) != 0u32 { shadows.resize_u8(count, 0u8) }
-    let dual = DualStencil {}
+    let dual = DualStencil { steps: allowed }
     let remaining = max_calls
     let translucent = false
     for list in ISP_ORDER {
         if remaining == 0u32 { break }
         let modifier = (list & 1u32) != 0u32
         if !pvr.inside.is_empty() && (list == 0u32 || list == 2u32) {
-            dual = collect_modifiers(pvr, size, list + 1u32, first, end, max_calls, mut depth, mut pixels,
+            let steps = dual.steps
+            dual = collect_modifiers(pvr, size, list + 1u32, first, end, max_calls, mut modifier_fill, mut depth, mut pixels,
                 mut shadows, mut touched, mut accum)
+            dual.steps = steps
         }
         if modifier && shadows.len() == 0u64 && max_calls == ALL_CALLS { continue }
         let draws = DrawList { list }
@@ -762,6 +784,7 @@ priv fn draw_rows(pvr: PvrState, size: FrameSize, wireframe: bool, mut pixels: [
     if translucent && !texture_target {
         for i in 0u64..count { pixels[i * 4u64 + 3u64] = 255u8 }
     }
+    (allowed - fill) + (allowed - modifier_fill) + (allowed - dual.steps)
 }
 
 // A texture pass borrows the normal ISP pipeline synchronously. Keep the
@@ -780,10 +803,16 @@ fn PvrState.render_texture(mut p: PvrState) {
     let pitch = (p.reg(PVR_FB_W_LINESTRIDE) & 511u32) * 8u32
     if pitch == 0u32 { pitch = width * bpp }
     let end = std.num.min(width, pitch / bpp)
-    let base = p.reg(PVR_FB_W_SOF1) & bc_core.VRAM_MASK
+    let base = p.reg(PVR_FB_W_SOF1) & 0x7F_FFFCu32 // bits 1:0 are reserved
     p.rtt_count = p.rtt_count.wrapping_add(1u64)
     defer { p.ta.triangles.clear(); p.ta.inside.clear() }
     if format == 7u32 || x0 >= end || y0 >= height { return }
+    // Unlike display renders, which cost nothing until presented, a guest can
+    // run these in a loop. Hold the passes of a whole field to one scene's
+    // fill, several times what the CORE can draw, and drop the rest.
+    let area = (height - y0).to_u64() * end.to_u64() + 4096u64
+    if p.rtt_fill + area > SCENE_FILL { return }
+    p.rtt_fill += area
 
     let rendered = p.rendered
     let sort = p.translucent_autosort
@@ -796,7 +825,7 @@ fn PvrState.render_texture(mut p: PvrState) {
     p.rendered = true
     let size = FrameSize { width: end, height, scale: 1u32, inset: 0u32 }
     let pixels = std.Vec.filled(((height - y0) * end * 4u32).to_u64(), 0u8)
-    draw_rows(p, size, false, mut pixels, SCENE_FILL, y0, ALL_CALLS, true)
+    p.rtt_fill += draw_rows(p, size, false, mut pixels, SCENE_FILL - p.rtt_fill, y0, ALL_CALLS, true)
     p.rendered = rendered
     p.translucent_autosort = sort
     p.accumulation = accumulation

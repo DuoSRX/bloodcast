@@ -429,6 +429,9 @@ priv fn disc_layout(disc: Option<GdromDisc>) -> Vec<u8> {
             out.push_u32_le(track.sector_size)
             out.push_u32_le(d.audio_ends[track.track_num.to_u64() - 1u64])
         }
+        // Discs of one set are often padded to the same geometry, and they
+        // share an executable. Only these need more than the TOC.
+        if d.volume != 0u32 { out.push_u32_le(d.volume) }
     }
     out
 }
@@ -527,6 +530,7 @@ priv fn StateIo.extension(mut io: StateIo, mut p: PvrState, mut g: Gdc, mut fps6
     io.counter(mut p.rtt_count)
     let clear = background(p)
     io.word(mut clear)
+    if (clear >> 24u32) != 255u32 { io.bad = true } // scanout is opaque
     if io.reading && p.rendered { p.display_clear = .Some(clear) }
     io.flag(mut p.ta.has_secondary)
     if p.ta.has_secondary {
@@ -539,8 +543,11 @@ priv fn StateIo.extension(mut io: StateIo, mut p: PvrState, mut g: Gdc, mut fps6
     io.secondary(mut p.scene, mut p.inside, p.accumulation)
 }
 
-priv fn StateIo.originals(mut io: StateIo, start: u64, ram: bc_core.GuestRam, patch: WidePatch) {
+// The timing words are a pair. As in check_timing, once either has changed
+// the guest owns both. Projection words stand on their own.
+priv fn StateIo.originals(mut io: StateIo, start: u64, ram: bc_core.GuestRam, patch: WidePatch, paired: bool) {
     if !patch.applied { return }
+    if paired { for w in patch.words { if get(ram, w.addr) != w.replacement { return } } }
     for w in patch.words {
         if get(ram, w.addr) == w.replacement { io.bytes.put_u32_le(start + w.addr.to_u64(), w.original) }
     }
@@ -560,8 +567,8 @@ pub fn DreamcastMachine.save_state(m: DreamcastMachine) -> Vec<u8> {
     io.bytes.push_bytes(m.ram.data)
     // Serialize guest RAM without host enhancements. Never change live RAM
     // while taking a snapshot, even when a guest has replaced one word.
-    io.originals(ram_start, m.ram, m.patch)
-    io.originals(ram_start, m.ram, m.fps60)
+    io.originals(ram_start, m.ram, m.patch, false)
+    io.originals(ram_start, m.ram, m.fps60, true)
     let mmu = m.ram.mmu.clone()
     m.rt.access({ mut s =>
         io.runtime(mut s)
@@ -592,7 +599,10 @@ priv fn StateIo.header(mut io: StateIo, m: DreamcastMachine, mut f: MachineField
     let layout: Vec<u8> = []
     io.blob(mut layout, MAX_LAYOUT)
     if io.bad { fail .Corrupt }
-    if !std.bytes.eq(layout, disc_layout(m.disc)) { fail .DiscMismatch }
+    let mounted = disc_layout(m.disc)
+    // States from before the volume checksum end after the last track.
+    if layout.len() + 4u64 == mounted.len() && mounted.len() % 16u64 == 12u64 { mounted.truncate(layout.len()) }
+    if !std.bytes.eq(layout, mounted) { fail .DiscMismatch }
     io.machine(mut f)
     if io.bad { fail .Corrupt }
 }
@@ -639,6 +649,7 @@ pub fn DreamcastMachine.load_state(mut m: DreamcastMachine, bytes: [u8]) fails {
             restored.aica.cdda.status != CD_IDLE) { fail .Corrupt }
     }
     if io.bad || io.pos != io.bytes.len() { fail .Corrupt }
+    restored.pvr.ta.adopt_strip()
     // Arbitrate again rather than trusting a cached interrupt request.
     restored.store(IPRA, restored.ipra)
     // Two discs can have identical track layouts and different executables.

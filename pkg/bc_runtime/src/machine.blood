@@ -40,7 +40,9 @@ pub fn DreamcastMachine.load_binary(mut m: DreamcastMachine, binary: bc_core.Bin
     m.bios_calls = 0u64
     m.sectors_read = 0u64
     m.presented = false
-    m.gdc = Gdc {}
+    // The media stays in the drive over a reset, and so does an open lid.
+    let open = m.gdc.tray_open
+    m.gdc = Gdc { tray_open: open, changed: open }
     m.bios = binary.entry_pc >= bc_core.DC_DEFAULT_ENTRY_PC
     let bootstrap = false
     for seg in binary.segments {
