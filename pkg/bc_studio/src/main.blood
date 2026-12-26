@@ -31,6 +31,7 @@ fn start(o: Options, mut m: bc_runtime.DreamcastMachine) -> Option<StudioState>
         complain("Could not read the demo VMU")
         return .None
     } }
+    state.refresh_slots()
     if o.binary is .Some(path) {
         state.open(mut m, path)
         if state.notice is .Some(notice) && notice.tone == NoticeTone.Failure {
@@ -39,6 +40,7 @@ fn start(o: Options, mut m: bc_runtime.DreamcastMachine) -> Option<StudioState>
         }
     }
     state.crt = o.crt
+    state.theater = o.theater
     if o.full { update(mut state, mut m, Msg.ToggleGuards) }
     if o.function is .Some(name) {
         let Option.Some(index) = state.program.index_of(name) else {
@@ -148,7 +150,7 @@ priv fn tick(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, mut pace: P
     if !s.playing { return }
     let now = std.perf.now_ns()
     let hz = m.frame_hz()
-    let count = pace.due(now, hz)
+    let count = pace.due(now, hz, s.speed)
     if count == 0u64 { return }
     let frame = s.frame
     let period = 1000000000u64 / hz
@@ -177,6 +179,7 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
     player.follow(s)
     if !player.is_live() { s.notify(.Info, "No audio output is available, so playback is silent") }
     let menu_ready = false
+    let initial_focus = true
     let pace = Pace {}
     s.playing = true
     while runner.next(mut s,
@@ -188,7 +191,11 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
             if state.notice is .Some(_) { shell.every("notice ${state.notices}", std.time.seconds(5i64), Msg.DismissNotice) }
         },
         { _id, state, mut v => studio_view(mut v, state) },
-        { mut state, move msg, mut _cmds =>
+        { mut state, move msg, mut cmds =>
+            if (initial_focus && msg is .Tick) || msg is .ToggleTheater | .OpenPath | .Browse | .GoTo(_) | .Select(_) {
+                cmds.focus(ui.key("root"))
+                initial_focus = false
+            }
             match msg {
                 .Tick => {
                     state.gamepad_count = pad.count()
@@ -201,7 +208,7 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
                     pace = Pace {}
                 }
                 other => {
-                    if other is .TogglePlay | .Reset | .QuickSave | .QuickLoad | .SetFps(_) | .OpenPath | .Export(_) {
+                    if other is .TogglePlay | .Reset | .QuickSave | .QuickLoad | .SetFps(_) | .SetSpeed(_) | .OpenPath | .Export(_) {
                         pace = Pace {}
                         state.measured_fps = 0u64
                     }
@@ -214,7 +221,10 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
         if !menu_ready { menu_ready = MenuHost.free_command_m() != 0u32 }
         s.gamepad_count = pad.count()
         s.hw_pad = pad.poll(0u8)
-        if runner.window(ui.app.MAIN) is .Some(info) { s.follow_window(info.scale) }
+        if runner.window(ui.app.MAIN) is .Some(info) {
+            if !info.focused { update(mut s, mut m, Msg.PadRelease) }
+            s.follow_window(info.scale)
+        }
         if s.viewport.rev != s.viewport.uploaded {
             runner.with_window(ui.app.MAIN, { mut w => s.sync_window(mut w, m, gpu) })
             runner.invalidate(ui.app.MAIN)

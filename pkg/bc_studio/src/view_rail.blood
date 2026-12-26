@@ -51,14 +51,15 @@ priv fn functions_card(mut v: ui.View<Msg>, s: StudioState, list_h: f32) {
         }
         scroll_list(mut v, "list", s.functions.tops, s.functions.scroll, list_h, LEFT_W - 2.0f32, { mut v, row =>
             if row == 0u64 { v.spacer("top", .Fill, fixed(LIST_PAD)) }
-            else { listed_function(mut v, s, s.functions.visible[row - 1u64], live) }
-        }, { to => Msg.ScrollFunctions(to) })
+            else { listed_function(mut v, s, s.functions.visible[row - 1u64], live, list_h) }
+        }, { to => Msg.ScrollFunctions(to) }, FUNCTION_ROW_H)
     }
 }
 
-priv fn listed_function(mut v: ui.View<Msg>, s: StudioState, index: u64, live: Option<u64>) {
+priv fn listed_function(mut v: ui.View<Msg>, s: StudioState, index: u64, live: Option<u64>, list_h: f32) {
     v.row_ix(index, ui.Box { h: fixed(FUNCTION_ROW_H), pad: ui.Insets { left: LIST_PAD } }) { mut v =>
         function_row(mut v, s.program.graph.functions[index], index, index == s.selected, live == .Some(index), LEFT_W - 20.0f32)
+        scroll_control(mut v, s.functions.tops, s.functions.scroll, list_h, { to => Msg.ScrollFunctions(to) })
     }
 }
 

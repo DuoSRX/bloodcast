@@ -5,19 +5,16 @@ namespace bc_studio
 
 pub const EDGE: f32 = 12.0f32
 pub const HEADER_H: f32 = 58.0f32
-pub const COVERAGE_H: f32 = 102.0f32
+pub const COVERAGE_H: f32 = 122.0f32
 pub const STATUS_H: f32 = 28.0f32
 pub const LEFT_W: f32 = 228.0f32
-/// Everything in the viewport card except its picture.
-pub const VIEWPORT_CHROME_H: f32 = 94.0f32
-/// The 4:3 stage at the default window size, and as large as it gets.
-pub const STAGE_W: f32 = 368.0f32
-pub const STAGE_MAX_W: f32 = 720.0f32
-/// Window width beyond which the right rail, not the code, takes the extra room.
-priv const ROOMY_W: f32 = 1440.0f32
-/// Room the console keeps when a short window squeezes the picture.
-pub const CONSOLE_MIN_H: f32 = 102.0f32
-pub const ENHANCEMENTS_H: f32 = 186.0f32
+pub const VIEWPORT_CHROME_H: f32 = 92.0f32
+pub const STAGE_W: f32 = 544.0f32
+pub const STAGE_MAX_W: f32 = 820.0f32
+pub const CONSOLE_MIN_H: f32 = 76.0f32
+pub const ENHANCEMENTS_H: f32 = 172.0f32
+pub const THEATER_HEAD_H: f32 = 48.0f32
+pub const THEATER_BAR_H: f32 = 76.0f32
 pub const REGISTERS_H: f32 = 182.0f32
 pub const FUNCTION_ROW_H: f32 = 44.0f32
 /// Space above the first function row.
@@ -39,16 +36,26 @@ pub struct Layout {
     pub console_h: f32
 }
 
-pub fn Layout.of(width: f32, height: f32) -> Layout {
+pub fn Layout.of(width: f32, height: f32, theater: bool = false) -> Layout {
+    if theater {
+        return Layout {
+            inner_w: width, main_h: height, code_w: 0.0f32, function_list_h: 0.0f32,
+            code_list_h: 0.0f32, right_w: width, console_h: 0.0f32,
+            stage_w: width, stage_h: std.f32.max(1.0f32, height - THEATER_HEAD_H - THEATER_BAR_H)
+        }
+    }
     let inner_w = width - EDGE * 2.0f32
-    // The two extra points are the hairlines under the header and over the status bar.
-    let main_h = std.f32.max(height - HEADER_H - COVERAGE_H - STATUS_H - EDGE * 2.0f32 - GUTTER - 2.0f32, 200.0f32)
+    // Coverage only spans the workbench, giving the player the full rail.
+    let rail_h = height - HEADER_H - STATUS_H - EDGE * 2.0f32 - 2.0f32
+    let main_h = std.f32.max(rail_h - COVERAGE_H - GUTTER, 200.0f32)
     let below = VIEWPORT_CHROME_H + ENHANCEMENTS_H + GUTTER * 2.0f32
-    let room = main_h - below - CONSOLE_MIN_H
-    // Grow only as far as the height can follow, or the picture gains nothing.
-    let wide = std.f32.min(STAGE_W + std.f32.max(width - ROOMY_W, 0.0f32), std.f32.max(room, 0.0f32) * 4.0f32 / 3.0f32)
-    let stage_w = std.f32.floor(std.f32.clamp(wide, STAGE_W, STAGE_MAX_W))
-    let stage_h = std.f32.max(std.f32.min(stage_w * 0.75f32, room), 120.0f32)
+    let room = rail_h - below - CONSOLE_MIN_H
+    // Leave at least 550 points for the split view and keep a 4:3 stage.
+    let wide = STAGE_W + (width - 1440.0f32) * 0.58f32
+    let available = inner_w - LEFT_W - GUTTER * 2.0f32 - 550.0f32 - 24.0f32
+    let fit = std.f32.min(wide, std.f32.min(room * 4.0f32 / 3.0f32, available))
+    let stage_w = std.f32.floor(std.f32.clamp(fit, 384.0f32, STAGE_MAX_W))
+    let stage_h = std.f32.max(std.f32.min(std.f32.round(stage_w * 0.75f32), room), 120.0f32)
     // The card's padding on both sides.
     let right_w = stage_w + 24.0f32
     // Cards lose a point to each border, and one to the rule under their head.
@@ -57,7 +64,7 @@ pub fn Layout.of(width: f32, height: f32) -> Layout {
         code_w: inner_w - GUTTER * 2.0f32 - LEFT_W - right_w,
         function_list_h: main_h - REGISTERS_H - GUTTER - FILTER_H - 3.0f32,
         code_list_h: main_h - CODE_HEAD_H - COLUMN_HEAD_H - 4.0f32,
-        right_w, stage_w, stage_h, console_h: main_h - below - stage_h
+        right_w, stage_w, stage_h, console_h: rail_h - below - stage_h
     }
 }
 
@@ -113,28 +120,43 @@ pub fn RowTops.reveal(r: RowTops, row: u64, offset: f32, view_h: f32) -> f32 {
 /// A virtual list with a slim position thumb. Rows leave the last 10 points
 /// free for it. `send` receives the offset the wheel asks for.
 pub fn scroll_list(mut v: ui.View<Msg>, key: str, rows: RowTops, at: f32, view_h: f32, width: f32,
-    row: |mut ui.View<Msg>, u64| -> (), send: |f32| -> Msg)
+    row: |mut ui.View<Msg>, u64| -> (), send: |f32| -> Msg, line_h: f32)
 {
     let offset = rows.clamp(at, view_h)
     let shown = rows.window(offset, view_h)
     let total = rows.total()
+    // Keep the bottom edge between lines even when a wrapped row extends
+    // past the pane. Scrolling still uses the entire pane as its hit target.
+    let visible = view_h
+    if total > offset + view_h {
+        let last = rows.row_at(offset + view_h)
+        let top = rows.tops[last] - offset
+        visible = top + std.f32.floor((view_h - top) / line_h) * line_h
+    }
     v.stack(key, ui.Box { h: fixed(view_h) }) { mut v =>
         if total > view_h {
             let thumb = std.f32.max(view_h * view_h / total, 28.0f32)
             let y = (view_h - thumb) * offset / (total - view_h)
             paint_fill(mut v, width - 7.0f32, y + 3.0f32, 3.0f32, thumb - 6.0f32, ink(0x45_4354u32), 1.5f32)
         }
-        v.list("rows", ui.Box { h: .Fill }, shown) { mut v =>
+        v.list("rows", ui.Box { h: fixed(visible) }, shown) { mut v =>
             for i in shown.first..shown.end { row(mut v, i) }
         }
-        v.on_input({ move event =>
-            match event.kind {
-                .Wheel { dy, .. } => {
-                    let next = rows.clamp(offset + dy, view_h)
-                    if next == offset { ui.Reply.Take } else { ui.Reply.Send(send(next)) }
-                }
-                _ => ui.Reply.Pass
-            }
-        })
     }
+    scroll_control(mut v, rows, offset, view_h, send)
+}
+
+// Only the topmost input handler sees the wheel. Install the same routing
+// on clickable rows and on the list behind them.
+fn scroll_control(mut v: ui.View<Msg>, rows: RowTops, at: f32, view_h: f32, send: |f32| -> Msg) {
+    v.on_input({ move event =>
+        match event.kind {
+            .Wheel { dy, .. } => {
+                let offset = rows.clamp(at, view_h)
+                let next = rows.clamp(offset + dy, view_h)
+                if next == offset { ui.Reply.Take } else { ui.Reply.Send(send(next)) }
+            }
+            _ => pad_input(event.kind, event.mods)
+        }
+    })
 }

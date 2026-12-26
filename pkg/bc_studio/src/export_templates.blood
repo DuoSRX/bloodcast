@@ -131,10 +131,12 @@ priv fn options() -> Option<Options> needs { std.sys.Env } {
 @derive(Copy)
 enum Msg {
     Frame
-    Down(u8)
-    Up(u8)
-    Trigger(u8, u8)
-    Release
+    PadDown(u8)
+    PadUp(u8)
+    TriggerDown(u8)
+    TriggerUp(u8)
+    PadRelease
+    SetSpeed(u8)
     ToggleFullscreen
     SetScale(u8)
     SetWidescreen(bool)
@@ -158,6 +160,7 @@ struct Player {
     muted: bool = false
     metal: bool
     hz: u64
+    speed: u8 = 1u8
     size: bc_runtime.FrameSize
 }
 
@@ -169,24 +172,8 @@ priv fn draw(mut v: ui.View<Msg>, p: Player) {
     v.col("screen", ui.Box { style: screen, w: .Fill, h: .Fill, pad: center_picture(v.width(), v.height(), fit) }) { mut v =>
         if !p.image.is_none() { v.image("frame", fit, p.image) }
     }
-    playback_shortcuts(mut v, p.size.inset != 0u32, p.crt)
-    v.on_input({ move event =>
-        match event.kind {
-            .Key { key, .. } => {
-                if event.mods.cmd || event.mods.ctrl { ui.Reply.Pass }
-                else if pad_bit(key) is .Some(bit) { ui.Reply.Send(Msg.Down(bit)) }
-                else if trigger_of(key) is .Some(side) { ui.Reply.Send(Msg.Trigger(side, 255u8)) }
-                else { ui.Reply.Pass }
-            }
-            .KeyUp { key } => {
-                if pad_bit(key) is .Some(bit) { ui.Reply.Send(Msg.Up(bit)) }
-                else if trigger_of(key) is .Some(side) { ui.Reply.Send(Msg.Trigger(side, 0u8)) }
-                else { ui.Reply.Pass }
-            }
-            .Blur => ui.Reply.Send(Msg.Release)
-            _ => ui.Reply.Pass
-        }
-    })
+    pad_control(mut v)
+    playback_shortcuts(mut v, p.size.inset != 0u32, p.crt, p.speed)
 }
 
 priv fn flush_card(mut m: bc_runtime.DreamcastMachine, paths: Paths) -> bool needs { std.sys.Fs, std.sys.Stdio } {
@@ -235,7 +222,7 @@ priv fn tick(mut p: Player, mut m: bc_runtime.DreamcastMachine, interpret: bool,
 {
     if !p.running { return }
     let now = std.perf.now_ns()
-    let count = pace.due(now, p.hz)
+    let count = pace.due(now, p.hz, p.speed)
     if count == 0u64 { return }
     let period = 1000000000u64 / p.hz
     let kb = studio_pad_with_triggers(p.buttons, p.triggers[0], p.triggers[1])
@@ -250,7 +237,8 @@ priv fn tick(mut p: Player, mut m: bc_runtime.DreamcastMachine, interpret: bool,
             p.running = false
             return
         }
-        player.push_buffer(m.mix_audio_frames(audio.SR.to_u64() / p.hz))
+        let sound = m.mix_audio_frames(audio.SR.to_u64() / p.hz)
+        if p.speed == 1u8 { player.push_buffer(sound) }
         if exit is .Trap { code } { std.sys.Stdio.eprintln("Guest trap $code") }
         if !flush_card(mut m, paths) || exit is .Halt | .Trap { .. } {
             p.running = false
@@ -288,10 +276,16 @@ priv fn play(mut m: bc_runtime.DreamcastMachine, o: Options, binary: bc_core.Bin
                     }
                     tick(mut p, mut m, o.interpret, mut pace, player, pad, paths)
                 }
-                .Down(bit) => p.buttons = p.buttons & (0xFFFFu16 ^ (1u16 << bit.to_u16()))
-                .Up(bit) => p.buttons = p.buttons | (1u16 << bit.to_u16())
-                .Trigger(side, value) => p.triggers[side.to_u64()] = value
-                .Release => {
+                .PadDown(bit) => p.buttons = p.buttons & (0xFFFFu16 ^ (1u16 << bit.to_u16()))
+                .PadUp(bit) => p.buttons = p.buttons | (1u16 << bit.to_u16())
+                .TriggerDown(side) => p.triggers[side.to_u64()] = 255u8
+                .TriggerUp(side) => p.triggers[side.to_u64()] = 0u8
+                .SetSpeed(speed) => {
+                    p.speed = speed
+                    pace = Pace {}
+                    player.clear()
+                }
+                .PadRelease => {
                     p.buttons = 0xFFFFu16
                     p.triggers = [0u8; 2]
                 }
@@ -335,8 +329,14 @@ priv fn play(mut m: bc_runtime.DreamcastMachine, o: Options, binary: bc_core.Bin
         if !menu_ready { menu_ready = MenuHost.free_command_m() != 0u32 }
         // The CRT pass follows the window, so a resize redraws even a halted guest.
         let raster = Raster {}
-        if p.crt && p.metal && runner.window(ui.app.MAIN) is .Some(info) {
-            raster = picture_raster(info.w, info.h, info.scale, bc_runtime.frame_size(m.enhancements))
+        if runner.window(ui.app.MAIN) is .Some(info) {
+            if !info.focused {
+                p.buttons = 0xFFFFu16
+                p.triggers = [0u8; 2]
+            }
+            if p.crt && p.metal {
+                raster = picture_raster(info.w, info.h, info.scale, bc_runtime.frame_size(m.enhancements))
+            }
         }
         if p.revision != .Some(m.video_revision()) || p.raster != raster {
             p.raster = raster
@@ -551,6 +551,7 @@ Return presses Start.
 | ⌘1, ⌘2, ⌘4 | Change resolution to 1×, 2× or 4× |
 | ⌘9 | Switch between 4:3 and 16:9 |
 | ⌘T | Toggle CRT scanlines (Metal only) |
+| ⌘] | Cycle 1×, 2× and 4× speed. Fast-forward silences audio. |
 | ⌘M | Mute or unmute |
 | ⌘S or F5 | Quicksave |
 | ⌘L or F9 | Quickload |

@@ -28,6 +28,9 @@ pub enum Msg {
     Reset
     QuickSave
     QuickLoad
+    SetSlot(u8)
+    SetSpeed(u8)
+    ToggleTheater
     SetMetal(bool)
     SetCrt(bool)
     ToggleFullscreen
@@ -102,7 +105,11 @@ pub struct StudioState {
     pub playing: bool = false
     /// Guest frames completed since reset, including skipped presentations.
     pub frame: u64 = 0u64
-    saved_frame: Option<(u64, u64)> = .None
+    pub speed: u8 = 1u8
+    pub theater: bool = false
+    pub save_slot: u8 = 1u8
+    pub slot_exists: [bool; 5] = [false; 5]
+    saved_frames: [Option<(u64, u64)>; 5] = [.None; 5]
     pub metal: bool = false
     pub crt: bool = false
     pub bios_calls: u64 = 0u64
@@ -185,7 +192,8 @@ pub fn StudioState.select(mut s: StudioState, index: u64, m: bc_runtime.Dreamcas
 
 fn StudioState.measure_code(mut s: StudioState) {
     let tops = RowTops {}
-    for row in s.listing.rows { tops.push(row.points(s.show_guards)) }
+    let cols = Layout.of(s.width, s.height).code_metrics().source_cols
+    for row in s.listing.rows { tops.push(row.points(s.show_guards, cols)) }
     s.code_tops = move tops
 }
 
@@ -240,7 +248,7 @@ fn StudioState.needs_cpu_pixels(mut s: StudioState, m: bc_runtime.DreamcastMachi
 /// Notes how many pixels the window gives the picture. A resize or a move to
 /// another display redraws a CRT frame even while the guest is paused.
 fn StudioState.follow_window(mut s: StudioState, scale: f32) {
-    let at = Layout.of(s.width, s.height)
+    let at = Layout.of(s.width, s.height, s.theater)
     let raster = at.picture(s.enhancements, scale)
     if raster == s.viewport.raster { return }
     s.viewport.raster = raster
@@ -272,7 +280,7 @@ fn StudioState.tick_guest(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
     needs { std.sys.Fs, std.tasks.Tasks }
 {
     s.sound.samples.clear()
-    if s.run_frames(mut m, count, true, yield_at) {
+    if s.run_frames(mut m, count, s.speed == 1u8, yield_at) {
         if s.needs_cpu_pixels(m, false) { m.render_parallel_into(mut s.viewport.rgba) }
     } else { s.telemetry(m) }
 }
@@ -385,9 +393,10 @@ pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, 
     }
     next.attach_disc(move disc)
     std.mem.swap(mut m, mut next)
-    s.saved_frame = .None
+    s.saved_frames = [.None; 5]
     s.cut_sound()
     s.program = move program
+    s.refresh_slots()
     s.frame = 0u64
     s.measured_fps = 0u64
     s.fault = .None
@@ -412,7 +421,17 @@ fn neighbor(selected: u64, by: i64, count: u64) -> u64 {
 /// Applies one message. `Browse` needs a native dialog and is the shell's job.
 pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: Msg) needs { std.sys.Fs } {
     match msg {
-        .Tick => if s.playing { s.advance(mut m, 1u64) }
+        .Tick => if s.playing { s.advance(mut m, s.speed.to_u64()) }
+        .SetSpeed(speed) => if speed != s.speed && (speed == 1u8 || speed == 2u8 || speed == 4u8) {
+            s.speed = speed
+            s.measured_fps = 0u64
+            s.cut_sound()
+        }
+        .SetSlot(slot) => if slot >= 1u8 && slot <= 5u8 { s.save_slot = slot }
+        .ToggleTheater => {
+            s.theater = !s.theater
+            s.hover = .None
+        }
         .TogglePlay => {
             if s.fault is .Some(_) {
                 s.notice = .None
@@ -483,8 +502,10 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
         .ScrollFunctions(offset) => s.functions.scroll = offset
         .ScrollCode(offset) => s.code_scroll = offset
         .Resized(width, height) => {
+            let previous = Layout.of(s.width, s.height).code_metrics().source_cols
             s.width = width
             s.height = height
+            if Layout.of(width, height).code_metrics().source_cols != previous { s.measure_code() }
         }
     }
 }

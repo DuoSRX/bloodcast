@@ -12,6 +12,7 @@ Opens an .elf, .bin, .gdi or .chd file, or the built-in demo guest when none is 
   --frames <count>          guest frames to run before rendering, default 60
   --press-start <frame>     press Start for four frames, repeatable in headless mode
   --function <name>         function to open in the split view
+  --theater                 fill the window with the player and controls
   --full                    show replay guards and bookkeeping in the split view
   --widescreen              start in 16:9
   --cpu-render              use the software PVR2 renderer
@@ -33,6 +34,7 @@ pub struct Options {
     pub frames: u64 = 60u64
     pub press_start: Vec<u64> = []
     pub function: Option<str> = .None
+    pub theater: bool = false
     pub full: bool = false
     pub scale: Option<u8> = .None
     pub widescreen: bool = false
@@ -82,6 +84,7 @@ pub fn parse_options(args: Vec<str>) -> Options fails { UsageError } {
         at = at + 1u64
         match flag {
             "--help" | "-h" => o.help = true
+            "--theater" => o.theater = true
             "--full" => o.full = true
             "--widescreen" => o.widescreen = true
             "--crt" => o.crt = true

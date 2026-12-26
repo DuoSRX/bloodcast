@@ -27,12 +27,31 @@ fn StudioState.flush_vmu(mut s: StudioState, mut m: bc_runtime.DreamcastMachine)
     }
 }
 
+fn slot_path(name: str, slot: u8) -> str {
+    save_path(name, "slot$slot.bcss")
+}
+
+// Slot one reads pre-slot snapshots until the first new save. Never mask a
+// damaged or inaccessible numbered snapshot by silently loading an older one.
+fn load_path(name: str, slot: u8) -> str needs { std.sys.Fs } {
+    let path = slot_path(name, slot)
+    if slot == 1u8 && !(std.sys.Fs.exists(path) ?? true) { return save_path(name, "bcss") }
+    path
+}
+
+fn StudioState.refresh_slots(mut s: StudioState) needs { std.sys.Fs } {
+    for i in 0u64..5u64 {
+        s.slot_exists[i] = std.sys.Fs.exists(load_path(s.program.image.name, i.to_u8() + 1u8)) ?? false
+    }
+}
+
 fn StudioState.quick_save(mut s: StudioState, m: bc_runtime.DreamcastMachine) needs { std.sys.Fs } {
-    let path = save_path(s.program.image.name, "bcss")
+    let path = slot_path(s.program.image.name, s.save_slot)
     try {
         std.sys.Fs.make_dir_all("saves")?
         m.save_state_file(path)?
-        s.saved_frame = .Some((m.cpu.cycles, s.frame))
+        s.saved_frames[s.save_slot.to_u64() - 1u64] = .Some((m.cpu.cycles, s.frame))
+        s.refresh_slots()
         s.notify(.Success, "State saved · ${base_name(path)}")
     } catch {
         std.sys.IoError { .. } => s.notify(.Failure, "Could not write $path")
@@ -41,13 +60,14 @@ fn StudioState.quick_save(mut s: StudioState, m: bc_runtime.DreamcastMachine) ne
 
 fn StudioState.quick_load(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) needs { std.sys.Fs } {
     if !s.flush_vmu(mut m) { return }
-    let path = save_path(s.program.image.name, "bcss")
+    let path = load_path(s.program.image.name, s.save_slot)
     // The memory card is not part of the moment being restored. An old image
     // of it would wipe later in-game saves with the guest's next write.
     let card = m.vmu_bytes()
     m.load_state_file(path) catch {
         std.sys.IoError { kind: .NotFound, .. } => {
-            s.notify(.Failure, "No quicksave for this game yet")
+            s.refresh_slots()
+            s.notify(.Failure, "Slot ${s.save_slot} is empty")
             return
         }
         std.sys.IoError { .. } => {
@@ -71,7 +91,7 @@ fn StudioState.quick_load(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
     s.enhancements = m.enhancements
     // BCSS saves guest cycles. Only Studio knows the exact presentation count.
     s.frame = m.cpu.cycles / (199999999u64 / m.frame_hz() + 1u64)
-    if s.saved_frame is .Some(saved) && saved.0 == m.cpu.cycles { s.frame = saved.1 }
+    if s.saved_frames[s.save_slot.to_u64() - 1u64] is .Some(saved) && saved.0 == m.cpu.cycles { s.frame = saved.1 }
     s.refresh(m)
     s.notify(.Success, "State loaded · ${base_name(path)}")
 }

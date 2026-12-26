@@ -5,7 +5,11 @@ namespace bc_studio
 priv const COMMAND: ui.Mods = ui.Mods { cmd: true }
 
 priv fn shortcuts(mut v: ui.View<Msg>, s: StudioState) {
-    playback_shortcuts(mut v, s.enhancements.widescreen_16_9, s.crt)
+    playback_shortcuts(mut v, s.enhancements.widescreen_16_9, s.crt, s.speed)
+    v.key(.Char { ch: 92u32 }, COMMAND, Msg.ToggleTheater)
+    for slot in 1u8..6u8 {
+        v.key(.Char { ch: 48u32 + slot.to_u32() }, ui.Mods { cmd: true, shift: true }, Msg.SetSlot(slot))
+    }
     v.key(.Enter, COMMAND, Msg.TogglePlay)
     v.key(.Char { ch: 46u32 }, COMMAND, Msg.StepFrame)
     v.key(.Char { ch: 101u32 }, COMMAND, Msg.Export(.Native))
@@ -14,7 +18,7 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: StudioState) {
     v.key(.Down, COMMAND, Msg.SelectBy(1i64))
 }
 
-priv fn toast(mut v: ui.View<Msg>, notice: Notice) {
+priv fn toast(mut v: ui.View<Msg>, notice: Notice, theater: bool) {
     let (rgb, symbol) = match notice.tone {
         .Info => (STEEL_LIGHT, "info.circle.fill")
         .Success => (0x4A_DE80u32, "checkmark.circle.fill")
@@ -24,7 +28,7 @@ priv fn toast(mut v: ui.View<Msg>, notice: Notice) {
         bg: .Some(ink(0x1E_1E29u32)), border: .Some(ink(0x46_4356u32)), border_w: 1.0f32, radius: 9.0f32,
         shadow_blur: 24.0f32, shadow_dy: 8.0f32, shadow_alpha: 0.55f32
     })
-    v.col("toast-layer", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: 42.0f32 } }) { mut v =>
+    v.col("toast-layer", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: if theater { THEATER_BAR_H + 14.0f32 } else { STATUS_H + 14.0f32 } } }) { mut v =>
         v.decorative()
         v.row("toast", ui.Box { style, w: .Hug, h: fixed(38.0f32), align: .Center, gap: 9.0f32, pad: ui.Insets.xy(14.0f32, 0.0f32) }) { mut v =>
             v.system_symbol("icon", symbol, 15.0f32, 13.0f32, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: ink(rgb) })
@@ -70,24 +74,34 @@ priv fn status_bar(mut v: ui.View<Msg>, s: StudioState) {
 
 /// Draws the whole studio for `s`.
 pub fn studio_view(mut v: ui.View<Msg>, s: StudioState) {
-    let at = Layout.of(v.width(), v.height())
+    let at = Layout.of(v.width(), v.height(), s.theater)
     let root = v.style(ui.Style { bg: .Some(ink(CANVAS)) })
     shortcuts(mut v, s)
     v.stack("root", ui.Box { style: root, w: .Fill, h: .Fill }) { mut v =>
         v.col("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if s.theater {
+                theater_view(mut v, s, at)
+                return
+            }
             header(mut v, s)
             horizontal_rule(mut v, "header-rule")
-            v.col("body", ui.Box { h: .Fill, gap: GUTTER, pad: ui.Insets.all(EDGE) }) { mut v =>
-                coverage_card(mut v, s, at.inner_w)
-                v.row("columns", ui.Box { h: .Fill, gap: GUTTER }) { mut v =>
-                    left_rail(mut v, s, at)
-                    code_card(mut v, s, at)
-                    right_rail(mut v, s, at)
+            v.row("body", ui.Box { h: .Fill, gap: GUTTER, pad: ui.Insets.all(EDGE) }) { mut v =>
+                let width = at.inner_w - at.right_w - GUTTER
+                v.col("workbench", ui.Box { w: fixed(width), h: .Fill, gap: GUTTER }) { mut v =>
+                    coverage_card(mut v, s, width)
+                    v.row("columns", ui.Box { h: .Fill, gap: GUTTER }) { mut v =>
+                        left_rail(mut v, s, at)
+                        code_card(mut v, s, at)
+                    }
                 }
+                right_rail(mut v, s, at)
             }
             horizontal_rule(mut v, "status-rule")
             status_bar(mut v, s)
         }
-        if s.notice is .Some(notice) { toast(mut v, notice) }
+        if s.notice is .Some(notice) { toast(mut v, notice, s.theater) }
     }
+    // ui delivers raw key-up only to the focused node. The root covers the
+    // background. Clickable controls opt in too, except the two text fields.
+    pad_control(mut v)
 }

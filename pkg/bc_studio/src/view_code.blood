@@ -5,29 +5,47 @@ namespace bc_studio
 
 priv const PC_W: f32 = 66.0f32
 priv const RAW_W: f32 = 36.0f32
-priv const SOURCE_X: f32 = 330.0f32
 priv const NUMBER_W: f32 = 33.0f32
+// Allow for fractional glyph widths when measuring rows without a window.
+priv const CELL_W: f32 = 7.0f32
 
 @derive(Copy)
 struct CodeMetrics {
     row_w: f32
-    advance: f32
-    asm_w: f32
     source_x: f32
-    source_w: f32
+    source_cols: u64
+    list_h: f32
+    advance: f32
 }
 
-priv fn paint_tokens(mut v: ui.View<Msg>, text: str, tokens: Vec<Token>, x: f32, y: f32, w: f32, advance: f32) {
-    let fit = (w / advance).to_u64()
-    let cut = text.len() > fit
-    let limit = if cut { fit - 1u64 } else { text.len() }
+fn Layout.code_metrics(at: Layout, advance: f32 = CELL_W) -> CodeMetrics {
+    let row_w = at.code_w - 12.0f32
+    let source_x = std.f32.clamp(std.f32.floor(row_w * 0.43f32), 270.0f32, 330.0f32)
+    let source_cols = std.f32.max((row_w - source_x - NUMBER_W) / CELL_W, 8.0f32).to_u64()
+    CodeMetrics { row_w, source_x, source_cols, list_h: at.code_list_h, advance }
+}
+
+// Keep the virtual list and the painter on exactly the same wrap boundaries.
+fn line_end(text: str, start: u64, cols: u64) -> u64 {
+    if text.len() <= start + cols { return text.len() }
+    let end = start + cols
+    while end > start + cols / 2u64 {
+        let c = text.byte(end - 1u64)
+        if c == ' ' || c == ',' || c == '(' { return end }
+        end = end - 1u64
+    }
+    text.floor_char_boundary(start + cols)
+}
+
+priv fn paint_tokens(mut v: ui.View<Msg>, text: str, tokens: Vec<Token>, x: f32, y: f32, advance: f32, start: u64, limit: u64) {
     for token in tokens {
         if token.start >= limit { break }
+        if token.end <= start { continue }
+        let begin = std.num.max(token.start, start)
         let end = std.num.min(token.end, limit)
-        let at = x + token.start.to_f32() * advance
-        paint(mut v, text[token.start..end], at, y, (end - token.start).to_f32() * advance + 4.0f32, CODE_LINE, token_color(token.kind), mono(PT_CODE))
+        let at = x + (begin - start).to_f32() * advance
+        paint(mut v, text[begin..end], at, y, (end - begin).to_f32() * advance + 4.0f32, CODE_LINE, token_color(token.kind), mono(PT_CODE))
     }
-    if cut { paint(mut v, "…", x + limit.to_f32() * advance, y, advance * 2.0f32, CODE_LINE, FAINT, mono(PT_CODE)) }
 }
 
 priv fn paint_source(mut v: ui.View<Msg>, row: CodeRow, m: CodeMetrics, guards: bool, top: f32) {
@@ -36,8 +54,14 @@ priv fn paint_source(mut v: ui.View<Msg>, row: CodeRow, m: CodeMetrics, guards: 
         if line.bookkeeping && !guards { continue }
         let number = "${line.number}"
         paint(mut v, number, m.source_x + NUMBER_W - 10.0f32 - number.len().to_f32() * m.advance, y, 40.0f32, CODE_LINE, FAINT, mono(PT_CODE))
-        paint_tokens(mut v, line.text, line.tokens, m.source_x + NUMBER_W, y, m.source_w - NUMBER_W, m.advance)
-        y = y + CODE_LINE
+        let start = 0u64
+        loop {
+            let end = line_end(line.text, start, m.source_cols)
+            paint_tokens(mut v, line.text, line.tokens, m.source_x + NUMBER_W, y, m.advance, start, end)
+            y = y + CODE_LINE
+            if end == line.text.len() { break }
+            start = end
+        }
     }
 }
 
@@ -46,7 +70,7 @@ priv fn paint_names(mut v: ui.View<Msg>, label: str, names: Vec<str>, y: f32, li
     paint(mut v, label, 12.0f32, y, PC_W, CODE_LINE, MUTED, sans(PT_SMALL))
     let shown = if names.len() > limit { limit - 1u64 } else { names.len() }
     for i in 0u64..shown {
-        paint(mut v, names[i], 12.0f32 + PC_W, y + i.to_f32() * CODE_LINE, SOURCE_X - PC_W - 24.0f32, CODE_LINE, TEXT, sans(PT_SMALL))
+        paint(mut v, names[i], 12.0f32 + PC_W, y + i.to_f32() * CODE_LINE, 170.0f32, CODE_LINE, TEXT, sans(PT_SMALL))
     }
     if shown < names.len() {
         paint(mut v, "and ${names.len() - shown} more", 12.0f32 + PC_W, y + shown.to_f32() * CODE_LINE, 200.0f32, CODE_LINE, MUTED, sans(PT_SMALL))
@@ -68,7 +92,7 @@ priv fn code_row(mut v: ui.View<Msg>, s: StudioState, row: CodeRow, index: u64, 
         else if block { ui.Style { bg: .Some(ink(RAISED)) } }
         else { ui.Style { hover_bg: .Some(ink(0x14_141Cu32)) } })
     let pad = if block { BLOCK_PAD } else { 0.0f32 }
-    v.stack_ix(index, ui.Box { style, w: fixed(m.row_w), h: fixed(row.points(s.show_guards)) }) { mut v =>
+    v.stack_ix(index, ui.Box { style, w: fixed(m.row_w), h: fixed(row.points(s.show_guards, m.source_cols)) }) { mut v =>
         if row.kind == RowKind.Frame {
             if index == 0u64 { paint_relations(mut v, s.listing) }
         } else {
@@ -82,18 +106,21 @@ priv fn code_row(mut v: ui.View<Msg>, s: StudioState, row: CodeRow, index: u64, 
             paint(mut v, hex(row.raw.to_u32(), 4u64), 12.0f32 + PC_W, pad, RAW_W, CODE_LINE, FAINT, mono(PT_CODE))
             // Delay slots sit one step in, the way the branch owns them.
             let x = 12.0f32 + PC_W + RAW_W + if row.delay_slot { 12.0f32 } else { 0.0f32 }
-            paint_tokens(mut v, row.asm_text, row.asm_tokens, x, pad, m.asm_w, m.advance)
+            paint_tokens(mut v, row.asm_text, row.asm_tokens, x, pad, m.advance, 0u64, row.asm_text.len())
             if row.note.len() > 0u64 {
                 let used = x + row.asm_text.len().to_f32() * m.advance + 9.0f32
-                let room = m.source_x - used + 2.0f32
-                if room > 40.0f32 {
-                    paint(mut v, row.note, used, pad, room, CODE_LINE, if row.link is .Some(_) { 0xFB_7A8Eu32 } else { FAINT }, mono(PT_CODE))
-                }
+                let below = used + row.note.len().to_f32() * m.advance > m.source_x
+                let left = if below { x } else { used }
+                paint(mut v, row.note, left, if below { CODE_LINE } else { pad }, m.source_x - left + 2.0f32,
+                    CODE_LINE, if row.link is .Some(_) { 0xFB_7A8Eu32 } else { FAINT }, mono(PT_CODE))
             }
         }
         paint_source(mut v, row, m, s.show_guards, pad)
     }
-    if row.link is .Some(target) { v.on_click(Msg.GoTo(target)) }
+    if row.link is .Some(target) {
+        v.on_click(Msg.GoTo(target))
+        scroll_control(mut v, s.code_tops, s.code_scroll, m.list_h, { to => Msg.ScrollCode(to) })
+    }
 }
 
 priv fn code_head(mut v: ui.View<Msg>, s: StudioState, func: bc_core.FunctionIr, roomy: bool) {
@@ -136,15 +163,12 @@ pub fn code_card(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
         }
         code_head(mut v, s, s.program.graph.functions[s.selected], width >= 640.0f32)
         let advance = v.measure_text("0000000000000000", mono(PT_CODE)) / 16.0f32
-        let m = CodeMetrics {
-            row_w: width - 10.0f32, advance, asm_w: SOURCE_X - PC_W - RAW_W - 20.0f32,
-            source_x: SOURCE_X, source_w: width - SOURCE_X - 10.0f32
-        }
+        let m = at.code_metrics(advance)
         horizontal_rule(mut v, "rule")
         column_heads(mut v, m)
         horizontal_rule(mut v, "rule2")
         scroll_list(mut v, "listing", s.code_tops, s.code_scroll, at.code_list_h, width, { mut v, row =>
             code_row(mut v, s, s.listing.rows[row], row, m)
-        }, { to => Msg.ScrollCode(to) })
+        }, { to => Msg.ScrollCode(to) }, CODE_LINE)
     }
 }

@@ -8,6 +8,7 @@ PVR2 runtime.
 blood build bc_studio.main --release -o /tmp/bc_studio
 /tmp/bc_studio                          # built-in demo guest
 /tmp/bc_studio path/to/game.gdi         # or an .elf, or a raw 1ST_READ.BIN
+/tmp/bc_studio --theater               # start with the full-window player
 /tmp/bc_studio --headless-render studio.png --widescreen --wireframe
 /tmp/bc_studio --export native          # writes exports/<name>-native
 /tmp/bc_studio --help                   # every option
@@ -20,20 +21,27 @@ blood build bc_studio.main --release -o /tmp/bc_studio
 | ⌘ Return | Play or pause |
 | ⌘ . | Step one frame |
 | ⌘ F | Toggle macOS fullscreen |
+| ⌘ \ | Switch between Studio and Theater |
+| ⌘ ] | Cycle 1×, 2× and 4× playback speed |
 | ⌘ 1, ⌘ 2, ⌘ 4 | Set the rendering scale |
 | ⌘ 9 | Switch between 4:3 and 16:9 |
 | ⌘ T | Toggle the Metal CRT effect |
 | ⌘ R | Reset the guest |
-| ⌘ S or F5 | Quicksave |
-| ⌘ L or F9 | Quickload |
+| ⇧ ⌘ 1–5 | Select a save slot |
+| ⌘ S or F5 | Save to the selected slot |
+| ⌘ L or F9 | Load from the selected slot |
 | ⌘ M | Mute or unmute. Minimize moves to ⇧ ⌘ M |
 | ⌘ ↑, ⌘ ↓ | Previous or next function |
 | ⌘ O | Open a file |
 | ⌘ E | Export the native project |
 
-Click the viewport to send keys to the pad in port A. The arrows drive both the
-D-pad and the analog stick. Return presses Start, and Z, X, A, S press the
-A, B, X, Y buttons. Q and E hold the left and right triggers.
+The keyboard controls port A everywhere except the path and function filter
+fields. Arrows or I/J/K/L move both the D-pad and analog stick. Return presses
+Start, Z/X/A/S press A/B/X/Y, and Q/E hold the left and right triggers.
+
+Choose **Expand** in the viewport header to hide the workbench. Theater keeps
+playback, display settings and save states in the bottom bar. Choose **Studio**
+to return. You can also use `--theater` with `--headless-render`.
 
 ## Rendering and saves
 
@@ -56,15 +64,19 @@ only after its last UI submission completes. Hosts without external texture
 support fall back to RGBA uploads. Headless Studio captures read back the
 composited window, and standalone snapshots read back the guest pixels.
 
-Save and Load share one quicksave slot per game. Studio writes a machine
-snapshot to `saves/<game>.bcss` and automatically saves the 128 KB VMU to
+Select a slot from 1 to 5 in **Save states**. A dot marks each occupied slot.
+Save replaces the selected snapshot at `saves/<game>.slot<N>.bcss`. Slot 1
+also reads the older `saves/<game>.bcss` until you save to that slot.
+Studio automatically saves the 128 KB VMU to
 `saves/<game>.vmu`. These paths are relative to the working directory.
 A missing card starts formatted. Reset keeps the card. A quickload restores
 the snapshot's guest and video settings while preserving the current VMU.
 
 ## Sound
 
-Live playback goes to the default macOS output at 48 kHz stereo. Pausing, stepping,
+Live playback goes to the default macOS output at 48 kHz stereo. At 2× and
+4×, the guest mixer keeps running silently. Returning to 1× resumes sound
+immediately with your previous mute setting. Pausing, stepping,
 resetting or opening another binary drops whatever is queued. A guest that runs
 below full speed leaves gaps, which fade to silence. `--headless-render`, the
 exports and the tests never open an audio device.
@@ -92,8 +104,8 @@ and copies of the five toolkit packages, so run the export from inside a Bloodca
 checkout. Run `sh build.sh` in the exported directory.
 
 On macOS a native build produces a terminal executable and a double-clickable
-`.app` with the player and guest resources. Both accept the display, audio,
-reset and quick-state shortcuts above. ⌘W closes the window and ⌘Q quits.
+`.app` with the player and guest resources. Both accept the display, speed, audio,
+reset and quick-state shortcuts above. The native player has one save slot. ⌘W closes the window and ⌘Q quits.
 The executable uses `./saves/` in the working directory. The app uses
 `~/Library/Application Support/Bloodcast/<name>/`. The build signs locally
 with an ad-hoc identity when `codesign` is available.

@@ -153,9 +153,10 @@ test "virtual rows window, clamp and reveal" {
 }
 
 test "the stage grows with the window without starving the code or the console" {
-    for (width, height) in [(1240.0f32, 760.0f32), (1440.0f32, 900.0f32), (1920.0f32, 800.0f32)] {
-        assert Layout.of(width, height).stage_w == STAGE_W
-    }
+    let small = Layout.of(1240.0f32, 760.0f32)
+    assert small.stage_w == 384.0f32 && small.code_w >= 550.0f32 && small.console_h >= CONSOLE_MIN_H
+    assert Layout.of(1440.0f32, 900.0f32).stage_w == STAGE_W
+    assert Layout.of(1920.0f32, 800.0f32).stage_w < STAGE_W
     let big = Layout.of(1920.0f32, 1200.0f32)
     assert big.stage_w == STAGE_MAX_W && big.stage_h == STAGE_MAX_W * 0.75f32
     for (width, height) in [(1600.0f32, 1000.0f32), (1920.0f32, 1080.0f32), (1920.0f32, 1200.0f32), (4096.0f32, 4096.0f32)] {
@@ -436,6 +437,8 @@ test "export writes a complete project for each target" {
                 assert main.contains("video_revision()") && main.contains("render_parallel_into(")
                 assert main.contains("player.push_buffer(") && main.contains("bloodcast_demo.vmu")
                 assert !main.contains("@DISC@") && !main.contains("Bus.Live(")
+                assert main.contains("pad_control(mut v)") && main.contains("pace.due(now, p.hz, p.speed)")
+                assert main.contains("if p.speed == 1u8 { player.push_buffer(sound) }")
                 assert main.contains("playback_shortcuts(") && main.contains("MenuHost.toggle_fullscreen()")
                 assert main.contains("picture_raster(info.w, info.h, info.scale") && main.contains("center_picture(")
                 assert main.contains("p.scanout.bind(") && main.contains("m.enhancements.res_scale = scale")
@@ -609,8 +612,8 @@ test "clicks, wheel, keys and typing drive the real view" {
         scene.prefer(.Instant)
         for _ in 0u64..2u64 { let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) }) }
 
-        let columns = node(["root", "page", "body", "columns"])
-        let runtime = columns.child("runtime")
+        let columns = node(["root", "page", "body", "workbench", "columns"])
+        let runtime = node(["root", "page", "body", "runtime"])
         let row_a = runtime.child("enhancements").child("a")
         click(mut scene, mut w, mut rig, mut m, row_a.child("aspect").child("track").child("16:9"))
         assert rig.state.enhancements.widescreen_16_9 && rig.state.viewport.w == 854u32
@@ -628,13 +631,13 @@ test "clicks, wheel, keys and typing drive the real view" {
         rig.state.sync_viewport(mut w)
         assert !rig.state.viewport.image.is_none() && rig.state.viewport.uploaded == rig.state.viewport.rev
 
-        // A click hands the keyboard to the guest until focus moves on.
+        // The bezel also accepts the pad via the root.
         click(mut scene, mut w, mut rig, mut m, runtime.child("viewport").child("bezel"))
         send(mut scene, mut w, mut rig, mut m, .Key { key: .Left })
         assert rig.state.buttons == 0xFFBFu16
 
         // The coverage strip selects whatever owns the byte under the pointer.
-        let map = node(["root", "page", "body", "coverage", "map", "strip"])
+        let map = node(["root", "page", "body", "workbench", "coverage", "map", "strip"])
         let Option.Some(strip) = scene.rect_of(map) else { assert false; return }
         let y = strip.y + 10.0f32
         send(mut scene, mut w, mut rig, mut m, .Move { x: strip.x + 2.0f32, y })
@@ -711,9 +714,10 @@ test "headless studio frame is a full, live PNG" {
         let wire = render_studio(mut s, 1440.0f32, 900.0f32, false)?
         let inside = 0u64
         let outside = 0u64
+        let rail_x = (1440.0f32 - EDGE - Layout.of(1440.0f32, 900.0f32).right_w).to_u64()
         for i in 0u64..shot.pixels.len() / 4u64 {
             if std.bytes.load_u32_le(shot.pixels, i * 4u64) == std.bytes.load_u32_le(wire.pixels, i * 4u64) { continue }
-            if i % 1440u64 > 1036u64 { inside = inside + 1u64 } else { outside = outside + 1u64 }
+            if i % 1440u64 >= rail_x { inside = inside + 1u64 } else { outside = outside + 1u64 }
         }
         assert inside > 2000u64 && outside == 0u64
     }
@@ -896,7 +900,7 @@ test "mute follows the button and Command-M and outlives a reset" {
         defer scene.close()
         scene.prefer(.Instant)
         for _ in 0u64..2u64 { let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) }) }
-        let transport = node(["root", "page", "body", "columns", "runtime", "viewport", "transport"])
+        let transport = node(["root", "page", "body", "runtime", "viewport", "transport"])
         click(mut scene, mut w, mut rig, mut m, transport.child("sound").child("action"))
         assert rig.state.muted
         player.follow(rig.state)
@@ -986,7 +990,7 @@ test "keyboard triggers, IJKL, arrows, and blur reach the guest pad cleanly" {
         scene.prefer(.Instant)
         for _ in 0u64..2u64 { let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) }) }
 
-        let bezel = node(["root", "page", "body", "columns", "runtime", "viewport", "bezel"])
+        let bezel = node(["root", "page", "body", "runtime", "viewport", "bezel"])
         click(mut scene, mut w, mut rig, mut m, bezel)
 
         // Arrow Left + Q + E drive both stick/D-pad and triggers.
@@ -1046,7 +1050,7 @@ test "quicksave restores the guest, enhancements and picture, with atomic failur
         let m = bc_runtime.DreamcastMachine.new()
         defer m.release()
         let s = session(mut m)?
-        let path = "saves/bloodcast_demo.bcss"
+        let path = "saves/bloodcast_demo.slot1.bcss"
         update(mut s, mut m, Msg.QuickLoad)
         assert s.notice is .Some(n) && n.tone == NoticeTone.Failure
         s.advance(mut m, 4u64)
@@ -1213,10 +1217,10 @@ test "quick-state controls and shortcuts work at minimum width with viewport foc
         defer scene.close()
         scene.prefer(.Instant)
         for _ in 0u64..2u64 { let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) }) }
-        let rail = node(["root", "page", "body", "columns", "runtime"])
+        let rail = node(["root", "page", "body", "runtime"])
         let controls = rail.child("enhancements").child("c")
         let buttons = controls.child("state").child("actions")
-        let track = controls.child("renderer").child("track")
+        let track = controls.child("device").child("renderer").child("track")
         let gpu = MetalRenderer.open(true)
         defer gpu.close()
         click(mut scene, mut w, mut rig, mut m, track.child("Metal"))
@@ -1224,7 +1228,7 @@ test "quick-state controls and shortcuts work at minimum width with viewport foc
         rig.state.finish_metal(m, gpu)
         assert !rig.state.metal && !rig.state.viewport.pending && rig.state.viewport.rgba == m.framebuffer_rgba()
         click(mut scene, mut w, mut rig, mut m, buttons.child("save").child("action"))
-        assert std.sys.Fs.exists("saves/bloodcast_demo.bcss")?
+        assert std.sys.Fs.exists("saves/bloodcast_demo.slot1.bcss")?
         rig.state.advance(mut m, 1u64)
         click(mut scene, mut w, mut rig, mut m, buttons.child("load").child("action"))
         assert rig.state.frame == 0u64
@@ -1254,7 +1258,7 @@ test "player shortcuts and CRT controls work with viewport focus at minimum size
         defer scene.close()
         scene.prefer(.Instant)
         for _ in 0u64..2u64 { let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) }) }
-        let rail = node(["root", "page", "body", "columns", "runtime"])
+        let rail = node(["root", "page", "body", "runtime"])
         let row = rail.child("enhancements").child("b")
         let .Some(bounds) = scene.rect_of(row) else { assert false; return }
         let edge = bounds.x
@@ -1289,5 +1293,246 @@ test "player shortcuts and CRT controls work with viewport focus at minimum size
             assert rig.state.viewport.w == 854u32 * scale.to_u32() && rig.state.viewport.h == 480u32 * scale.to_u32()
         }
         assert rig.state.buttons == 0xFFFFu16
+    }
+}
+
+// Exercise the native event path. Scene.input_with alone cannot represent
+// key-up or distinguish AppKit printable presses from named keys.
+priv fn host_key(mut scene: ui.Scene<Msg>, mut w: ui.Window, mut rig: Rig, mut m: bc_runtime.DreamcastMachine,
+    kind: u32, code: i32, mods: u32 = 0u32) needs { ui.WindowHost, std.sys.Fs, std.test.Asserts }
+{
+    let event = ui.engine.HostEvent {
+        kind, mods, a: if kind == ui.engine.EV_TEXT { 0i32 } else { code },
+        b: if kind == ui.engine.EV_TEXT { code } else { 0i32 }, t_ns: 1u64
+    }
+    assert w.route_event_with(event, mut scene, mut rig, { rig, mut v => studio_view(mut v, rig.state) },
+        { mut rig, move msg, move cmds =>
+            rig.inbox.push(move msg)
+            move cmds
+        })
+    let inbox = std.mem.replace(mut rig.inbox, [])
+    for msg in move inbox { update(mut rig.state, mut m, move msg) }
+    scene.invalidate()
+    let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) })
+}
+
+test "AppKit text and key-up drive the focused root and controls while typing stays in fields" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let rig = Rig { state: session(mut m)? }
+        let w = ui.Window.open(1440.0f32, 900.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+        defer w.close()
+        let scene = ui.Scene.open<Msg>(4096u64, 1440.0f32, 900.0f32)
+        defer scene.close()
+        scene.prefer(.Instant)
+        for _ in 0u64..2u64 { let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) }) }
+        // Same focus the shell gives on startup, before any pointer event.
+        send(mut scene, mut w, mut rig, mut m, .Focus { id: ui.key("root") })
+        assert scene.focused() == ui.key("root")
+        for (text, bit) in [("z", 2u8), ("x", 1u8), ("a", 10u8), ("s", 9u8),
+            ("i", 4u8), ("j", 6u8), ("k", 5u8), ("l", 7u8)] {
+            let code = text.byte(0u64).to_i32()
+            assert pad_input(.Text { text: text.clone() }, ui.Mods {}) is .Send(.PadDown(b)) && b == bit
+            for shift in [false, true] {
+                let ch = if shift { code - 32i32 } else { code }
+                host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_TEXT, ch, if shift { 2u32 } else { 0u32 })
+                assert rig.state.buttons == (0xFFFFu16 ^ (1u16 << bit.to_u16()))
+                host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY_UP, code)
+                assert rig.state.buttons == 0xFFFFu16
+            }
+        }
+        assert pad_input(.Text { text: "sonic" }, ui.Mods {}) is .Pass
+        assert pad_input(.Text { text: "é" }, ui.Mods {}) is .Pass
+        for (text, side) in [("q", 0u8), ("e", 1u8)] {
+            let code = text.byte(0u64).to_i32()
+            assert pad_input(.Text { text: text.clone() }, ui.Mods {}) is .Send(.TriggerDown(t)) && t == side
+            host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_TEXT, code)
+            assert rig.state.l_trigger == (if side == 0u8 { 255u8 } else { 0u8 })
+            assert rig.state.r_trigger == (if side == 1u8 { 255u8 } else { 0u8 })
+            host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY_UP, code, 2u32)
+            assert rig.state.l_trigger == 0u8 && rig.state.r_trigger == 0u8
+        }
+        let rail = node(["root", "page", "body", "runtime"])
+        let play = rail.child("viewport").child("transport").child("play").child("action")
+        let aspect = rail.child("enhancements").child("a").child("aspect").child("track").child("16:9")
+        let slots = rail.child("enhancements").child("c").child("state").child("actions")
+        for control in [play, aspect, slots.child("save").child("action")] {
+            click(mut scene, mut w, mut rig, mut m, control)
+            host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_TEXT, 122i32)
+            host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER)
+            host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, ui.engine.HOST_KEY_LEFT)
+            assert rig.state.buttons == 0xFFB3u16 && rig.state.playing
+            host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY_UP, 122i32)
+            host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY_UP, ui.engine.HOST_KEY_ENTER)
+            host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY_UP, ui.engine.HOST_KEY_LEFT)
+            assert rig.state.buttons == 0xFFFFu16
+        }
+        let path = node(["root", "page", "header", "path"])
+        let filter = node(["root", "page", "body", "workbench", "columns", "rail", "functions", "head", "filter"])
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_TEXT, 81i32)
+        assert rig.state.l_trigger == 255u8
+        for (field, word) in [(path, "sonic"), (filter, "main")] {
+            click(mut scene, mut w, mut rig, mut m, field)
+            assert rig.state.l_trigger == 0u8
+            for i in 0u64..word.len() {
+                let code = word.byte(i).to_i32()
+                host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_TEXT, code)
+                assert rig.state.buttons == 0xFFFFu16 && rig.state.l_trigger == 0u8 && rig.state.r_trigger == 0u8
+                host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY_UP, code)
+            }
+            host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, ui.engine.HOST_KEY_LEFT)
+            assert rig.state.buttons == 0xFFFFu16
+        }
+        assert rig.state.path == "sonic" && rig.state.filter == "main"
+        click(mut scene, mut w, mut rig, mut m, rail.child("console").child("title"))
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_TEXT, 69i32)
+        assert rig.state.r_trigger == 255u8 && rig.state.filter == "main"
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY_UP, 101i32)
+        assert rig.state.r_trigger == 0u8
+    }
+}
+
+test "five independent save slots discover legacy slot one and preserve the live card" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        assert s.save_slot == 1u8 && s.slot_exists == [false; 5]
+        std.sys.Fs.make_dir_all("saves")?
+        let legacy = "saves/bloodcast_demo.bcss"
+        s.advance(mut m, 2u64)
+        let original = m.cpu.cycles
+        m.save_state_file(legacy)?
+        let .Some(opened) = start(Options {}, mut m) else { assert false; return }
+        assert opened.slot_exists == [true, false, false, false, false]
+        update(mut opened, mut m, Msg.QuickLoad)
+        assert m.cpu.cycles == original
+        update(mut opened, mut m, Msg.SetSlot(2u8))
+        update(mut opened, mut m, Msg.QuickLoad)
+        assert opened.notice is .Some(n) && n.tone == NoticeTone.Failure
+        update(mut opened, mut m, Msg.Reset)
+        let cycles = [0u64; 5]
+        for slot in 1u8..6u8 {
+            update(mut opened, mut m, Msg.SetSlot(slot))
+            opened.advance(mut m, 1u64)
+            cycles[slot.to_u64() - 1u64] = m.cpu.cycles
+            update(mut opened, mut m, Msg.QuickSave)
+            assert std.sys.Fs.exists("saves/bloodcast_demo.slot$slot.bcss")?
+            assert opened.slot_exists[slot.to_u64() - 1u64]
+        }
+        assert opened.slot_exists == [true; 5]
+        update(mut opened, mut m, Msg.SetSlot(6u8))
+        update(mut opened, mut m, Msg.SetSlot(0u8))
+        assert opened.save_slot == 5u8
+        dirty_card(mut m, 123u32)?
+        for slot in [2u8, 4u8, 3u8, 5u8, 1u8] {
+            update(mut opened, mut m, Msg.SetSlot(slot))
+            update(mut opened, mut m, Msg.QuickLoad)
+            assert opened.frame == slot.to_u64() && m.cpu.cycles == cycles[slot.to_u64() - 1u64]
+            assert m.vmu_bytes()[3584] == 123u8 && !m.vmu_dirty()
+        }
+        assert m.cpu.cycles != original && std.sys.Fs.exists(legacy)?
+        std.sys.write_text("saves/bloodcast_demo.slot1.bcss", "damaged")?
+        update(mut opened, mut m, Msg.QuickLoad)
+        assert opened.notice is .Some(n) && n.tone == NoticeTone.Failure
+        assert m.cpu.cycles == cycles[0]
+        std.sys.Fs.write("/game.elf", demo_elf())?
+        std.sys.write_text("saves/game.slot3.bcss", "state")?
+        opened.open(mut m, "/game.elf")
+        assert opened.slot_exists == [false, false, true, false, false]
+    }
+}
+
+test "fast forward scales timer credit and catch-up but never queues accelerated audio" {
+    for hz in [60u64, 120u64] {
+        for speed in [1u8, 2u8, 4u8] {
+            let pace = Pace {}
+            let now = 1u64
+            assert pace.due(now, hz, speed) == speed.to_u64()
+            let total = 0u64
+            for i in 1u64..(hz + 1u64) {
+                now = 1u64 + i * 1000000000u64 / hz
+                total = total + pace.due(now, hz, speed)
+            }
+            assert total == hz * speed.to_u64()
+            assert pace.due(now + 10000000000u64, hz, speed) == MAX_CATCH_UP * speed.to_u64()
+            assert pace.due(now + 10000000001u64, hz, speed) == 0u64
+        }
+    }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        play_tone(m)?
+        assert s.speed == 1u8
+        s.tick_guest(mut m, 1u64)
+        assert audible(s)
+        for speed in [2u8, 4u8, 1u8] {
+            let cuts = s.sound_cuts
+            let frame = s.frame
+            s.measured_fps = 59u64
+            update(mut s, mut m, Msg.SetSpeed(next_speed(s.speed)))
+            assert s.speed == speed && s.sound_cuts == cuts + 1u64 && s.sound.frames() == 0u64 && s.measured_fps == 0u64
+            s.tick_guest(mut m, speed.to_u64())
+            assert s.frame == frame + speed.to_u64()
+            if speed == 1u8 { assert audible(s) && s.sound.frames() == 800u64 }
+            else { assert s.sound.frames() == 0u64 }
+        }
+        update(mut s, mut m, Msg.SetSpeed(3u8))
+        assert s.speed == 1u8
+    }
+}
+
+test "Theater hides the workbench and keeps slot and speed controls with keyboard shortcuts" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let rig = Rig { state: StudioState.demo(mut m, 1240.0f32, 760.0f32)? }
+        let w = ui.Window.open(1240.0f32, 760.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+        defer w.close()
+        let scene = ui.Scene.open<Msg>(4096u64, 1240.0f32, 760.0f32)
+        defer scene.close()
+        scene.prefer(.Instant)
+        for _ in 0u64..2u64 { let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) }) }
+        let page = node(["root", "page"])
+        let body = page.child("body")
+        let rail = body.child("runtime")
+        let controls = rail.child("enhancements")
+        click(mut scene, mut w, mut rig, mut m, controls.child("a").child("speed").child("track").child("2×"))
+        assert rig.state.speed == 2u8
+        click(mut scene, mut w, mut rig, mut m, controls.child("c").child("state").child("actions").child("slots").child("3"))
+        assert rig.state.save_slot == 3u8
+        click(mut scene, mut w, mut rig, mut m, rail.child("viewport").child("title").child("theater").child("action"))
+        assert rig.state.theater && scene.rect_of(body) is .None
+        let .Some(box) = scene.rect_of(page.child("bezel")) else { assert false; return }
+        assert box.x == 0.0f32 && box.y == THEATER_HEAD_H && box.w == 1240.0f32
+        assert box.y + box.h + THEATER_BAR_H == 760.0f32
+        let bar = page.child("bar")
+        let actions = bar.child("saves").child("state").child("actions")
+        click(mut scene, mut w, mut rig, mut m, actions.child("slots").child("5"))
+        click(mut scene, mut w, mut rig, mut m, actions.child("save").child("action"))
+        assert rig.state.save_slot == 5u8 && rig.state.slot_exists[4]
+        rig.state.advance(mut m, 1u64)
+        click(mut scene, mut w, mut rig, mut m, actions.child("load").child("action"))
+        assert rig.state.frame == 0u64
+        click(mut scene, mut w, mut rig, mut m, bar.child("speed").child("track").child("4×"))
+        assert rig.state.speed == 4u8
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_TEXT, 120i32)
+        assert rig.state.buttons == 0xFFFDu16
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY_UP, 120i32)
+        assert rig.state.buttons == 0xFFFFu16
+        for slot in 1u8..6u8 {
+            host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, 48i32 + slot.to_i32(), 3u32)
+            assert rig.state.save_slot == slot && rig.state.enhancements.res_scale == 1u8
+        }
+        for speed in [1u8, 2u8, 4u8] {
+            host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, 93i32, 1u32)
+            assert rig.state.speed == speed
+        }
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, 92i32, 1u32)
+        assert !rig.state.theater && scene.rect_of(body) is .Some(_)
+        assert rig.state.save_slot == 5u8 && rig.state.speed == 4u8
+        assert parse_options(["--theater"])?.theater
     }
 }

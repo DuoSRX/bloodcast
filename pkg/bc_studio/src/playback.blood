@@ -13,19 +13,21 @@ struct Pace {
     completed: u64 = 0u64
 }
 
-fn Pace.due(mut p: Pace, now: u64, hz: u64) -> u64 {
+fn Pace.due(mut p: Pace, now: u64, hz: u64, speed: u8 = 1u8) -> u64 {
     let period = 1000000000u64 / hz
     if p.last_ns == 0u64 || now < p.last_ns {
         // A small initial credit tolerates early timer delivery. Carry it
         // forward so a run of early ticks cannot manufacture guest time.
         p = Pace { last_ns: now, owed_ns: period / 4u64, window_start: now }
-        return 1u64
+        return speed.to_u64()
     }
-    p.owed_ns = p.owed_ns.saturating_add(now - p.last_ns)
+    // Accumulate guest nanoseconds. The UI still yields after one host
+    // period, and unfinished frames return their credit in these units.
+    p.owed_ns = p.owed_ns.saturating_add((now - p.last_ns).saturating_mul(speed.to_u64()))
     p.last_ns = now
     let frames = p.owed_ns / period
     p.owed_ns = p.owed_ns % period
-    std.num.min(frames, MAX_CATCH_UP)
+    std.num.min(frames, MAX_CATCH_UP * speed.to_u64())
 }
 
 /// The largest whole-point picture of this shape that fits the stage.
@@ -46,7 +48,7 @@ fn picture_raster(w: f32, h: f32, scale: f32, size: bc_runtime.FrameSize) -> Ras
     Raster { w: std.f32.round(fit.w * scale).to_u32(), h: std.f32.round(fit.h * scale).to_u32() }
 }
 
-/// Controller bit for a host key while the viewport has focus.
+/// Controller bit for a host key in Studio or the native player.
 pub fn pad_bit(key: ui.KeyIn) -> Option<u8> {
     match key {
         .Up => .Some(4u8)
@@ -81,6 +83,34 @@ pub fn trigger_of(key: ui.KeyIn) -> Option<u8> {
     }
 }
 
+// AppKit sends unmodified printable presses as text and releases as keys.
+// Accept exactly one ASCII byte. A paste or IME commit is not a chord.
+fn pad_input(kind: ui.InputKind, mods: ui.Mods) -> ui.Reply<Msg> {
+    let up = kind is .KeyUp { .. }
+    let key: ui.KeyIn = match kind {
+        .Key { key, .. } | .KeyUp { key } => key
+        .Text { text } => {
+            if text.len() != 1u64 { return .Pass }
+            .Char { ch: text.byte(0u64).to_u32() }
+        }
+        .Blur => return .Send(Msg.PadRelease)
+        _ => return .Pass
+    }
+    // Always release, even if the modifiers changed during the press.
+    if !up && (mods.cmd || mods.ctrl || mods.opt) { return .Pass }
+    if pad_bit(key) is .Some(bit) {
+        return .Send(if up { Msg.PadUp(bit) } else { Msg.PadDown(bit) })
+    }
+    if trigger_of(key) is .Some(side) {
+        return .Send(if up { Msg.TriggerUp(side) } else { Msg.TriggerDown(side) })
+    }
+    .Pass
+}
+
+fn pad_control(mut v: ui.View<Msg>) {
+    v.on_input({ move event => pad_input(event.kind, event.mods) })
+}
+
 // The keyboard has one set of arrows. Keep the digital buttons for menus
 // and mirror them on the main stick for games that steer with analog input.
 fn studio_pad(buttons: u16) -> bc_core.PadState {
@@ -104,10 +134,15 @@ fn studio_pad_with_triggers(buttons: u16, l_trigger: u8, r_trigger: u8) -> bc_co
     }
 }
 
+fn next_speed(speed: u8) -> u8 {
+    match speed { 1u8 => 2u8, 2u8 => 4u8, _ => 1u8 }
+}
+
 // Studio and the exported native player use the same key map. AppKit
 // handles Command-W and Command-Q before the view sees them.
-priv fn playback_shortcuts(mut v: ui.View<Msg>, wide: bool, crt: bool) {
+priv fn playback_shortcuts(mut v: ui.View<Msg>, wide: bool, crt: bool, speed: u8) {
     let cmd = ui.Mods { cmd: true }
+    v.key(.Char { ch: 93u32 }, cmd, Msg.SetSpeed(next_speed(speed)))
     v.key(.Char { ch: 102u32 }, cmd, Msg.ToggleFullscreen)
     v.key(.Char { ch: 116u32 }, cmd, Msg.SetCrt(!crt))
     v.key(.Char { ch: 49u32 }, cmd, Msg.SetScale(1u8))

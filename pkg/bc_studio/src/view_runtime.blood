@@ -15,99 +15,136 @@ priv fn display(mut v: ui.View<Msg>, s: StudioState, width: f32, height: f32) {
             write(mut v, "blank", "No frame yet", MUTED, sans(PT_BODY))
         } else { v.image("frame", size, s.viewport.image) }
     }
-    v.on_input({ move event =>
-        match event.kind {
-            .Key { key, .. } => {
-                if event.mods.cmd || event.mods.ctrl { ui.Reply.Pass }
-                else if pad_bit(key) is .Some(bit) { ui.Reply.Send(Msg.PadDown(bit)) }
-                else if trigger_of(key) is .Some(side) { ui.Reply.Send(Msg.TriggerDown(side)) }
-                else { ui.Reply.Pass }
-            }
-            .KeyUp { key } => {
-                if pad_bit(key) is .Some(bit) { ui.Reply.Send(Msg.PadUp(bit)) }
-                else if trigger_of(key) is .Some(side) { ui.Reply.Send(Msg.TriggerUp(side)) }
-                else { ui.Reply.Pass }
-            }
-            .Blur => ui.Reply.Send(Msg.PadRelease)
-            _ => ui.Reply.Pass
-        }
-    })
+}
+
+priv fn player_title(mut v: ui.View<Msg>, s: StudioState, width: f32) {
+    v.row("title", ui.Box { h: fixed(CONTROL_H), align: .Center, gap: 8.0f32 }) { mut v =>
+        write(mut v, "name", if s.theater { s.program.image.name } else { "PVR2 viewport" }, TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
+        gap(mut v, "space")
+        let rate = if s.playing && s.measured_fps > 0u64 { "${s.measured_fps} guest fps" } else { "${s.enhancements.fps_cap} fps cap" }
+        let renderer = if s.metal { "Metal" } else { "CPU" }
+        let size = if width >= 480.0f32 { "${s.viewport.w} × ${s.viewport.h}  ·  " } else { "" }
+        let speed = if s.speed > 1u8 { "${s.speed}×  ·  " } else { "" }
+        write(mut v, "badge", "$renderer  ·  $size$speed$rate", if s.speed > 1u8 { TEXT } else { MUTED }, sans(PT_BODY))
+        action_button(mut v, "theater", if s.theater { "sidebar.left" } else { "arrow.up.left.and.arrow.down.right" },
+            if s.theater { "Studio  ⌘\\" } else { "Expand  ⌘\\" }, 108.0f32, .Quiet, Msg.ToggleTheater)
+    }
+}
+
+priv fn transport(mut v: ui.View<Msg>, s: StudioState, width: f32) {
+    let unit = (width - 24.0f32) / 344.0f32
+    v.row("transport", ui.Box { w: fixed(width), h: fixed(CONTROL_H), gap: 8.0f32, align: .Center }) { mut v =>
+        action_button(mut v, "play", if s.playing { "pause.fill" } else { "play.fill" }, if s.playing { "Pause" } else { "Play" }, 88.0f32 * unit, .Primary, Msg.TogglePlay)
+        action_button(mut v, "step", "forward.frame.fill", "Step Frame", 104.0f32 * unit, .Quiet, Msg.StepFrame)
+        action_button(mut v, "reset", "arrow.counterclockwise", "Reset", 74.0f32 * unit, .Quiet, Msg.Reset)
+        action_button(mut v, "sound", if s.muted || s.speed > 1u8 { "speaker.slash.fill" } else { "speaker.wave.2.fill" },
+            if s.muted { "Muted" } else { "Sound" }, 78.0f32 * unit, if s.muted { .Tinted } else { .Quiet }, Msg.ToggleMute)
+    }
 }
 
 priv fn viewport_card(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
     let card = v.style(panel_style())
-    // The four keys share the row in proportion to their labels.
-    let unit = (at.stage_w - 24.0f32) / 344.0f32
-    v.col("viewport", ui.Box { style: card, h: fixed(at.stage_h + VIEWPORT_CHROME_H), gap: 10.0f32, pad: ui.Insets.all(12.0f32) }) { mut v =>
-        v.row("title", ui.Box { h: fixed(18.0f32), align: .Center, gap: 8.0f32 }) { mut v =>
-            write(mut v, "name", "PVR2 viewport", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
-            gap(mut v, "space")
-            let rate = if s.playing && s.measured_fps > 0u64 { "${s.measured_fps} guest fps" } else { "${s.enhancements.fps_cap} fps cap" }
-            let renderer = if s.metal { "Metal" } else { "CPU" }
-            write(mut v, "badge", "$renderer  ·  ${s.viewport.w} × ${s.viewport.h}  ·  $rate", MUTED, sans(PT_BODY))
-        }
+    v.col("viewport", ui.Box { style: card, h: fixed(at.stage_h + VIEWPORT_CHROME_H), gap: 6.0f32, pad: ui.Insets.xy(12.0f32, 8.0f32) }) { mut v =>
+        player_title(mut v, s, at.stage_w)
         display(mut v, s, at.stage_w, at.stage_h)
-        v.row("transport", ui.Box { gap: 8.0f32, align: .Center }) { mut v =>
-            action_button(mut v, "play", if s.playing { "pause.fill" } else { "play.fill" }, if s.playing { "Pause" } else { "Play" }, 88.0f32 * unit, .Primary, Msg.TogglePlay)
-            action_button(mut v, "step", "forward.frame.fill", "Step Frame", 104.0f32 * unit, .Quiet, Msg.StepFrame)
-            action_button(mut v, "reset", "arrow.counterclockwise", "Reset", 74.0f32 * unit, .Quiet, Msg.Reset)
-            // Muted takes the dark crimson key, so silence is never a mystery.
-            action_button(mut v, "sound", if s.muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" }, if s.muted { "Muted" } else { "Sound" }, 78.0f32 * unit,
-                if s.muted { .Tinted } else { .Quiet }, Msg.ToggleMute)
-        }
+        transport(mut v, s, at.stage_w)
     }
 }
 
 priv fn control(mut v: ui.View<Msg>, key: str, label: str, body: |mut ui.View<Msg>| -> ()) {
-    v.col(key, ui.Box { gap: 5.0f32 }) { mut v =>
+    v.col(key, ui.Box { gap: 3.0f32 }) { mut v =>
         write(mut v, "label", label, MUTED, sans(PT_SMALL))
         segmented(mut v, "track", { mut v => body(mut v) })
     }
 }
 
+priv fn player_settings(mut v: ui.View<Msg>, s: StudioState) {
+    let e = s.enhancements
+    control(mut v, "aspect", "Widescreen", { mut v =>
+        segment(mut v, "4:3", !e.widescreen_16_9, Msg.SetWidescreen(false))
+        segment(mut v, "16:9", e.widescreen_16_9, Msg.SetWidescreen(true))
+    })
+    control(mut v, "scale", "Resolution", { mut v =>
+        for scale in [1u8, 2u8, 4u8] {
+            segment(mut v, "${scale}x", e.res_scale == scale, Msg.SetScale(scale))
+        }
+    })
+    control(mut v, "speed", if s.speed > 1u8 { "Speed · silent" } else { "Speed · ⌘]" }, { mut v =>
+        for speed in [1u8, 2u8, 4u8] {
+            segment(mut v, "${speed}×", s.speed == speed, Msg.SetSpeed(speed))
+        }
+    })
+}
+
+priv fn crt_control(mut v: ui.View<Msg>, s: StudioState) {
+    control(mut v, "crt", if s.metal { "CRT · ⌘T" } else { "CRT · Metal only" }, { mut v =>
+        segment(mut v, "Off", !s.crt, Msg.SetCrt(false))
+        segment(mut v, "On", s.crt, Msg.SetCrt(true))
+    })
+}
+
+priv fn save_controls(mut v: ui.View<Msg>, s: StudioState, button_w: f32) {
+    v.col("state", ui.Box { gap: 2.0f32 }) { mut v =>
+        write(mut v, "label", "Save states · ⇧⌘1–5", MUTED, sans(PT_SMALL))
+        v.row("actions", ui.Box { gap: 6.0f32, align: .Center }) { mut v =>
+            segmented(mut v, "slots", { mut v =>
+                for slot in 1u8..6u8 {
+                    let occupied = s.slot_exists[slot.to_u64() - 1u64]
+                    let label = if occupied { "$slot•" } else { "$slot" }
+                    let active = s.save_slot == slot
+                    v.button_box("$slot", label, .Fill, .Fill, v.style(segment_style(active)), Msg.SetSlot(slot))
+                    v.describe_switch(active)
+                    pad_control(mut v)
+                }
+            })
+            action_button(mut v, "save", "square.and.arrow.down", "Save", button_w, .Quiet, Msg.QuickSave)
+            action_button(mut v, "load", "arrow.uturn.backward", "Load", button_w, .Quiet, Msg.QuickLoad)
+        }
+    }
+}
+
 priv fn enhancements_card(mut v: ui.View<Msg>, s: StudioState, width: f32) {
-    // Half of the half beside the renderer switch.
-    let key_w = ((width - 12.0f32) / 2.0f32 - 8.0f32) / 2.0f32
     let card = v.style(panel_style())
     let e = s.enhancements
-    v.col("enhancements", ui.Box { style: card, h: fixed(ENHANCEMENTS_H), gap: 10.0f32, pad: ui.Insets.all(12.0f32) }) { mut v =>
-        v.row("a", ui.Box { gap: 12.0f32 }) { mut v =>
-            control(mut v, "aspect", "Widescreen", { mut v =>
-                segment(mut v, "4:3", !e.widescreen_16_9, Msg.SetWidescreen(false))
-                segment(mut v, "16:9", e.widescreen_16_9, Msg.SetWidescreen(true))
-            })
-            control(mut v, "scale", "Resolution", { mut v =>
-                segment(mut v, "1x", e.res_scale == 1u8, Msg.SetScale(1u8))
-                segment(mut v, "2x", e.res_scale == 2u8, Msg.SetScale(2u8))
-                segment(mut v, "4x", e.res_scale == 4u8, Msg.SetScale(4u8))
-            })
-        }
-        v.row("b", ui.Box { gap: 12.0f32 }) { mut v =>
+    v.col("enhancements", ui.Box { style: card, h: fixed(ENHANCEMENTS_H), gap: 6.0f32, pad: ui.Insets.xy(12.0f32, 9.0f32) }) { mut v =>
+        v.row("a", ui.Box { gap: 10.0f32 }) { mut v => player_settings(mut v, s) }
+        v.row("b", ui.Box { gap: 10.0f32 }) { mut v =>
             control(mut v, "rate", "Frame rate", { mut v =>
                 segment(mut v, "60 FPS", e.fps_cap == 60u16, Msg.SetFps(60u16))
                 segment(mut v, "120 FPS", e.fps_cap == 120u16, Msg.SetFps(120u16))
             })
-            control(mut v, "crt", if s.metal { "CRT · ⌘T" } else { "CRT · Metal only" }, { mut v =>
-                segment(mut v, "Off", !s.crt, Msg.SetCrt(false))
-                segment(mut v, "On", s.crt, Msg.SetCrt(true))
-            })
+            crt_control(mut v, s)
             control(mut v, "geometry", "Wireframe", { mut v =>
                 segment(mut v, "Off", !e.wireframe, Msg.SetWireframe(false))
                 segment(mut v, "On", e.wireframe, Msg.SetWireframe(true))
             })
         }
-        v.row("c", ui.Box { gap: 12.0f32 }) { mut v =>
-            control(mut v, "renderer", "Renderer", { mut v =>
-                segment(mut v, "Metal", s.metal, Msg.SetMetal(true))
-                segment(mut v, "CPU", !s.metal, Msg.SetMetal(false))
-            })
-            v.col("state", ui.Box { gap: 5.0f32 }) { mut v =>
-                write(mut v, "label", "Quick state", MUTED, sans(PT_SMALL))
-                v.row("actions", ui.Box { gap: 8.0f32 }) { mut v =>
-                    action_button(mut v, "save", "square.and.arrow.down", "Save", key_w, .Quiet, Msg.QuickSave)
-                    action_button(mut v, "load", "arrow.uturn.backward", "Load", key_w, .Quiet, Msg.QuickLoad)
-                }
+        v.row("c", ui.Box { gap: 10.0f32 }) { mut v =>
+            v.row("device", ui.Box { w: fixed((width - 20.0f32) / 3.0f32) }) { mut v =>
+                control(mut v, "renderer", "Renderer", { mut v =>
+                    segment(mut v, "Metal", s.metal, Msg.SetMetal(true))
+                    segment(mut v, "CPU", !s.metal, Msg.SetMetal(false))
+                })
             }
+            save_controls(mut v, s, std.f32.clamp(width * 0.15f32, 62.0f32, 108.0f32))
+        }
+    }
+}
+
+fn theater_view(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
+    let bar = v.style(ui.Style { bg: .Some(ink(PANEL)) })
+    v.row("top", ui.Box { style: bar, h: fixed(THEATER_HEAD_H), pad: ui.Insets.xy(16.0f32, 8.0f32) }) { mut v =>
+        player_title(mut v, s, at.stage_w)
+    }
+    display(mut v, s, at.stage_w, at.stage_h)
+    v.row("bar", ui.Box { style: bar, h: fixed(THEATER_BAR_H), align: .Center, gap: 14.0f32, pad: ui.Insets.xy(16.0f32, 0.0f32) }) { mut v =>
+        transport(mut v, s, 368.0f32)
+        vertical_rule(mut v, "transport-rule", 42.0f32)
+        player_settings(mut v, s)
+        crt_control(mut v, s)
+        vertical_rule(mut v, "save-rule", 42.0f32)
+        v.row("saves", ui.Box { w: fixed(std.f32.min(460.0f32, at.inner_w * 0.27f32)) }) { mut v =>
+            save_controls(mut v, s, 78.0f32)
         }
     }
 }

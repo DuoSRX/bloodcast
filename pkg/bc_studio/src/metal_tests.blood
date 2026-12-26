@@ -270,8 +270,9 @@ test "the picture sits on whole display pixels, exactly as large as a CRT frame"
         let m = bc_runtime.DreamcastMachine.new()
         defer m.release()
         for frame in [(1240.0f32, 760.0f32), (1440.0f32, 900.0f32), (1531.0f32, 977.0f32), (1920.0f32, 1200.0f32)] {
-            for wide in [false, true] {
+            for (wide, theater) in [(false, false), (true, false), (false, true), (true, true)] {
                 let s = StudioState.demo(mut m, frame.0, frame.1)?
+                if theater { update(mut s, mut m, Msg.ToggleTheater) }
                 update(mut s, mut m, Msg.SetWidescreen(wide))
                 s.follow_window(2.0f32)
                 let w = ui.Window.open(frame.0, frame.1, "test", .Dark, .Headless { scale: .Scale1x })
@@ -281,7 +282,8 @@ test "the picture sits on whole display pixels, exactly as large as a CRT frame"
                 defer scene.close()
                 scene.prefer(.Instant)
                 for _ in 0u64..2u64 { let _ = scene.step_host_with(s, mut w, { s, mut v => studio_view(mut v, s) }) }
-                let bezel = node(["root", "page", "body", "columns", "runtime", "viewport", "bezel"])
+                let bezel = if theater { node(["root", "page", "bezel"]) }
+                    else { node(["root", "page", "body", "runtime", "viewport", "bezel"]) }
                 let .Some(box) = scene.rect_of(bezel.child("frame")) else { assert false; return }
                 assert box.x == std.f32.round(box.x) && box.y == std.f32.round(box.y)
                 assert s.viewport.raster == Raster { w: (box.w * 2.0f32).to_u32(), h: (box.h * 2.0f32).to_u32() }
