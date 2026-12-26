@@ -122,6 +122,10 @@ UTLB so inspection leaves the guest's replacement state untouched. Each
 page is refreshed when remapped or revisited in a later frame. Evicted
 pages stay available. If several address spaces use the same virtual PC,
 the last captured version wins and runtime opcode guards protect replay.
+The first PC observed for each pair of virtual and physical pages becomes
+a root, even after the list of call targets fills up. The summary says
+`limit reached` when it did. A call whose target misses the TLB counts
+once the guest's handler has loaded the entry.
 
 With mapped U0/P0 or P3 code, the exporter combines captured pages and
 direct P1/P2 targets with the original boot image. The virtual function
@@ -260,6 +264,9 @@ pairs. Stencil selects exactly one material before blending, even with
 depth writes disabled. Neither half receives single-volume shadow scaling.
 Translucent pairs select direct blending for the entire translucent list,
 preserving the runtime's triangle order. Opaque pairs can precede OIT.
+Every pair replays the modifiers of its list. Frames with more than 16,384
+replays use software rendering, as do unknown modes and inside draws
+without their outside half.
 
 The badge shows the active renderer. Unavailable or lost devices fall back
 to Canvas. The frame cap controls guest timing. A slower display may present

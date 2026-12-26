@@ -176,6 +176,10 @@ const drawWords = 14;
 const vertexFloats = 13;
 const triangleFloats = vertexFloats * 3;
 const floatStencil = 'depth32float-stencil8';
+// Each pair replays every volume of its list, over the whole screen. A
+// guest could submit enough of both to hang the GPU for minutes. Beyond
+// this many replays let the software renderer bound the work instead.
+const maxReplays = 16384;
 const comparisons = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
 const culling = ['none', 'none', 'back', 'front'];
 const factors = other => ['zero', 'one', other, 'one-minus-' + other,
@@ -442,12 +446,17 @@ export async function webgpu(canvas, device, format, adapterLimits = device.limi
     const autosort = header[144];
     const calls = new Uint32Array(e.memory.buffer, callsAt, callsLen / 4).slice();
     let stencil = false, secondary = false, transVolume = false, feedback = false, firstTrans = -1, transCount = 0;
-    const modifiers = [[], []];
+    const modifiers = [[], []], pairs = [0, 0], volumeCost = [0, 0];
     for (let j = 0; j < calls.length; j += drawWords) {
       if (calls[j] % 3 || calls[j + 1] % 3 || calls[j] + calls[j + 1] > vertexCount) return false;
       const list = calls[j + 2], tsp = calls[j + 4], mode = calls[j + 13] >>> 1;
-      if (mode > 2) return false;
-      if (list === 1 || list === 3) modifiers[list >> 1].push(j);
+      // An inside half on its own would test the mask of an earlier pair.
+      if (mode > 2 || (mode && (list & 1)) || (mode === 2 && calls[j - 1] >>> 1 !== 1)) return false;
+      if (mode === 1) pairs[list === 2 ? 1 : 0]++;
+      if (list === 1 || list === 3) {
+        modifiers[list >> 1].push(j);
+        volumeCost[list >> 1] += 1 + calls[j + 1] / 768;
+      }
       if (mode || ((list & 1) && (shadow & 256))) stencil = true;
       // Storage writes may run before stencil tests. Keep the entire
       // translucent list in the runtime's order when it has a dual pair.
@@ -461,6 +470,7 @@ export async function webgpu(canvas, device, format, adapterLimits = device.limi
         secondary = true;
       }
     }
+    if (pairs.some((n, i) => n * volumeCost[i] > maxReplays)) return false;
     const depthFormat = stencil ? depthStencil : 'depth32float';
     if (!depth || depth.width !== w || depth.height !== h || depth.format !== depthFormat) {
       oit?.reset();

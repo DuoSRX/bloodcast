@@ -500,6 +500,62 @@ test "trace snapshots U0 and P3 instructions without changing TLB state and keep
     assert calls.mapped == 2u64 && calls.pages.len() == 2u64
 }
 
+test "each program mapped at one virtual address gets a root even when it is entered by RTS or the target list is full" {
+    let calls = CallRecorder { targets: std.Set.new(), limit: 2u64 }
+    let ram = bc_core.GuestRam.new()
+    let cpu = bc_core.CpuState.new(0x0001_0010u32)
+    cpu.set_sr(bc_core.SR_MD)
+    ram.mmu = bc_core.Mmu { mmucr: 1u32 }
+    ram.mmu.utlb[0] = bc_core.TlbEntry { pteh: 0x0001_0000u32, ptel: 0x0C00_1164u32 }
+    let _ = calls.step(mut cpu, mut ram)
+    ram.mmu.utlb[0].ptel = 0x0C00_2164u32
+    cpu.pc = 0x0001_0040u32
+    let _ = calls.step(mut cpu, mut ram)
+    assert calls.targets.contains(0x0001_0010u32) && calls.targets.contains(cpu.pc)
+    // Switching back and forth adds no return addresses as further roots.
+    for i in 0u32..8u32 {
+        ram.mmu.utlb[0].ptel = if (i & 1u32) == 0u32 { 0x0C00_1164u32 } else { 0x0C00_2164u32 }
+        cpu.pc = 0x0001_0100u32 + i * 2u32
+        let _ = calls.step(mut cpu, mut ram)
+    }
+    assert calls.pages.len() == 1u64 && calls.roots == [0x0001_0010u32, 0x0001_0040u32]
+    // The list of call targets is full, but the next page is still rooted.
+    ram.mmu.utlb[0].pteh = 0x0002_0000u32
+    cpu.pc = 0x0002_0008u32
+    let _ = calls.step(mut cpu, mut ram)
+    assert calls.targets.len() == 2u64 && calls.pages.len() == 2u64 && calls.roots[2] == cpu.pc
+}
+
+test "a call survives the TLB miss on its target, but never seeds an address that stays unmapped" {
+    let calls = CallRecorder { targets: std.Set.new(), limit: 10u64 }
+    let ram = bc_core.GuestRam.new()
+    let cpu = bc_core.CpuState.new(0x0001_0000u32)
+    cpu.set_sr(bc_core.SR_MD)
+    ram.mmu = bc_core.Mmu { mmucr: 1u32 }
+    let entry = bc_core.TlbEntry { pteh: 0x0001_0000u32, ptel: 0x0C00_1164u32 }
+    ram.mmu.utlb[0] = entry
+    let _ = calls.step(mut cpu, mut ram)
+    ram.mmu.utlb[0] = bc_core.TlbEntry {}
+    ram.write_ram_u16(ENTRY, 0x410Bu16)? // JSR @R1
+    ram.write_ram_u16(ENTRY + 2u32, NOP)?
+    for target in [0x0001_0020u32, 0x0003_0000u32] {
+        cpu.r[1] = target
+        cpu.pc = ENTRY
+        assert calls.step(mut cpu, mut ram) is .IndirectCall { .. } && cpu.pc == target
+        assert calls.step(mut cpu, mut ram) is .FallbackInterp { .. } && !calls.targets.contains(target)
+        // The guest's miss handler runs in P1, loads the entry and returns.
+        cpu.pc = 0x8C00_0400u32
+        let _ = calls.step(mut cpu, mut ram)
+        ram.mmu.utlb[0] = entry
+        ram.mmu.invalidate_cache()
+        cpu.pc = 0x0001_0020u32
+        let _ = calls.step(mut cpu, mut ram)
+        ram.mmu.utlb[0] = bc_core.TlbEntry {}
+        ram.mmu.invalidate_cache()
+    }
+    assert calls.targets.contains(0x0001_0020u32) && !calls.targets.contains(0x0003_0000u32)
+}
+
 test "a traced CHD that enables AT mid-frame compiles and executes counted MMU dispatch" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
