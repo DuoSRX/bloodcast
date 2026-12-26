@@ -14,6 +14,8 @@ struct Draw {
 @group(0) @binding(1) var<storage, read> calls: array<Draw>;
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var smp: sampler;
+// 1 draws only the fill of a wireframe triangle, 2 only its edges.
+override outline: u32 = 0u;
 
 struct Varyings {
   @builtin(position) pos: vec4f,
@@ -66,7 +68,9 @@ struct Varyings {
     c = vec4f(c.rgb + v.offset, c.a);
   }
   if (d.list == 4u && c.a < f32(d.cutoff) / 255.0) { discard; }
-  if (screen.wire != 0.0 && any(v.bary * screen.pixel.x <= sqrt(dx * dx + dy * dy))) {
+  let edge = screen.wire != 0.0 && any(v.bary * screen.pixel.x <= sqrt(dx * dx + dy * dy));
+  if (outline != 0u && edge != (outline == 2u)) { discard; }
+  if (edge) {
     return select(vec4f(0, 1, 1, 1), vec4f(220, 20, 60, 255) / 255.0, front);
   }
   return c;
@@ -81,6 +85,7 @@ struct Varyings {
   return vec4f(screen.shadow, screen.shadow, screen.shadow, 1);
 }`;
 
+const floatStencil = 'depth32float-stencil8';
 const comparisons = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
 const culling = ['none', 'none', 'back', 'front'];
 const factors = other => ['zero', 'one', other, 'one-minus-' + other,
@@ -96,7 +101,7 @@ function blend(tsp) {
   };
 }
 
-function pipelines(device, format, layout) {
+function pipelines(device, format, depthStencil, layout) {
   const module = device.createShaderModule({code: shader, label: 'PVR2'});
   const buffers = [{arrayStride: 48, attributes: [
     {shaderLocation: 0, offset: 0, format: 'float32x3'},
@@ -105,35 +110,36 @@ function pipelines(device, format, layout) {
     {shaderLocation: 3, offset: 36, format: 'float32x3'},
   ]}];
   const cache = new Map();
-  function get(list, isp, tsp, stencil, warmup = false) {
+  function get(list, isp, tsp, stencil, outline = 0, warmup = false) {
     // Only the ISP compare, culling, Z write and translucent blend modes
     // change the pipeline. All other material state lives in the draw table.
     const volume = Boolean(list & 1), shadow = list === -2;
     const key = (isp >>> 26) | (list === 2 ? 0x1000 | ((tsp >>> 26) << 6) : 0)
-      | (stencil ? 0x2000 : 0) | (volume ? 0x4000 : 0) | (shadow ? 0x8000 : 0);
+      | (stencil ? 0x2000 : 0) | (volume ? 0x4000 : 0) | (shadow ? 0x8000 : 0) | (outline << 16);
     if (cache.has(key)) return cache.get(key);
-    const depthStencil = {
-      format: stencil ? 'depth24plus-stencil8' : 'depth32float',
+    const depthState = {
+      format: stencil ? depthStencil : 'depth32float',
       depthCompare: shadow ? 'always' : volume ? 'greater-equal' : comparisons[isp >>> 29],
       depthWriteEnabled: !shadow && !volume && !(isp & 0x04000000),
     };
     if (stencil) {
       const face = shadow ? {compare: 'equal', passOp: 'zero', failOp: 'zero'}
         : {passOp: volume ? 'invert' : 'replace'};
-      Object.assign(depthStencil, {stencilFront: face, stencilBack: face,
+      Object.assign(depthState, {stencilFront: face, stencilBack: face,
         stencilReadMask: 3, stencilWriteMask: volume ? 2 : 3});
     }
     const target = {format};
     if (volume) target.writeMask = 0;
-    if (list === 2) target.blend = blend(tsp);
+    if (list === 2 && outline !== 2) target.blend = blend(tsp);
     if (shadow) target.blend = {
       color: {srcFactor: 'zero', dstFactor: 'src'},
       alpha: {srcFactor: 'zero', dstFactor: 'one'},
     };
     const desc = {
-      layout, depthStencil,
+      layout, depthStencil: depthState,
       vertex: {module, entryPoint: shadow ? 'fullscreen' : 'vs_main', buffers: shadow ? [] : buffers},
-      fragment: {module, entryPoint: shadow ? 'attenuate' : 'fs_main', targets: [target]},
+      fragment: {module, entryPoint: shadow ? 'attenuate' : 'fs_main', targets: [target],
+        constants: {outline}},
       primitive: {topology: 'triangle-list', frontFace: 'cw', cullMode: culling[(isp >>> 27) & 3]},
     };
     if (warmup) return device.createRenderPipelineAsync(desc).then(p => cache.set(key, p));
@@ -200,15 +206,16 @@ function materials(device, layout) {
 
 // The runtime emits triangle lists. Collapse invalid and small-cull triangles
 // without shifting subsequent first_vertex offsets or modifying Wasm memory.
-function prepare(vertices, calls, threshold) {
+export function prepare(vertices, calls, threshold) {
   let data = vertices, maxInvW = 1e-20;
   for (let j = 0; j < calls.length; j += 12) {
     const small = ((calls[j + 3] >>> 27) & 3) === 1;
     const end = (calls[j] + calls[j + 1]) * 12;
     for (let i = calls[j] * 12; i < end; i += 36) {
       const a = data[i + 2], b = data[i + 14], c = data[i + 26];
-      const area = (data[i + 12] - data[i]) * (data[i + 25] - data[i + 1])
-                 - (data[i + 13] - data[i + 1]) * (data[i + 24] - data[i]);
+      // Reject the same f32 overflows as the software and Metal renderers.
+      const area = Math.fround((data[i + 12] - data[i]) * (data[i + 25] - data[i + 1]))
+                 - Math.fround((data[i + 13] - data[i + 1]) * (data[i + 24] - data[i]));
       if (!Number.isFinite(area) || !Number.isFinite(a + b + c) || Math.max(a, b, c) <= 0
           || (small && Math.abs(area) < threshold)) {
         if (data === vertices) data = vertices.slice();
@@ -227,16 +234,15 @@ function prepare(vertices, calls, threshold) {
   return {data, maxInvW};
 }
 
-export async function webgpu(canvas, gpu, onLost) {
-  const adapter = await gpu.requestAdapter();
-  if (!adapter) throw new Error('WebGPU adapter unavailable');
-  const device = await adapter.requestDevice();
-  const format = gpu.getPreferredCanvasFormat();
+// With alpha one, these factors replace the destination outright.
+const replaces = tsp => [1, 4].includes(tsp >>> 29) && [0, 5].includes((tsp >>> 26) & 7);
+
+export async function webgpu(canvas, device, format) {
   const context = canvas.getContext('webgpu');
   if (!context) throw new Error('WebGPU canvas unavailable');
   context.configure({device, format, alphaMode: 'opaque'});
-  device.lost.then(onLost);
-  device.addEventListener('uncapturederror', event => onLost(event.error));
+  // Reciprocal W spans many orders of magnitude, too many for a 24-bit depth.
+  const depthStencil = device.features.has(floatStencil) ? floatStencil : 'depth24plus-stencil8';
 
   const frameLayout = device.createBindGroupLayout({entries: [
     {binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: {type: 'uniform'}},
@@ -247,8 +253,8 @@ export async function webgpu(canvas, gpu, onLost) {
     {binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: {}},
   ]});
   const layout = device.createPipelineLayout({bindGroupLayouts: [frameLayout, textureLayout]});
-  const pipeline = pipelines(device, format, layout);
-  await pipeline(0, 0xc0000000, 0, false, true);
+  const pipeline = pipelines(device, format, depthStencil, layout);
+  await pipeline(0, 0xc0000000, 0, false, 0, true);
   const material = materials(device, textureLayout);
   const screen = device.createBuffer({size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
   let vertexBuffer, callBuffer, frameGroup, depth, accum;
@@ -263,13 +269,14 @@ export async function webgpu(canvas, gpu, onLost) {
   }
 
   return (e, id) => {
-    // All allocations happen during extraction. Rebuild the views every frame.
-    const ptr = e.bc_scene_meta_ptr(id) >>> 0;
-    const meta = new Uint32Array(e.memory.buffer, ptr, 11);
-    const [w, h, , , , bg, wire, shadow, , , textureCount] = meta;
-    const [logicalW, logicalH, inset] = new Float32Array(e.memory.buffer, ptr + 8, 3);
-    const calls = new Uint32Array(e.memory.buffer, e.bc_scene_calls_ptr(id) >>> 0, e.bc_scene_calls_len(id) / 4);
-    const vertices = new Float32Array(e.memory.buffer, e.bc_scene_vertices_ptr(id) >>> 0, e.bc_scene_vertices_len(id) / 4);
+    // Any call into Wasm can grow memory and detach every existing view.
+    // Copy the small draw table. View the vertices after the last call.
+    const threshold = e.bc_scene_cull_threshold(id), meta = e.bc_scene_meta_ptr(id) >>> 0;
+    const callsAt = e.bc_scene_calls_ptr(id) >>> 0, callsLen = e.bc_scene_calls_len(id);
+    const verticesAt = e.bc_scene_vertices_ptr(id) >>> 0, verticesLen = e.bc_scene_vertices_len(id);
+    const [w, h, , , , bg, wire, shadow, , , textureCount] = new Uint32Array(e.memory.buffer, meta, 11);
+    const [logicalW, logicalH, inset] = new Float32Array(e.memory.buffer, meta + 8, 3);
+    const calls = new Uint32Array(e.memory.buffer, callsAt, callsLen / 4).slice();
     let stencil = false, secondary = false;
     for (let j = 0; j < calls.length; j += 12) {
       const list = calls[j + 2], tsp = calls[j + 4];
@@ -281,7 +288,9 @@ export async function webgpu(canvas, gpu, onLost) {
         secondary = true;
       }
     }
-    const {data, maxInvW} = prepare(vertices, calls, e.bc_scene_cull_threshold(id));
+    const textures = Array.from({length: textureCount}, (_, i) => material.lookup(e, id, i));
+    const vertices = new Float32Array(e.memory.buffer, verticesAt, verticesLen / 4);
+    const {data, maxInvW} = prepare(vertices, calls, threshold);
     device.queue.writeBuffer(screen, 0, new Float32Array([
       logicalW, logicalH, inset, maxInvW, logicalW / w, logicalH / h, wire, (shadow & 255) / 256,
     ]));
@@ -293,8 +302,7 @@ export async function webgpu(canvas, gpu, onLost) {
         {binding: 0, resource: {buffer: screen}}, {binding: 1, resource: {buffer: callBuffer}},
       ]});
     }
-    const textures = Array.from({length: textureCount}, (_, i) => material.lookup(e, id, i));
-    const depthFormat = stencil ? 'depth24plus-stencil8' : 'depth32float';
+    const depthFormat = stencil ? depthStencil : 'depth32float';
     if (!depth || depth.width !== w || depth.height !== h || depth.format !== depthFormat) {
       depth?.destroy();
       accum?.texture.destroy();
@@ -349,10 +357,21 @@ export async function webgpu(canvas, gpu, onLost) {
       const dst = list === 2 && Boolean(tsp & 0x01000000);
       if (src && !cleared) begin(true);
       if (dst !== toAccum) begin(dst);
-      pass.setPipeline(pipeline(list, isp, tsp, stencil));
       if (stencil) pass.setStencilReference((calls[j + 5] >>> 7) & 1);
       pass.setBindGroup(1, material.bind(src ? accum : textures[calls[j + 6]], tsp));
-      pass.draw(calls[j + 1], 1, calls[j], j / 12);
+      const triangles = (first, count, outline) => {
+        pass.setPipeline(pipeline(list, isp, tsp, stencil, outline));
+        pass.draw(count, 1, first, j / 12);
+      };
+      const first = calls[j], end = first + calls[j + 1];
+      if (wire && list === 2 && !replaces(tsp)) {
+        // Edges overwrite the picture whatever the material blends. Go one
+        // triangle at a time so overlaps keep their order.
+        for (let i = first; i < end; i += 3) {
+          triangles(i, 3, 1);
+          triangles(i, 3, 2);
+        }
+      } else triangles(first, end - first, 0);
     }
     if (stencil) applyShadow();
     pass.end();
@@ -365,16 +384,37 @@ export async function webgpu(canvas, gpu, onLost) {
 // Keep both contexts alive. A guest can switch from scanout to TA at any time.
 export async function display(gpuCanvas, cpuCanvas, badge, e, id, base, size) {
   const context = cpuCanvas.getContext('2d', {alpha: false});
-  let draw;
+  let draw, device, failed = false, shown = false;
   function fallback(reason) {
-    console.warn('WebGPU unavailable, using Canvas', reason);
+    if (failed) return;
+    failed = true;
     draw = null;
+    console.warn('WebGPU unavailable, using Canvas', reason);
+    // Frees the cached textures, buffers and attachments right away.
+    device?.destroy();
+  }
+  // Loss arrives between frames, possibly while paused. Replace the picture.
+  function lost(reason) {
+    if (failed) return;
+    fallback(reason);
+    if (shown) present();
   }
   if (navigator.gpu) {
-    try { draw = await webgpu(gpuCanvas, navigator.gpu, fallback); }
-    catch (error) { fallback(error); }
+    try {
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter) throw new Error('WebGPU adapter unavailable');
+      device = await adapter.requestDevice({
+        requiredFeatures: [floatStencil].filter(name => adapter.features.has(name)),
+      });
+      device.lost.then(lost);
+      device.addEventListener('uncapturederror', event => lost(event.error));
+      const renderer = await webgpu(gpuCanvas, device, navigator.gpu.getPreferredCanvasFormat());
+      // A device can be lost while its first pipeline is still compiling.
+      if (!failed) draw = renderer;
+    } catch (error) { fallback(error); }
   }
-  return () => {
+  function present() {
+    shown = true;
     const w = e.bc_fb_width(id), h = e.bc_fb_height(id);
     function resize(canvas) {
       if (canvas.width !== w || canvas.height !== h) {
@@ -401,5 +441,6 @@ export async function display(gpuCanvas, cpuCanvas, badge, e, id, base, size) {
     const label = gpuFrame ? 'WebGPU' : 'Canvas';
     if (badge.textContent !== label) badge.textContent = label;
     return [w, h];
-  };
+  }
+  return present;
 }

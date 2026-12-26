@@ -1,6 +1,7 @@
 // Smoke test the exported guest with Node's built-in Wasm engine.
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {prepare} from './web/display.js';
 
 const bytes = readFileSync(process.argv[2]);
 const mod = await WebAssembly.compile(bytes);
@@ -54,8 +55,9 @@ function scene(id, wide = false, scale = 1, wire = false) {
   const rgba = new Uint8Array(e.memory.buffer, e.bc_scene_tex_ptr(id, 0) >>> 0, 1024);
   assert.deepEqual([...rgba.slice(0, 4)], [255, 93, 123, 255]);
   assert.notDeepEqual(rgba.slice(0, 4), rgba.slice(68, 72));
-  assert.equal(e.bc_scene_tex_ptr(id, textures), 0);
-  assert.equal(e.bc_scene_tex_len(id, -1), 0);
+  for (const field of ['id_lo', 'id_hi', 'width', 'height', 'ptr', 'len']) {
+    for (const i of [textures, 0x7fffffff, -1]) assert.equal(e['bc_scene_tex_' + field](id, i), 0, field + ' ' + i);
+  }
   return hash;
 }
 
@@ -78,6 +80,25 @@ assert.equal(e.bc_scene_calls_len(id), 0);
 assert.equal(e.bc_scene_vertices_len(id), 0);
 assert.equal(new Uint8Array(e.memory.buffer, e.bc_fb_ptr(id) >>> 0, e.bc_fb_len(id))[3], 255);
 assert.equal(e.bc_step_frame(id, base, size - 1), 0);
+
+// Turn on 32-bit scanout of zeroed VRAM behind the guest's back. Locate the
+// register file by the PVR ID and revision words at its start.
+const words = new Uint32Array(e.memory.buffer);
+let regs = words.indexOf(0x17fd11db);
+while (regs >= 0 && words[regs + 1] !== 0x11) regs = words.indexOf(0x17fd11db, regs + 1);
+assert.ok(regs >= 0);
+words[regs + 0x44 / 4] = 0xd;
+const opaque = () => new Uint32Array(e.memory.buffer, e.bc_fb_ptr(id) >>> 0, e.bc_fb_len(id) / 4).every(p => p === 0xff000000);
+assert.equal(e.bc_extract_scene(id), 0);
+assert.ok(opaque(), 'direct scanout ignores the X byte of XRGB');
+// A larger size must not be paired with the scanout buffer of the old one.
+e.bc_set_enhancements(id, 1, 4, 60, 0);
+const stale = e.bc_fb_ptr(id) >>> 0;
+assert.ok(stale >= base && stale + e.bc_fb_len(id) <= base + size, 'framebuffer span stays in bounds');
+e.bc_set_enhancements(id, 0, 1, 60, 0);
+e.bc_render_frame(id, base, size);
+assert.ok(opaque(), 'software scanout ignores the X byte of XRGB');
+new Uint32Array(e.memory.buffer)[regs + 0x44 / 4] = 0;
 const first = step(id);
 const center = (240 * 640 + 320) * 4;
 assert.ok(first[center] > 100 && first[0] < 32 && first[center + 3] === 255);
@@ -99,7 +120,44 @@ assert.equal(scene(id), hash);
 assert.deepEqual([...new Uint8Array(e.memory.buffer, fb, 4)], [42, 42, 42, 42], 'GPU step skipped software rendering');
 e.bc_render_frame(id, base, size);
 const fullPad = Buffer.from(new Uint8Array(e.memory.buffer, fb, e.bc_fb_len(id)));
+
+// Find the controller's Maple reply in guest RAM: function, buttons, R, L, X, Y.
+function analog(l, r, x, y, want) {
+  e.bc_set_pad_full(id, 0xffff, l, r, x, y);
+  assert.equal(e.bc_advance(id, base, size), 1);
+  const reply = Buffer.from([0, 0, 0, 1, 0xff, 0xff, want[1], want[0], want[2], want[3], 0x80, 0x80]);
+  assert.ok(Buffer.from(e.memory.buffer).includes(reply), 'analog ' + [l, r, x, y]);
+}
+analog(15, 243, 3, 201, [15, 243, 3, 201]);
+analog(256, 1000, 300, -1, [255, 255, 255, 0]);
+
+// Long sessions reuse their buffers. Warm up, then expect a flat heap.
+function play(frames) {
+  for (let i = 0; i < frames; i++) {
+    assert.equal(e.bc_advance(id, base, size), 1);
+    e.bc_audio_mix(id, base, size);
+    assert.equal(e.bc_extract_scene(id), 1);
+  }
+  return e.memory.buffer.byteLength;
+}
+const warm = play(500);
+assert.equal(play(2500), warm, 'playback must not grow memory');
 e.bc_release(id);
+
+// Vertex cleanup before upload matches the software renderer's rejects.
+{
+  const triangle = (size, z, u = 0) => [[0, 0], [size, 0], [0, size]].flatMap(([x, y]) => [x, y, z, u, 0, 1, 1, 1, 1, 0, 0, 0]);
+  const vertices = new Float32Array([triangle(10, 2), triangle(1e30, 9), triangle(10, NaN), triangle(10, -1),
+    triangle(10, 1, Infinity), triangle(1, 8)].flat());
+  const calls = new Uint32Array([[0, 15, 0, 0xc0000000], [15, 3, 0, 0xc8000000]].flatMap(c => [...c, ...Array(8).fill(0)]));
+  const {data, maxInvW} = prepare(vertices, calls, 50);
+  assert.equal(maxInvW, 2, 'rejected triangles do not affect depth normalization');
+  const kept = [0, 1, 2, 3, 4, 5].map(i => data.slice(i * 36, i * 36 + 36).some(Boolean));
+  assert.deepEqual(kept, [true, false, false, false, true, false]);
+  assert.deepEqual([data[4 * 36 + 3], data[4 * 36 + 12]], [0, 10], 'a bad UV keeps its triangle');
+  assert.equal(vertices[36 + 12], Math.fround(1e30), 'guest memory is read-only');
+  assert.equal(prepare(vertices.subarray(0, 36), calls.subarray(0, 0), 0).data.length, 36);
+}
 
 function withPad(mask) {
   const guest = e.bc_init(base);
@@ -124,4 +182,4 @@ assert.equal(scene(id, true, 4), hash);
 e.bc_release(id);
 e.blood_free(base, size);
 console.log('Wasm', bytes.length, 'bytes, 0 imports, SCIF, RGBA', [...first.subarray(center, center + 4)],
-            '948 vertices, 3 calls, 1 cached texture, direct scanout, full pad, reset, WGSL, PCM, wireframe and 3416×1920 at 120 Hz cap passed');
+            '948 vertices, 3 calls, 1 cached texture, opaque direct scanout, saturating full pad, flat heap, reset, WGSL, PCM, wireframe and 3416×1920 at 120 Hz cap passed');
