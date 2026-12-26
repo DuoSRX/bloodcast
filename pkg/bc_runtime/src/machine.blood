@@ -243,8 +243,9 @@ priv fn DreamcastMachine.step_using(mut m: DreamcastMachine, budget: u64,
                 if fallback {
                     let used = m.cpu.cycles - before
                     // Both engines share the fast interpreter's full hardware
-                    // slice, including its final TA submission and IRQ check.
-                    outcome = bc_sh4.run_fast_slice_with_ta(mut m.cpu, mut m.ram, limit - used, BIOS_STUB,
+                    // slice, including its final TA submission and IRQ check. A
+                    // lifted branch and slot may already have passed the limit.
+                    outcome = bc_sh4.run_fast_slice_with_ta(mut m.cpu, mut m.ram, limit.saturating_sub(used), BIOS_STUB,
                         probe.saturating_sub(used), { addr =>
                             queued = .Some(addr)
                             true

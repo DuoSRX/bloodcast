@@ -1,0 +1,233 @@
+namespace bc_sh4
+
+// A deterministic generator for hostile MMU programs. Pointers favor page
+// edges and MMU registers, and pages overlap in size, ASID and permission.
+@derive(Copy)
+priv struct Soup { x: u64 }
+
+@overflow(wrap)
+priv fn Soup.next(mut s: Soup, n: u64) -> u32 {
+    s.x = s.x ^ (s.x << 13u64)
+    s.x = s.x ^ (s.x >> 7u64)
+    s.x = s.x ^ (s.x << 17u64)
+    ((s.x >> 11u64) % n).to_u32()
+}
+
+priv fn Soup.of(mut s: Soup, xs: [u32]) -> u32 { xs[s.next(xs.len()).to_u64()] }
+
+priv fn Soup.page(mut s: Soup) -> u32 {
+    s.of([0x4000u32, 0x4400u32, 0x4800u32, 0x4C00u32, 0x5000u32, 0x0010_4000u32, 0x0C00_0000u32,
+        0xC000_4000u32, 0x4000u32, 0x4400u32, 0xE000_0000u32, 0u32])
+}
+
+priv fn Soup.pteh(mut s: Soup) -> u32 { s.page() | s.of([1u32, 1u32, 1u32, 2u32]) }
+
+priv fn Soup.ptel(mut s: Soup) -> u32 {
+    let ppn = 0x0C00_0000u32 + s.next(4u64) * 0x0100_0000u32 + s.next(16u64) * 1024u32
+    if s.next(24u64) == 0u32 { ppn = s.of([0x005F_8000u32, 0x0400_0000u32, 0x1F00_0000u32, 0x1000_0000u32]) }
+    ppn | s.of([0u32, 0u32, 0u32, 16u32, 16u32, 128u32, 144u32]) | s.of([0x60u32, 0x60u32, 0x60u32, 0x40u32, 0x20u32, 0u32]) |
+        s.of([4u32, 4u32, 4u32, 0u32]) | s.of([0u32, 0u32, 2u32]) | if s.next(12u64) == 0u32 { 0u32 } else { 0x100u32 }
+}
+
+priv fn Soup.control(mut s: Soup) -> u32 {
+    let v = 1u32 | (s.next(8u64) << 10u32) | (s.next(64u64) << 26u32) | if s.next(3u64) == 0u32 { 256u32 } else { 0u32 }
+    if s.next(2u64) == 0u32 { v = v | ((1u32 + s.next(63u64)) << 18u32) }
+    if s.next(12u64) == 0u32 { v = v | 4u32 }
+    if s.next(24u64) == 0u32 { v = v ^ 1u32 }
+    v
+}
+
+priv fn Soup.code(mut s: Soup) -> u16 {
+    let v = (1u32 + s.next(3u64)) << 8u32
+    let p = 8u32 + s.next(5u64)
+    let q = 1u32 + s.next(7u64)
+    let imm = s.next(256u64)
+    let op = match s.next(26u64) {
+        0u32 => 0x7000u32 | ((8u32 + s.next(7u64)) << 8u32) | s.of([4u32, 0xFCu32, 2u32, 8u32, 0x40u32, 0xC0u32, 0x7Cu32])
+        1u32 | 2u32 | 3u32 => s.of([0x6000u32, 0x6001u32, 0x6002u32, 0x6006u32, 0x6002u32, 0x6004u32]) | v | (p << 4u32)
+        4u32 | 5u32 => s.of([0x2000u32, 0x2001u32, 0x2002u32, 0x2006u32, 0x2005u32]) | (p << 8u32) | (q << 4u32)
+        6u32 => s.of([0x1000u32, 0x5000u32]) | (p << 8u32) | (p << 4u32) | s.next(16u64)
+        7u32 => s.of([0x9000u32, 0xD000u32]) | v | s.next(48u64)
+        8u32 | 9u32 => s.of([0x8900u32, 0x8B00u32, 0x8D00u32, 0x8F00u32]) | s.of([0xFCu32, 0xFDu32, 0xFBu32, 2u32, imm])
+        10u32 => s.of([0xA000u32, 0xB000u32]) | s.of([2u32, 0xFFCu32, 0x1F0u32, 0xE10u32, 1u32])
+        11u32 => s.of([0x400Bu32, 0x402Bu32]) | ((12u32 + s.next(2u64)) << 8u32)
+        12u32 => s.of([0x000Bu32, 0x0038u32, 0x002Bu32, 0xC342u32, 0x0009u32, 0x0009u32])
+        13u32 | 14u32 => 0x2E02u32 | (q << 4u32)
+        15u32 => 0x7E00u32 | s.of([4u32, 0xFCu32, 16u32, 0xF0u32])
+        16u32 => s.of([0x400Eu32, 0x403Eu32, 0x4007u32, 0x0002u32, 0x4003u32]) | (s.of([5u32, 6u32, 11u32]) << 8u32)
+        17u32 => s.of([0x0083u32, 0x00C3u32, 0x401Bu32, 0x0093u32]) | (p << 8u32)
+        18u32 => s.of([0xF008u32, 0xF009u32]) | v | (p << 4u32)
+        19u32 => s.of([0xF00Au32, 0xF00Bu32]) | (p << 8u32) | (q << 4u32)
+        20u32 => s.of([0xF3FDu32, 0x0018u32, 0x0008u32, 0x4F22u32, 0x4F26u32, 0xCD01u32, 0xCF01u32, 0xC601u32, 0xC201u32])
+        21u32 => 0x2008u32 | v | (q << 4u32)
+        22u32 => s.of([0x4010u32, 0x4011u32, 0x002Au32, 0x0029u32]) | v
+        23u32 => 0xE000u32 | v | imm
+        24u32 => 0x000Fu32 | (p << 8u32) | ((8u32 + s.next(5u64)) << 4u32)
+        _ => 0x3000u32 | v | (q << 4u32)
+    }
+    op.to_u16()
+}
+
+priv fn same(a: bc_core.Mmu, b: bc_core.Mmu) -> bool {
+    a.mmucr == b.mmucr && a.pteh == b.pteh && a.ptel == b.ptel && a.ptea == b.ptea && a.tea == b.tea && a.ttb == b.ttb &&
+        a.tra == b.tra && a.expevt == b.expevt && a.itlb == b.itlb && a.utlb == b.utlb
+}
+
+test "mapped slices survive self-modifying programs that rewrite their own translations" {
+    let s = Soup { x: 0x9E37_79B9_7F4A_7C15u64 }
+    let ram = bc_core.GuestRam.new()
+    let other = ram.clone()
+    let batched = 0u64
+    let waits = 0u64
+    let traps = 0u64
+    let multi = 0u64
+    for trial in 0u64..1500u64 {
+        for i in 0u64..8192u64 { std.bytes.store_u16_le_slice(mut ram.data, i * 2u64, s.code()) }
+        other.data.copy_from_slice(0u64, ram.data, 0u64, 16384u64)
+        ram.sq0 = [0u8; 32]
+        ram.sq1 = [0u8; 32]
+        ram.qacr0 = 12u32
+        ram.qacr1 = 12u32
+        ram.mmu = bc_core.Mmu {}
+        for i in 0u32..(6u32 + s.next(5u64)) {
+            ram.mmu.mmucr = 1u32 | (i << 10u32)
+            ram.mmu.pteh = s.pteh()
+            ram.mmu.ptel = s.ptel()
+            if trial % 2u64 == 0u64 && i < 6u32 {
+                ram.mmu.pteh = [0x4000u32, 0x4400u32, 0x4800u32, 0x5000u32, 0x0C00_0000u32, 0xC000_4000u32][i.to_u64()] | 1u32
+                ram.mmu.ptel = 0x0C00_0166u32 + s.next(16u64) * 1024u32
+            } else if trial % 2u64 == 0u64 { continue }
+            ram.mmu.ldtlb()
+        }
+        ram.mmu.pteh = s.pteh()
+        ram.mmu.ptel = s.ptel()
+        ram.mmu.mmucr = (s.control() | 1u32) & 0xFCFC_FF01u32
+        let cpu = bc_core.CpuState.new(0u32)
+        let start = s.of([0x4000u32, 0x43F0u32, 0x4400u32, 0x47FCu32, 0x8C00_0000u32, 0xAC00_0400u32, 0x0C00_0100u32]) + s.next(8u64) * 2u32
+        cpu.pc = start
+        for i in 0u64..4u64 {
+            cpu.fr[i] = s.next(0x1_0000_0000u64)
+            cpu.xf[i] = s.next(0x1_0000_0000u64)
+        }
+        cpu.set_sr(s.of([0u32, bc_core.SR_MD, bc_core.SR_MD, bc_core.SR_MD | bc_core.SR_RB]) | s.next(2u64))
+        cpu.vbr = 0x8C00_0000u32 + s.next(8u64) * 1024u32
+        cpu.gbr = s.page() + s.next(256u64) * 4u32
+        cpu.ssr = s.of([0u32, bc_core.SR_MD, bc_core.SR_MD | bc_core.SR_RB])
+        cpu.spc = s.page() + s.next(512u64) * 2u32
+        cpu.pr = s.page() + s.next(512u64) * 2u32
+        for i in 0u64..8u64 {
+            for bank in [false, true] {
+                let v = match i {
+                    1u64 | 2u64 => s.pteh()
+                    3u64 => s.of([bc_core.SR_MD, 0u32, bc_core.SR_MD | bc_core.SR_RB])
+                    4u64 => s.ptel()
+                    5u64 | 6u64 => s.of([0u32, bc_core.SR_MD, bc_core.SR_MD | 1u32, bc_core.SR_MD | bc_core.SR_RB])
+                    7u64 => s.control()
+                    _ => s.next(16u64) * 4u32
+                }
+                if bank { cpu.r_bank[i] = v } else { cpu.r[i] = v }
+            }
+        }
+        for i in 8u64..14u64 { cpu.r[i] = s.page() + s.next(256u64) * 4u32 }
+        if s.next(3u64) == 0u32 { cpu.r[9] = 0x8C00_0000u32 + s.next(4096u64) * 4u32 }
+        cpu.r[14] = s.of([0xFF00_0000u32, 0xFF00_0004u32, 0xFF00_0010u32, 0xF600_0000u32, 0xF600_0080u32,
+            0xF700_0000u32, 0xF200_0000u32, 0xF300_0000u32]) | (s.next(3u64) << 8u32)
+        if cpu.r[14] >= 0xFF00_0000u32 { cpu.r[14] = cpu.r[14] & 0xFFFF_00FFu32 }
+        cpu.r[15] = s.page() + 512u32
+        let oracle = cpu.clone()
+        other.mmu = ram.mmu.clone()
+        other.sq0 = ram.sq0
+        other.sq1 = ram.sq1
+        other.qacr0 = 12u32
+        other.qacr1 = 12u32
+        provide { bc_core.StubHw } {
+            for _ in 0u64..60u64 {
+                if s.next(4u64) == 0u32 {
+                    let before = ram.mmu.clone()
+                    let period = poll_period(cpu, mut ram)
+                    assert same(before, ram.mmu)
+                    if period != 0u64 && ram.mmu.enabled() {
+                        waits += 1u64
+                        let check = cpu.clone()
+                        let end = check.cycles + period
+                        let mem = other.mmu.clone()
+                        while check.cycles < end { let _ = step(mut check, mut other)? }
+                        check.cycles = cpu.cycles
+                        assert check == cpu && same(mem, other.mmu)
+                    }
+                }
+                let from = cpu.cycles
+                let trap: Option<bc_core.GuestTrap> = .None
+                let exit = try { run_fast_slice(mut cpu, mut ram, 1u64 + s.next(24u64).to_u64(), 0x8C00_1000u32)? } catch { e => {
+                    trap = .Some(e)
+                    bc_core.StepExit.Halt
+                } }
+                if ram.mmu.enabled() && cpu.cycles - from > 2u64 { batched += 1u64 }
+                let reference = bc_core.StepExit.Continue
+                while oracle.cycles < cpu.cycles { reference = step(mut oracle, mut other)? }
+                if trap is .Some(t) {
+                    let r = try step(mut oracle, mut other)
+                    assert r == .Err(t)
+                    traps += 1u64
+                } else { assert reference == exit }
+                assert cpu == oracle && same(ram.mmu, other.mmu) && ram.sq0 == other.sq0 && ram.sq1 == other.sq1
+                if ram.mmu.expevt == 0x140u32 { multi += 1u64 }
+                // Every software hit must agree with the architectural search.
+                for _ in 0u64..3u64 {
+                    let addr = s.page() + s.next(1024u64) * 4u32
+                    let access: bc_core.Access = if s.next(2u64) == 0u32 { .Read } else { .Write }
+                    let md = s.next(2u64) == 0u32
+                    let hit = ram.mmu.probe_data(addr, 4u32, access, md)
+                    if hit != 0u32 && ram.mmu.enabled() {
+                        let m = other.mmu.clone()
+                        assert (try m.translate(addr, 4u32, access, md)) == .Ok(hit)
+                    }
+                    let code = ram.mmu.cached_fetch(addr, md)
+                    if code.phys != 0u32 && ram.mmu.enabled() {
+                        let m = other.mmu.clone()
+                        assert (try m.translate(addr, 2u32, .Fetch, md)) == .Ok(code.phys)
+                        let n = ram.mmu.clone()
+                        n.retire_fetch(addr, code)
+                        assert same(m, n)
+                    }
+                }
+                if trap.is_some() || exit is .Halt { break }
+            }
+        }
+        assert std.bytes.eq(ram.data[..16384u64], other.data[..16384u64])
+        if trial % 1024u64 == 0u64 { assert std.bytes.eq(ram.data, other.data) }
+    }
+    // Keep the mix honest.
+    assert batched > 1000u64 && waits > 10u64 && traps > 100u64 && multi > 100u64
+}
+
+test "mapped poll leaves URC beyond URB and an older ITLB way to the interpreter" {
+    let ram = bc_core.GuestRam { data: std.Vec.filled(4096u64, 0u8) }
+    let c = bc_core.CpuState.new(0x4000u32)
+    c.r[1] = 0x4100u32
+    c.set_t(true)
+    for i in 0u32..2u32 {
+        ram.mmu.mmucr = 1u32 | (i << 10u32)
+        ram.mmu.pteh = 0x4000u32 + i * 0x4000u32
+        ram.mmu.ptel = 0x0C00_0174u32
+        ram.mmu.ldtlb()
+    }
+    ram.write_ram_u16(0u32, 0x6012u16)?
+    ram.write_ram_u16(2u32, 0x2008u16)?
+    ram.write_ram_u16(4u32, 0x89FCu16)?
+    let _ = ram.mmu.translate(c.pc, 2u32, .Fetch, true)?
+    let _ = ram.mmu.translate(c.r[1], 4u32, .Read, true)?
+    // Software may set URC past URB. It then counts to 63 before wrapping,
+    // so three reads do not bring it back.
+    let lru = ram.mmu.mmucr & 0xFC00_0001u32
+    ram.mmu.mmucr = lru | (3u32 << 18u32) | (2u32 << 10u32)
+    assert poll_period(c, mut ram) == 9u64
+    ram.mmu.mmucr = lru | (3u32 << 18u32) | (3u32 << 10u32)
+    assert poll_period(c, mut ram) == 0u64
+    ram.mmu.mmucr = lru | (3u32 << 18u32)
+    // The next real fetch would change LRUI.
+    let _ = ram.mmu.translate(0x8000u32, 2u32, .Fetch, true)?
+    assert poll_period(c, mut ram) == 0u64
+    let _ = ram.mmu.translate(c.pc, 2u32, .Fetch, true)?
+    assert poll_period(c, mut ram) == 9u64
+}
