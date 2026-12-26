@@ -21,6 +21,7 @@ pub const FUNCTION_ROW_H: f32 = 44.0f32
 /// Space above the first function row.
 pub const LIST_PAD: f32 = 6.0f32
 pub const CODE_HEAD_H: f32 = 48.0f32
+const SYMBOL_H: f32 = 36.0f32
 pub const COLUMN_HEAD_H: f32 = 26.0f32
 pub const FILTER_H: f32 = 78.0f32
 
@@ -64,7 +65,7 @@ pub fn Layout.of(width: f32, height: f32, theater: bool = false) -> Layout {
         inner_w, main_h,
         code_w: inner_w - GUTTER * 2.0f32 - LEFT_W - right_w,
         function_list_h: main_h - REGISTERS_H - GUTTER - FILTER_H - 3.0f32,
-        code_list_h: main_h - CODE_HEAD_H - COLUMN_HEAD_H - 4.0f32,
+        code_list_h: main_h - CODE_HEAD_H - SYMBOL_H - COLUMN_HEAD_H - 4.0f32,
         right_w, stage_w, stage_h, console_h: rail_h - below - stage_h
     }
 }

@@ -1,0 +1,193 @@
+namespace bc_studio
+
+pub enum HexAction {
+    Open
+    Toggle
+    Address(str)
+    Value(str)
+    Go
+    Jump(u32)
+    Pick(u32)
+    Scroll(i64)
+    Width(u32)
+    Patch
+    Undo
+    Revert
+    Save
+    Load
+}
+
+@derive(Copy, Eq)
+struct RamPatch {
+    offset: u32
+    width: u32
+    value: u32
+    original: u32 = 0u32
+}
+
+struct HexEditor {
+    active: bool = false
+    addr: str = "8C010000"
+    value: str = ""
+    width: u32 = 1u32
+    selected: u32 = 0x10000u32
+    top: u32 = 0x10000u32
+    bytes: Vec<u8> = []
+    changed: Vec<bool> = []
+    patches: Vec<RamPatch> = []
+}
+
+fn ram_address(offset: u32) -> u32 { 0x8C00_0000u32 | (offset & bc_core.RAM_MASK) }
+
+// Bytes are addressed individually so a multi-byte edit need not be
+// aligned. Reject the entire edit if it would cross the end of RAM.
+fn ram_patch(addr: str, value: str, width: u32) -> Option<RamPatch> {
+    if !(width is 1u32 | 2u32 | 4u32) { return .None }
+    let .Some(pc) = parse_hex(addr.trim()) else { return .None }
+    let .Some(bits) = parse_hex(value.trim()) else { return .None }
+    let offset = pc & bc_core.RAM_MASK
+    if offset + width > bc_core.RAM_SIZE.to_u32() || (width < 4u32 && bits >= (1u32 << (8u32 * width))) { return .None }
+    .Some(RamPatch { offset, width, value: bits })
+}
+
+fn HexEditor.apply(mut h: HexEditor, mut ram: bc_core.GuestRam, patch: RamPatch) {
+    let original = 0u32
+    for i in 0u32..patch.width {
+        let shift = i * 8u32
+        original = original | (ram.read_ram_u8(patch.offset + i).to_u32() << shift)
+        ram.write_ram_u8(patch.offset + i, (patch.value >> shift).to_u8())
+    }
+    h.patches.push(RamPatch { original, ..patch })
+}
+
+// Reverse chronological order preserves every overlapping write.
+fn HexEditor.undo(mut h: HexEditor, mut ram: bc_core.GuestRam, all: bool) {
+    while !h.patches.is_empty() {
+        let p = h.patches.pop() ?? return
+        for i in 0u32..p.width { ram.write_ram_u8(p.offset + i, (p.original >> (i * 8u32)).to_u8()) }
+        if !all { break }
+    }
+}
+
+fn HexEditor.serialize(h: HexEditor) -> str {
+    let out = std.text.Builder.new()
+    for p in h.patches {
+        out.push_line("${hex(ram_address(p.offset))} ${p.width} ${hex(p.value, p.width.to_u64() * 2u64)}")
+    }
+    out.finish()
+}
+
+fn read_patches(text: str) -> Option<Vec<RamPatch>> {
+    let patches: Vec<RamPatch> = []
+    for line in text.lines() {
+        let fields = std.text.split_whitespace(line)
+        if fields.is_empty() { continue }
+        if fields.len() != 3u64 { return .None }
+        let width = std.num.parse_u32(fields[1]) ?? return .None
+        let .Some(p) = ram_patch(fields[0], fields[2], width) else { return .None }
+        patches.push(p)
+    }
+    .Some(move patches)
+}
+
+// Only the visible slice travels into the UI. Keep the previous slice
+// around just long enough to mark writes by the running guest.
+fn HexEditor.capture(mut h: HexEditor, ram: bc_core.GuestRam, rows: u64) {
+    let count = rows * 16u64
+    let top = std.num.min(h.top.to_u64(), bc_core.RAM_SIZE - count).to_u32()
+    if top != h.top { h.bytes.clear() }
+    h.top = top
+    if h.bytes.len() != count {
+        h.changed = std.Vec.filled<bool>(count, false)
+        h.bytes = std.slice.to_vec(ram.data[top.to_u64()..top.to_u64() + count])
+        return
+    }
+    for i in 0u64..count {
+        let b = ram.read_ram_u8(top + i.to_u32())
+        h.changed[i] = h.bytes[i] != b
+        h.bytes[i] = b
+    }
+}
+
+fn HexEditor.select(mut h: HexEditor, addr: u32, jump: bool) {
+    h.selected = addr & bc_core.RAM_MASK
+    h.addr = hex(ram_address(h.selected))
+    if jump || h.selected < h.top || h.selected >= h.top + h.bytes.len().to_u32() {
+        h.top = h.selected & 0xFFFF_FFF0u32
+        h.bytes.clear()
+    }
+}
+
+fn StudioState.hex_action(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move action: HexAction) needs { std.sys.Fs } {
+    match action {
+        .Open | .Toggle => {
+            let open = !(action is .Toggle && s.memory.active)
+            s.show_code(m)
+            s.memory.active = open
+            if !open { return }
+        }
+        .Address(text) => { s.memory.addr = text.clone(); return }
+        .Value(text) => { s.memory.value = text.clone(); return }
+        .Go => {
+            let .Some(addr) = parse_hex(s.memory.addr.trim()) else {
+                s.notify(.Failure, "Enter a hexadecimal address of up to eight digits")
+                return
+            }
+            s.memory.select(addr, true)
+        }
+        .Jump(addr) => s.memory.select(addr, true)
+        .Pick(addr) => {
+            s.memory.select(addr, false)
+            s.memory.value = ""
+        }
+        .Scroll(by) => {
+            let rows = s.memory.top.to_i64() / 16i64
+            let next = std.num.clamp(rows.saturating_add(by), 0i64, bc_core.RAM_MASK.to_i64() / 16i64).to_u32() * 16u32
+            if next != s.memory.top { s.memory.bytes.clear() }
+            s.memory.top = next
+        }
+        .Width(width) => if width is 1u32 | 2u32 | 4u32 { s.memory.width = width }
+        .Patch => {
+            let .Some(p) = ram_patch(s.memory.addr, s.memory.value, s.memory.width) else {
+                s.notify(.Failure, "Check the address, value width and end of RAM")
+                return
+            }
+            s.memory.select(p.offset, false)
+            s.memory.apply(mut m.ram, p)
+            s.notice = .None
+        }
+        .Undo | .Revert => s.memory.undo(mut m.ram, action is .Revert)
+        .Save => {
+            let path = save_path(s.program.image.name, "patches.txt")
+            try {
+                std.sys.Fs.make_dir_all("saves")?
+                std.sys.Fs.write_atomic(path, s.memory.serialize())?
+                s.notify(.Success, "Saved patches to $path")
+            } catch { std.sys.IoError { .. } => s.notify(.Failure, "Could not write $path") }
+        }
+        .Load => {
+            let path = save_path(s.program.image.name, "patches.txt")
+            let data = std.sys.Fs.read_text(path) ?? {
+                s.notify(.Failure, "Could not read $path")
+                return
+            }
+            let .Some(patches) = read_patches(data) else {
+                s.notify(.Failure, "Invalid patch file. RAM is unchanged.")
+                return
+            }
+            for p in patches { s.memory.apply(mut m.ram, p) }
+            if !patches.is_empty() { s.memory.select(patches[0].offset, true) }
+            s.notify(.Success, "Applied ${plural(patches.len(), "patch", "patches")}")
+        }
+    }
+    s.memory.capture(m.ram, Layout.of(s.width, s.height).hex_rows())
+}
+
+// A different RAM image makes old pre-edit bytes and resume PCs stale.
+fn StudioState.reset_edits(mut s: StudioState) {
+    s.memory.patches.clear()
+    s.memory.bytes.clear()
+    s.debugger.hit = .None
+    s.debugger.branch = .None
+    s.debugger.remaining = 0u64
+}

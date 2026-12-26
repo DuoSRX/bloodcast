@@ -104,3 +104,23 @@ pub fn grouped(value: u64) -> str {
 pub fn plural(count: u64, one: str, many: str) -> str {
     if count == 1u64 { "1 $one" } else { "${grouped(count)} $many" }
 }
+
+// Measured truncation keeps long ELF names out of adjacent controls.
+fn fit_label(mut v: ui.View<Msg>, text: str, available: f32, font: ui.Font) -> str {
+    if v.measure_text(text, font) <= available { return text.clone() }
+    let end = text.floor_char_boundary(std.num.min(text.len(), 80u64))
+    let room = available - v.measure_text("…", font)
+    while end > 0u64 && v.measure_text(text[..end], font) > room {
+        end = text.floor_char_boundary(end - 1u64)
+    }
+    "${text[..end]}…"
+}
+
+fn small_button(mut v: ui.View<Msg>, key: str, label: str, width: f32, move msg: Msg, tone: ButtonTone = .Quiet) {
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(PT_SMALL, ui.FACE_SEMIBOLD, .Center),
+        pad: control_pad(SEGMENT_H, PT_SMALL), ..button_style(tone)
+    })
+    v.button_box(key, label, fixed(width), fixed(SEGMENT_H), style, move msg)
+    studio_control(mut v)
+}

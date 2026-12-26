@@ -2,7 +2,7 @@ namespace bc_studio
 
 // Left rail: the functions explorer and the live CPU registers.
 
-priv fn function_row(mut v: ui.View<Msg>, func: bc_core.FunctionIr, index: u64, selected: bool, live: bool, width: f32) {
+priv fn function_row(mut v: ui.View<Msg>, func: bc_core.FunctionIr, name: str, index: u64, selected: bool, live: bool, width: f32) {
     let style = v.style(if selected {
         ui.Style { bg: .Some(ink(ARTERIAL)), border: .Some(ink(0x8C_1A30u32)), border_w: 1.0f32, radius: 7.0f32 }
     } else {
@@ -10,12 +10,15 @@ priv fn function_row(mut v: ui.View<Msg>, func: bc_core.FunctionIr, index: u64, 
     })
     v.stack("select", ui.Box { style, w: fixed(width), h: fixed(FUNCTION_ROW_H - 2.0f32) }) { mut v =>
         v.on_click(Msg.Select(index))
-        v.describe(0u8, func.name)
+        v.describe(0u8, name)
         if live { paint_fill(mut v, 10.0f32, 12.0f32, 6.0f32, 6.0f32, ink(RUBY), 3.0f32) }
         let x = if live { 22.0f32 } else { 10.0f32 }
         let blocks = plural(func.blocks.len(), "block", "blocks")
         let blocks_w = v.measure_text(blocks, sans(PT_SMALL))
-        paint(mut v, func.name, x, 6.0f32, width - x - 12.0f32, 15.0f32, if selected { 0xFF_FFFFu32 } else { TEXT }, sans(PT_BODY, ui.FACE_MEDIUM))
+        let reserve = if func.has_unresolved { 78.0f32 } else if func.has_indirect_jump { 52.0f32 } else { 12.0f32 }
+        let font = sans(PT_BODY, ui.FACE_MEDIUM)
+        let label = fit_label(mut v, name, width - x - reserve, font)
+        paint(mut v, label, x, 6.0f32, width - x - reserve, 15.0f32, if selected { 0xFF_FFFFu32 } else { TEXT }, font)
         let quiet = if selected { 0xE6_B9C1u32 } else { MUTED }
         paint(mut v, address(func.entry_pc), 10.0f32, 22.0f32, 90.0f32, 14.0f32, quiet, mono(10.5f32))
         paint(mut v, blocks, width - blocks_w - 11.0f32, 22.0f32, blocks_w + 2.0f32, 14.0f32, quiet, sans(PT_SMALL))
@@ -60,7 +63,8 @@ priv fn functions_card(mut v: ui.View<Msg>, s: StudioState, list_h: f32) {
 
 priv fn listed_function(mut v: ui.View<Msg>, s: StudioState, index: u64, live: Option<u64>, list_h: f32) {
     v.row_ix(index, ui.Box { h: fixed(FUNCTION_ROW_H), pad: ui.Insets { left: LIST_PAD } }) { mut v =>
-        function_row(mut v, s.program.graph.functions[index], index, index == s.selected, live == .Some(index), LEFT_W - 20.0f32)
+        let func: view bc_core.FunctionIr = s.program.graph.functions[index]
+        function_row(mut v, func, s.program.display_name(func), index, index == s.selected, live == .Some(index), LEFT_W - 20.0f32)
         scroll_control(mut v, s.functions.tops, s.functions.scroll, list_h, { to => Msg.ScrollFunctions(to) })
     }
 }

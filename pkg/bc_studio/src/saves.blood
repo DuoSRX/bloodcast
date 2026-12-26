@@ -1,6 +1,6 @@
 namespace bc_studio
 
-priv fn save_path(name: str, extension: str) -> str {
+fn save_path(name: str, extension: str) -> str {
     "saves/${namespace_for(name)}.$extension"
 }
 
@@ -154,6 +154,7 @@ fn StudioState.quick_load(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
 fn StudioState.restore_frame(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, card: [u8], frame: u64, display: bc_core.Enhancements) {
     apply_display(mut m, display)
     if m.vmu_dirty() || !std.bytes.eq(m.vmu_bytes(), card) { let _ = m.set_vmu_bytes(card) }
+    s.reset_edits()
     s.fault = .None
     s.measured_fps = 0u64
     s.enhancements = m.enhancements

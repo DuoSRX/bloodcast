@@ -449,7 +449,7 @@ test "filter narrows the list and selection follows links" {
         let Option.Some(addr) = target else { assert false; return }
         update(mut s, mut m, Msg.GoTo(addr))
         assert s.selected == index_of(s, "select_palette")
-        assert s.listing.callers == ["update_camera"]
+        assert s.listing.callers.len() == 1u64 && s.listing.callers[0].name == "update_camera"
 
         let compact = s.code_tops.total()
         update(mut s, mut m, Msg.ToggleGuards)
@@ -649,6 +649,7 @@ priv fn send(mut scene: ui.Scene<Msg>, mut w: ui.Window, mut rig: Rig, mut m: bc
     needs { ui.WindowHost, std.sys.Fs }
 {
     scene.input_with(mut rig, input, { rig, mut v => studio_view(mut v, rig.state) }, { mut rig, move msg, move cmds =>
+        focus_editor(msg, mut cmds)
         if returns_to_pad(msg) { cmds.focus(ui.key("root")) }
         rig.inbox.push(move msg)
         move cmds
@@ -2501,5 +2502,316 @@ test "Re-lift works on a faulted guest and on RAM without any code" {
         assert s.selected < s.program.graph.functions.len() && s.hover is .None && s.code_scroll == 0.0f32
         assert s.code_tops.count() == s.listing.rows.len()
         let _ = render_studio(mut s, 1240.0f32, 760.0f32, false)?
+    }
+}
+
+test "workbench symbols validate, persist across open and live recovery and annotate both exports" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        std.sys.Fs.write("/Guest.elf", demo_elf())?
+        s.open(mut m, "/Guest.elf")
+        let pc = s.program.image.entry_pc
+        let path = "saves/guest.symbols.txt"
+        assert s.program.symbol_file() == path && !valid_symbol("")
+        for bad in ["9-bad", "name with spaces", "bad\nname", "café", "too_long_012345678901234567890123456789", "crt_init"] {
+            update(mut s, mut m, Msg.Rename)
+            update(mut s, mut m, Msg.EditName(bad.clone()))
+            update(mut s, mut m, Msg.CommitName)
+            assert s.renaming.is_some() && s.program.symbols.is_empty() && s.notice is .Some(n) && n.tone == NoticeTone.Failure
+            update(mut s, mut m, Msg.CancelName)
+        }
+        update(mut s, mut m, Msg.Rename)
+        update(mut s, mut m, Msg.EditName("boot_guest_42"))
+        update(mut s, mut m, Msg.CommitName)
+        assert s.renaming.is_none() && s.program.symbol_at(pc) == .Some("boot_guest_42")
+        assert s.listing.rows[0].lines[0].text == "// symbol: boot_guest_42"
+        let saved = std.sys.Fs.read_text(path)?
+        assert saved == "8C010000 boot_guest_42\n"
+        update(mut s, mut m, Msg.Select(index_of(s, "crt_init")))
+        assert s.listing.callers[0].name == "boot_guest_42"
+        update(mut s, mut m, Msg.Rename)
+        update(mut s, mut m, Msg.EditName("boot_guest_42"))
+        update(mut s, mut m, Msg.CommitName)
+        assert s.renaming.is_some() && std.sys.Fs.read_text(path)? == saved
+        std.sys.write_text(path, "${saved}junk\n8C010000 duplicate\n8C010002 bad-name\n8C010003 odd\n8C010004 boot_guest_42\n")?
+        s.open(mut m, "/Guest.elf")
+        assert s.program.symbols.len() == 1u64 && index_of(s, "boot_guest_42") == s.selected
+        update(mut s, mut m, Msg.FilterChanged("BOOT_GUEST"))
+        assert s.functions.visible.len() == 1u64
+        update(mut s, mut m, Msg.Relift)
+        assert s.notice is .Some(note) && note.tone == NoticeTone.Success
+        assert s.program.symbol_at(pc) == .Some("boot_guest_42")
+        for name in TOOLKIT {
+            std.sys.Fs.make_dir_all("/pkg/$name")?
+            std.sys.write_text("/pkg/$name/package.blood", "Package { name: \"$name\" }")?
+        }
+        player_kit("/pkg")?
+        std.sys.write_text("/package.lock", "Lock { deps: [] }")?
+        for target in [ExportTarget.Native, ExportTarget.Wasm] {
+            let done = export_project(s.program, m.ram, target, "/out", "/pkg")?
+            let source = std.sys.Fs.read_text("${done.dir}/src/lifted.blood")?
+            let marker = "// symbol: boot_guest_42\n"
+            assert source.replace("@overflow(wrap)\n", "").contains("${marker}pub fn fn_8c010000(")
+            assert source.split(marker).len() == 2u64 && std.sys.Fs.read_text("${done.dir}/symbols.txt")? == saved
+        }
+        update(mut s, mut m, Msg.Select(index_of(s, "boot_guest_42")))
+        update(mut s, mut m, Msg.Rename)
+        update(mut s, mut m, Msg.EditName(""))
+        update(mut s, mut m, Msg.CommitName)
+        assert s.program.symbol_at(pc) == .Some("_start") && std.sys.Fs.read_text(path)?.is_empty()
+    }
+}
+
+test "workbench history follows caller and callee PCs, caps back and discards a fork" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        let camera = index_of(s, "update_camera")
+        let palette = index_of(s, "select_palette")
+        update(mut s, mut m, Msg.Select(camera))
+        update(mut s, mut m, Msg.GoTo(s.program.graph.functions[palette].entry_pc))
+        assert s.selected == palette
+        update(mut s, mut m, Msg.GoTo(s.listing.callers[0].pc))
+        assert s.selected == camera
+        update(mut s, mut m, Msg.Navigate(false))
+        assert s.selected == palette
+        update(mut s, mut m, Msg.Navigate(true))
+        assert s.selected == camera
+        for i in 0u64..70u64 { update(mut s, mut m, Msg.Select(i % 2u64)) }
+        assert s.nav.back.len() == 64u64
+        for _ in 0u64..66u64 { update(mut s, mut m, Msg.Navigate(false)) }
+        assert s.nav.back.is_empty() && s.nav.forward.len() == 64u64
+        update(mut s, mut m, Msg.Select(palette))
+        assert s.nav.forward.is_empty()
+        update(mut s, mut m, Msg.Select(palette))
+        assert s.nav.back.len() == 1u64
+    }
+}
+
+test "workbench breakpoints stop before execution, skip once and resume across a branch slot" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        let start = m.cpu.pc
+        let prior = s.selected
+        update(mut s, mut m, Msg.Breakpoint(start))
+        update(mut s, mut m, Msg.Breakpoint(start + 2u32))
+        update(mut s, mut m, Msg.Breakpoint(start + 4u32))
+        update(mut s, mut m, Msg.TogglePlay)
+        update(mut s, mut m, Msg.Tick)
+        assert !s.playing && s.frame == 0u64 && m.cpu.pc == start && m.cpu.cycles == 0u64
+        assert s.debugger.hit == .Some(start) && s.selected == index_of(s, "_start")
+        update(mut s, mut m, Msg.Navigate(false))
+        assert s.selected == prior
+        update(mut s, mut m, Msg.StepFrame)
+        assert m.cpu.pc == start + 2u32 && m.cpu.cycles == 1u64 && !s.playing
+        let target = s.program.graph.functions[index_of(s, "crt_init")].entry_pc
+        update(mut s, mut m, Msg.Breakpoint(target))
+        update(mut s, mut m, Msg.TogglePlay)
+        update(mut s, mut m, Msg.Tick)
+        assert !s.playing && m.cpu.pc == start + 4u32 && m.cpu.in_delay_slot && m.cpu.delay_target == target
+        assert m.cpu.cycles == 2u64 && m.cpu.pr == start + 6u32 && s.cpu.pc == m.cpu.pc
+        update(mut s, mut m, Msg.QuickSave)
+        assert m.cpu.pc == start + 4u32 && m.cpu.in_delay_slot
+        update(mut s, mut m, Msg.StepFrame)
+        assert m.cpu.pc == target && !m.cpu.in_delay_slot && m.cpu.cycles == 3u64
+        assert s.selected == index_of(s, "crt_init") && s.debugger.hit == .Some(target)
+        update(mut s, mut m, Msg.Breakpoint(target))
+        assert !s.debugger.points.contains(target)
+        update(mut s, mut m, Msg.ClearBreakpoints)
+        update(mut s, mut m, Msg.StepFrame)
+        assert s.debugger.points.is_empty() && s.frame == 1u64 && s.fault.is_none()
+        let expected = m.cpu.clone()
+        update(mut s, mut m, Msg.Reset)
+        update(mut s, mut m, Msg.StepFrame)
+        assert m.cpu == expected && s.frame == 1u64 && s.debugger.hit.is_none()
+        update(mut s, mut m, Msg.QuickLoad)
+        assert !m.cpu.in_delay_slot && m.cpu.pc == start + 2u32
+        update(mut s, mut m, Msg.StepFrame)
+        assert m.cpu == expected
+    }
+}
+
+test "workbench breakpoint re-arms on a loop back to the same PC" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        let pc = m.cpu.pc
+        m.ram.write_ram_u16(pc, 0xAFFEu16)?
+        m.ram.write_ram_u16(pc + 2u32, 0x7001u16)?
+        update(mut s, mut m, Msg.Breakpoint(pc))
+        update(mut s, mut m, Msg.StepFrame)
+        assert s.debugger.hit == .Some(pc) && m.cpu.cycles == 0u64
+        update(mut s, mut m, Msg.StepFrame)
+        assert s.debugger.hit == .Some(pc) && m.cpu.cycles == 2u64 && m.cpu.r[0] == 1u32
+        update(mut s, mut m, Msg.TogglePlay)
+        update(mut s, mut m, Msg.Tick)
+        assert !s.playing && m.cpu.pc == pc && m.cpu.r[0] == 2u32
+    }
+}
+
+test "workbench Hex clamps RAM, rejects wrapping edits and restores overlapping little endian patches" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        update(mut s, mut m, Msg.Hex(.Open))
+        assert s.memory.active && s.memory.top == 0x10000u32
+        update(mut s, mut m, Msg.Hex(.Address("0xFFFFFFFF")))
+        update(mut s, mut m, Msg.Hex(.Go))
+        assert s.memory.selected == bc_core.RAM_MASK && s.memory.top.to_u64() + s.memory.bytes.len() == bc_core.RAM_SIZE
+        update(mut s, mut m, Msg.Hex(.Scroll(std.i64.MAX)))
+        assert s.memory.top.to_u64() + s.memory.bytes.len() == bc_core.RAM_SIZE
+        update(mut s, mut m, Msg.Hex(.Scroll(std.i64.MIN)))
+        assert s.memory.top == 0u32
+        for bad in ["", "0x", "800000000", "Z", "-1"] { assert parse_hex(bad).is_none() }
+        assert ram_patch("8CFFFFFF", "FFFF", 2u32).is_none() && ram_patch("FFFFFD", "0", 4u32).is_none()
+        assert ram_patch("0", "100", 1u32).is_none() && ram_patch("0", "1FFFF", 2u32).is_none()
+        let before = m.ram.read_ram_u32(0x10000u32)?
+        for (addr, width, value) in [("0C010000", 4u32, "0x12345678"), ("8c010001", 2u32, "AABB"), ("AC010002", 1u32, "CC")] {
+            update(mut s, mut m, Msg.Hex(.Address(addr.clone())))
+            update(mut s, mut m, Msg.Hex(.Width(width)))
+            update(mut s, mut m, Msg.Hex(.Value(value.clone())))
+            update(mut s, mut m, Msg.Hex(.Patch))
+        }
+        assert m.ram.read_ram_u32(0x10000u32)? == 0x12CC_BB78u32
+        assert s.memory.bytes[2] == 0xCCu8 && s.memory.changed[2]
+        update(mut s, mut m, Msg.Hex(.Save))
+        let path = "saves/bloodcast_demo.patches.txt"
+        assert std.sys.Fs.read_text(path)? == "8C010000 4 12345678\n8C010001 2 AABB\n8C010002 1 CC\n"
+        update(mut s, mut m, Msg.Hex(.Undo))
+        assert m.ram.read_ram_u32(0x10000u32)? == 0x12AA_BB78u32
+        update(mut s, mut m, Msg.Hex(.Revert))
+        assert m.ram.read_ram_u32(0x10000u32)? == before && s.memory.patches.is_empty()
+        update(mut s, mut m, Msg.Hex(.Load))
+        assert m.ram.read_ram_u32(0x10000u32)? == 0x12CC_BB78u32 && s.memory.patches.len() == 3u64
+        update(mut s, mut m, Msg.Hex(.Revert))
+        std.sys.write_text(path, "8C010000 1 FF\n8CFFFFFF 4 BAD\n")?
+        update(mut s, mut m, Msg.Hex(.Load))
+        assert s.memory.patches.is_empty() && m.ram.read_ram_u32(0x10000u32)? == before
+        assert parse_options(["--hex", "--break", "8c010000"])?.memory
+    }
+}
+
+test "workbench UI routes xrefs, history, breakpoint gutter, rename and Hex through the window" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let rig = Rig { state: StudioState.demo(mut m, 1240.0f32, 760.0f32)? }
+        let w = ui.Window.open(1240.0f32, 760.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+        defer w.close()
+        let scene = focused_scene(rig, mut w, 1240.0f32, 760.0f32)
+        defer scene.close()
+        let code = node(["root", "page", "body", "workbench", "columns", "code"])
+        let rows = code.child("listing").child("rows")
+        let links = rows.index(0u64).child("links")
+        let selected = rig.state.selected
+        let cmd = ui.Mods { cmd: true }
+        let walk = ui.Mods { cmd: true, opt: true }
+        click(mut scene, mut w, mut rig, mut m, links.index(0u64).child("jump"))
+        assert rig.state.selected == index_of(rig.state, "_start")
+        send(mut scene, mut w, mut rig, mut m, .Key { key: .Left, mods: walk })
+        assert rig.state.selected == selected
+        send(mut scene, mut w, mut rig, mut m, .Key { key: .Right, mods: walk })
+        assert rig.state.selected == index_of(rig.state, "_start")
+        click(mut scene, mut w, mut rig, mut m, code.child("head").child("←"))
+        assert rig.state.selected == selected
+        click(mut scene, mut w, mut rig, mut m, links.index(1u64).child("jump"))
+        assert rig.state.selected == index_of(rig.state, "ta_vertex")
+        click(mut scene, mut w, mut rig, mut m, code.child("head").child("←"))
+        click(mut scene, mut w, mut rig, mut m, rows.index(2u64).child("gutter"))
+        assert rig.state.debugger.points.contains(0x8C01_02B8u32)
+        send(mut scene, mut w, mut rig, mut m, .Key { key: .Char { ch: 98u32 }, mods: cmd })
+        assert rig.state.debugger.points.is_empty()
+        click(mut scene, mut w, mut rig, mut m, code.child("symbol").child("rename"))
+        assert rig.state.renaming == .Some("render_swirl")
+        assert scene.focused() == code.child("symbol").child("name")
+        send(mut scene, mut w, mut rig, mut m, .Key { key: .Char { ch: 97u32 }, mods: cmd })
+        send(mut scene, mut w, mut rig, mut m, .Commit { text: "spiral" })
+        assert rig.state.renaming == .Some("spiral")
+        send(mut scene, mut w, mut rig, mut m, .Key { key: .Enter })
+        assert rig.state.renaming.is_none() && index_of(rig.state, "spiral") == selected
+        send(mut scene, mut w, mut rig, mut m, .Key { key: .Char { ch: 114u32 }, mods: ui.Mods { cmd: true, shift: true } })
+        assert rig.state.renaming == .Some("spiral")
+        send(mut scene, mut w, mut rig, mut m, .Key { key: .Escape })
+        assert rig.state.renaming.is_none()
+        send(mut scene, mut w, mut rig, mut m, .Key { key: .Char { ch: 51u32 }, mods: cmd })
+        assert rig.state.memory.active
+        click(mut scene, mut w, mut rig, mut m, code.child("dump").index(1u64).child("5"))
+        assert rig.state.memory.addr == "8C010005"
+        assert scene.focused() == code.child("patch").child("value")
+        send(mut scene, mut w, mut rig, mut m, .Commit { text: "FA" })
+        send(mut scene, mut w, mut rig, mut m, .Key { key: .Enter })
+        assert m.ram.read_ram_u8(0x10005u32) == 0xFAu8 && rig.state.buttons == 0xFFFFu16
+        click(mut scene, mut w, mut rig, mut m, code.child("edits").child("undo"))
+        assert m.ram.read_ram_u8(0x10005u32) == 0u8
+        click(mut scene, mut w, mut rig, mut m, code.child("head").child("switcher").child("view").child("PVR2"))
+        assert !rig.state.memory.active && rig.state.debug.active
+    }
+}
+
+test "workbench frame boundary breakpoints preserve playback, live RAM updates and slot reset semantics" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        let entry = m.cpu.pc
+        update(mut s, mut m, Msg.Hex(.Open))
+        update(mut s, mut m, Msg.Hex(.Jump(0x8C03_00A0u32)))
+        update(mut s, mut m, Msg.StepFrame)
+        assert s.memory.active && s.memory.bytes[0] == 1u8 && s.memory.changed[0]
+        let first = m.cpu.clone()
+        update(mut s, mut m, Msg.StepFrame)
+        let second = m.cpu.clone()
+        update(mut s, mut m, Msg.Reset)
+        update(mut s, mut m, Msg.Breakpoint(first.pc))
+        update(mut s, mut m, Msg.SetSpeed(4u8))
+        update(mut s, mut m, Msg.TogglePlay)
+        update(mut s, mut m, Msg.Tick)
+        assert m.cpu == first && s.frame == 1u64 && !s.playing && !s.memory.active
+        assert s.debugger.hit == .Some(first.pc)
+        update(mut s, mut m, Msg.ClearBreakpoints)
+        update(mut s, mut m, Msg.StepFrame)
+        assert m.cpu == second && s.frame == 2u64
+        update(mut s, mut m, Msg.Reset)
+        update(mut s, mut m, Msg.Breakpoint(entry + 4u32))
+        update(mut s, mut m, Msg.StepFrame)
+        assert m.cpu.in_delay_slot && s.debugger.branch.is_some()
+        update(mut s, mut m, Msg.ClearBreakpoints)
+        update(mut s, mut m, Msg.StepFrame)
+        assert m.cpu == first && s.frame == 1u64 && s.debugger.branch.is_none()
+        update(mut s, mut m, Msg.Hex(.Open))
+        update(mut s, mut m, Msg.Hex(.Value("FF")))
+        update(mut s, mut m, Msg.Hex(.Patch))
+        assert s.memory.patches.len() == 1u64
+        update(mut s, mut m, Msg.Reset)
+        assert s.memory.patches.is_empty() && s.memory.bytes[0] == 0u8
+    }
+}
+
+test "workbench clicking a branch PC toggles only its breakpoint and clicking the operand jumps" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let rig = Rig { state: session(mut m)? }
+        update(mut rig.state, mut m, Msg.Select(0u64))
+        let row = 3u64
+        let pc = rig.state.listing.rows[row].pc
+        assert rig.state.listing.rows[row].link.is_some()
+        rig.state.code_scroll = rig.state.code_tops.tops[row]
+        let w = ui.Window.open(1440.0f32, 900.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+        defer w.close()
+        let scene = focused_scene(rig, mut w, 1440.0f32, 900.0f32)
+        defer scene.close()
+        let branch = node(["root", "page", "body", "workbench", "columns", "code", "listing", "rows"]).index(row)
+        click(mut scene, mut w, mut rig, mut m, branch.child("gutter"))
+        assert rig.state.selected == 0u64 && rig.state.debugger.points.contains(pc)
+        click(mut scene, mut w, mut rig, mut m, branch)
+        assert rig.state.selected == index_of(rig.state, "crt_init")
     }
 }

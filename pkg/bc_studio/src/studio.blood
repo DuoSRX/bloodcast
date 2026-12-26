@@ -22,6 +22,13 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: StudioState) {
     v.key(.Enter, COMMAND, Msg.TogglePlay)
     v.key(.Char { ch: 46u32 }, COMMAND, Msg.StepFrame)
     v.key(.Char { ch: 100u32 }, COMMAND, Msg.ToggleDebug)
+    v.key(.Char { ch: 51u32 }, COMMAND, Msg.Hex(.Toggle))
+    v.key(.Left, ui.Mods { cmd: true, opt: true }, Msg.Navigate(false))
+    v.key(.Right, ui.Mods { cmd: true, opt: true }, Msg.Navigate(true))
+    if !s.theater && !s.debug.active && !s.memory.active && s.selected < s.program.graph.functions.len() {
+        v.key(.Char { ch: 114u32 }, ui.Mods { cmd: true, shift: true }, Msg.Rename)
+        v.key(.Char { ch: 98u32 }, COMMAND, Msg.Breakpoint(s.debugger.focus))
+    }
     v.key(.Char { ch: 103u32 }, COMMAND, Msg.Relift)
     v.key(.Char { ch: 101u32 }, COMMAND, Msg.Export(.Native))
     v.key(.Char { ch: 111u32 }, COMMAND, Msg.Browse)
@@ -61,6 +68,7 @@ priv fn status_bar(mut v: ui.View<Msg>, s: StudioState) {
         let (rgb, text) = if s.fault is .Some(reason) { (AMBER, reason.clone()) }
             else if s.rewind.held() { (RUBY, "Rewinding") }
             else if s.playing { (CRIMSON, "Running") }
+            else if s.debugger.hit is .Some(pc) { (RUBY, "Breakpoint hit at ${address(pc)}") }
             else { (STEEL, "Paused") }
         v.row("state", ui.Box { w: .Hug, h: .Hug, gap: 7.0f32, align: .Center }) { mut v =>
             let dot = v.style(ui.Style { bg: .Some(ink(rgb)), radius: 3.5f32 })
@@ -69,7 +77,7 @@ priv fn status_bar(mut v: ui.View<Msg>, s: StudioState) {
         }
         write(mut v, "frame", "Frame ${grouped(s.frame)}", MUTED, sans(PT_SMALL))
         // A fault needs the room for its reason in the narrowest window.
-        if s.fault is .None { write(mut v, "mapped", "${grouped(s.program.mapped_bytes)} bytes mapped", MUTED, sans(PT_SMALL)) }
+        if s.fault is .None && s.debugger.hit.is_none() { write(mut v, "mapped", "${grouped(s.program.mapped_bytes)} bytes mapped", MUTED, sans(PT_SMALL)) }
         if s.gamepad_count > 0u32 {
             write(mut v, "pad", "Pad: ${plural(s.gamepad_count.to_u64(), "controller", "controllers")}", STEEL_LIGHT, sans(PT_SMALL, ui.FACE_MEDIUM))
         }
@@ -79,7 +87,7 @@ priv fn status_bar(mut v: ui.View<Msg>, s: StudioState) {
         hint(mut v, "mute", "⌘ M", if s.muted { "unmute" } else { "mute" })
         hint(mut v, "save", "⌘ S", "save state")
         hint(mut v, "load", "⌘ L", "load state")
-        if s.fault is .None { hint(mut v, "debug", "⌘ D", if s.debug.active { "code" } else { "PVR2" }) }
+        if s.fault is .None && s.debugger.hit.is_none() { hint(mut v, "debug", "⌘ D", if s.debug.active { "code" } else { "PVR2" }) }
         hint(mut v, "walk", "⌘ ↑ ↓", "change function")
         hint(mut v, "open", "⌘ O", "open")
     }
@@ -116,6 +124,13 @@ pub fn studio_view(mut v: ui.View<Msg>, s: StudioState) {
         else if s.notice is .Some(notice) { toast(mut v, notice, s.theater) }
     }
     // ui delivers raw key-up only to the focused node. The root covers the
-    // background. Clickable controls opt in too, except the two text fields.
+    // background. Clickable controls opt in too, except text fields.
     studio_control(mut v)
+}
+
+fn focus_editor(msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if !(msg is .Rename | .Hex(.Pick(_))) { return }
+    let code = ui.key("root").child("page").child("body").child("workbench").child("columns").child("code")
+    if msg is .Rename { cmds.focus(code.child("symbol").child("name")) }
+    else { cmds.focus(code.child("patch").child("value")) }
 }

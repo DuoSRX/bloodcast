@@ -39,27 +39,36 @@ pub struct CodeRow {
     pub asm_tokens: Vec<Token> = []
     pub note: str = ""
     pub link: Option<u32> = .None
+    relations: u64 = 0u64
     pub lines: Vec<CodeLine> = []
+}
+
+@derive(Eq)
+pub struct Reference {
+    pub pc: u32
+    pub name: str
 }
 
 pub struct Listing {
     pub rows: Vec<CodeRow> = []
     pub instructions: u64 = 0u64
     pub source_lines: u64 = 0u64
-    pub callers: Vec<str> = []
-    pub callees: Vec<str> = []
+    pub callers: Vec<Reference> = []
+    pub callees: Vec<Reference> = []
 }
 
 pub fn hex(value: u32, digits: u64 = 8u64) -> str { std.text.fmt_hex_u64_upper(value.to_u64(), digits) }
 pub fn address(value: u32) -> str { "0x${hex(value)}" }
 
 priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
-priv fn is_word(b: u8) -> bool { is_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
+fn is_word(b: u8) -> bool { is_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
 
-/// Value of eight hex digits, as the emitter writes instruction addresses.
-priv fn parse_hex8(digits: str) -> Option<u32> {
+// Address fields, symbol files and emitter anchors use the same syntax.
+fn parse_hex(digits: str) -> Option<u32> {
+    let begin = if digits.starts_with("0x") || digits.starts_with("0X") { 2u64 } else { 0u64 }
+    if digits.len() == begin || digits.len() > begin + 8u64 { return .None }
     let value = 0u32
-    for i in 0u64..8u64 {
+    for i in begin..digits.len() {
         let b = digits.byte(i)
         let nibble = if is_digit(b) { b - '0' }
             else if b >= 'A' && b <= 'F' { b - 'A' + 10u8 }
@@ -148,7 +157,7 @@ priv fn anchor(line: str) -> Option<u32> {
     if line.len() < BODY_INDENT + 12u64 || line.byte(BODY_INDENT) != '/' || line.byte(BODY_INDENT + 11u64) != ':' {
         return .None
     }
-    parse_hex8(line[BODY_INDENT + 3u64..BODY_INDENT + 11u64])
+    parse_hex(line[BODY_INDENT + 3u64..BODY_INDENT + 11u64])
 }
 
 @overflow(wrap)
@@ -156,7 +165,7 @@ priv fn annotate(mut row: CodeRow, inst: bc_sh4.Inst, program: Program, ram: bc_
     match inst {
         .Bsr { disp } | .Bra { disp } | .Bt { disp } | .Bf { disp } | .BtS { disp } | .BfS { disp } => {
             let target = bc_sh4.branch_target(row.pc, disp)
-            if program.names.lookup(target) is .Some(name) {
+            if program.symbol_at(target) is .Some(name) {
                 row.note = name
                 row.link = .Some(target)
             }
@@ -165,13 +174,13 @@ priv fn annotate(mut row: CodeRow, inst: bc_sh4.Inst, program: Program, ram: bc_
             let at = ((row.pc + 4u32) & 0xFFFF_FFFCu32) + disp
             if !(bc_core.classify_addr(at) is .MainRam { .. }) { return }
             let value = ram.read_ram_u32(at) ?? { return }
-            if program.names.lookup(value) is .Some(name) {
+            if program.symbol_at(value) is .Some(name) {
                 row.note = name
                 if program.function_at(value) is .Some(_) { row.link = .Some(value) }
             } else { row.note = "= ${hex(value)}" }
         }
         .Mova { disp } => {
-            row.note = program.names.lookup(((row.pc + 4u32) & 0xFFFF_FFFCu32) + disp) ?? ""
+            row.note = program.symbol_at(((row.pc + 4u32) & 0xFFFF_FFFCu32) + disp) ?? ""
         }
         _ => {}
     }
@@ -189,10 +198,12 @@ pub fn build_listing(program: Program, index: u64, ram: bc_core.GuestRam) -> Lis
     listing.rows.push(CodeRow { kind: .Frame, pc: func.entry_pc })
     for i in 0u64..program.graph.functions.len() {
         let other: view bc_core.FunctionIr = program.graph.functions[i]
-        if i != index && other.calls.contains(func.entry_pc) { listing.callers.push(other.name.clone()) }
+        if i != index && other.calls.contains(func.entry_pc) { listing.callers.push(Reference { pc: other.entry_pc, name: program.display_name(other) }) }
     }
-    for target in func.calls { listing.callees.push(program.names.lookup(target) ?? hex(target)) }
+    for target in func.calls { listing.callees.push(Reference { pc: target, name: program.symbol_at(target) ?? hex(target) }) }
     let source = bc_lift.emit_function(func, ram, 0u32)
+    listing.rows[0].relations = listing.callers.len() + listing.callees.len()
+    if program.symbols.lookup(func.entry_pc) is .Some(name) { source = "// symbol: $name\n$source" }
     let number = 0u64
     let block = 0u64
     for line in source.lines() {
@@ -246,6 +257,6 @@ pub fn CodeRow.points(row: CodeRow, bookkeeping: bool, cols: u64) -> f32 {
         }
     }
     let minimum = if row.kind == RowKind.Instruction && row.note.len() > 0u64 { 2u64 } else { 1u64 }
-    let lines = std.num.max(count, minimum).to_f32() * CODE_LINE
+    let lines = std.num.max(count, std.num.max(row.relations, minimum)).to_f32() * CODE_LINE
     if row.kind == RowKind.Block { lines + BLOCK_PAD * 2.0f32 } else { lines }
 }

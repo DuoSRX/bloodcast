@@ -1,0 +1,109 @@
+namespace bc_studio
+
+struct Debugger {
+    points: std.Set<u32> = std.Set.new<u32>()
+    focus: u32 = 0u32
+    hit: Option<u32> = .None
+    branch: Option<bc_core.CpuState> = .None
+    remaining: u64 = 0u64
+}
+
+fn Debugger.clear(mut d: Debugger) {
+    d.points.clear()
+    d.hit = .None
+}
+
+fn Debugger.toggle(mut d: Debugger, pc: u32) {
+    d.focus = pc
+    if !d.points.insert(pc) {
+        let _ = d.points.remove(pc)
+        if d.hit == .Some(pc) { d.hit = .None }
+    }
+}
+
+// The interpreter retires a delayed branch and slot atomically. When a
+// slot is watched, expose the intermediate register state without running
+// the slot. Keep the unretired branch for the interpreter to resume so
+// device clocks, exceptions and interrupts still see one retirement.
+@overflow(wrap)
+priv fn Debugger.preview_slot(mut d: Debugger, mut cpu: bc_core.CpuState, ram: bc_core.GuestRam) -> bool {
+    let pc = cpu.pc
+    if !d.points.contains(pc + 2u32) { return false }
+    let addr = pc
+    if ram.mmu.enabled() {
+        let mmu = ram.mmu.clone()
+        addr = mmu.translate(pc, 2u32, .Fetch, cpu.md_flag()) ?? return false
+    }
+    if !bc_core.is_main_ram(addr) { return false }
+    let raw = ram.read_ram_u16(addr) ?? return false
+    let inst = bc_sh4.decode(raw, cpu.fpscr)
+    let target = match inst {
+        .Bra { disp } | .Bsr { disp } => bc_sh4.branch_target(pc, disp)
+        .BtS { disp } if cpu.t_flag() => bc_sh4.branch_target(pc, disp)
+        .BfS { disp } if !cpu.t_flag() => bc_sh4.branch_target(pc, disp)
+        .Braf { m } | .Bsrf { m } => pc + 4u32 + cpu.r[m.to_u64()]
+        .Jmp { m } | .Jsr { m } => cpu.r[m.to_u64()]
+        .Rts => cpu.pr
+        .Rte if cpu.md_flag() => cpu.spc
+        _ => return false
+    }
+    d.branch = .Some(cpu.clone())
+    if inst is .Bsr { .. } | .Bsrf { .. } | .Jsr { .. } { cpu.pr = pc + 4u32 }
+    if inst is .Rte { cpu.set_sr(cpu.ssr) }
+    cpu.pc = pc + 2u32
+    cpu.cycles = cpu.cycles + 1u64
+    cpu.in_delay_slot = true
+    cpu.delay_target = target
+    true
+}
+
+// Resume only the stopped instruction. A loop back to it is a fresh hit.
+fn Debugger.run(mut d: Debugger, mut m: bc_runtime.DreamcastMachine, budget: u64, disc: bool)
+    -> bc_core.StepExit needs { std.sys.Fs } fails { bc_core.GuestTrap }
+{
+    let from_slot = d.branch.is_some()
+    let resume = d.hit.take() == .Some(m.cpu.pc)
+    if d.branch.take() is .Some(cpu) {
+        m.cpu = move cpu
+        resume = true
+    }
+    let limit = if d.remaining == 0u64 { budget } else { std.num.min(d.remaining, budget) }
+    d.remaining = 0u64
+    if d.points.is_empty() { return m.step_disc_frame(limit, disc)? }
+    step_until(mut m, limit, disc, { mut cpu, ram, remaining =>
+        if (!resume && d.points.contains(cpu.pc)) || (!from_slot && d.preview_slot(mut cpu, ram)) {
+            d.hit = .Some(cpu.pc)
+            d.remaining = remaining
+            return true
+        }
+        from_slot = false
+        resume = false
+        false
+    })?
+}
+
+fn StudioState.break_at(mut s: StudioState, m: bc_runtime.DreamcastMachine, pc: u32) {
+    s.playing = false
+    s.measured_fps = 0u64
+    s.cut_sound()
+    s.notice = .None
+    if s.program.function_at(pc) is .Some(index) {
+        s.jump(index, m)
+        for i in 0u64..s.listing.rows.len() {
+            if s.listing.rows[i].kind == RowKind.Instruction && s.listing.rows[i].pc == pc {
+                let height = Layout.of(s.width, s.height).code_list_h
+                // A single lifted instruction can exceed the viewport.
+                s.code_scroll = std.f32.min(s.code_tops.tops[i], s.code_tops.reveal(i, 0.0f32, height))
+                break
+            }
+        }
+    } else { s.show_code(m) }
+    s.debugger.hit = .Some(pc)
+    s.debugger.focus = pc
+}
+
+fn Debugger.swap_preview(mut d: Debugger, mut cpu: bc_core.CpuState) {
+    let .Some(branch) = d.branch.take() else { return }
+    std.mem.swap(mut branch, mut cpu)
+    d.branch = .Some(move branch)
+}

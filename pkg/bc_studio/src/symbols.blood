@@ -1,0 +1,83 @@
+namespace bc_studio
+
+// Keep the recovered names intact. The overlay also retains names for code
+// that has not been unpacked yet, or disappeared during a live re-lift.
+fn Program.display_name(p: Program, func: bc_core.FunctionIr) -> str {
+    p.symbols.lookup(func.entry_pc) ?? func.name.clone()
+}
+
+fn Program.symbol_at(p: Program, pc: u32) -> Option<str> {
+    if p.symbols.lookup(pc) is .Some(name) { return .Some(move name) }
+    p.names.lookup(pc)
+}
+
+fn valid_symbol(name: str) -> bool {
+    if name.is_empty() || name.len() > 32u64 { return false }
+    for i in 0u64..name.len() {
+        if !is_word(name.byte(i)) { return false }
+    }
+    true
+}
+
+fn Program.symbol_file(p: Program) -> str { save_path(p.image.name, "symbols.txt") }
+
+fn symbol_text(symbols: std.Map<u32, str>) -> str {
+    let out = std.text.Builder.new()
+    let addresses = symbols.keys()
+    addresses.sort()
+    for pc in addresses {
+        if symbols.lookup(pc) is .Some(name) { out.push_line("${hex(pc)} $name") }
+    }
+    out.finish()
+}
+
+fn Program.load_symbols(mut p: Program) needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_text(p.symbol_file()) ?? return
+    let taken = std.Set.new<str>()
+    for func in p.graph.functions { let _ = taken.insert(func.name.clone()) }
+    for line in data.lines() {
+        let pair = std.text.split_whitespace(line)
+        if pair.len() != 2u64 || !valid_symbol(pair[1]) { continue }
+        let .Some(pc) = parse_hex(pair[0]) else { continue }
+        if pc & 1u32 != 0u32 || p.symbols.contains(pc) || !taken.insert(pair[1].clone()) { continue }
+        p.symbols.insert(pc, pair[1].clone())
+    }
+}
+
+fn StudioState.begin_rename(mut s: StudioState, m: bc_runtime.DreamcastMachine) {
+    if s.selected >= s.program.graph.functions.len() { return }
+    s.show_code(m)
+    s.release_pad()
+    s.renaming = .Some(s.program.display_name(s.program.graph.functions[s.selected]))
+}
+
+fn StudioState.commit_rename(mut s: StudioState, m: bc_runtime.DreamcastMachine) needs { std.sys.Fs } {
+    let .Some(name) = s.renaming else { return }
+    let func: view bc_core.FunctionIr = s.program.graph.functions[s.selected]
+    let pc = func.entry_pc
+    let symbols = s.program.symbols.clone()
+    let _ = symbols.remove(pc)
+    if !name.is_empty() && name != func.name {
+        if !valid_symbol(name) {
+            s.notify(.Failure, "Use up to 32 ASCII letters, digits or underscores")
+            return
+        }
+        if s.program.index_of(name) is .Some(i) && i != s.selected || symbols.values().contains(name) {
+            s.notify(.Failure, "Another function already uses that name")
+            return
+        }
+        symbols.insert(pc, name.clone())
+    }
+    let path = s.program.symbol_file()
+    try {
+        std.sys.Fs.make_dir_all("saves")?
+        std.sys.Fs.write_atomic(path, symbol_text(symbols))?
+    } catch { std.sys.IoError { .. } => {
+        s.notify(.Failure, "Could not write $path")
+        return
+    } }
+    s.program.symbols = move symbols
+    s.filter_functions()
+    s.select(s.selected, m)
+    s.notice = .None
+}

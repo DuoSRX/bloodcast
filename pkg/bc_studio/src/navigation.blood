@@ -1,0 +1,41 @@
+namespace bc_studio
+
+// PCs survive graph re-indexing. Skip destinations that are no longer
+// recoverable when walking the history after a trace.
+struct Navigation {
+    back: std.VecDeque<u32> = std.VecDeque.new<u32>()
+    forward: std.VecDeque<u32> = std.VecDeque.new<u32>()
+}
+
+fn StudioState.show_code(mut s: StudioState, m: bc_runtime.DreamcastMachine) {
+    s.set_debug(m, false)
+    s.memory.active = false
+    s.theater = false
+    s.renaming = .None
+}
+
+fn StudioState.jump(mut s: StudioState, index: u64, m: bc_runtime.DreamcastMachine) {
+    if index >= s.program.graph.functions.len() { return }
+    s.show_code(m)
+    if index != s.selected && s.selected < s.program.graph.functions.len() {
+        if s.nav.back.len() == 64u64 { let _ = s.nav.back.pop_front() }
+        s.nav.back.push_back(s.program.graph.functions[s.selected].entry_pc)
+        s.nav.forward = std.VecDeque.new<u32>()
+    }
+    s.select(index, m)
+}
+
+fn StudioState.navigate(mut s: StudioState, forward: bool, m: bc_runtime.DreamcastMachine) {
+    if s.selected >= s.program.graph.functions.len() { return }
+    let current = s.program.graph.functions[s.selected].entry_pc
+    loop {
+        let next = if forward { s.nav.forward.pop_back() } else { s.nav.back.pop_back() }
+        let .Some(pc) = next else { return }
+        let .Some(i) = s.program.entries.lookup(pc) else { continue }
+        if i == s.selected { continue }
+        if forward { s.nav.back.push_back(current) } else { s.nav.forward.push_back(current) }
+        s.show_code(m)
+        s.select(i, m)
+        return
+    }
+}

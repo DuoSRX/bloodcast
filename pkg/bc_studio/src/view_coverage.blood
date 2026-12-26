@@ -43,7 +43,7 @@ priv fn telemetry(s: StudioState, compact: bool) -> str {
 priv fn readout(s: StudioState, addr: u32) -> str {
     for span in s.program.graph.coverage.spans {
         if addr >= span.start_addr && addr < span.end_addr {
-            let owner = if s.program.function_at(addr) is .Some(index) { "  ·  ${s.program.graph.functions[index].name}" } else { "" }
+            let owner = if s.program.function_at(addr) is .Some(index) { "  ·  ${s.program.display_name(s.program.graph.functions[index])}" } else { "" }
             return "${address(addr)}  ·  ${coverage_label(span.kind)}$owner"
         }
     }

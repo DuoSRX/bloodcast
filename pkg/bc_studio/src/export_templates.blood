@@ -450,12 +450,18 @@ priv fn run(guest: [u8], interpret: bool) -> u32 needs { Page } {
     let Option.Some(binary) = guest_image(guest) else { return 1u32 }
     let m = bc_runtime.DreamcastMachine.new()
     defer m.release()
-    m.load_binary(binary) catch { _ => return 1u32 }
+    let .Ok(_) = try m.load_binary(binary) else {
+        Page.log("Could not load the guest image")
+        return 1u32
+    }
     let pixels: Vec<u8> = []
     let shown = 0u64
     let size = bc_runtime.frame_size(m.enhancements)
     while true {
-        let alive = run_frame(mut m, interpret) catch { _ => return 2u32 }
+        let .Ok(alive) = try run_frame(mut m, interpret) else {
+            Page.log("Guest fault at ${m.cpu.pc}")
+            return 2u32
+        }
         let serial = m.scif_output()
         if serial.len() < shown { shown = 0u64 }
         if serial.len() > shown { Page.log(serial[shown..]) }

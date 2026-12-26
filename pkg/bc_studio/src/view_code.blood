@@ -65,24 +65,43 @@ priv fn paint_source(mut v: ui.View<Msg>, row: CodeRow, m: CodeMetrics, guards: 
     }
 }
 
-priv fn paint_names(mut v: ui.View<Msg>, label: str, names: Vec<str>, y: f32, limit: u64) -> f32 {
-    if names.len() == 0u64 { return y }
-    paint(mut v, label, 12.0f32, y, PC_W, CODE_LINE, MUTED, sans(PT_SMALL))
-    let shown = if names.len() > limit { limit - 1u64 } else { names.len() }
-    for i in 0u64..shown {
-        paint(mut v, names[i], 12.0f32 + PC_W, y + i.to_f32() * CODE_LINE, 170.0f32, CODE_LINE, TEXT, sans(PT_SMALL))
+// Keep all references reachable in the same virtual scroll as the code,
+// even on functions with thousands of callers.
+priv fn relations(mut v: ui.View<Msg>, s: StudioState, m: CodeMetrics) {
+    let callers = s.listing.callers.len()
+    let total = callers + s.listing.callees.len()
+    let offset = s.code_tops.clamp(s.code_scroll, m.list_h)
+    let first = (offset / CODE_LINE).to_u64()
+    let end = std.num.min(total, first + (m.list_h / CODE_LINE).to_u64() + 2u64)
+    let link = v.style(ui.Style {
+        font: mono(PT_SMALL), color: .Some(ink(0xFB_7A8Eu32)), hover_color: .Some(ink(TEXT)),
+        hover_bg: .Some(ink(ARTERIAL)), radius: 4.0f32, pad: control_pad(CODE_LINE, PT_SMALL, 4.0f32)
+    })
+    v.col("links", ui.Box { w: fixed(m.source_x), pad: ui.Insets { top: first.to_f32() * CODE_LINE } }) { mut v =>
+        for i in first..end {
+            let item = if i < callers { s.listing.callers[i].clone() } else { s.listing.callees[i - callers].clone() }
+            v.row_ix(i, ui.Box { h: fixed(CODE_LINE), pad: ui.Insets { left: 12.0f32 }, align: .Center }) { mut v =>
+                let title = if i == callers { "Calls" } else if i == 0u64 { "Called by" } else { "" }
+                v.text_box("label", title, fixed(PC_W - 4.0f32), .Hug, v.style(text_style(MUTED, sans(PT_SMALL))))
+                let name = fit_label(mut v, item.name, m.source_x - PC_W - 20.0f32, mono(PT_SMALL))
+                v.button_box("jump", name, .Fill, .Fill, link, Msg.GoTo(item.pc))
+                v.describe(0u8, "Go to ${item.name} at ${address(item.pc)}")
+                scroll_control(mut v, s.code_tops, s.code_scroll, m.list_h, { to => Msg.ScrollCode(to) })
+            }
+        }
     }
-    if shown < names.len() {
-        paint(mut v, "and ${names.len() - shown} more", 12.0f32 + PC_W, y + shown.to_f32() * CODE_LINE, 200.0f32, CODE_LINE, MUTED, sans(PT_SMALL))
-        return y + (shown + 1u64).to_f32() * CODE_LINE
-    }
-    y + shown.to_f32() * CODE_LINE
 }
 
-// Fills the space beside the emitted signature with who calls whom.
-priv fn paint_relations(mut v: ui.View<Msg>, listing: Listing) {
-    let below = paint_names(mut v, "Called by", listing.callers, 0.0f32, 3u64)
-    let _ = paint_names(mut v, "Calls", listing.callees, below, 4u64)
+priv fn breakpoint_gutter(mut v: ui.View<Msg>, s: StudioState, pc: u32, m: CodeMetrics, live: bool) {
+    let armed = s.debugger.points.contains(pc)
+    let style = v.style(ui.Style { hover_bg: .Some(ink(ARTERIAL)), radius: 3.0f32 })
+    v.stack("gutter", ui.Box { style, w: fixed(PC_W + 8.0f32), h: fixed(CODE_LINE) }) { mut v =>
+        v.on_click(Msg.Breakpoint(pc))
+        v.describe(0u8, "Toggle breakpoint at ${address(pc)}")
+        if armed { paint_fill(mut v, 3.0f32, 4.5f32, 8.0f32, 8.0f32, ink(RUBY), 4.0f32) }
+        paint(mut v, hex(pc), 14.0f32, 0.0f32, PC_W, CODE_LINE, if live { TEXT } else if armed { RUBY } else { FAINT }, mono(PT_CODE))
+    }
+    scroll_control(mut v, s.code_tops, s.code_scroll, m.list_h, { to => Msg.ScrollCode(to) })
 }
 
 priv fn code_row(mut v: ui.View<Msg>, s: StudioState, row: CodeRow, index: u64, m: CodeMetrics) {
@@ -93,12 +112,8 @@ priv fn code_row(mut v: ui.View<Msg>, s: StudioState, row: CodeRow, index: u64, 
         else { ui.Style { hover_bg: .Some(ink(0x14_141Cu32)) } })
     let pad = if block { BLOCK_PAD } else { 0.0f32 }
     v.stack_ix(index, ui.Box { style, w: fixed(m.row_w), h: fixed(row.points(s.show_guards, m.source_cols)) }) { mut v =>
-        if row.kind == RowKind.Frame {
-            if index == 0u64 { paint_relations(mut v, s.listing) }
-        } else {
-            paint(mut v, hex(row.pc), 12.0f32, pad, PC_W, CODE_LINE, if live { 0xFF_FFFFu32 } else if block { 0xF2_B8C2u32 } else { FAINT }, mono(PT_CODE))
-        }
         if block {
+            paint(mut v, hex(row.pc), 12.0f32, pad, PC_W, CODE_LINE, 0xF2_B8C2u32, mono(PT_CODE))
             paint_fill(mut v, 0.0f32, 0.0f32, 2.0f32, CODE_LINE + pad * 2.0f32, ink(CRIMSON))
             paint(mut v, row.note, 12.0f32 + PC_W, pad, 160.0f32, CODE_LINE, MUTED, sans(PT_SMALL, ui.FACE_MEDIUM))
         }
@@ -111,11 +126,15 @@ priv fn code_row(mut v: ui.View<Msg>, s: StudioState, row: CodeRow, index: u64, 
                 let used = x + row.asm_text.len().to_f32() * m.advance + 9.0f32
                 let below = used + row.note.len().to_f32() * m.advance > m.source_x
                 let left = if below { x } else { used }
-                paint(mut v, row.note, left, if below { CODE_LINE } else { pad }, m.source_x - left + 2.0f32,
+                let note = fit_label(mut v, row.note, m.source_x - left, mono(PT_CODE))
+                paint(mut v, note, left, if below { CODE_LINE } else { pad }, m.source_x - left + 2.0f32,
                     CODE_LINE, if row.link is .Some(_) { 0xFB_7A8Eu32 } else { FAINT }, mono(PT_CODE))
             }
         }
+        // Paint on the parent before declaring the interactive children.
         paint_source(mut v, row, m, s.show_guards, pad)
+        if index == 0u64 { relations(mut v, s, m) }
+        if row.kind == RowKind.Instruction { breakpoint_gutter(mut v, s, row.pc, m, live) }
     }
     if row.link is .Some(target) {
         v.on_click(Msg.GoTo(target))
@@ -123,22 +142,63 @@ priv fn code_row(mut v: ui.View<Msg>, s: StudioState, row: CodeRow, index: u64, 
     }
 }
 
-priv fn code_head(mut v: ui.View<Msg>, s: StudioState, func: bc_core.FunctionIr, roomy: bool) {
-    v.row("head", ui.Box { h: fixed(CODE_HEAD_H), gap: 8.0f32, align: .Center, pad: ui.Insets { left: 14.0f32, right: 9.0f32 } }) { mut v =>
-        mode_switch(mut v, false)
-        write(mut v, "name", func.name, TEXT, sans(14.0f32, ui.FACE_SEMIBOLD))
-        if roomy || !(func.has_unresolved || func.has_indirect_jump) {
-            write(mut v, "entry", address(func.entry_pc), MUTED, mono(PT_CODE))
-        }
-        if func.has_indirect_jump && (roomy || !func.has_unresolved) { chip(mut v, "switch", "Jump table", AMBER) }
-        if func.has_unresolved { chip(mut v, "open", if roomy { "Unresolved call" } else { "Unresolved" }, RUBY) }
+priv fn history_button(mut v: ui.View<Msg>, arrow: str, forward: bool, enabled: bool) {
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(15.0f32, ui.FACE_MEDIUM, .Center),
+        color: .Some(ink(if enabled { TEXT } else { 0x5F_5E70u32 })),
+        pad: control_pad(SEGMENT_H, 15.0f32), ..button_style(.Quiet)
+    })
+    v.button_box(arrow, arrow, fixed(30.0f32), fixed(SEGMENT_H), style, Msg.Navigate(forward))
+    v.describe(0u8, if forward { "Forward" } else { "Back" })
+    studio_control(mut v)
+}
+
+priv fn code_head(mut v: ui.View<Msg>, s: StudioState, func: bc_core.FunctionIr, width: f32) {
+    let inset = ui.Insets.xy(11.0f32, 0.0f32)
+    v.row("head", ui.Box { h: fixed(CODE_HEAD_H), gap: 6.0f32, align: .Center, pad: inset }) { mut v =>
+        mode_switch(mut v, s)
+        vertical_rule(mut v, "divider", 18.0f32)
+        history_button(mut v, "←", false, !s.nav.back.is_empty())
+        history_button(mut v, "→", true, !s.nav.forward.is_empty())
         gap(mut v, "space")
-        if roomy && !func.has_indirect_jump && !func.has_unresolved { write(mut v, "size", "${plural(s.listing.instructions, "instruction", "instructions")}  →  ${plural(s.listing.source_lines, "line", "lines")}", MUTED, sans(PT_SMALL)) }
-        v.row("mode", ui.Box { w: fixed(132.0f32), h: .Hug }) { mut v =>
+        if !s.debugger.points.is_empty() {
+            small_button(mut v, "clear", "Clear BPs (${s.debugger.points.len()})", 100.0f32, Msg.ClearBreakpoints, .Tinted)
+        }
+        v.row("mode", ui.Box { w: fixed(119.0f32), h: .Hug }) { mut v =>
             segmented(mut v, "guards", { mut v =>
                 segment(mut v, "Compact", !s.show_guards, Msg.ToggleGuards)
                 segment(mut v, "Full", s.show_guards, Msg.ToggleGuards)
             })
+        }
+    }
+    v.row("symbol", ui.Box { h: fixed(SYMBOL_H), pad: ui.Insets { left: 13.0f32, right: 11.0f32, bottom: 6.0f32 }, align: .Center, gap: 9.0f32 }) { mut v =>
+        // Keep the field mounted. Focus requests target the displayed tree
+        // and must resolve even before the edit controls have appeared.
+        let font = sans(14.0f32, ui.FACE_SEMIBOLD)
+        let name = s.program.display_name(func)
+        let editing = s.renaming.is_some()
+        let draft = s.renaming ?? name.clone()
+        let style = v.style(if editing { field_style(mono(PT_BODY), PT_BODY, draft.is_empty()) }
+            else { ui.Style { pad: control_pad(FIELD_H, 14.0f32), caret_ink: .Some(ink(RUBY)), ..text_style(TEXT, font) } })
+        let size = if editing { ui.Sizing.Fill } else { fixed(std.f32.min(v.measure_text(name, font) + 4.0f32, width - 330.0f32)) }
+        v.field("name", "Empty restores original", draft, ui.FieldSpec { w: size, h: fixed(FIELD_H), style }, { move text => Msg.EditName(move text) })
+        v.on_key(.Enter, ui.Mods {}, Msg.CommitName)
+        v.on_key(.Escape, ui.Mods {}, Msg.CancelName)
+        if editing {
+            small_button(mut v, "commit", "Save", 58.0f32, Msg.CommitName, .Primary)
+            small_button(mut v, "cancel", "Cancel", 66.0f32, Msg.CancelName)
+            return
+        }
+        write(mut v, "entry", address(func.entry_pc), MUTED, mono(PT_CODE))
+        small_button(mut v, "rename", "Rename", 70.0f32, Msg.Rename)
+        gap(mut v, "space")
+        if func.has_unresolved { chip(mut v, "open", "Unresolved", RUBY) }
+        else if func.has_indirect_jump { chip(mut v, "switch", "Jump table", AMBER) }
+        else {
+            let stats = "${grouped(s.listing.instructions)} instructions  ·  ${grouped(s.listing.source_lines)} lines"
+            if v.measure_text(stats, sans(PT_SMALL)) + v.measure_text(name, font) + 220.0f32 < width {
+                write(mut v, "size", stats, MUTED, sans(PT_SMALL))
+            }
         }
     }
 }
@@ -157,16 +217,17 @@ pub fn code_card(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
     let width = at.code_w - 2.0f32
     let card = v.style(panel_style())
     v.col("code", ui.Box { style: card, w: fixed(at.code_w), h: .Fill }) { mut v =>
+        if s.memory.active { hex_inspector(mut v, s, at); return }
         if s.debug.active { pvr_inspector(mut v, s, at); return }
         if s.selected >= s.program.graph.functions.len() {
-            v.row("head", ui.Box { h: fixed(CODE_HEAD_H), align: .Center, pad: ui.Insets.xy(12.0f32, 0.0f32) }) { mut v => mode_switch(mut v, false) }
+            v.row("head", ui.Box { h: fixed(CODE_HEAD_H), align: .Center, pad: ui.Insets.xy(12.0f32, 0.0f32) }) { mut v => mode_switch(mut v, s) }
             v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0f32 }) { mut v =>
                 write(mut v, "title", "No code recovered", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
                 write(mut v, "hint", "The entry point is outside every executable segment.", MUTED, sans(PT_BODY))
             }
             return
         }
-        code_head(mut v, s, s.program.graph.functions[s.selected], width >= 700.0f32)
+        code_head(mut v, s, s.program.graph.functions[s.selected], width)
         let advance = v.measure_text("0000000000000000", mono(PT_CODE)) / 16.0f32
         let m = at.code_metrics(advance)
         horizontal_rule(mut v, "rule")

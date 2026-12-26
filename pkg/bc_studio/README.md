@@ -10,6 +10,8 @@ blood build bc_studio.main --release -o /tmp/bc_studio
 /tmp/bc_studio path/to/game.gdi         # or a .chd, .elf or raw 1ST_READ.BIN
 /tmp/bc_studio game.chd --frames 300 --pvr
 /tmp/bc_studio game.chd --frames 300 --relift --headless-render lifted.png
+/tmp/bc_studio --hex --headless-render ram.png
+/tmp/bc_studio --break 8C0102B8         # pause on the demo's render_swirl
 /tmp/bc_studio --theater               # start with the full-window player
 /tmp/bc_studio --headless-render studio.png --widescreen --wireframe
 /tmp/bc_studio --export native          # writes exports/<name>-native
@@ -37,13 +39,17 @@ blood build bc_studio.main --release -o /tmp/bc_studio
 | ⌘ L or F9 | Load from the selected slot |
 | ⌘ M | Mute or unmute. Minimize moves to ⇧ ⌘ M |
 | ⌘ ↑, ⌘ ↓ | Previous or next function |
+| ⇧ ⌘ R | Rename the selected function |
+| ⌥ ⌘ ←, ⌥ ⌘ → | Go back or forward in Code |
+| ⌘ B | Toggle a breakpoint at the selected entry or focused instruction |
+| ⌘ 3 | Switch between Code and Hex |
 | ⌘ G | Trace and re-lift from current RAM |
 | ⌘ D | Switch between Code and the PVR2 inspector |
 | ⌘ O | Open a file |
 | ⌘ E | Export the native project |
 
-The keyboard controls port A everywhere except the path and function filter
-fields. Return or Escape leaves a field. Arrows or I/J/K/L move both the D-pad and analog stick. Return presses
+The keyboard controls port A except while a text field has focus. Escape
+leaves a field. Arrows or I/J/K/L move both the D-pad and analog stick. Return presses
 Start, Z/X/A/S press A/B/X/Y, and Q/E hold the left and right triggers.
 
 Choose the controller icon beside **Expand** or press ⌘ K to pause and edit
@@ -71,6 +77,56 @@ still. Theater shows a 1× preview in the bottom bar at window widths of
 
 Reset and opening another game clear the LCD. Quickload and rewind restore
 the captured LCD picture while keeping your current memory card saves.
+
+## Working with lifted functions
+
+In **Code**, click a name under **Called by** or **Calls** to open that
+function. Branch targets and function pointers also link to their code.
+Use **←** and **→** to revisit up to 64 jumps, including selections in the
+function list and stops at breakpoints. Opening another guest clears the
+history.
+
+Choose **Rename** or press ⇧ ⌘ R, then type a unique name of up to 32 ASCII
+letters, digits or underscores. Return saves the name, Escape cancels and
+saving an empty field restores the ELF symbol or generated name. Names
+appear in the function filter, cross-references and lifted source. Studio
+atomically saves them to `saves/<game>.symbols.txt`, one `hex_pc name` pair
+per line. They reload on open and survive **Trace & Re-lift**. The
+`--function` option accepts either the original or the custom name.
+
+Click an instruction address to toggle its crimson breakpoint dot. ⌘ B
+targets the last address clicked or hit in the current function, starting
+at its entry. You can also pass `--break <hex_pc>` more than once. On a
+hit Studio pauses before the instruction, reveals its row and reports
+its PC in the status bar. Play or Step Frame resumes past it once. A
+loop can stop there again. A quicksave at a delay slot captures the
+preceding branch so the interpreter can replay the transfer and slot
+together. **Clear BPs** removes every breakpoint. Watching instructions
+slows playback. With no breakpoints Studio uses the normal frame runner.
+
+## Viewing and patching RAM
+
+Choose **Hex**, press ⌘ 3 or launch with `--hex`. The inspector follows
+live memory during playback. Pause to hold the bytes still. Enter a hex
+address in **Addr** and press Return or **Go**, or jump to **PC**, **SP**,
+**PR** or **0x8C010000**. The low 24 bits select an offset in the 16 MiB
+main RAM, so `0C010000`, `8C010000` and `AC010000` show the same bytes.
+Scroll in 16-byte rows or use the page arrows. Amber marks changes since
+the last refresh and pink marks patched bytes.
+
+Select a byte or type its address, choose **u8**, **u16** or **u32**, enter
+a hexadecimal **Value** and press **Patch** or Return. Writes are
+little-endian and may be unaligned. A value that exceeds the selected
+width or a write crossing the end of RAM is rejected in full. **Undo**
+restores the most recent edit. **Revert All** restores overlapping edits
+in reverse order. Reset, quickload, rewind and opening a new guest clear
+the undo history when they replace RAM.
+
+**Save** stores the edits in `saves/<game>.patches.txt` as hexadecimal
+address, width in bytes and hexadecimal value. **Load** validates the
+whole file before applying it to current RAM, recording fresh undo data.
+Patches are applied only on request. To inspect changes to executable
+code, run **Trace & Re-lift** after patching.
 
 ## Inspecting a live guest
 
@@ -208,6 +264,10 @@ with a fresh VMU.
 An export is a separate workspace. It holds the guest image, the lifted functions
 and copies of the five toolkit packages, so run the export from inside a Bloodcast
 checkout. Run `sh build.sh` in the exported directory.
+
+Both targets include `symbols.txt` and place a `// symbol: <name>` comment
+above each renamed function in the generated sources. The generated
+`fn_<hex_pc>` identifiers stay stable for dispatch and calls.
 
 On macOS a native build produces a terminal executable and a double-clickable
 `.app` with the player and guest resources. Both accept the display, speed, audio,
