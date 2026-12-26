@@ -182,24 +182,3 @@ priv fn playback_shortcuts(mut v: ui.View<Msg>, wide: bool, crt: bool, aniso: u3
     v.key(.F { n: 9u8 }, ui.Mods {}, Msg.QuickLoad)
     v.key(.Char { ch: 109u32 }, cmd, Msg.ToggleMute)
 }
-
-/// Run to a presentation, the cycle budget or a debugger stop. A one-cycle
-/// machine budget reaches MMU and BIOS paths that bypass custom dispatch.
-/// The predicate runs before retirement and receives the unspent budget.
-fn step_until(mut m: bc_runtime.DreamcastMachine, budget: u64, disc: bool,
-    stop: |mut bc_core.CpuState, bc_core.GuestRam, u64| -> bool)
-    -> bc_core.StepExit needs { std.sys.Fs } fails { bc_core.GuestTrap }
-{
-    let start = m.cpu.cycles
-    let presented = false
-    let exit = bc_core.StepExit.Continue
-    while m.cpu.cycles.wrapping_sub(start) < budget {
-        let remaining = budget - m.cpu.cycles.wrapping_sub(start)
-        if stop(mut m.cpu, m.ram, remaining) { break }
-        exit = m.step_disc_frame(1u64, disc)?
-        presented = presented || m.presented
-        if exit is .Halt | .Trap { .. } || (presented && !disc) { break }
-    }
-    m.presented = presented
-    exit
-}

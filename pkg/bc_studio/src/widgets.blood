@@ -107,9 +107,14 @@ pub fn plural(count: u64, one: str, many: str) -> str {
 
 // Measured truncation keeps long ELF names out of adjacent controls.
 fn fit_label(mut v: ui.View<Msg>, text: str, available: f32, font: ui.Font) -> str {
-    if v.measure_text(text, font) <= available { return text.clone() }
-    let end = text.floor_char_boundary(std.num.min(text.len(), 80u64))
-    let room = available - v.measure_text("…", font)
+    let whole = v.measure_text(text, font)
+    if whole <= available { return text.clone() }
+    let room = std.f32.max(available - v.measure_text("…", font), 0.0f32)
+    // An unseen width is only an estimate until the next layout pass, and
+    // passes are few. Start near the answer and ask for its neighbours at once.
+    let near = (text.len().to_f32() * room / whole).to_u64()
+    let end = text.floor_char_boundary(std.num.min(text.len(), near + 4u64))
+    for at in near.saturating_sub(4u64)..end { let _ = v.measure_text(text[..text.floor_char_boundary(at)], font) }
     while end > 0u64 && v.measure_text(text[..end], font) > room {
         end = text.floor_char_boundary(end - 1u64)
     }

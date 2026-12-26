@@ -2815,3 +2815,356 @@ test "workbench clicking a branch PC toggles only its breakpoint and clicking th
         assert rig.state.selected == index_of(rig.state, "crt_init")
     }
 }
+
+// SLEEP / BRA back to it / ADD #1,R11 in the slot. The VBlank handler
+// acknowledges the interrupt through R8 and R9 and returns.
+priv fn sleeper(mut m: bc_runtime.DreamcastMachine) fails { bc_core.GuestTrap } {
+    let pc = m.cpu.pc
+    for (at, op) in [(pc, 0x001Bu16), (pc + 2u32, 0xAFFDu16), (pc + 4u32, 0x7B01u16),
+        (0x600u32, 0x2892u16), (0x602u32, 0x002Bu16), (0x604u32, 0x0009u16)] { m.ram.write_ram_u16(at, op)? }
+    m.cpu.vbr = 0x8C00_0000u32
+    m.cpu.set_sr(bc_core.SR_MD)
+    m.cpu.r[8] = 0xA05F_6900u32
+    m.cpu.r[9] = 8u32
+    provide { bc_runtime.Bus.Live(m.rt) } { bc_core.Bus.write32(0x005F_6930u32, 8u32)? }
+}
+
+test "a breakpoint after SLEEP waits for the wake-up and keeps the guest's exact timing" {
+    provide { std.sys.MemFs } {
+        for offset in [2u32, 4u32] {
+            let m = bc_runtime.DreamcastMachine.new()
+            defer m.release()
+            let s = session(mut m)?
+            sleeper(mut m)?
+            let stop = m.cpu.pc + offset
+            update(mut s, mut m, Msg.Breakpoint(stop))
+            for woken in 0u32..3u32 {
+                for _ in 0u64..4u64 {
+                    update(mut s, mut m, Msg.StepFrame)
+                    if s.debugger.hit.is_some() { break }
+                }
+                // Awake again, with one trip round the loop per interrupt.
+                assert s.debugger.hit == .Some(stop) && m.cpu.pc == stop
+                assert m.cpu.r[11] == woken && m.cpu.cycles > 1000000u64 * (woken + 1u32).to_u64()
+            }
+        }
+        // An armed breakpoint that is never reached must not move the clock.
+        let ends: Vec<bc_core.CpuState> = []
+        for armed in [false, true] {
+            let m = bc_runtime.DreamcastMachine.new()
+            defer m.release()
+            let s = session(mut m)?
+            sleeper(mut m)?
+            if armed { update(mut s, mut m, Msg.Breakpoint(0x8CF0_0000u32)) }
+            for _ in 0u64..5u64 { update(mut s, mut m, Msg.StepFrame) }
+            assert s.frame == 5u64 && s.fault.is_none()
+            ends.push(m.cpu.clone())
+        }
+        assert ends[0] == ends[1] && ends[0].r[11] > 3u32
+    }
+}
+
+test "arming a breakpoint while the guest already sleeps never stops it on every cycle" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        sleeper(mut m)?
+        let stop = m.cpu.pc + 2u32
+        let _ = m.step_disc_frame(10000u64)?
+        assert m.cpu.pc == stop && m.cpu.r[11] == 0u32
+        update(mut s, mut m, Msg.Breakpoint(stop))
+        update(mut s, mut m, Msg.StepFrame)
+        let before = m.cpu.cycles
+        update(mut s, mut m, Msg.StepFrame)
+        assert m.cpu.cycles - before > 1000000u64
+    }
+}
+
+test "RAM edits on the widescreen projection undo to the game's own values" {
+    provide { std.sys.MemFs } {
+        // The trailing word gives this executable Sonic Adventure's CRC.
+        let code: Vec<u8> = [0xFEu8, 0xAFu8, 9u8, 0u8]
+        code.push_u32_le(0xE2AA_D92Bu32)
+        let track = data_track(code, 45000u32)
+        track.copy_from_str(64u64, "MK-51000  V1.005", 0u64, 16u64)
+        std.sys.write_text("/wide.gdi", "1\n1 45000 4 2048 wide.iso 0\n")?
+        std.sys.Fs.write("/wide.iso", track)?
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        s.open(mut m, "/wide.gdi")
+        assert !m.widescreen_patch_name().is_empty()
+        let (a, b) = (0x88F5E8u32, 0x88F61Cu32)
+        m.ram.write_ram_u32(a, 0x4420_0000u32)?
+        m.ram.write_ram_u32(b, 0x3F80_0000u32)?
+        update(mut s, mut m, Msg.SetWidescreen(true))
+        assert s.widescreen_patch_active && m.ram.read_ram_u32(a)? == 0x43F0_0000u32
+        update(mut s, mut m, Msg.Hex(.Open))
+        update(mut s, mut m, Msg.Hex(.Address("8C88F5E8")))
+        update(mut s, mut m, Msg.Hex(.Width(4u32)))
+        update(mut s, mut m, Msg.Hex(.Value("12345678")))
+        update(mut s, mut m, Msg.Hex(.Patch))
+        update(mut s, mut m, Msg.StepFrame)
+        assert m.ram.read_ram_u32(a)? == 0x1234_5678u32 && m.ram.read_ram_u32(b)? == 0x3F80_0000u32
+        assert !s.widescreen_patch_active
+        // Undo makes the signature whole, so both words go wide together.
+        update(mut s, mut m, Msg.Hex(.Undo))
+        assert s.widescreen_patch_active && m.widescreen_patch_active()
+        assert m.ram.read_ram_u32(a)? == 0x43F0_0000u32 && m.ram.read_ram_u32(b)? == 0x3FAA_AAABu32
+        // Leaving 16:9 between the edit and its undo must not bring it back.
+        update(mut s, mut m, Msg.Hex(.Patch))
+        update(mut s, mut m, Msg.SetWidescreen(false))
+        update(mut s, mut m, Msg.Hex(.Revert))
+        assert m.ram.read_ram_u32(a)? == 0x4420_0000u32 && m.ram.read_ram_u32(b)? == 0x3F80_0000u32
+        // An unrelated edit leaves the projection wide.
+        update(mut s, mut m, Msg.SetWidescreen(true))
+        update(mut s, mut m, Msg.Hex(.Address("8C020000")))
+        update(mut s, mut m, Msg.Hex(.Patch))
+        assert s.widescreen_patch_active && m.ram.read_ram_u32(b)? == 0x3FAA_AAABu32
+    }
+}
+
+test "hostile symbol files keep their good lines and are never overwritten blind" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        std.sys.Fs.write("/Guest.elf", demo_elf())?
+        let path = "saves/guest.symbols.txt"
+        std.sys.Fs.make_dir_all("saves")?
+        let text = "8C010000 boot\n8C01004C \"},fn\n8C01004C a;b\n8C01004C x//y\n8C0102B8 fn_8c0103a8\n8C0102B8 scif_putc\nFFFFFFFFF huge\n\n\n   \n8C0103A8 return\n"
+        let bytes = std.slice.to_vec<u8>(text)
+        // One damaged byte must not cost the user every other name.
+        bytes.push_bytes([0x38u8, 0xFFu8, 0xFEu8, 10u8])
+        std.sys.Fs.write(path, bytes)?
+        s.open(mut m, "/Guest.elf")
+        assert symbol_text(s.program.symbols) == "8C010000 boot\n8C0103A8 return\n"
+        // A keyword only ever lands in a comment.
+        let source = annotate_symbols(bc_lift.emit_compact(s.program.graph, "x.lifted", true), s.program.symbols)
+        assert source.contains("// symbol: return\n") && !source.contains("fn return")
+        // Names generated for another address would make --function ambiguous.
+        update(mut s, mut m, Msg.Select(index_of(s, "render_swirl")))
+        update(mut s, mut m, Msg.Rename)
+        update(mut s, mut m, Msg.EditName("fn_8c900000"))
+        update(mut s, mut m, Msg.CommitName)
+        assert s.renaming.is_some() && s.program.symbols.len() == 2u64
+        let huge = std.Vec.filled<u8>(1048577u64, 'A')
+        std.sys.Fs.write(path, huge)?
+        s.open(mut m, "/Guest.elf")
+        assert s.program.symbols.is_empty()
+        update(mut s, mut m, Msg.Rename)
+        update(mut s, mut m, Msg.EditName("mine"))
+        update(mut s, mut m, Msg.CommitName)
+        assert s.renaming.is_some() && s.notice is .Some(n) && n.tone == NoticeTone.Failure
+        assert std.sys.Fs.read(path)?.len() == huge.len()
+        // The next guest starts clean.
+        std.sys.Fs.write("/Other.elf", demo_elf())?
+        s.open(mut m, "/Other.elf")
+        update(mut s, mut m, Msg.Rename)
+        update(mut s, mut m, Msg.EditName("mine"))
+        update(mut s, mut m, Msg.CommitName)
+        assert s.renaming.is_none() && std.sys.Fs.read_text("saves/other.symbols.txt")? == "8C010000 mine\n"
+    }
+}
+
+test "hostile patch files are bounded and saving a loaded file never grows it" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        std.sys.Fs.make_dir_all("saves")?
+        let path = "saves/bloodcast_demo.patches.txt"
+        let before = std.slice.to_vec(m.ram.data[..])
+        for bad in ["8C010000", "8C010000 3 0", "8C010000 0 0", "8C010000 4294967296 0", "8C010000 1 100", "8C010000 2 10000",
+            "8CFFFFFF 2 0", "FFFFFFFF 4 0", "8CFFFFFD 4 0", "8C010000 1 é", "8C010000 -1 0", "8C010000 1 FF junk", "0x 1 0", "8C010000 1 0x"] {
+            std.sys.write_text(path, "8C020000 4 DEADBEEF\n$bad\n")?
+            update(mut s, mut m, Msg.Hex(.Load))
+            assert s.memory.patches.is_empty() && std.bytes.eq(m.ram.data, before)
+            assert s.notice is .Some(n) && n.tone == NoticeTone.Failure
+        }
+        // The last byte, the last odd half and an odd word are all in range.
+        std.sys.write_text(path, "8CFFFFFF 1 11\n0CFFFFFE 2 2233\nACFFFFFB 4 44556677\nFFFFFFFF 1 AA\n00000000 4 1\n")?
+        update(mut s, mut m, Msg.Hex(.Load))
+        assert s.memory.patches.len() == 5u64 && m.ram.read_ram_u8(0xFF_FFFFu32) == 0xAAu8 && m.ram.read_ram_u8(0xFF_FFFEu32) == 0x44u8
+        update(mut s, mut m, Msg.Hex(.Save))
+        let saved = std.sys.Fs.read_text(path)?
+        let after = std.slice.to_vec(m.ram.data[..])
+        for _ in 0u64..3u64 {
+            update(mut s, mut m, Msg.Hex(.Load))
+            update(mut s, mut m, Msg.Hex(.Save))
+            assert std.sys.Fs.read_text(path)? == saved && std.bytes.eq(m.ram.data, after)
+        }
+        update(mut s, mut m, Msg.Hex(.Revert))
+        assert std.bytes.eq(m.ram.data, before)
+        let line = "8C010000 1 00\n"
+        let many = std.text.Builder.new()
+        for _ in 0u64..80000u64 { many.push_str(line) }
+        std.sys.write_text(path, many.finish())?
+        update(mut s, mut m, Msg.Hex(.Load))
+        assert s.memory.patches.is_empty() && s.notice is .Some(big) && big.tone == NoticeTone.Failure
+    }
+}
+
+test "rename and Hex fields keep every game key, Return and Backspace from the pad" {
+    provide { std.sys.MemFs, ui.WindowHost, std.tasks.PoolTasks } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let rig = Rig { state: session(mut m)? }
+        rig.state.playing = true
+        rig.state.tick_guest(mut m, 17u64)
+        assert rig.state.rewind.history.len() == 1u64
+        let w = ui.Window.open(1440.0f32, 900.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+        defer w.close()
+        let scene = focused_scene(rig, mut w, 1440.0f32, 900.0f32)
+        defer scene.close()
+        let code = node(["root", "page", "body", "workbench", "columns", "code"])
+        let name = code.child("symbol").child("name")
+        for field in [name, code.child("jump").child("addr"), code.child("patch").child("value")] {
+            if field == name { click(mut scene, mut w, mut rig, mut m, code.child("symbol").child("rename")) }
+            else {
+                update(mut rig.state, mut m, Msg.Hex(.Open))
+                send(mut scene, mut w, mut rig, mut m, .Move { x: 0.0f32, y: 0.0f32 })
+                click(mut scene, mut w, mut rig, mut m, field)
+            }
+            assert scene.focused() == field
+            let word = "zxasqeijkl"
+            for i in 0u64..word.len() {
+                host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_TEXT, word.byte(i).to_i32())
+                assert rig.state.buttons == 0xFFFFu16 && rig.state.l_trigger == 0u8 && rig.state.r_trigger == 0u8
+                host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY_UP, word.byte(i).to_i32())
+            }
+            let shown = if field == name { rig.state.renaming ?? "" } else { "${rig.state.memory.addr}${rig.state.memory.value}" }
+            for i in 0u64..word.len() { assert shown.contains(word[i..i + 1u64]) }
+            for mods in [0u32, 1u32, 0u32, 0u32] {
+                host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, ui.engine.HOST_KEY_BACKSPACE, mods)
+                host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY_UP, ui.engine.HOST_KEY_BACKSPACE, mods)
+                assert !rig.state.rewind.held() && rig.state.frame == 17u64
+            }
+            host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER)
+            assert rig.state.buttons == 0xFFFFu16
+            host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY_UP, ui.engine.HOST_KEY_ENTER)
+            host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, 27i32)
+            assert scene.focused() == ui.key("root") && rig.state.buttons == 0xFFFFu16
+        }
+    }
+}
+
+test "history, breakpoints, names and patches never cross into another guest" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        std.sys.Fs.write("/A.elf", demo_elf())?
+        std.sys.Fs.write("/tiny.bin", [0x0Bu8, 0u8, 9u8, 0u8])?
+        s.open(mut m, "/A.elf")
+        let slot = m.cpu.pc + 4u32
+        update(mut s, mut m, Msg.Select(19u64))
+        update(mut s, mut m, Msg.Rename)
+        update(mut s, mut m, Msg.EditName("last"))
+        update(mut s, mut m, Msg.CommitName)
+        update(mut s, mut m, Msg.Select(3u64))
+        update(mut s, mut m, Msg.Hex(.Value("77")))
+        update(mut s, mut m, Msg.Hex(.Address("8C010100")))
+        update(mut s, mut m, Msg.Hex(.Patch))
+        update(mut s, mut m, Msg.Breakpoint(slot))
+        update(mut s, mut m, Msg.StepFrame)
+        assert m.cpu.in_delay_slot && s.debugger.branch.is_some()
+        s.open(mut m, "/tiny.bin")
+        assert s.program.graph.functions.len() == 1u64 && s.selected == 0u64 && s.program.symbols.is_empty()
+        assert s.debugger.points.is_empty() && s.debugger.branch.is_none() && s.debugger.hit.is_none() && s.debugger.remaining == 0u64
+        assert s.memory.patches.is_empty() && s.nav.back.is_empty() && s.nav.forward.is_empty()
+        for forward in [false, true] { update(mut s, mut m, Msg.Navigate(forward)) }
+        for i in [1u64, 19u64, std.u64.MAX] { update(mut s, mut m, Msg.Select(i)) }
+        update(mut s, mut m, Msg.CommitName)
+        assert s.selected == 0u64 && m.ram.read_ram_u8(0x10100u32) == 0u8
+        s.open(mut m, "/A.elf")
+        assert s.program.index_of("last") == .Some(19u64)
+        // Destinations a re-lift no longer finds are skipped, not misread.
+        update(mut s, mut m, Msg.Select(4u64))
+        let origin = s.program.graph.functions[4].entry_pc
+        s.nav.back.push_back(0x8CFF_FFFEu32)
+        s.nav.back.push_back(0u32)
+        update(mut s, mut m, Msg.Select(5u64))
+        update(mut s, mut m, Msg.Relift)
+        update(mut s, mut m, Msg.Select(s.program.entries.lookup(origin) ?? 0u64))
+        for _ in 0u64..70u64 {
+            update(mut s, mut m, Msg.Navigate(false))
+            assert s.selected < s.program.graph.functions.len()
+        }
+        for _ in 0u64..70u64 {
+            update(mut s, mut m, Msg.Navigate(true))
+            assert s.listing.rows[0].pc == s.program.graph.functions[s.selected].entry_pc
+        }
+    }
+}
+
+test "a long function name is shortened in the title and typing recovers it whole" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let rig = Rig { state: StudioState.demo(mut m, 1240.0f32, 760.0f32)? }
+        let long = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"
+        rig.state.program.symbols.insert(rig.state.program.graph.functions[rig.state.selected].entry_pc, long.clone())
+        let w = ui.Window.open(1240.0f32, 760.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+        defer w.close()
+        let scene = focused_scene(rig, mut w, 1240.0f32, 760.0f32)
+        defer scene.close()
+        let head = node(["root", "page", "body", "workbench", "columns", "code", "symbol"])
+        let Option.Some(title) = scene.rect_of(head.child("name")) else { assert false; return }
+        let Option.Some(entry) = scene.rect_of(head.child("entry")) else { assert false; return }
+        let Option.Some(button) = scene.rect_of(head.child("rename")) else { assert false; return }
+        let Option.Some(row) = scene.rect_of(head) else { assert false; return }
+        assert title.x + title.w <= entry.x && entry.x + entry.w <= button.x && button.x + button.w <= row.x + row.w
+        click(mut scene, mut w, mut rig, mut m, head.child("name"))
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_TEXT, 122i32)
+        assert rig.state.renaming == .Some(long)
+    }
+}
+
+test "stopping in slots, branch targets and vectors replays every frame bit for bit, even behind the MMU" {
+    provide { std.sys.MemFs } {
+        for mapped in [false, true] {
+            let states: Vec<Vec<u8>> = []
+            for armed in [false, true] {
+                let m = bc_runtime.DreamcastMachine.new()
+                defer m.release()
+                let s = session(mut m)?
+                let points: Vec<u32> = []
+                if mapped {
+                    // Run the sleep loop from virtual page 0x0040_0000.
+                    sleeper(mut m)?
+                    m.ram.mmu.pteh = 0x0040_0000u32
+                    m.ram.mmu.ptel = 0x0C01_0000u32 | 0x17Cu32
+                    m.ram.mmu.ldtlb()
+                    m.ram.mmu.mmucr = 1u32
+                    m.cpu.pc = 0x0040_0000u32
+                    for i in 0u32..3u32 { points.append_copy([0x0040_0000u32 + i * 2u32, 0x8C00_0600u32 + i * 2u32]) }
+                } else {
+                    // Every row of the entry function, so both halves of each
+                    // branch, plus a callee entered through its slot.
+                    for row in build_listing(s.program, index_of(s, "_start"), m.ram).rows {
+                        if row.kind == RowKind.Instruction && !points.contains(row.pc) { points.push(row.pc) }
+                    }
+                    points.push(s.program.graph.functions[index_of(s, "crt_init")].entry_pc)
+                }
+                if armed { for pc in points { update(mut s, mut m, Msg.Breakpoint(pc)) } }
+                let stops = 0u64
+                let slots = 0u64
+                while s.frame < 4u64 && stops < 2000u64 {
+                    let cycles = m.cpu.cycles
+                    update(mut s, mut m, Msg.StepFrame)
+                    assert s.fault.is_none()
+                    if s.debugger.hit is .Some(pc) {
+                        assert m.cpu.pc == pc && (m.cpu.cycles > cycles || stops == 0u64)
+                        stops = stops + 1u64
+                        if m.cpu.in_delay_slot { slots = slots + 1u64 }
+                    }
+                }
+                assert s.frame == 4u64 && (stops >= 20u64) == armed && (slots >= 6u64) == armed
+                states.push(m.save_state())
+            }
+            assert std.bytes.eq(states[0], states[1])
+        }
+    }
+}

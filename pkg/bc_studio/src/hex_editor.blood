@@ -17,6 +17,10 @@ pub enum HexAction {
     Load
 }
 
+// Far beyond hand editing, and small enough to undo and draw at once.
+priv const PATCH_LIMIT: u64 = 32768u64
+priv const PATCH_FILE_LIMIT: u64 = 1048576u64
+
 @derive(Copy, Eq)
 struct RamPatch {
     offset: u32
@@ -69,9 +73,20 @@ fn HexEditor.undo(mut h: HexEditor, mut ram: bc_core.GuestRam, all: bool) {
     }
 }
 
+// Leave out edits that later ones cover completely. The result in RAM is
+// the same, and loading and saving a file repeatedly does not grow it.
 fn HexEditor.serialize(h: HexEditor) -> str {
+    let covered = std.Set.new<u32>()
+    let kept: Vec<RamPatch> = []
+    for back in 1u64..=h.patches.len() {
+        let p = h.patches[h.patches.len() - back]
+        let visible = false
+        for i in 0u32..p.width { if covered.insert(p.offset + i) { visible = true } }
+        if visible { kept.push(p) }
+    }
+    kept.reverse()
     let out = std.text.Builder.new()
-    for p in h.patches {
+    for p in kept {
         out.push_line("${hex(ram_address(p.offset))} ${p.width} ${hex(p.value, p.width.to_u64() * 2u64)}")
     }
     out.finish()
@@ -85,6 +100,7 @@ fn read_patches(text: str) -> Option<Vec<RamPatch>> {
         if fields.len() != 3u64 { return .None }
         let width = std.num.parse_u32(fields[1]) ?? return .None
         let .Some(p) = ram_patch(fields[0], fields[2], width) else { return .None }
+        if patches.len() == PATCH_LIMIT { return .None }
         patches.push(p)
     }
     .Some(move patches)
@@ -116,6 +132,26 @@ fn HexEditor.select(mut h: HexEditor, addr: u32, jump: bool) {
         h.top = h.selected & 0xFFFF_FFF0u32
         h.bytes.clear()
     }
+}
+
+// Widescreen keeps its own words in RAM. Take them out around an edit, so
+// undo data holds the game's values and the projection is patched whole or
+// not at all afterwards.
+priv fn StudioState.edit_ram(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, edit: |mut HexEditor, mut bc_core.GuestRam| -> ()) {
+    let latched = m.video_revision() == s.viewport.source
+    let wide = m.enhancements.widescreen_16_9
+    m.set_widescreen(false)
+    edit(mut s.memory, mut m.ram)
+    m.set_widescreen(wide)
+    // The picture on screen keeps the projection it was drawn with.
+    if latched { s.viewport.source = m.video_revision() }
+    s.widescreen_patch_active = m.widescreen_patch_active()
+}
+
+priv fn read_patch_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) ?? return .None
+    if stat.len > PATCH_FILE_LIMIT { return .None }
+    .Some(std.sys.Fs.read_text(path) ?? return .None)
 }
 
 fn StudioState.hex_action(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move action: HexAction) needs { std.sys.Fs } {
@@ -153,10 +189,13 @@ fn StudioState.hex_action(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
                 return
             }
             s.memory.select(p.offset, false)
-            s.memory.apply(mut m.ram, p)
+            s.edit_ram(mut m, { mut h, mut ram => h.apply(mut ram, p) })
             s.notice = .None
         }
-        .Undo | .Revert => s.memory.undo(mut m.ram, action is .Revert)
+        .Undo | .Revert => {
+            let all = action is .Revert
+            s.edit_ram(mut m, { mut h, mut ram => h.undo(mut ram, all) })
+        }
         .Save => {
             let path = save_path(s.program.image.name, "patches.txt")
             try {
@@ -167,7 +206,7 @@ fn StudioState.hex_action(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
         }
         .Load => {
             let path = save_path(s.program.image.name, "patches.txt")
-            let data = std.sys.Fs.read_text(path) ?? {
+            let .Some(data) = read_patch_file(path) else {
                 s.notify(.Failure, "Could not read $path")
                 return
             }
@@ -175,7 +214,7 @@ fn StudioState.hex_action(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
                 s.notify(.Failure, "Invalid patch file. RAM is unchanged.")
                 return
             }
-            for p in patches { s.memory.apply(mut m.ram, p) }
+            s.edit_ram(mut m, { mut h, mut ram => for p in patches { h.apply(mut ram, p) } })
             if !patches.is_empty() { s.memory.select(patches[0].offset, true) }
             s.notify(.Success, "Applied ${plural(patches.len(), "patch", "patches")}")
         }
@@ -190,4 +229,5 @@ fn StudioState.reset_edits(mut s: StudioState) {
     s.debugger.hit = .None
     s.debugger.branch = .None
     s.debugger.remaining = 0u64
+    s.debugger.asleep = false
 }

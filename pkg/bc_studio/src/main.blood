@@ -263,6 +263,7 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
                 initial_focus = false
             }
             let was_rewinding = state.rewind.held()
+            let was_editing = editing || state.renaming.is_some()
             if msg is .Tick | .RewindTick | .StepFrame {
                 state.gamepad_count = pad.count()
                 state.poll_pad(mut m, pad.poll(0u8))
@@ -283,7 +284,8 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
                     update(mut state, mut m, move other)
                 }
             }
-            if (editing && state.renaming.is_none()) || (executing && !state.playing && state.debugger.hit.is_some() && !state.controls.open) {
+            // Re-lifting or a breakpoint can also close the name field.
+            if (was_editing && state.renaming.is_none()) || (executing && !state.playing && state.debugger.hit.is_some() && !state.controls.open) {
                 cmds.focus(ui.key("root"))
             }
             if was_rewinding != state.rewind.held() { pace = Pace {} }

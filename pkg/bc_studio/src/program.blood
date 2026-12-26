@@ -17,6 +17,8 @@ pub struct Program {
     /// Function and symbol names by address.
     pub names: std.Map<u32, str>
     symbols: std.Map<u32, str> = std.Map.new<u32, str>()
+    /// The names on disk could not be read, so saving would destroy them.
+    symbols_locked: bool = false
     pub strip: Strip
     /// Every byte the image maps, including BSS.
     pub mapped_bytes: u64

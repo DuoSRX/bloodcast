@@ -92,17 +92,23 @@ saving an empty field restores the ELF symbol or generated name. Names
 appear in the function filter, cross-references and lifted source. Studio
 atomically saves them to `saves/<game>.symbols.txt`, one `hex_pc name` pair
 per line. They reload on open and survive **Trace & Re-lift**. The
-`--function` option accepts either the original or the custom name.
+`--function` option accepts either the original or the custom name. A name
+of the form `fn_XXXXXXXX` is refused unless it matches the function's own
+address. Studio skips damaged lines, and refuses to rename rather than
+overwrite a symbol file that it cannot read or that exceeds 1 MiB.
 
 Click an instruction address to toggle its crimson breakpoint dot. ⌘ B
-targets the last address clicked or hit in the current function, starting
-at its entry. You can also pass `--break <hex_pc>` more than once. On a
-hit Studio pauses before the instruction, reveals its row and reports
-its PC in the status bar. Play or Step Frame resumes past it once. A
-loop can stop there again. A quicksave at a delay slot captures the
-preceding branch so the interpreter can replay the transfer and slot
-together. **Clear BPs** removes every breakpoint. Watching instructions
-slows playback. With no breakpoints Studio uses the normal frame runner.
+targets the last address clicked or hit in the current function,
+starting at its entry. You can also pass `--break <hex_pc>` more than
+once. On a hit Studio pauses before the instruction, reveals its row and
+reports its PC in the status bar. Play or Step Frame resumes past it
+once. A loop can stop there again. After SLEEP the guest stops only once
+an interrupt has woken it and it reaches the next instruction. If you
+set that breakpoint while the guest is already asleep, it can stop once
+early. A quicksave at a delay slot captures the preceding branch so the
+interpreter can replay the transfer and slot together. **Clear BPs**
+removes every breakpoint. Watching instructions slows playback. With no
+breakpoints Studio uses the normal frame runner.
 
 ## Viewing and patching RAM
 
@@ -123,8 +129,11 @@ in reverse order. Reset, quickload, rewind and opening a new guest clear
 the undo history when they replace RAM.
 
 **Save** stores the edits in `saves/<game>.patches.txt` as hexadecimal
-address, width in bytes and hexadecimal value. **Load** validates the
-whole file before applying it to current RAM, recording fresh undo data.
+address, width in bytes and hexadecimal value, leaving out edits that
+later ones cover completely. **Load** accepts up to 32,768 edits in 1
+MiB and validates the whole file before applying it to current RAM,
+recording fresh undo data. Edits are recorded against the game's own
+values, so undoing one never leaves part of a widescreen patch behind.
 Patches are applied only on request. To inspect changes to executable
 code, run **Trace & Re-lift** after patching.
 
