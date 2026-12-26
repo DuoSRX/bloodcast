@@ -199,11 +199,24 @@ test "export-native and export-wasm include the emitted program, host, runtime a
                 let wasm = std.sys.Fs.read_text("$dir/src/wasm_entry.blood")?
                 assert wasm.contains("@export(\"bc_step_frame\")") && wasm.contains("PVR2_WGSL_SOURCE")
                 assert wasm.contains("@export(\"bc_extract_scene\")") && wasm.contains("@export(\"bc_set_pad_full\")")
+                for symbol in ["bc_load_guest", "bc_load_state", "bc_save_state", "bc_state_ptr", "bc_load_vmu",
+                    "bc_vmu_bytes_ptr", "bc_vmu_lcd_revision", "bc_vmu_lcd_active", "bc_vmu_lcd_ptr",
+                    "bc_scene_tex_is_bump", "bc_scene_tex_mip_levels", "bc_scene_tex_mip_ptr", "bc_scene_tex_mip_len"] {
+                    assert wasm.contains("@export(\"$symbol\")")
+                }
+                assert wasm.contains("frame.translucent_autosort") && wasm.contains("c.mip_d_adjust")
+                assert wasm.contains("bc_loader.load_auto") && !wasm.contains("std.sys.Fs")
+                let effects = std.sys.Fs.read_text("$dir/web/effects.js")?
+                assert effects.contains("fn gather(") && effects.contains("fn resolve(") && effects.contains("fn phosphor(")
                 let display = std.sys.Fs.read_text("$dir/web/display.js")?
                 assert display.contains("createRenderPipelineAsync") && display.contains("bc_scene_vertices_ptr")
+                assert display.contains("mipLevelCount") && display.contains("fn turn(")
                 let boot = std.sys.Fs.read_text("$dir/web/boot.js")?
                 assert boot.contains("getGamepads") && boot.contains("AudioWorkletNode")
-                assert std.sys.Fs.read_text("$dir/web/index.html")?.contains("SCIF console")
+                assert boot.contains("bc_vmu_lcd_revision") && boot.contains("bc_load_guest")
+                let page = std.sys.Fs.read_text("$dir/web/index.html")?
+                assert page.contains("SCIF console") && page.contains("Quickload") && page.contains("VMU A1")
+                assert page.contains("Save .bcss") && page.contains("Upload .vmu") && page.contains("CRT")
             }
             let repeat: Option<str> = try execute([cmd.clone(), path.clone(), "-o", dir.clone()])
             assert repeat.is_none()

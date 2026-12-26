@@ -136,7 +136,7 @@ fn export_package(dir: str, image: bc_core.BinaryImage, source: str, wasm: bool,
     if wasm {
         copy_file("$templates/wasm_entry.blood", "$dir/src/wasm_entry.blood")?
         std.sys.Fs.make_dir_all("$dir/web")?
-        for file in ["index.html", "boot.js", "display.js"] { copy_file("$cli/web/$file", "$dir/web/$file")? }
+        for file in ["index.html", "boot.js", "display.js", "effects.js"] { copy_file("$cli/web/$file", "$dir/web/$file")? }
     } else {
         let host = if disc.is_empty() { "main" } else { "disc_main" }
         copy_file("$templates/$host.blood", "$dir/src/main.blood")?

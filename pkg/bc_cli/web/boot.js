@@ -277,6 +277,143 @@ function report(error) {
   console.error(error);
 }
 
+function lcdDisplay(e, id) {
+  // A cached pre-LCD module can still play through the software renderer.
+  if (!e.bc_vmu_lcd_revision) return () => {};
+  const context = $('#lcd').getContext('2d', {alpha: false});
+  const image = context.createImageData(48, 32);
+  let revision;
+  return () => {
+    const next = e.bc_vmu_lcd_revision(id);
+    if (next === revision) return;
+    revision = next;
+    const active = e.bc_vmu_lcd_active(id);
+    $('#lcd-status').textContent = active ? 'Live' : 'Idle';
+    const ptr = e.bc_vmu_lcd_ptr(id) >>> 0;
+    const pixels = new Uint8Array(e.memory.buffer, ptr, 48 * 32);
+    const ink = [35, 52, 41, 255], paper = [174, 194, 154, 255];
+    for (let i = 0; i < pixels.length; i++) image.data.set(active && pixels[i] ? ink : paper, i * 4);
+    context.putImageData(image, 0, 0);
+  };
+}
+
+function download(filename, bytes) {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([bytes], {type: 'application/octet-stream'}));
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+}
+
+function fileControls(e, id, restored, fail) {
+  if (!e.bc_load_guest) return;
+  const controls = $('.files'), notice = $('#notice');
+  const cardSize = 128 * 1024;
+  let slot, name = 'bloodcast', busy = false;
+  controls.disabled = false;
+  async function run(action) {
+    if (controls.disabled || busy) return;
+    busy = true;
+    notice.classList.remove('error');
+    try {
+      notice.textContent = await action();
+    } catch (error) {
+      if (error instanceof WebAssembly.RuntimeError) return fail(error);
+      notice.classList.add('error');
+      notice.textContent = error.message;
+    } finally { busy = false; }
+  }
+  function copy(ptr, size) {
+    return new Uint8Array(e.memory.buffer, ptr >>> 0, size).slice();
+  }
+  function save() {
+    const size = e.bc_save_state(id);
+    return copy(e.bc_state_ptr(id), size);
+  }
+  function load(bytes, loadFile, ...options) {
+    const size = bytes.byteLength;
+    const ptr = e.blood_alloc(size, 16) >>> 0;
+    if (!ptr) throw new Error('File allocation failed');
+    try {
+      new Uint8Array(e.memory.buffer, ptr, size).set(bytes);
+      if (!loadFile(id, ptr, size, ...options)) throw new Error('File refused. Check the format and guest.');
+    } finally { e.blood_free(ptr, size); }
+  }
+  function restore(bytes) {
+    load(bytes, e.bc_load_state);
+    restored(false);
+  }
+  $('#quick-save').onclick = () => run(() => {
+    slot = save();
+    $('#quick-load').disabled = false;
+    return 'Quicksaved in this tab';
+  });
+  $('#quick-load').onclick = () => run(() => {
+    restore(slot);
+    return 'Quick slot restored';
+  });
+  $('#save-state').onclick = () => run(() => {
+    download(name + '.bcss', save());
+    return 'State exported';
+  });
+  $('#save-vmu').onclick = () => run(() => {
+    download('A1.vmu', copy(e.bc_vmu_bytes_ptr(id), cardSize));
+    return 'VMU exported';
+  });
+
+  function open(file, kind) {
+    if (!file) return;
+    run(async () => {
+      if (!file.size) throw new Error('Empty file');
+      if (kind === 'vmu' && file.size !== cardSize) throw new Error('A VMU image must be 128 KiB');
+      if (kind === 'state' && file.size > 145 * 1024 * 1024) throw new Error('State exceeds 145 MiB');
+      if (kind === 'guest') {
+        if (!/\.(elf|bin)$/i.test(file.name)) throw new Error('Choose an SH-4 .elf or .bin');
+        if (file.size > 64 * 1024 * 1024) throw new Error('Guest exceeds 64 MiB');
+      }
+      const format = /\.elf$/i.test(file.name) ? 1 : $('#scrambled').checked ? 2 : 0;
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (controls.disabled) return 'Restart the player first';
+      if (kind === 'vmu') {
+        load(bytes, e.bc_load_vmu);
+        return 'VMU A1 replaced';
+      }
+      if (kind === 'state') {
+        restore(bytes);
+        return 'State restored';
+      }
+      load(bytes, e.bc_load_guest, format);
+      name = file.name.replace(/\.[^.]+$/, '');
+      $('#guest-name').textContent = file.name;
+      slot = null;
+      $('#quick-load').disabled = true;
+      restored(true);
+      return 'Guest loaded · Drop another .elf or .bin to switch';
+    });
+  }
+  for (const [button, kind] of [['open-guest', 'guest'], ['load-state', 'state'], ['load-vmu', 'vmu']]) {
+    const input = $('#' + kind + '-file');
+    $('#' + button).onclick = () => input.click();
+    input.onchange = () => {
+      open(input.files[0], kind);
+      input.value = '';
+    };
+  }
+  window.addEventListener('dragover', event => {
+    if (!event.dataTransfer.types.includes('Files')) return;
+    event.preventDefault();
+    document.body.classList.add('drag');
+  });
+  window.addEventListener('dragleave', event => {
+    if (!event.relatedTarget) document.body.classList.remove('drag');
+  });
+  window.addEventListener('drop', event => {
+    event.preventDefault();
+    document.body.classList.remove('drag');
+    open(event.dataTransfer.files[0], 'guest');
+  });
+}
+
 async function boot() {
   const audio = mixer();
   const response = await fetch('./game.wasm');
@@ -289,7 +426,8 @@ async function boot() {
   if (!base) throw new Error('Output allocation failed');
   const id = e.bc_init(base);
   if (!id) throw new Error('The guest could not start');
-  const present = await display($('#gpu'), $('#software'), $('#backend'), e, id, base, size);
+  const present = await display($('#gpu'), $('#software'), $('#backend'), e, id, base, size, refresh);
+  const lcd = lcdDisplay(e, id);
   const pad = controller();
   returnFocus();
   let paused = false, stopped = false, dead = false, hz, deadline = 0, last = 0, frames = 0;
@@ -299,7 +437,7 @@ async function boot() {
     e.bc_set_enhancements(id, Number($('#wide').checked), Number($('[name=scale]:checked').value),
                           hz, Number($('#wire').checked));
     deadline = 0;
-    if (paused) paint();
+    if (paused) refresh();
   }
   function pause(value) {
     paused = value;
@@ -313,6 +451,10 @@ async function boot() {
   function fail(error) {
     // A Wasm trap abandons the player mid-call, so its handle is unusable.
     dead = error instanceof WebAssembly.RuntimeError;
+    if (dead) {
+      $('.files').disabled = true;
+      $('#crt').disabled = true;
+    }
     stopped = true;
     pause(true);
     $('#pause-label').textContent = 'Restart';
@@ -326,14 +468,28 @@ async function boot() {
     stopped = false;
     pause(false);
   }
+  function refresh() {
+    if (dead) return;
+    try { paint(); } catch (error) { fail(error); }
+  }
   function paint() {
+    lcd();
     const [w, h] = present();
     const dimensions = w + ' × ' + h;
     if ($('#stats').textContent !== dimensions) $('#stats').textContent = dimensions;
   }
   $('#pause').onclick = () => stopped ? reset() : pause(!paused);
   $('#reset').onclick = reset;
-  for (const el of document.querySelectorAll('input,select')) el.onchange = configure;
+  for (const el of document.querySelectorAll('aside input, aside select')) el.onchange = configure;
+  fileControls(e, id, guest => {
+    const stayPaused = !guest && paused && !stopped;
+    stopped = false;
+    pause(stayPaused);
+    $('#serial').textContent = '';
+    // Keep host display controls and the guest's frame budget in sync.
+    lcd();
+    configure();
+  }, fail);
   document.addEventListener('visibilitychange', () => {
     deadline = last = frames = 0;
     audio.clear();

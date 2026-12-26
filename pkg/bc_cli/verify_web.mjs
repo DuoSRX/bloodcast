@@ -1,6 +1,7 @@
 // Drive an exported player in headless Chrome with real WebGPU:
 //   CHROME=<binary> node verify_web.mjs <export>/web
 // Scenes go through the same ABI the guest exposes, then through the page.
+import {raw} from './verify_guest.mjs';
 import {spawn} from 'node:child_process';
 import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
 import {createServer} from 'node:http';
@@ -17,17 +18,17 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 function harness(D) {
   const memory = new WebAssembly.Memory({initial: 2});
   const bits = value => new Uint32Array(new Float32Array([value]).buffer)[0];
-  function abi({w = 640, h = 480, inset = 0, bg = 0xff000000, wire = 0, shadow = 0, threshold = 0, calls, textures = [],
+  function abi({w = 640, h = 480, inset = 0, bg = 0xff000000, wire = 0, shadow = 0, threshold = 0, autosort = 0, calls, textures = [],
                 fogRam = 0, fogVert = 0, clampMin = 0, clampMax = 0, density = 0, fogTable = {}}) {
     const vertices = [], words = [];
     for (const c of calls) {
       words.push(vertices.length / 13, c.v.length, c.list ?? 0, c.isp ?? 0xc0000000, c.tsp ?? 0, c.pcw ?? 0,
-        c.tex ?? 0xffffffff, c.ref ?? 128, ...(c.clip ?? [0, 0, 640, 480]));
+        c.tex ?? 0xffffffff, c.ref ?? 128, ...(c.clip ?? [0, 0, 640, 480]), c.adjust ?? 4, textures[c.tex]?.bump ?? 0);
       vertices.push(...c.v.flat());
     }
     const header = [w, h, bits(640 + 2 * inset), bits(480), bits(inset), bg, wire, shadow,
       vertices.length / 13, calls.length, textures.length, fogRam, fogVert, clampMin, clampMax, bits(density),
-      ...Array.from({length: 128}, (_, i) => fogTable[i] ?? 0)];
+      ...Array.from({length: 128}, (_, i) => fogTable[i] ?? 0), autosort];
     const verticesAt = header.length * 4, callsAt = verticesAt + vertices.length * 4;
     let at = callsAt + words.length * 4;
     new Uint32Array(memory.buffer, 0, header.length).set(header);
@@ -42,8 +43,9 @@ function harness(D) {
       meta_ptr: () => 0, meta_len: () => verticesAt, cull_threshold: () => threshold,
       vertices_ptr: () => verticesAt, vertices_len: () => vertices.length * 4,
       calls_ptr: () => callsAt, calls_len: () => words.length * 4,
-      tex_id_hi: i => textures[i].id, tex_id_lo: () => 0, tex_ptr: i => pointers[i],
-      tex_len: i => textures[i].rgba.length, tex_width: i => textures[i].w, tex_height: i => textures[i].h,
+      tex_id_hi: i => textures[i].id, tex_id_lo: () => 0, tex_mip_ptr: i => pointers[i],
+      tex_mip_levels: i => textures[i].levels ?? 1,
+      tex_mip_len: i => textures[i].rgba.length, tex_width: i => textures[i].w, tex_height: i => textures[i].h,
     };
     const e = {memory};
     for (const [name, read] of Object.entries(get)) e['bc_scene_' + name] = (_, i) => { memory.grow(0); return read(i); };
@@ -51,16 +53,19 @@ function harness(D) {
   }
   const canvas = document.body.appendChild(document.createElement('canvas'));
   const errors = [];
-  let renderer;
-  async function read(e, id, w, h) {
+  let renderer, restricted;
+  async function read(e, id, w, h, crt = false, noStorage = false) {
     if (!renderer) {
       const device = await (await navigator.gpu.requestAdapter()).requestDevice();
       device.addEventListener('uncapturederror', event => errors.push(event.error.message));
-      renderer = await D.webgpu(canvas, device, navigator.gpu.getPreferredCanvasFormat());
+      const format = navigator.gpu.getPreferredCanvasFormat();
+      renderer = await D.webgpu(canvas, device, format);
+      restricted = await D.webgpu(canvas, device, format, {maxStorageBuffersInFragmentStage: 0});
     }
     canvas.width = w;
     canvas.height = h;
-    if (!renderer(e, id)) return null;
+    const draw = noStorage ? restricted : renderer;
+    if (!draw(e, id, crt)) return null;
     const context = new OffscreenCanvas(w, h).getContext('2d', {willReadFrequently: true});
     context.drawImage(canvas, 0, 0);
     await new Promise(resolve => setTimeout(resolve, 20));
@@ -74,7 +79,7 @@ function harness(D) {
   };
   window.tsp = (src, dst, extra = 0) => ((src << 29) | (dst << 26) | extra | 0x100000) >>> 0;
   window.scene = async (s, points) => {
-    const w = s.w ?? 640, data = await read(abi(s), 0, w, s.h ?? 480);
+    const w = s.w ?? 640, data = await read(abi(s), 0, w, s.h ?? 480, s.crt, s.noStorage);
     return data && points.map(([x, y]) => [...data.slice((y * w + x) * 4, (y * w + x) * 4 + 3)]);
   };
   // Share of pixels where WebGPU and the software renderer visibly disagree.
@@ -96,6 +101,18 @@ function harness(D) {
 
 // Also in the page, before boot.js: observe the guest ABI and the GPU device.
 function spy(loseDevice) {
+  // Capture Blob URLs before a download reaches the host filesystem.
+  window.downloads = {};
+  HTMLAnchorElement.prototype.click = function () { downloads[this.download] = this.href; };
+  window.upload = (name, data, picker) => {
+    const dataTransfer = new DataTransfer();
+    dataTransfer.items.add(new File([data], name));
+    if (picker) {
+      const input = document.querySelector(picker);
+      input.files = dataTransfer.files;
+      input.dispatchEvent(new Event('change', {bubbles: true}));
+    } else window.dispatchEvent(new DragEvent('drop', {dataTransfer, cancelable: true}));
+  };
   const {instantiate} = WebAssembly;
   window.resets = window.traps = 0;
   WebAssembly.instantiate = async (...args) => {
@@ -250,6 +267,52 @@ try {
     [[250, 50], [350, 50], [250, 150], [350, 150], [250, 250], [350, 250]], [red, blue, blue, red, blue, blue]);
   await scene('widescreen inset at 2x', `{w: 1708, h: 960, inset: 107, calls: [{v: quad(0,0,640,480,1,${R})}]}`,
     [[213, 5], [214, 5], [1493, 5], [1494, 5]], [black, red, red, black]);
+  await scene('bump S,R and K1/K2/K3/Q including ignore-alpha and vertex fog', `{
+    fogVert: 0xff0000, textures: [{id: 5, w: 4, h: 1, bump: 1, rgba: [0,0,0,255, 128,0,0,255, 255,0,0,255, 0,255,0,255]}],
+    calls: [{tex: 0, pcw: 12, list: 2, tsp: tsp(4,5,0x480040), v: quad(0,0,400,100,1,[0,1,0,1],undefined,[.5,.25,0,.125])}]}`,
+    [[50, 5], [150, 5], [250, 5], [350, 5]], [[0,96,0],[0,167,0],[0,159,0],[0,96,0]]);
+  const mip = `textures: [{id: 6, w: 4, h: 4, levels: 3,
+    rgba: [...Array(16).fill([255,0,0,255]).flat(), ...Array(4).fill([0,255,0,255]).flat(), 0,0,255,255]}]`;
+  await scene('full chain, adjustment and point LOD', `{${mip}, calls: [0,2,4,8].map((adjust,i) =>
+    ({tex:0, adjust, v:quad(i*100,0,i*100+100,100,1,${R},[0,0,50,0])}))}`,
+    [[5,5],[105,5],[205,5],[305,5]], [red,red,green,blue]);
+  await scene('per-pixel quotient rule across a single quad', `{${mip}, calls: [
+    {tex:0, v:quad(0,0,4,4,1,${R},[0,0,2,0]).map(v=>{if(v[0]) v[2]=4; return v;})}]}`,
+    [[0,0],[1,0],[2,0]], [blue,red,red]);
+  await scene('trilinear A+B, pass B only and punch-through', `{${mip}, calls: [
+    {tex:0, tsp:0x4000, v:quad(0,0,100,100,1,${R},[0,0,37.5,0])},
+    {tex:0, list:4, tsp:0x6000, v:quad(200,0,300,100,1,${R},[0,0,37.5,0])},
+    {tex:0, list:2, tsp:tsp(1,1,0x6000), v:quad(0,0,200,100,1,${R},[0,0,75,0])}]}`,
+    [[5,5],[105,5],[205,5]], [[127,128,0],[0,128,0],red]);
+  const crossing = `[
+    {v:quad(300,0,340,480,5,${G})},
+    {list:2, isp:0xc4000000, tsp:tsp(4,5), v:quad(0,0,640,480,1,[1,0,0,.5]).map(v=>{if (v[0]) v[2]=3; return v;})},
+    {list:2, isp:0xc4000000, tsp:tsp(4,5), v:quad(0,0,640,480,2,[0,0,1,.5])}]`;
+  await scene('per-pixel autosort and opaque rejection', `{autosort:1,calls:${crossing}}`,
+    [[50,5],[320,5],[590,5]], [[64,0,128],green,[128,0,64]]);
+  await scene('presorted stays in submission order', `{calls:${crossing}}`, [[590,5]], [[64,0,128]]);
+  await scene('no fragment storage keeps direct hardware blending', `{noStorage:true,autosort:1,calls:${crossing}}`,
+    [[590,5]], [[64,0,128]]);
+  await scene('autosort with opaque modifier volume depth', `{autosort:1,shadow:0x180,calls:[
+    {v:quad(0,0,640,480,1,${R}),pcw:128}, {list:1,isp:0,v:quad(0,0,640,480,2,${G})},
+    {list:2,tsp:tsp(1,0),v:quad(0,0,320,480,2,${B})}]}`, [[5,5],[405,5]], [blue,[128,0,0]]);
+  await scene('coplanar surfaces in a merged draw keep primitive order', `{autosort:1,calls:[
+    {list:2,tsp:tsp(1,0),v:[...quad(0,0,640,480,1,${B}),...quad(0,0,640,480,1,${G}),...quad(0,0,640,480,1,${R})]}]}`,
+    [[50,5],[590,450]], [red,red]);
+  await scene('overflow replays the entire frame', `{autosort:1,calls:[...${crossing},
+    ...Array.from({length:17},(_,i)=>({list:2,isp:0xc4000000,tsp:tsp(1,0),v:quad(0,0,10,10,3,i===16?${G}:${R})}))]}`,
+    [[5,5],[590,5]], [green,[64,0,128]]);
+  const feedback = `[
+    {list:2,tsp:tsp(1,0,0x1000000),v:quad(0,0,200,100,1,[0,.25,0,1])},
+    {list:2,tsp:tsp(1,1,0x3000000),v:quad(0,0,100,100,2,${R})},
+    {list:2,tsp:tsp(1,0,0x2000000),v:quad(0,0,200,100,3,${R})}]`;
+  await scene('sorted secondary accumulation and feedback', `{autosort:1,calls:${feedback}}`,
+    [[50,50],[150,50]], [[0,128,0],[0,64,0]]);
+  await scene('feedback during overflow replay', `{autosort:1,calls:[...${feedback},
+    ...Array.from({length:17},()=>({list:2,tsp:tsp(1,0),v:quad(0,0,10,10,4,${G})}))]}`,
+    [[5,5],[50,50],[150,50]], [green,[0,128,0],[0,64,0]]);
+  await scene('CRT scanlines, grille and vignette', '{crt:true,bg:0xff808080,calls:[]}',
+    [[318,240],[319,240],[318,241],[0,0]], [[139,132,130],[133,138,130],[128,121,120],[121,115,113]]);
   const wrong = await run('parity()');
   check('demo matches the software renderer', wrong < 0.005, wrong);
 
@@ -297,6 +360,51 @@ try {
   await key('keyDown', 'Enter');
   await key('keyUp', 'Enter');
   check('keyboard users can still press a focused button', await text('#status') === 'Paused');
+  await key('keyDown', 'KeyC', 'c');
+  await key('keyUp', 'KeyC', 'c');
+  check('CRT uses display pixels while paused', await run(`(() => {
+    const canvas = document.querySelector('#gpu'), rect = canvas.getBoundingClientRect();
+    return !canvas.hidden && document.querySelector('#crt').getAttribute('aria-pressed') === 'true' &&
+      canvas.width === Math.round(rect.width * devicePixelRatio) && canvas.height === Math.round(rect.height * devicePixelRatio);
+  })()`));
+  await click('#crt');
+  check('CRT off restores internal resolution', await run('document.querySelector("#gpu").width === 1280'));
+  await click('#quick-save');
+  await click('#save-state');
+  await click('#save-vmu');
+  check('file downloads contain BCSS v3 and A1', await run(`(async () => {
+    const load = async name => new Uint8Array(await (await fetch(downloads[name])).arrayBuffer());
+    window.saved = await load('bloodcast.bcss');
+    window.card = await load('A1.vmu');
+    return saved.slice(0,8).join() === '66,67,83,83,3,0,0,0' && card.length === 131072;
+  })()`));
+  await run("card[0] = 123; upload('A1.vmu', card, '#vmu-file')");
+  check('upload replaces VMU', await until('document.querySelector("#notice").textContent === "VMU A1 replaced"'));
+  await click('#save-vmu');
+  const cardByte = () => run("fetch(downloads['A1.vmu']).then(r => r.arrayBuffer()).then(b => new Uint8Array(b)[0])");
+  check('download sees uploaded card', await cardByte() === 123);
+  await click('#quick-load');
+  await click('#save-vmu');
+  check('quickload restores card and stays paused', await cardByte() === 0 && await text('#status') === 'Paused');
+  await run("upload('test.bcss', saved, '#state-file')");
+  check('state file restored', await until('document.querySelector("#notice").textContent === "State restored"'));
+  await run("upload('bad.elf', new Uint8Array([1]))");
+  check('invalid ELF rejected without stopping player', await until('document.querySelector("#notice").classList.contains("error")')
+    && await text('#status') === 'Paused');
+  await run(`upload('1ST_READ.BIN', new Uint8Array([${[...raw]}]), '#guest-file')`);
+  check('file picker runs a raw Maple LCD guest', await until('document.querySelector("#lcd-status").textContent === "Live"'));
+  check('LCD shows dark and light dots', await run(`(() => {
+    const lcd = document.querySelector('#lcd').getContext('2d').getImageData(0,0,48,32).data;
+    return lcd[0] < lcd[8] && lcd[1535*4] === lcd[0];
+  })()`));
+  await click('#crt');
+  check('CRT also processes direct scanout', await text('#backend') === 'WebGPU');
+  const demo = readFileSync(new URL('../../fixtures/kos_demo.elf', import.meta.url)).toString('base64');
+  await run(`upload('demo.elf', Uint8Array.from(atob('${demo}'), c => c.charCodeAt(0)))`);
+  check('drop switches to live demo ELF', await until('document.querySelector("#serial").textContent.includes("KOS Demo Ready")')
+    && await text('#guest-name') === 'demo.elf' && await text('#lcd-status') === 'Idle'
+    && await run('document.querySelector("#quick-load").disabled'));
+  await click('#pause');
   await run('device.destroy()');
   check('a device lost while paused repaints with Canvas', await until('document.querySelector("#gpu").hidden'));
   check('the badge follows the renderer', await text('#backend') === 'Canvas');
@@ -319,6 +427,11 @@ try {
   await send('Emulation.setDeviceMetricsOverride', {width: 844, height: 390, deviceScaleFactor: 1, mobile: false});
   state = await run('[document.querySelector("#gpu").getBoundingClientRect().height, document.documentElement.scrollWidth]');
   check('a landscape phone fits the whole picture', state[0] <= 390 && state[1] <= 844, state);
+  await send('Emulation.setDeviceMetricsOverride', {width: 360, height: 780, deviceScaleFactor: 2, mobile: true});
+  check('narrow screen keeps file controls and LCD inside the panel', await run(`(() => {
+    const files = document.querySelector('.files');
+    return files.scrollWidth <= files.clientWidth && document.documentElement.scrollWidth <= 360;
+  })()`));
   socket.close();
 } finally {
   chrome.removeAllListeners('exit');
@@ -329,4 +442,4 @@ try {
   rmSync(profile, {recursive: true, force: true, maxRetries: 5});
 }
 if (failures) process.exit(1);
-console.log('WebGPU scenes, software parity, input focus, device loss and trap recovery passed');
+console.log('WebGPU bump, mip, trilinear, OIT, overflow, CRT, software parity, LCD, files, input, device loss and trap recovery passed');

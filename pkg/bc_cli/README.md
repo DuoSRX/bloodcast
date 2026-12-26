@@ -1,6 +1,6 @@
 # Bloodcast CLI
 
-Build with Blood 0.0.19 from the workspace root. The demo has no SDK, BIOS
+Build with Blood 0.0.23 from the workspace root. The demo has no SDK, BIOS
 or disc dependencies. It writes `Bloodcast KOS Demo Ready` to SCIF.
 
 ```sh
@@ -166,12 +166,54 @@ retriggers the chime. Press Unmute or interact with the player to enable
 uses a bounded PCM ring with ScriptProcessor or scheduled buffer playback
 available on older browsers.
 
-WebGPU draws the guest's triangles directly and caches decoded textures by
-64-bit content ID. The badge shows the active renderer. Direct framebuffer
-scanout uses Canvas for that frame. The player also uses software rendering
-on unavailable or lost devices and for materials that read and write the
-same secondary accumulation buffer in one draw. The frame cap controls guest
-timing. A slower display may present several guest steps together.
+### Switching guests and saving progress
+
+Drop a trusted Dreamcast SH-4 `.elf` or `.bin` anywhere on the page, or click
+**Open guest**. A plain `1ST_READ.BIN` boots at `0x8C010000`. For a scrambled
+KOS binary, check **Scrambled BIN** before opening it. Scrambling has no
+signature. ELF files must be little-endian SH-4 ELF32. The browser reads
+the file locally into memory, with a 64 MiB file limit. Loadable segments
+must fit in the Dreamcast's 16 MiB RAM. The player has no host file access
+for GDI tracks or CHD streaming. Use a native export for those games.
+
+The bundled guest runs its lifted code. Dropped guests use the interpreter.
+**Reset** restarts the current guest and keeps the card. Reloading the page
+returns to the bundled guest with a fresh card. Download any progress you
+want to keep first.
+
+- **Quicksave** and **Quickload** share one in-memory slot. Reset keeps it.
+  Switching guests or reloading the page clears it.
+- **Save .bcss** downloads a compressed BCSS v3 machine snapshot, including
+  RAM, devices, LCD and card contents. Open the matching guest before using
+  **Load .bcss**. The browser reapplies its current display and frame cap
+  controls after restore. A paused game stays paused.
+- **Download .vmu** exports the 128 KiB A1 flash image. **Upload .vmu**
+  replaces that card without restarting. The 48×32 LCD beside the buttons
+  stays idle until the guest sends a complete Maple bitmap. It refreshes
+  on revision changes, including reset and snapshot restore.
+
+### Browser video
+
+WebGPU draws triangles and caches all decoded mip levels by 64-bit content
+ID. **CRT** (shortcut **C**) applies scanlines, a subtle aperture grille,
+highlight spill and a vignette. The shader downsamples the guest picture
+before adding the mask at physical display resolution. It also handles direct
+framebuffer scanout. With CRT off, direct scanout uses Canvas.
+
+Autosorted translucent scenes use per-pixel order-independent transparency
+(OIT). The GPU gathers fragments that pass opaque and punch-through depth,
+sorts them by increasing reciprocal W with triangle order as the tiebreaker,
+and applies the guest blend factors to both accumulation buffers. The
+per-pixel counts and up to 16 layers share a 128 MiB storage budget. If any
+pixel overflows, the GPU replays the whole translucent list with direct
+blending in that frame. Presorted scenes, wireframe, translucent modifier
+volumes and devices or resolutions without space for two layers use direct
+blending. A draw that reads and writes the secondary buffer needs software
+rendering when OIT is unavailable.
+
+The badge shows the active renderer. Unavailable or lost devices fall back
+to Canvas. The frame cap controls guest timing. A slower display may present
+several guest steps together.
 
 ### Wasm interface
 
@@ -195,6 +237,24 @@ The cdylib has zero imports. See [boot.js](web/boot.js) for a host example.
 4. `bc_reset(id)` reboots in place and keeps the display settings. Call
    `bc_release(id)` once per machine and `blood_free(base, size)` when done.
 
+### File and LCD interface
+
+All calls below take the player handle first. For a load, allocate
+`ptr = blood_alloc(len, 16)`, copy the bytes into linear memory, call the
+export and release the input with `blood_free(ptr, len)`. Loads return 1 on
+success or 0 on refusal. Refresh views after Wasm calls that may grow memory.
+The module owns the returned output spans. Copy each before calling its
+producer again or releasing the player.
+
+| Export | Result |
+| --- | --- |
+| `bc_load_guest(id, ptr, len, format)` | Boot a memory image. 0 auto-detects ELF or plain raw, 1 requires ELF, 2 descrambles raw. |
+| `bc_save_state(id)` and `bc_state_ptr(id)` | Save and return the byte count, then read that many bytes from the pointer. |
+| `bc_load_state(id, ptr, len)` | Restore a compatible BCSS state using the runtime validator. |
+| `bc_vmu_bytes_ptr(id)` and `bc_load_vmu(id, ptr, len)` | Read or replace exactly 131,072 bytes of flash. |
+| `bc_vmu_lcd_revision(id)` and `bc_vmu_lcd_active(id)` | Read the i64 revision and a 0/1 active flag. |
+| `bc_vmu_lcd_ptr(id)` | Read 1,536 bytes in display order, top left first, 48 per row. A one means dark. |
+
 ### GPU host interface
 
 Replace step 3 with `bc_advance(id, base, size)` and one call to
@@ -208,13 +268,15 @@ without advancing the guest again.
 Read the `bc_scene_meta`, `bc_scene_vertices` and `bc_scene_calls`
 `_ptr(id)` / `_len(id)` pairs as little-endian spans. Lengths are bytes.
 The player owns these read-only spans. Refresh them after each extraction,
-reset or memory growth.
+reset, guest load, state restore or memory growth. Deploy the JS and Wasm from
+the same export together. The new header and draw records extend the previous
+ones at the end. A size mismatch selects software rendering.
 
 | Span | Packed words in order |
 | --- | --- |
-| Header (576 bytes) | width, height, logical_w, logical_h, x_offset, bg_rgba, wireframe, shadow_scale, vertex_count, call_count, texture_count, fog_col_ram, fog_col_vert, fog_clamp_min, fog_clamp_max, fog_density, fog_table[128]. Logical dimensions, offset and decoded density are f32. All other words are u32. |
+| Header (580 bytes) | width, height, logical_w, logical_h, x_offset, bg_rgba, wireframe, shadow_scale, vertex_count, call_count, texture_count, fog_col_ram, fog_col_vert, fog_clamp_min, fog_clamp_max, fog_density, fog_table[128], translucent_autosort. Logical dimensions, offset and decoded density are f32. All other words are u32. |
 | Vertex (52 bytes) | 13 f32 values for x, y, inv_w, u, v, r, g, b, a, or, og, ob, oa |
-| Draw (48 bytes) | 12 u32 values for first_vertex, vertex_count, list_type, isp, tsp, pcw, tex_index (0xffffffff for none), pt_alpha_ref, clip_x0, clip_y0, clip_x1, clip_y1 |
+| Draw (56 bytes) | 14 u32 values for first_vertex, vertex_count, list_type, isp, tsp, pcw, tex_index (0xffffffff for none), pt_alpha_ref, clip_x0, clip_y0, clip_x1, clip_y1, mip_d_adjust, is_bump |
 
 Fog colors and clamp bounds are raw ARGB. Each fog table word stores the
 start coefficient in bits 15–8 and the end coefficient in bits 7–0. Use
@@ -222,9 +284,19 @@ screen-linear inv_w for table lookup and perspective-correct oa for vertex fog.
 
 For each index below `bc_scene_tex_count(id)`, combine the unsigned halves
 from `bc_scene_tex_id_hi(id, i)` and `bc_scene_tex_id_lo(id, i)` into a BigInt.
-On a cache miss, use the corresponding width, height, pointer and byte length
-to upload tightly packed RGBA8. See [display.js](web/display.js) for the
-draw-list WGSL and texture cache.
+The existing texture width, height, pointer and byte length describe level
+zero. On a cache miss, `bc_scene_tex_mip_levels(id, i)` counts all levels
+including zero. `bc_scene_tex_mip_ptr(id, i)` and `bc_scene_tex_mip_len(id, i)`
+expose one contiguous RGBA8 span in descending size order, with no padding.
+Upload it before the next mip pointer request, which reuses the staging
+buffer. `bc_scene_tex_is_bump(id, i)` matches the flag on each draw.
+
+[display.js](web/display.js) converts bump texels (S, R) and the provoking
+vertex's offset ARGB (K1, K2, K3, Q) into texture alpha with 256 angular
+bins. It derives the texel footprint per pixel, applies D adjustment / 4
+and samples one explicit level. Trilinear A and B weight the finished RGBA
+after fog by complementary fractions. Punch-through uses full weight.
+[effects.js](web/effects.js) contains the OIT and CRT passes.
 
 ## Reproduce the proof
 
@@ -237,9 +309,14 @@ The script builds the CLI, regenerates the ELF and compares it byte for byte,
 checks both standalone projects and compares their emitted source with
 `lift`. It compares native renders with the interpreter, evaluator and
 [committed first frame](../../fixtures/kos_demo_frame.png), verifies Maple
-input and runs the Wasm checks in Node. It removes the temporary exports.
-Set `CHROME` to a Chrome binary to also compare WebGPU scenes with expected
-pixels and exercise input, device loss and restart in the headless player.
+input, syntax-checks every exported JS file and verifies zero Wasm imports
+in Node. The Wasm tests also boot a raw LCD writer and a modified ELF with a
+mipmapped bump texture, then check BCSS and VMU round trips.
+
+With Chrome or Chromium installed the script also compiles WGSL and checks
+rendered pixels, OIT overflow, CRT, file controls, input, device loss and
+restart in the headless player. Set `CHROME` to select a specific executable.
+The script reports a skip if no browser is found and removes temporary exports.
 
 The [fixture](../../fixtures/kos_demo.elf) is original, freestanding SH-4
 homebrew using KOS-style entry, stack and calling conventions. Its assembler,

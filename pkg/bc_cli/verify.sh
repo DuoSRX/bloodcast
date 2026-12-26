@@ -67,8 +67,16 @@ for engine in --lifted --interp; do
     grep '1 frames, ' "$tmp/log"
 done
 (cd "$tmp/wasm" && blood check && blood build game --target wasm32-unknown-unknown --emit cdylib -o web/game.wasm)
-node --check "$tmp/wasm/web/boot.js"
-node --check "$tmp/wasm/web/display.js"
+for script in "$tmp"/wasm/web/*.js; do node --check "$script"; done
 node pkg/bc_cli/verify.mjs "$tmp/wasm/web/game.wasm"
-# Optional: WebGPU scenes and page behavior in a real browser.
-if [ -n "${CHROME:-}" ]; then node pkg/bc_cli/verify_web.mjs "$tmp/wasm/web"; fi
+# Compile and render WGSL on a real device when Chrome is installed.
+if [ -z "${CHROME:-}" ]; then
+    for candidate in "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" google-chrome chromium chromium-browser; do
+        if command -v "$candidate" >/dev/null; then CHROME="$candidate"; break; fi
+    done
+fi
+if [ -n "${CHROME:-}" ]; then
+    CHROME="$CHROME" node pkg/bc_cli/verify_web.mjs "$tmp/wasm/web"
+else
+    echo 'Chrome not found, skipping WebGPU pixel tests (set CHROME to enable)' >&2
+fi

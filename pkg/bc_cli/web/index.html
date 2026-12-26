@@ -33,8 +33,43 @@
   .badge { border: 1px solid #5c2333; background: #25121b; color: #ff98a9; padding: 3px 7px; border-radius: 5px; font-size: 11px; }
   .speed { margin-left: auto; }
   #rate { color: var(--text); font-weight: 600; font-size: 14px; }
-  .video { display: grid; place-items: center; background: #030305; border-block: 1px solid var(--edge); }
-  canvas { width: 100%; height: auto; max-height: 100vh; max-height: 100svh; object-fit: contain; }
+  .video { display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; background: #030305; border-block: 1px solid var(--edge); }
+  .video canvas { width: 100%; height: auto; max-height: 100vh; max-height: 100svh; object-fit: contain; }
+  .video #gpu { width: min(100%, calc(100svh * var(--aspect, 4 / 3))); aspect-ratio: var(--aspect, 4 / 3); object-fit: fill; }
+  #crt { padding: 3px 8px; font: 600 11px var(--mono); min-height: 25px; border-radius: 5px; }
+  #crt[aria-pressed=true] { background: #5c0d1c; color: #ff97a8; border-color: var(--crimson); }
+  .files { padding: 0; margin: 0; min-width: 0; }
+  .guest, .storage, .card { display: flex; align-items: center; gap: 14px; }
+  .guest, .storage { padding: 14px 16px; }
+  .guest { background: var(--well); border-bottom: 1px solid var(--edge); }
+  .guest-info { min-width: 0; flex: 1; }
+  #guest-name { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; }
+  #notice, .guest label, #lcd-status { font: 11px/1.5 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+  #notice.error { color: #ff98a9; }
+  .guest label { display: flex; align-items: center; cursor: pointer; gap: 5px; }
+  .guest input { margin: 0; }
+  .guest svg { color: var(--ruby); }
+  .files button { font-size: 12px; padding: 5px 10px; min-height: 32px; }
+  .storage { align-items: stretch; }
+  .states, .card-actions { display: grid; gap: 7px; }
+  .states { flex: 1; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .storage h2 { grid-column: 1 / -1; font-size: 13px; margin: 0; }
+  .card { border-left: 1px solid var(--line); padding-left: 14px; }
+  .lcd { position: relative; background: #b4c6a0; box-shadow: 0 0 0 3px #242531; border: 4px solid #9aae89; border-radius: 5px; }
+  #lcd { width: 144px; height: 96px; display: block; image-rendering: pixelated; }
+  .lcd::after { content: ""; position: absolute; inset: 0; pointer-events: none;
+    background: repeating-linear-gradient(90deg, transparent 0 2px, #bacbaaab 2px 3px),
+                repeating-linear-gradient(transparent 0 2px, #bacbaaab 2px 3px); }
+  body.drag .video { outline: 2px dashed var(--ruby); outline-offset: -4px; }
+  @media (max-width: 1080px) and (min-width: 921px), (max-width: 620px) {
+    .storage { flex-direction: column; }
+    .card { border: 0; border-top: 1px solid var(--line); padding: 14px 0 0; justify-content: space-between; }
+    .card-actions { flex: 1; }
+    .guest { flex-wrap: wrap; gap: 8px; }
+    .guest-info { flex-basis: 100%; }
+    .guest label { margin-left: auto; }
+    .files button { padding-inline: 6px; }
+  }
   nav { padding: 12px 14px; gap: 8px; }
   button, select, summary, .segments span { cursor: pointer; color: inherit; font: 600 13px system-ui, sans-serif; }
   button, select { background: var(--raised); border: 1px solid var(--line); min-height: 36px; border-radius: 7px; padding: 6px 13px; }
@@ -120,6 +155,7 @@
       <div class="toolbar">
         <span id="backend" class="badge">Video</span>
         <span id="stats">640 × 480</span>
+        <button id="crt" aria-pressed="false" aria-keyshortcuts="C" title="CRT scanlines (C) · WebGPU" disabled>CRT</button>
         <span class="speed" title="Guest frames per second"><span id="rate">—</span> FPS</span>
       </div>
       <div class="video">
@@ -143,6 +179,36 @@
         </button>
       </nav>
     </div>
+    <fieldset class="panel files" disabled aria-label="Guest and storage">
+      <div class="guest">
+        <div class="guest-info">
+          <strong id="guest-name">Bundled guest</strong>
+          <span id="notice" role="status">Drop an SH-4 .elf or .bin here</span>
+        </div>
+        <button id="open-guest"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18V5h7l2 3h9v3M3 19l3-8h16l-3 8z"/></svg>Open guest</button>
+        <label title="Descramble a raw KOS boot file"><input type="checkbox" id="scrambled">Scrambled BIN</label>
+      </div>
+      <div class="storage">
+        <div class="states">
+          <h2>Savestates</h2>
+          <button id="quick-save">Quicksave</button>
+          <button id="quick-load" disabled>Quickload</button>
+          <button id="save-state">Save .bcss</button>
+          <button id="load-state">Load .bcss</button>
+        </div>
+        <div class="card">
+          <div class="card-actions">
+            <h2>VMU A1 <span id="lcd-status">Idle</span></h2>
+            <button id="save-vmu">Download .vmu</button>
+            <button id="load-vmu">Upload .vmu</button>
+          </div>
+          <div class="lcd"><canvas id="lcd" width="48" height="32" role="img" aria-label="VMU A1 LCD"></canvas></div>
+        </div>
+      </div>
+      <input type="file" id="guest-file" accept=".elf,.bin" hidden>
+      <input type="file" id="state-file" accept=".bcss" hidden>
+      <input type="file" id="vmu-file" accept=".vmu" hidden>
+    </fieldset>
     <details class="panel" id="console">
       <summary><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m4 6 6 6-6 6m9 0h7"/></svg>SCIF console</summary>
       <pre id="serial">Waiting for guest…</pre>
