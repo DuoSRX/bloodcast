@@ -225,7 +225,7 @@ fn drive(c: Attack, driver: Driver, image: bc_core.BinaryImage, mut cpu: bc_core
             // The disc host interprets whatever the program hands back.
             let exit = bc_core.StepExit.Continue
             for _ in 0u64..c.steps {
-                exit = bc_lift.compact_fixture.dispatch(mut cpu, mut ram)?
+                exit = bc_lift.compact_fixture.dispatch(mut cpu, mut ram, 4096u64, 256u64)
                 if exit is .FallbackInterp { .. } { exit = bc_sh4.step(mut cpu, mut ram)? }
                 if exit is .Trap { .. } | .Halt { break }
             }
@@ -372,10 +372,33 @@ test "audit: compact fixture is exactly the emitted disc program" {
     let ram = arena()
     let image = audit_image()
     bc_core.load_image_into_ram(image, mut ram)?
-    let source = emit_compact(recover_program(image, ram)?, "bc_lift.compact_fixture", true)
+    // A loop in the gap before the long block, rooted only for the
+    // bounded compact backend. The ordinary function emitter cannot yield.
+    ram.write_ram_u16(BASE + 0xF8u32, 0x7001u16)?
+    ram.write_ram_u16(BASE + 0xFAu32, 0xAFFDu16)?
+    ram.write_ram_u16(BASE + 0xFCu32, NOP)?
+    let graph = recover_program_with_seeds(image, ram, [BASE + 0xF8u32])?
+    let source = emit_compact(graph, "bc_lift.compact_fixture", true)
     // The long block is split, with its delayed return kept in one piece.
     assert source.contains("0x8c000180u32 => {")
     provide { std.sys.Host } { assert fixture_current("compact_fixture_tests.blood", source)? }
+}
+
+test "compact self branches chain locally until a probe, deadline or hop cap" {
+    let pc = BASE + 0xF8u32
+    let ram = arena()
+    ram.write_ram_u16(pc, 0x7001u16)?
+    ram.write_ram_u16(pc + 2u32, 0xAFFDu16)?
+    ram.write_ram_u16(pc + 4u32, NOP)?
+    let cpu = bc_core.CpuState.new(pc)
+    cpu.cycles = 0xFFFF_FFFF_FFFF_FFFDu64
+    let first = bc_lift.compact_fixture.dispatch(mut cpu, mut ram, 1000u64, 7u64)
+    assert first == bc_core.StepExit.Branch { target: pc }
+    assert cpu.cycles == 6u64 && cpu.r[0] == 3u32
+    let second = bc_lift.compact_fixture.dispatch(mut cpu, mut ram, 1000u64, 1000u64)
+    assert second == first && cpu.r[0] == 67u32 && cpu.cycles == 198u64
+    let tail = bc_lift.compact_fixture.dispatch(mut cpu, mut ram, 8u64, 1000u64)
+    assert tail == bc_core.StepExit.FallbackInterp { pc } && cpu.cycles == 204u64 && cpu.r[0] == 69u32
 }
 
 // Unlike the fixture entries, any halfword may be a compact dispatch target.

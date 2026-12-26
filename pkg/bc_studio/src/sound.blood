@@ -56,12 +56,3 @@ pub fn AudioPlayer.close(move p: AudioPlayer) needs { AudioHost } {
     let AudioPlayer { handle, .. } = move p
     if handle != 0u64 { AudioHost.close(handle) }
 }
-
-/// Applies whatever the reducer decided about sound since the last message.
-fn AudioPlayer.follow(mut p: AudioPlayer, s: StudioState) needs { AudioHost } {
-    if p.muted != s.muted { p.set_muted(s.muted) }
-    if p.cuts != s.sound_cuts {
-        p.clear()
-        p.cuts = s.sound_cuts
-    }
-}

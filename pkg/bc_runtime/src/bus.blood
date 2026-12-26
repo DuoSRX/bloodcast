@@ -71,11 +71,14 @@ fn RuntimeState.new() -> RuntimeState {
 pub linear struct Runtime {
     // Live services can also be called between execution slices.
     dirty: std.sync.Atomic<u32>
-    cell: std.sync.Shared<std.sync.Mutex<RuntimeState>>
+    // Blood 0.0.19 moves the locked value out and back for every access.
+    // Keep the large device state in one stable allocation, so only a Vec
+    // handle moves on every MMIO operation and slice retirement.
+    cell: std.sync.Shared<std.sync.Mutex<Vec<RuntimeState>>>
 }
 
 pub fn Runtime.new() -> Runtime {
-    Runtime { dirty: std.sync.Atomic.new(0u32), cell: std.sync.Shared.new_mutex(RuntimeState.new()) }
+    Runtime { dirty: std.sync.Atomic.new(0u32), cell: std.sync.Shared.new_mutex([RuntimeState.new()]) }
 }
 
 pub fn Runtime.release(move rt: Runtime) {
@@ -83,11 +86,16 @@ pub fn Runtime.release(move rt: Runtime) {
     cell.release_mutex()
 }
 
+priv fn use_state<T>(mut states: Vec<RuntimeState>, body: |mut RuntimeState| -> T from { body }) -> T from { body } {
+    body(mut states[0])
+}
+
 // The runtime is owned by one machine. No operation reenters this lock.
 // try_with_mutex avoids the blocking path's native thread dependencies on Wasm.
 fn Runtime.access<T>(rt: Runtime, body: |mut RuntimeState| -> T from { body }) -> T from { body } {
     loop {
-        let .Some(result) = rt.cell.try_with_mutex(body) else { continue }
+        let result_opt = rt.cell.try_with_mutex({ mut states => use_state(mut states, body) })
+        let .Some(result) = result_opt else { continue }
         return result
     }
 }

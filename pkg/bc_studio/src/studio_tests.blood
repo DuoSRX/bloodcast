@@ -392,6 +392,13 @@ test "filter narrows the list and selection follows links" {
     }
 }
 
+priv fn player_kit(kit: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$kit/bc_studio/c")?
+    std.sys.Fs.make_dir_all("$kit/bc_studio/src")?
+    for file in PLAYER_BRIDGES { std.sys.write_text("$kit/bc_studio/c/$file", "// bridge")? }
+    for file in PLAYER_SOURCES { std.sys.write_text("$kit/bc_studio/src/$file", "namespace bc_studio")? }
+}
+
 test "export writes a complete project for each target" {
     provide { std.sys.MemFs } {
         let m = bc_runtime.DreamcastMachine.new()
@@ -403,6 +410,7 @@ test "export writes a complete project for each target" {
             std.sys.Fs.write_atomic("/kit/pkg/$name/src/a.blood", "namespace $name")?
             std.sys.Fs.write_atomic("/kit/pkg/$name/src/a_tests.blood", "namespace $name")?
         }
+        player_kit("/kit/pkg")?
         std.sys.write_text("/kit/package.lock", "Lock { deps: [] }")?
         std.sys.Fs.make_dir_all("/kit/deep/er")?
         assert find_toolkit("/kit/deep/er") == .Some("/kit/pkg")
@@ -412,7 +420,19 @@ test "export writes a complete project for each target" {
         for target in [ExportTarget.Native, ExportTarget.Wasm] {
             let done = export_project(s.program, m.ram, target, "/out", "/kit/pkg")?
             let source = std.sys.Fs.read_text("${done.dir}/src/lifted.blood")?
-            assert source == lifted && source.contains("pub fn dispatch(")
+            assert source.contains("pub fn dispatch(")
+            if target == ExportTarget.Native {
+                assert source == bc_lift.emit_compact(s.program.graph, "bloodcast_demo.lifted", true)
+                assert std.sys.Fs.read_text("${done.dir}/build.sh")?.contains("--release --opt 3")
+                for file in PLAYER_BRIDGES { assert std.sys.Fs.exists("${done.dir}/c/$file")? }
+                for file in PLAYER_SOURCES { assert std.sys.Fs.read_text("${done.dir}/src/$file")? == "namespace bloodcast_demo" }
+                let main = std.sys.Fs.read_text("${done.dir}/src/main.blood")?
+                assert main.contains("video_revision()") && main.contains("render_parallel_into(")
+                assert main.contains("player.push_buffer(") && main.contains("bloodcast_demo.vmu")
+                assert !main.contains("@DISC@") && !main.contains("Bus.Live(")
+            } else {
+                assert source == lifted && !std.sys.Fs.exists("${done.dir}/c")?
+            }
             for func in s.program.graph.functions {
                 assert source.contains("pub fn fn_${std.text.ascii_lower_str(hex(func.entry_pc))}(")
             }
@@ -443,6 +463,7 @@ test "exporting again removes generated sources the new project does not have" {
             std.sys.Fs.make_dir_all("/kit/pkg/$name")?
             std.sys.write_text("/kit/pkg/$name/package.blood", "Package { name: \"$name\" }")?
         }
+        player_kit("/kit/pkg")?
         std.sys.write_text("/kit/package.lock", "Lock { deps: [] }")?
         let first = export_project(s.program, m.ram, .Native, "/out", "/kit/pkg")?
         let stale = ["src/lifted_0.blood", "src/lifted_12.blood", "vendor/bc_core/gone.blood"]
@@ -1111,6 +1132,26 @@ test "quickload keeps the memory card, so later in-game saves survive" {
     }
 }
 
+test "native export recovers hot loops loaded outside the boot executable" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let image = bc_loader.load_auto("boot.bin", [27u8, 0u8])?
+        m.load_binary(image)?
+        let graph = bc_lift.recover_program_with_seeds(image, m.ram, [])?
+        // A loader has copied DT R1 / BF -2 / SLEEP to a separate RAM page.
+        let pc = 0x8C80_0000u32
+        m.ram.write_ram_u16(pc, 0x4110u16)?
+        m.ram.write_ram_u16(pc + 2u32, 0x8BFDu16)?
+        m.ram.write_ram_u16(pc + 4u32, 0x001Bu16)?
+        m.cpu.pc = pc
+        m.cpu.r[1] = 200000u32
+        trace_overlays(mut m, image, mut graph)?
+        assert graph.functions.len() == 2u64 && graph.functions[1].entry_pc == pc
+        assert image.segments.len() == 1u64 && image.segments[0].data.len() == 2u64
+    }
+}
+
 test "native GDI export seeds indirect calls without moving the live machine or using the edited path" {
     provide { std.sys.MemFs } {
         let m = bc_runtime.DreamcastMachine.new()
@@ -1130,6 +1171,7 @@ test "native GDI export seeds indirect calls without moving the live machine or 
             std.sys.Fs.make_dir_all("/pkg/$name")?
             std.sys.write_text("/pkg/$name/package.blood", "Package { name: \"$name\" }")?
         }
+        player_kit("/pkg")?
         std.sys.write_text("/package.lock", "Lock {\n  deps: [\n    LockedDep {\n      name: \"audio\"\n    }\n    LockedDep {\n      name: \"ui.desktop\"\n    }\n  ]\n}\n")?
         let before = m.cpu.clone()
         let done = export_project(s.program, m.ram, .Native, "/out", "/pkg", s.disc_path)?
@@ -1138,7 +1180,7 @@ test "native GDI export seeds indirect calls without moving the live machine or 
         assert std.sys.Fs.read_text("${done.dir}/seeds.txt")? == "0x8c01000c\n"
         assert std.sys.Fs.read_text("${done.dir}/src/lifted.blood")?.contains("fn_8c01000c")
         let main = std.sys.Fs.read_text("${done.dir}/src/main.blood")?
-        assert main.contains("m.attach_gdi(") && main.contains("step_disc_frame_with") && main.contains("run_fast_slice")
+        assert main.contains("m.attach_gdi(") && main.contains("step_disc_frame_lifted") && main.contains("step_disc_frame(budget, true)")
         let lock = std.sys.Fs.read_text("${done.dir}/package.lock")?
         assert lock.contains("audio") && !lock.contains("ui.desktop")
     }

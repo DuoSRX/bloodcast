@@ -12,25 +12,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs }
         m.attach_gdi(gdi_path)?
         m.set_pad(0u8, bc_core.PadState { buttons: options.pad })
         let budget = 199999999u64 / m.frame_hz() + 1u64
-        let lifted_blocks = 0u64
+        let lifted_cycles = 0u64
         let presented = 0u64
         for i in 0u64..options.frames {
             update_pad(m, options, i)
-            let result = m.step_disc_frame_with(budget, { mut cpu, mut ram, rt =>
-                provide {
-                    bc_runtime.Bus.Live(rt), bc_runtime.Pvr.Live(rt),
-                    bc_runtime.Audio.Live(rt), bc_runtime.Input.Live(rt)
-                } {
-                    let exit = game.lifted.dispatch(mut cpu, mut ram)?
-                    if exit is .FallbackInterp { .. } {
-                        // Stop at the BIOS vector page. The machine handles
-                        // the stub before invoking this callback again.
-                        bc_sh4.run_fast_slice(mut cpu, mut ram, 64u64, 0x8C00_1000u32)?
-                    } else {
-                        lifted_blocks = lifted_blocks + 1u64
-                        exit
-                    }
-                }
+            let result = m.step_disc_frame_lifted(budget, { mut cpu, mut ram, limit, probe =>
+                let before = cpu.cycles
+                let exit = game.lifted.dispatch(mut cpu, mut ram, limit, probe)
+                lifted_cycles = lifted_cycles + cpu.cycles.wrapping_sub(before)
+                exit
             })?
             if m.presented { presented = presented + 1u64 }
             let _ = m.mix_audio_frames(48000u64 / m.frame_hz())
@@ -38,7 +28,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs }
             if result is .Halt { break }
         }
         std.sys.Stdio.write_out(m.scif_output())?
-        std.sys.Stdio.eprintln("$presented presentations, $lifted_blocks lifted block entries, ${m.bios_calls} BIOS calls, ${m.sectors_read} sectors")
+        std.sys.Stdio.eprintln("$presented presentations, $lifted_cycles lifted cycles, ${m.bios_calls} BIOS calls, ${m.sectors_read} sectors")
         save_frame(m, options.png)?
         0u8
     } catch {

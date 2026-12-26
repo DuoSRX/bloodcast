@@ -3,9 +3,13 @@ namespace bc_lift
 // Bound both the number of arms per function and the size of any inline
 // block. A large executable may have tens of thousands of distinct leaders.
 const CHUNK: u64 = 64u64
-// A match arm containing many instruction guards is expensive to compile.
-// Start a new function after this many bytes of generated source.
-const GROUP_BYTES: u64 = 16384u64
+// Bound the compiler's work per match while keeping neighboring loops local.
+const GROUP_SLOTS: u64 = 192u64
+const REFUSE: str = "return .FallbackInterp { pc: cpu.pc }"
+
+fn slice_signature(mut out: std.text.Builder, name: str) {
+    out.push_line("pub fn ${name}(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget: u64, probe: u64) -> bc_core.StepExit {")
+}
 
 @derive(Copy)
 struct Leader {
@@ -38,7 +42,7 @@ fn compact_needed(prog: bc_core.ProgramGraph) -> bool {
 // addresses below the lowest entry always reach the same fallback.
 fn route(mut out: std.text.Builder, groups: [Group], indent: str) {
     if groups.len() == 1u64 {
-        out.push_line("$indent${groups[0].name}(mut cpu, mut ram)?")
+        out.push_line("$indent${groups[0].name}(mut cpu, mut ram, budget, probe)")
         return
     }
     let mid = groups.len() / 2u64
@@ -51,8 +55,8 @@ fn route(mut out: std.text.Builder, groups: [Group], indent: str) {
 
 fn emit_routes(mut out: std.text.Builder, groups: [Group], name: str, level: u64 = 0u64) {
     if groups.len() <= CHUNK {
-        signature(mut out, name)
-        if groups.is_empty() { out.push_line("    $STEP") }
+        slice_signature(mut out, name)
+        if groups.is_empty() { out.push_line("    .FallbackInterp { pc: cpu.pc }") }
         else { route(mut out, groups, "    ") }
         out.push_line("}\n")
         return
@@ -67,6 +71,74 @@ fn emit_routes(mut out: std.text.Builder, groups: [Group], name: str, level: u64
         i = end
     }
     emit_routes(mut out, upper, name, level + 1u64)
+}
+
+// The caller can retire the preceding RAM-only prefix and retry a refused
+// instruction under live services. Even a delayed transfer refuses at the
+// branch PC, before changing PR, T, or the cycle count.
+fn guard(mut out: FunctionSource, slot: bc_core.InsnSlot) {
+    let at = (slot.pc & bc_core.RAM_MASK).to_u64()
+    line(mut out, "if std.bytes.load_u16_le(ram.data, ${at}u64) != ${opcode(slot.raw)} { $REFUSE }")
+}
+
+priv fn follow(mut out: FunctionSource, target: u32, taken: bool, back: bool = false, indent: str = "") {
+    let pc = literal(target)
+    line(mut out, "${indent}cpu.pc = $pc")
+    let exit = if taken { "return .Branch { target: $pc }" } else { "return .Continue" }
+    if !out.local.contains(target) { line(mut out, "$indent$exit"); return }
+    let poll = if back { " || cpu.cycles.wrapping_sub(start) >= probe" } else { "" }
+    line(mut out, "${indent}if _hops == 63u32$poll { $exit }")
+    line(mut out, "${indent}continue(_hops + 1u32)")
+}
+
+@overflow(wrap)
+fn emit_slice(mut out: FunctionSource, block: bc_core.BasicBlock, at: Leader) {
+    // Near a deadline the fast interpreter handles partial blocks and the
+    // one-cycle overrun allowed for a taken transfer and its slot.
+    line(mut out, "if budget.saturating_sub(cpu.cycles.wrapping_sub(start)) < ${at.end - at.first}u64 { $REFUSE }")
+    for i in at.first..at.end {
+        let slot = block.insns[i]
+        let inst = decode_static(slot.raw)
+        comment(mut out, slot, 0u32)
+        if slot.pc.wrapping_sub(0x8C00_1000u32) < 48u32 || interpreted(block, i) ||
+            (inst.has_delay_slot() && i + 1u64 >= at.end) {
+            line(mut out, REFUSE)
+            return
+        }
+        guard(mut out, slot)
+        if !inst.is_branch_or_jump() {
+            emit_linear(mut out, slot)
+            continue
+        }
+        let target = match inst {
+            .Bt { disp } | .Bf { disp } | .BtS { disp } | .BfS { disp } => {
+                let condition = if inst is .Bt { .. } | .BtS { .. } { "cpu.t_flag()" } else { "!cpu.t_flag()" }
+                line(mut out, "let taken = $condition")
+                bc_sh4.branch_target(slot.pc, disp)
+            }
+            .Bra { disp } => bc_sh4.branch_target(slot.pc, disp)
+            _ => {
+                line(mut out, "return bc_sh4.try_transfer(mut cpu, mut ram, ${opcode(slot.raw)})")
+                return
+            }
+        }
+        if inst.has_delay_slot() {
+            let delay = block.insns[i + 1u64]
+            comment(mut out, delay, 0u32)
+            guard(mut out, delay)
+            emit_linear(mut out, delay)
+            retire(mut out)
+        }
+        retire(mut out)
+        if block.term is .CondBranch { .. } {
+            line(mut out, "if !taken {")
+            follow(mut out, block.end_pc, false, false, "    ")
+            line(mut out, "}")
+        }
+        follow(mut out, target, true, target <= slot.pc)
+        return
+    }
+    follow(mut out, at.pc + (at.end - at.first).to_u32() * 2u32, false)
 }
 
 /// Compile each distinct leader once, including return continuations. Split
@@ -101,27 +173,42 @@ pub fn emit_compact(prog: bc_core.ProgramGraph, module_name: str, disc: bool = f
         let pc = leaders[i].pc
         let prefix = if entries.contains(pc) { "fn" } else { "blocks" }
         let name = "${prefix}_${hex_pc(pc)}"
-        let chunk = FunctionSource { body: std.text.Builder.new(), single_block: true, local: std.Set.new<u32>() }
-        signature(mut chunk.body, name)
-        groups.push(Group { pc, name })
-        chunk.body.push_line("    match cpu.pc {")
-        let end = std.num.min(i + CHUNK, leaders.len())
+        let chunk = FunctionSource { body: std.text.Builder.new(), sliced: true, local: std.Set.new<u32>() }
+        let end = i
+        let slots = 0u64
         loop {
-            let at = leaders[i]
-            let block: view bc_core.BasicBlock = prog.functions[at.func].blocks[at.block]
-            chunk.body.push_line("        ${literal(at.pc)} => {")
-            emit_span(mut chunk, block, 0u32, at.first, at.end)
-            chunk.body.push_line("        }")
-            i = i + 1u64
-            if i == end || chunk.body.len() >= GROUP_BYTES || entries.contains(leaders[i].pc) { break }
+            let at = leaders[end]
+            let _ = chunk.local.insert(at.pc)
+            slots = slots + (at.end - at.first)
+            end = end + 1u64
+            if end == leaders.len() || end - i == CHUNK || slots >= GROUP_SLOTS || entries.contains(leaders[end].pc) { break }
         }
+        slice_signature(mut chunk.body, name)
+        groups.push(Group { pc, name })
+        chunk.body.push_line("    let start = cpu.cycles")
+        chunk.body.push_line("    loop (_hops: u32 = 0u32) {")
+        chunk.body.push_line("        match cpu.pc {")
+        for at in leaders[i..end] {
+            let block: view bc_core.BasicBlock = prog.functions[at.func].blocks[at.block]
+            chunk.body.push_line("            ${literal(at.pc)} => {")
+            emit_slice(mut chunk, block, at)
+            chunk.body.push_line("            }")
+        }
+        i = end
         if chunk.wraps { out.push_line("@overflow(wrap)") }
         out.push_str(chunk.body.finish())
-        if disc { out.push_line("        _ => .FallbackInterp { pc: cpu.pc }") }
-        else { out.push_line("        _ => $STEP") }
+        out.push_line("            _ => $REFUSE")
+        out.push_line("        }")
         out.push_line("    }")
         out.push_line("}\n")
     }
-    emit_routes(mut out, groups, "dispatch")
+    if disc { emit_routes(mut out, groups, "dispatch") }
+    else {
+        emit_routes(mut out, groups, "dispatch_slice")
+        signature(mut out, "dispatch")
+        out.push_line("    let result = dispatch_slice(mut cpu, mut ram, 4096u64, 4096u64)")
+        out.push_line("    if result is .FallbackInterp { .. } { $STEP } else { result }")
+        out.push_line("}")
+    }
     out.finish()
 }

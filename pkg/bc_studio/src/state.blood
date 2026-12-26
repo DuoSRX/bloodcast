@@ -255,29 +255,6 @@ pub fn StudioState.advance(mut s: StudioState, mut m: bc_runtime.DreamcastMachin
     if s.run_frames(mut m, count, false) { s.refresh(m, false) } else { s.telemetry(m) }
 }
 
-// The keyboard has one set of arrows. Keep the digital buttons for menus
-// and mirror them on the main stick for games that steer with analog input.
-fn studio_pad(buttons: u16) -> bc_core.PadState {
-    let x = buttons & 0xC0u16
-    let y = buttons & 0x30u16
-    bc_core.PadState {
-        buttons,
-        joy_x: if x == 0x80u16 { 0u8 } else if x == 0x40u16 { 255u8 } else { 128u8 },
-        joy_y: if y == 0x20u16 { 0u8 } else if y == 0x10u16 { 255u8 } else { 128u8 },
-    }
-}
-
-fn studio_pad_with_triggers(buttons: u16, l_trigger: u8, r_trigger: u8) -> bc_core.PadState {
-    let base = studio_pad(buttons)
-    bc_core.PadState {
-        buttons: base.buttons,
-        l_trigger,
-        r_trigger,
-        joy_x: base.joy_x,
-        joy_y: base.joy_y,
-    }
-}
-
 // Every completed frame advances the mixer by its own period, heard or not,
 // so voices end on time and a note that lives for one frame is not lost.
 fn StudioState.run_frames(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, count: u64, audible: bool,

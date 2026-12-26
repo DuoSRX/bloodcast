@@ -12,12 +12,12 @@ fn opcode(raw: u16) -> str {
 struct FunctionSource {
     body: std.text.Builder
     wraps: bool = false
-    single_block: bool = false
+    sliced: bool = false
     local: Set<u32>
 }
 
 fn line(mut out: FunctionSource, text: str) {
-    out.body.push_str(if out.single_block { "            " } else { INDENT })
+    out.body.push_str(INDENT)
     out.body.push_line(text)
 }
 
@@ -91,7 +91,7 @@ fn alu_text(op: bc_sh4.Alu, m: u8, n: u8) -> str {
 
 @overflow(wrap)
 fn emit_linear(mut out: FunctionSource, slot: bc_core.InsnSlot) {
-    if slot.raw >= 0xF000u16 {
+    if !out.sliced && slot.raw >= 0xF000u16 {
         line(mut out, "bc_lift.rt.fpu_step(mut cpu, mut ram, ${opcode(slot.raw)})?")
         return
     }
@@ -110,7 +110,9 @@ fn emit_linear(mut out: FunctionSource, slot: bc_core.InsnSlot) {
                 .Word => "bc_core.mem_read_u16(ram, $ptr)?.to_i16().to_i32().to_u32()"
                 .Long => "bc_core.mem_read_u32(ram, $ptr)?"
             }
-            let load = "cpu.r[$n] = $read"
+            let load = if out.sliced {
+                "if !bc_sh4.try_load(mut cpu, ram, $ptr, ${width_bytes(width)}u32, ${n}u64) { $REFUSE }"
+            } else { "cpu.r[$n] = $read" }
             if addr is .PostInc(m) && m != n {
                 line(mut out, load)
                 "$ptr = $ptr + ${width_bytes(width)}u32"
@@ -118,26 +120,40 @@ fn emit_linear(mut out: FunctionSource, slot: bc_core.InsnSlot) {
         }
         .Store { width, addr, m } => {
             let ptr = address_text(slot.pc, width, addr)
-            let store = match width {
+            let store = if out.sliced {
+                "if !bc_sh4.try_store(mut ram, $ptr, ${width_bytes(width)}u32, cpu.r[$m]) { $REFUSE }"
+            } else { match width {
                 .Byte => "bc_core.mem_write_u8(mut ram, $ptr, cpu.r[$m].to_u8())?"
                 .Word => "bc_core.mem_write_u16(mut ram, $ptr, cpu.r[$m].to_u16())?"
                 .Long => "bc_core.mem_write_u32(mut ram, $ptr, cpu.r[$m])?"
-            }
+            } }
             if addr is .PreDec(n) {
                 line(mut out, store)
                 "cpu.r[$n] = $ptr"
             } else { store }
         }
+        .Alu { op: .ExtuB, m, n } if out.sliced => "cpu.r[$n] = cpu.r[$m] & 255u32"
+        .Alu { op: .ExtuW, m, n } if out.sliced => "cpu.r[$n] = cpu.r[$m] & 65535u32"
+        .Alu { op: .ExtsB, m, n } if out.sliced => "cpu.r[$n] = cpu.r[$m].to_i8().to_i32().to_u32()"
+        .Alu { op: .ExtsW, m, n } if out.sliced => "cpu.r[$n] = cpu.r[$m].to_i16().to_i32().to_u32()"
         .Alu { op, m, n } => alu_text(op, m, n)
         .Unary { op, n } => match op {
+            .Shar | .Shlr if out.sliced => {
+                line(mut out, "cpu.set_t((cpu.r[$n] & 1u32) != 0u32)")
+                if op is .Shar { "cpu.r[$n] = (cpu.r[$n].to_i32() >> 1i32).to_u32()" }
+                else { "cpu.r[$n] = cpu.r[$n] >> 1u32" }
+            }
+            .Shlr2 if out.sliced => "cpu.r[$n] = cpu.r[$n] >> 2u32"
+            .Shlr8 if out.sliced => "cpu.r[$n] = cpu.r[$n] >> 8u32"
+            .Shlr16 if out.sliced => "cpu.r[$n] = cpu.r[$n] >> 16u32"
             .Dt => "bc_lift.rt.dt(mut cpu, ${n}u8)"
             .Shll | .Shal => "bc_lift.rt.shll(mut cpu, ${n}u8)"
             .Shll2 => "cpu.r[$n] = cpu.r[$n] << 2u32"
             .Movt => "cpu.r[$n] = cpu.sr & 1u32"
             _ => ""
         }
-        .MacW { m, n } => "bc_lift.rt.mac_w(mut cpu, ram, ${m}u8, ${n}u8)?"
-        .MacL { m, n } => "bc_lift.rt.mac_l(mut cpu, ram, ${m}u8, ${n}u8)?"
+        .MacW { m, n } if !out.sliced => "bc_lift.rt.mac_w(mut cpu, ram, ${m}u8, ${n}u8)?"
+        .MacL { m, n } if !out.sliced => "bc_lift.rt.mac_l(mut cpu, ram, ${m}u8, ${n}u8)?"
         .Div0u => "bc_lift.rt.div0u(mut cpu)"
         .Sett => "cpu.set_t(true)"
         .Clrt => "cpu.set_t(false)"
@@ -152,10 +168,18 @@ fn emit_linear(mut out: FunctionSource, slot: bc_core.InsnSlot) {
         _ => ""
     }
     if text != "" { line(mut out, text) }
-    else if !(inst is .Nop) {
+    else if out.sliced {
+        let op = slot.raw & 15u16
+        if slot.raw >= 0xF000u16 && op is 0u16 | 1u16 | 2u16 | 14u16 {
+            line(mut out, "if !bc_sh4.try_float_alu(mut cpu, ${opcode(slot.raw)}) { $REFUSE }")
+        } else if !(inst is .Nop) {
+            line(mut out, "if !bc_sh4.try_linear(mut cpu, mut ram, ${literal(slot.pc)}) { $REFUSE }")
+        }
+    } else if !(inst is .Nop) {
         line(mut out, "bc_lift.rt.step_linear(mut cpu, mut ram)?")
         return
     }
+    if out.sliced && slot.is_delay_slot { return }
     retire(mut out)
     if !slot.is_delay_slot { line(mut out, "cpu.pc = ${literal(slot.pc + 2u32)}") }
 }
@@ -272,7 +296,7 @@ fn emit_transfer(mut out: FunctionSource, block: bc_core.BasicBlock, i: u64, hin
             if conditional && !out.local.contains(block.end_pc) {
                 line(mut out, "if !cond { return .Continue }")
             }
-            line(mut out, if out.single_block { "return .Branch { target }" } else { "continue(target)" })
+            line(mut out, "continue(target)")
         }
     }
 }

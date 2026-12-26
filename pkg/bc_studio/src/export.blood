@@ -154,6 +154,22 @@ priv fn vendor(mut w: Writer, from: str, to: str) needs { std.sys.Fs } fails { E
     }
 }
 
+// Only the macOS player links host services. Studio and the exported game
+// share the exact same bridges, input mappings and guest frame clock.
+const PLAYER_BRIDGES: [str; 4] = ["audio_macos.c", "menu_macos.m", "gamepad_macos.m", "metal_pvr2.m"]
+const PLAYER_SOURCES: [str; 4] = ["sound.blood", "metal_gpu.blood", "gamepad.blood", "playback.blood"]
+
+priv fn vendor_player(mut w: Writer, toolkit: str, ns: str) needs { std.sys.Fs } fails { ExportError } {
+    for file in PLAYER_BRIDGES {
+        let bytes = std.sys.Fs.read("$toolkit/bc_studio/c/$file") catch { _ => fail .NoToolkit }
+        w.put("c/$file", bytes)?
+    }
+    for file in PLAYER_SOURCES {
+        let source = std.sys.Fs.read_text("$toolkit/bc_studio/src/$file") ?? fail .NoToolkit
+        w.put("src/$file", source.replace("namespace bc_studio", "namespace $ns"))?
+    }
+}
+
 // Keep the workspace's exact Blood pins. Only native players depend on ui.
 priv fn project_lock(toolkit: str, native: bool) -> str needs { std.sys.Fs } fails { ExportError } {
     let root = std.path.parent(toolkit) ?? fail .NoToolkit
@@ -191,6 +207,59 @@ priv fn project_lock(toolkit: str, native: bool) -> str needs { std.sys.Fs } fai
     out.finish()
 }
 
+// Some titles load whole routines from the disc after boot. Sample slice
+// entries during an unassisted boot, including loop heads at poll probes.
+// Analyze only observed RAM pages outside the boot image. These bytes never
+// enter guest.bin: each emitted instruction still checks the live overlay.
+fn trace_overlays(mut m: bc_runtime.DreamcastMachine, image: bc_core.BinaryImage, mut graph: bc_core.ProgramGraph)
+    needs { std.sys.Fs } fails { bc_core.GuestTrap }
+{
+    let heads = std.Set.new<u32>()
+    let pages = std.Set.new<u32>()
+    let visits = std.Vec.zeroed_u8(bc_core.RAM_SIZE / 2u64)
+    m.set_pad(0u8, bc_core.PadState {})
+    for _ in 0u64..300u64 {
+        let result: Option<bc_core.StepExit> = try m.step_disc_frame_lifted(3333334u64, { mut cpu, mut _ram, limit, _probe =>
+            let pc = cpu.pc
+            if limit >= 256u64 && heads.len() < 512u64 && bc_core.classify_addr(pc) is .MainRam { .. } {
+                // Don't let one-off startup paths exhaust the recovery budget.
+                let index = (pc & bc_core.RAM_MASK).to_u64() / 2u64
+                if visits[index] == 127u8 {
+                    let covered = for seg in image.segments {
+                        if pc.wrapping_sub(seg.vaddr).to_u64() < seg.data.len() { break true }
+                    } else { false }
+                    let page = pc & 0xFFFF_C000u32
+                    if !covered && (pages.len() < 16u64 || pages.contains(page)) {
+                        let _ = pages.insert(page)
+                        let _ = heads.insert(pc)
+                    }
+                }
+                visits[index] = visits[index].saturating_add(1u8)
+            }
+            bc_core.StepExit.FallbackInterp { pc }
+        }, true)
+        if result is .None | .Some(.Halt) | .Some(.Trap { .. }) { break }
+        let _ = m.mix_audio_frames(800u64)
+    }
+    if heads.is_empty() { return }
+    // Indirect callers can enter an overlay between two sample points.
+    // Trace a short interval there, bounded to the same sampled pages.
+    let calls: Option<Vec<u32>> = try bc_cli.trace_disc_calls(mut m, 4u64, .None, 512u64)
+    if calls is .Some(targets) {
+        for pc in targets {
+            if pages.contains(pc & 0xFFFF_C000u32) { let _ = heads.insert(pc) }
+        }
+    }
+    let overlay = bc_core.BinaryImage { name: "overlay", entry_pc: heads.items_view()[0], format: .RawBin }
+    for page in pages.items_view() {
+        let offset = (page & bc_core.RAM_MASK).to_u64()
+        overlay.segments.push(bc_core.Segment { name: "overlay", vaddr: page, mem_size: 16384u32,
+            executable: true, data: m.ram.data.slice(offset, offset + 16384u64) })
+    }
+    let extra = bc_lift.recover_program_with_seeds(overlay, m.ram, heads.items_view(), 512u64)?
+    graph.functions.append_move(move extra.functions)
+}
+
 // Trace only at export time, on a fresh machine. Reboot before lifting so
 // guards refer to the packaged executable, even if the guest rewrote RAM.
 priv fn disc_source(image: bc_core.BinaryImage, path: str, ns: str, mut w: Writer) -> str
@@ -204,6 +273,7 @@ priv fn disc_source(image: bc_core.BinaryImage, path: str, ns: str, mut w: Write
     m.load_binary(image) catch { _ => fail .DiscTrace }
     let graph = bc_lift.recover_program_with_seeds(image, m.ram, seeds) catch { _ => fail .DiscTrace }
     if graph.functions.is_empty() { fail .NoFunctions }
+    trace_overlays(mut m, image, mut graph) catch { _ => fail .DiscTrace }
     w.put("disc.path", path)?
     w.put("seeds.txt", bc_lift.format_seed_file(seeds))?
     bc_lift.emit_compact(graph, "$ns.lifted", true)
@@ -255,6 +325,7 @@ pub fn export_project(program: Program, ram: bc_core.GuestRam, target: ExportTar
     let packed: Vec<u8> = []
     let guest = guest_source(program.image, ns, title, mut packed)
     let source = if disc { disc_source(program.image, disc_path, ns, mut w)? }
+        else if native { bc_lift.emit_compact(program.graph, "$ns.lifted", true) }
         else { bc_lift.emit_program(program.graph, ram, "$ns.lifted") }
     w.clear_generated()?
     w.put("workspace.blood", WORKSPACE)?
@@ -266,7 +337,8 @@ pub fn export_project(program: Program, ram: bc_core.GuestRam, target: ExportTar
     w.put("src/guest.blood", guest)?
     w.lifted(source, ns)?
     w.put(if native { "guest.bin" } else { "web/guest.bin" }, packed)?
-    if !native { w.put("web/index.html", fill_template(WEB_PAGE, ns, title))? }
+    if native { vendor_player(mut w, toolkit, ns)? }
+    else { w.put("web/index.html", fill_template(WEB_PAGE, ns, title))? }
     for name in TOOLKIT { vendor(mut w, std.path.join(toolkit, name), "vendor/$name")? }
     ExportResult { dir: w.root.clone(), files: w.files }
 }

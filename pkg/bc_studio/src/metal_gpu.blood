@@ -116,14 +116,3 @@ fn MetalRenderer.render(g: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels
         scene.bg_rgba, scene.shadow_scale, if scene.wireframe { 1u32 } else { 0u32 },
         vertices, calls, mut pixels) != 0u32
 }
-
-// The shell owns the renderer alongside the machine. Finish the presentation
-// after reducing a message and before handing the new revision to the window.
-fn StudioState.finish_metal(mut s: StudioState, m: bc_runtime.DreamcastMachine, gpu: MetalRenderer) needs { MetalHost } {
-    if !s.metal || !s.viewport.pending { return }
-    s.viewport.pending = false
-    if gpu.present(m, mut s.viewport.rgba) { return }
-    s.metal = false
-    m.render_into(mut s.viewport.rgba)
-    s.notify(.Info, "Metal unavailable · using CPU rendering")
-}

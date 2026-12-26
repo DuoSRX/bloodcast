@@ -50,7 +50,7 @@ test "large programs dispatch distinct named entries and yield on long blocks" {
     let graph = recover_program_with_seeds(image, ram, seeds, 4097u64)?
     let source = emit_program(graph, ram, "game.lifted")
     assert source.split("pub fn fn_").len() == 4098u64
-    assert source.contains("pub fn dispatch_0_8c000000") && source.contains("pub fn dispatch_1_8c000000")
+    assert source.contains("pub fn dispatch_slice_0_8c000000") && source.contains("pub fn dispatch_slice_1_8c000000")
     assert source.contains("pub fn fn_8c004000")
     assert source.contains("0x8c004080u32 => {") && source.contains("return .Continue")
     assert !source.contains("0x8c004100u32 => {") && !source.contains("unsafe")

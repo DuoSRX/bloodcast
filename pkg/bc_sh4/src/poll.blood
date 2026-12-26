@@ -39,7 +39,7 @@ pub fn poll_period(cpu: bc_core.CpuState, mut ram: bc_core.GuestRam,
             if !cached {
                 match inst {
                     .Bt { .. } | .Bf { .. } => {}
-                    .Jsr { .. } | .Rts | .Bra { .. } => {
+                    .Jsr { .. } | .Rts | .Bra { .. } | .BtS { .. } | .BfS { .. } => {
                         probe.pc = probe.pc + 2u32
                         if !(bc_core.classify_addr(probe.pc) is .MainRam { .. }) { return 0u64 }
                         let slot = ram.read_ram_u16(probe.pc) ?? { return 0u64 }

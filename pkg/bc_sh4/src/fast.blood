@@ -395,10 +395,12 @@ pub fn run_fast_slice(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budg
 
 /// Returning true from defer_ta accepts a final polygon PREF for retirement
 /// by the caller. Submit that queue before sampling interrupts or resuming
-/// the CPU. Other device writes and delay slots still use step.
+/// the CPU. Other device writes and delay slots still use step. When the
+/// caller already has unretired RAM instructions, never take that final
+/// slow step until their clocks have reached the devices.
 @overflow(wrap)
 pub fn run_fast_slice_with_ta(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget: u64,
-    bios_stub: u32, probe_after: u64, defer_ta: |u32| -> bool) -> bc_core.StepExit
+    bios_stub: u32, probe_after: u64, defer_ta: |u32| -> bool, has_prefix: bool = false) -> bc_core.StepExit
     needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
     fails { bc_core.GuestTrap }
 {
@@ -415,7 +417,7 @@ pub fn run_fast_slice_with_ta(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestR
             let exit = transfer_fast(mut cpu, mut ram, raw)
             if exit is .FallbackInterp { .. } { break }
             last = exit
-            if cpu.pc < pc && cpu.cycles - start >= probe_after && exit is .Branch { .. } { break }
+            if cpu.pc <= pc && cpu.cycles - start >= probe_after && exit is .Branch { .. } { break }
             continue
         }
         if group == 9u16 || group == 13u16 || (raw >> 8u16) == 0xC7u16 {
@@ -464,6 +466,44 @@ pub fn run_fast_slice_with_ta(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestR
         cpu.pc = pc + 2u32
         cpu.cycles = cpu.cycles + 1u64
     }
-    if budget > 0u64 && cpu.cycles == start { return step(mut cpu, mut ram)? }
+    if !has_prefix && budget > 0u64 && cpu.cycles == start { return step(mut cpu, mut ram)? }
     last
+}
+
+// Entry points for the compact recompiler. As in straight(), a refusal
+// leaves all architectural state untouched. The caller has checked the
+// code word against the live instruction and owns PC/cycle accounting.
+@inline
+pub fn try_load(mut cpu: bc_core.CpuState, ram: bc_core.GuestRam, addr: u32, size: u32, n: u64) -> bool {
+    if !direct(addr, size) { return false }
+    cpu.r[n] = load_direct(ram, addr, size)
+    true
+}
+
+@inline
+pub fn try_store(mut ram: bc_core.GuestRam, addr: u32, size: u32, value: u32) -> bool {
+    if size == 4u32 { return store_long(mut ram, addr, value) }
+    if !direct(addr, size) { return false }
+    store_direct(mut ram, addr, size, value)
+    true
+}
+
+// Lifted FADD, FSUB, FMUL and FMAC share the exact rounding path above.
+@inline
+pub fn try_float_alu(mut cpu: bc_core.CpuState, raw: u16) -> bool {
+    if cpu.fd_flag() || (cpu.fpscr & (bc_core.FPSCR_PR | 0xF80u32)) != 0u32 { return false }
+    fast_arithmetic(mut cpu, ((raw >> 8u16) & 15u16).to_u64(), ((raw >> 4u16) & 15u16).to_u64(), raw & 15u16)
+}
+
+pub fn try_linear(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, pc: u32) -> bool {
+    straight(mut cpu, mut ram, pc, 1u64) == 1u64
+}
+
+/// Handle register transfers and calls with the same live slot and
+/// rollback as the fast interpreter. Refuse other control encodings.
+pub fn try_transfer(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, raw: u16) -> bc_core.StepExit {
+    if raw >> 12u16 == 11u16 || (raw & 0xF0DFu16) == 0x400Bu16 || raw == 0x000Bu16 {
+        return transfer_fast(mut cpu, mut ram, raw)
+    }
+    .FallbackInterp { pc: cpu.pc }
 }

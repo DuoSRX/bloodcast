@@ -362,7 +362,7 @@ test "disc bootstrap preserves mesh pointers across a bank-zero scratch routine"
 test "SPG status polls observe the same scanline transition as single stepping" {
     provide { std.sys.MemFs } {
         let reference = bc_core.CpuState.new(bc_core.DC_DEFAULT_ENTRY_PC)
-        for fast in [false, true] {
+        for engine in 0u32..4u32 {
             let m = DreamcastMachine.new()
             defer m.release()
             // MOV.L @R4,R2 / TST R5,R2 / BF -4 / SLEEP
@@ -374,9 +374,29 @@ test "SPG status polls observe the same scanline transition as single stepping" 
             let _ = m.rt.tick(m.ram, 6400u32)
             assert bc_sh4.poll_period(m.cpu, mut m.ram) == 0u64
             assert bc_sh4.poll_period(m.cpu, mut m.ram, .Some((0x005F_810Cu32, 1u32))) == 3u64
-            let exit = if fast { m.step_disc_frame(7000u64)? } else { m.step_frame(7000u64)? }
+            let count = 0u64
+            let base = m.cpu.pc
+            let exit = match engine {
+                0u32 => m.step_frame(7000u64)?
+                1u32 => m.step_disc_frame(7000u64)?
+                2u32 => m.step_disc_frame_with(7000u64, { mut cpu, mut _ram, _rt =>
+                    count = count + 1u64
+                    bc_core.StepExit.FallbackInterp { pc: cpu.pc }
+                })?
+                _ => m.step_disc_frame_lifted(7000u64, { mut cpu, mut _ram, limit, _probe =>
+                    count = count + 1u64
+                    // The MMIO load must retire separately. Chain TST / BF.
+                    if cpu.pc == base + 2u32 && limit >= 2u64 && (cpu.r[2] & cpu.r[5]) != 0u32 {
+                        cpu.set_t(false)
+                        cpu.cycles = cpu.cycles + 2u64
+                        cpu.pc = base
+                        bc_core.StepExit.Branch { target: base }
+                    } else { bc_core.StepExit.FallbackInterp { pc: cpu.pc } }
+                })?
+            }
             assert exit is .Halt && m.cpu.r[2] == 2u32
-            if fast { assert m.cpu == reference } else { reference = m.cpu.clone() }
+            if engine >= 2u32 { assert count > 0u64 && count < 512u64 }
+            if engine == 0u32 { reference = m.cpu.clone() } else { assert m.cpu == reference }
         }
     }
 }

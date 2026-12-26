@@ -138,8 +138,8 @@ test "GDI locates IP.BIN boot file relative to the descriptor and honors the tra
         assert std.bytes.eq(std.sys.Fs.read("$export/guest.bin")?, [27u8, 0u8])
         assert std.sys.Fs.read_text("$export/disc.path")? == std.sys.Fs.resolve(desc)?
         let main = std.sys.Fs.read_text("$export/src/main.blood")?
-        assert main.contains("m.attach_gdi(") && main.contains("m.step_disc_frame_with(")
-        assert main.contains("game.lifted.dispatch(") && main.contains("bc_sh4.run_fast_slice(")
+        assert main.contains("m.attach_gdi(") && main.contains("m.step_disc_frame_lifted(")
+        assert main.contains("game.lifted.dispatch(") && !main.contains("Bus.Live(")
         assert main.contains("m.load_binary(") && main.contains("std.sys.Fs.read(\"guest.bin\")")
         assert !std.sys.Fs.read_text("$export/src/guest.blood")?.contains("hex_decode")
         let other = temp.join("override")?

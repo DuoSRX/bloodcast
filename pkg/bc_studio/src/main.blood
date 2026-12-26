@@ -1,9 +1,5 @@
 namespace bc_studio
 
-// Renders and window ticks may take longer than one guest frame. Catching up
-// beyond this many frames would only make the next one later still.
-priv const MAX_CATCH_UP: u64 = 3u64
-
 priv fn arguments() -> Vec<str> needs { std.sys.Env } {
     let args: Vec<str> = []
     while std.sys.Env.arg(args.len()) is .Some(arg) { args.push(arg.clone()) }
@@ -108,30 +104,6 @@ priv fn browse(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) needs { s
     if paths.len() > 0u64 { s.open(mut m, paths[0]) }
 }
 
-// Guest time follows the wall clock, whatever rate the window redraws at.
-@derive(Copy)
-struct Pace {
-    last_ns: u64 = 0u64
-    owed_ns: u64 = 0u64
-    window_start: u64 = 0u64
-    completed: u64 = 0u64
-}
-
-fn Pace.due(mut p: Pace, now: u64, hz: u64) -> u64 {
-    let period = 1000000000u64 / hz
-    if p.last_ns == 0u64 || now < p.last_ns {
-        // A small initial credit tolerates early timer delivery. Carry it
-        // forward so a run of early ticks cannot manufacture guest time.
-        p = Pace { last_ns: now, owed_ns: period / 4u64, window_start: now }
-        return 1u64
-    }
-    p.owed_ns = p.owed_ns.saturating_add(now - p.last_ns)
-    p.last_ns = now
-    let frames = p.owed_ns / period
-    p.owed_ns = p.owed_ns % period
-    std.num.min(frames, MAX_CATCH_UP)
-}
-
 // Count completed guest frames, including those whose display was skipped.
 fn Pace.measure(mut p: Pace, now: u64, frames: u64) -> Option<u64> {
     p.completed = p.completed + frames
@@ -141,6 +113,26 @@ fn Pace.measure(mut p: Pace, now: u64, frames: u64) -> Option<u64> {
     p.completed = 0u64
     p.window_start = now
     .Some(rate)
+}
+
+// The shell owns the renderer alongside the machine. Finish the presentation
+// after reducing a message and before handing the new revision to the window.
+fn StudioState.finish_metal(mut s: StudioState, m: bc_runtime.DreamcastMachine, gpu: MetalRenderer) needs { MetalHost } {
+    if !s.metal || !s.viewport.pending { return }
+    s.viewport.pending = false
+    if gpu.present(m, mut s.viewport.rgba) { return }
+    s.metal = false
+    m.render_into(mut s.viewport.rgba)
+    s.notify(.Info, "Metal unavailable · using CPU rendering")
+}
+
+/// Applies whatever the reducer decided about sound since the last message.
+fn AudioPlayer.follow(mut p: AudioPlayer, s: StudioState) needs { AudioHost } {
+    if p.muted != s.muted { p.set_muted(s.muted) }
+    if p.cuts != s.sound_cuts {
+        p.clear()
+        p.cuts = s.sound_cuts
+    }
 }
 
 priv fn tick(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, mut pace: Pace, player: AudioPlayer)

@@ -34,41 +34,6 @@ priv fn display(mut v: ui.View<Msg>, s: StudioState, width: f32, height: f32) {
     })
 }
 
-/// Controller bit for a host key while the viewport has focus.
-pub fn pad_bit(key: ui.KeyIn) -> Option<u8> {
-    match key {
-        .Up => .Some(4u8)
-        .Down => .Some(5u8)
-        .Left => .Some(6u8)
-        .Right => .Some(7u8)
-        .Enter => .Some(3u8)
-        .Char { ch } => match ch {
-            122u32 | 90u32 => .Some(2u8)
-            120u32 | 88u32 => .Some(1u8)
-            97u32 | 65u32 => .Some(10u8)
-            115u32 | 83u32 => .Some(9u8)
-            105u32 | 73u32 => .Some(4u8)
-            107u32 | 75u32 => .Some(5u8)
-            106u32 | 74u32 => .Some(6u8)
-            108u32 | 76u32 => .Some(7u8)
-            _ => .None
-        }
-        _ => .None
-    }
-}
-
-/// Analog trigger side for a host key (`Q` = 0 / L, `E` = 1 / R).
-pub fn trigger_of(key: ui.KeyIn) -> Option<u8> {
-    match key {
-        .Char { ch } => match ch {
-            113u32 | 81u32 => .Some(0u8)
-            101u32 | 69u32 => .Some(1u8)
-            _ => .None
-        }
-        _ => .None
-    }
-}
-
 priv fn viewport_card(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
     let card = v.style(panel_style())
     // The four keys share the row in proportion to their labels.
