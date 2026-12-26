@@ -16,6 +16,9 @@ typedef struct {
     float logicalW, logicalH, inset, maxInvW;
     float pixelW, pixelH;
     uint32_t shadow, wire;
+    uint32_t fogRam, fogVert, clampMin, clampMax;
+    float fogDensity;
+    uint32_t fogTable[128];
 } Screen;
 
 // Embed MSL so the installed binary works independently of its working directory.
@@ -26,6 +29,9 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
         float width, height, inset, maxInvW;
         float pixelW, pixelH;
         uint shadow, wire;
+        uint fogRam, fogVert, clampMin, clampMax;
+        float fogDensity;
+        uint fogTable[128];
     };
     struct Draw {
         uint first, count, list, isp, tsp, pcw;
@@ -33,13 +39,14 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
         uint cutoff, x0, y0, x1, y1;
     };
     struct Vertex {
-        float x,y,invW,u,v,r,g,b,a,ro,go,bo;
+        float x,y,invW,u,v,r,g,b,a,ro,go,bo,ao;
     };
     struct Interpolants {
         float4 pos [[position]];
         float2 uv;
         float4 color;
-        float3 offset;
+        float4 offset;
+        float invW [[center_no_perspective]];
     };
     vertex Interpolants project(uint i [[vertex_id]], device const Vertex *vertices [[buffer(0)]],
                                 constant Screen &s [[buffer(1)]]) {
@@ -47,10 +54,19 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
         float2 ndc = float2((v.x + s.inset) * (2.f / s.width) - 1.f, 1.f - v.y * (2.f / s.height));
         float z = clamp(v.invW, 1.e-20f, s.maxInvW);
         float w = 1.f / z;
-        // The perspective divide leaves linear screen-space reciprocal W for
-        // depth, while the rasterizer perspective-corrects UV and both colors.
+        // Fog uses raw screen-linear reciprocal W, independent of depth
+        // normalization. UV and both colors stay perspective-correct.
         return {float4(ndc * w, min((z / s.maxInvW) * w, w), w),
-                float2(v.u,v.v), float4(v.r,v.g,v.b,v.a), float3(v.ro,v.go,v.bo)};
+                float2(v.u,v.v), float4(v.r,v.g,v.b,v.a), float4(v.ro,v.go,v.bo,v.ao), v.invW};
+    }
+
+    inline float4 argb(uint word) {
+        return float4((word >> 16) & 255, (word >> 8) & 255, word & 255, word >> 24) / 255.f;
+    }
+    inline float fogFactor(float invW, constant Screen &s) {
+        uint bits = as_type<uint>(clamp(invW * s.fogDensity, 1.f, 255.99998f)) - 0x3f800000u;
+        uint word = s.fogTable[bits >> 19];
+        return mix(float(word >> 8), float(word & 255), float(bits & 0x7ffff) / 524288.f) / 255.f;
     }
 
     inline float4 shade(Interpolants v, constant Screen &s, constant Draw &d,
@@ -64,16 +80,22 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
         if (d.list & 1) return float4(0);
         float4 c = v.color;
         if (!(d.tsp & 0x100000)) c.a = 1;
+        uint fog = (d.tsp >> 22) & 3;
+        if (fog == 3) c = float4(argb(s.fogRam).rgb, fogFactor(v.invW, s));
         if (d.texture >= 0) {
             float4 t = tex.sample(smp, clamp(v.uv, -65536.f, 65536.f));
             if (d.tsp & 0x80000) t.a = 1;
             switch ((d.tsp >> 6) & 3) {
                 case 0: c = t; break;
+                case 1: c = float4(c.rgb * t.rgb, t.a); break;
                 case 2: c.rgb = mix(c.rgb, t.rgb, t.a); break;
                 default: c *= t; break;
             }
         }
-        c.rgb += v.offset;
+        c.rgb += v.offset.rgb;
+        if (d.tsp & 0x200000) c = min(argb(s.clampMax), max(argb(s.clampMin), c));
+        if (fog == 0) c.rgb = mix(c.rgb, argb(s.fogRam).rgb, fogFactor(v.invW, s));
+        if (fog == 1 && (d.pcw & 12) == 12) c.rgb = mix(c.rgb, argb(s.fogVert).rgb, saturate(v.offset.a));
         if (d.list == 4 && c.a < float(d.cutoff) / 255.f) discard_fragment();
         return c;
     }
@@ -117,7 +139,8 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
         float4 pos [[position]];
         float2 uv;
         float4 color;
-        float3 offset;
+        float4 offset;
+        float invW [[center_no_perspective]];
         float3 bary [[barycentric_coord, center_no_perspective]];
     };
     fragment Targets outline(Outlined v [[stage_in]], constant Screen &s [[buffer(0)]],
@@ -126,7 +149,7 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
                              float4 color [[color(0)]], float4 accum [[color(1)]]) {
         float3 dx = dfdx(v.bary), dy = dfdy(v.bary);
         bool edge = any(v.bary * s.pixelW <= sqrt(dx * dx + dy * dy));
-        float4 c = saturate(shade({v.pos, v.uv, v.color, v.offset}, s, d, tex, smp));
+        float4 c = saturate(shade({v.pos, v.uv, v.color, v.offset, v.invW}, s, d, tex, smp));
         bool toAccum = d.list == 2 && (d.tsp & 0x01000000);
         if (d.list == 2) {
             if (d.tsp & 0x02000000) c = accum;
@@ -573,21 +596,24 @@ static bool encode(Renderer *r, id<MTLRenderCommandEncoder> enc, const Screen *s
     return !stencil || shadowPass(r, enc, accum);
 }
 
+enum { VertexFloats = 13, TriangleFloats = 3 * VertexFloats };
+
 // Guests submit broken triangles and the software renderer skips them one by
 // one. Do the same here, so one bad vertex cannot cost the whole frame.
 // Returns the largest reciprocal W left in the scene, at least one.
 static float sanitize(float *v, size_t floats) {
     float top = 1.f;
-    for (size_t i = 0; i < floats; i += 36, v += 36) {
-        float area = (v[13] - v[1]) * (v[24] - v[0]) - (v[12] - v[0]) * (v[25] - v[1]);
-        float z = fmaxf(v[2], fmaxf(v[14], v[26]));
-        if (!isfinite(area) || !isfinite(v[2]) || !isfinite(v[14]) || !isfinite(v[26]) || z <= 0) {
-            for (int k = 0; k < 36; k += 12) v[k] = v[k + 1] = v[k + 2] = 0;
+    for (size_t i = 0; i < floats; i += TriangleFloats, v += TriangleFloats) {
+        float *b = v + VertexFloats, *c = b + VertexFloats;
+        float area = (b[0] - v[0]) * (c[1] - v[1]) - (b[1] - v[1]) * (c[0] - v[0]);
+        float z = fmaxf(v[2], fmaxf(b[2], c[2]));
+        if (!isfinite(area) || !isfinite(v[2]) || !isfinite(b[2]) || !isfinite(c[2]) || z <= 0) {
+            memset(v, 0, TriangleFloats * sizeof(float));
             continue;
         }
         top = fmaxf(z, top);
         for (int k = 3; k < 5; k++)
-            if (!isfinite(v[k]) || !isfinite(v[k + 12]) || !isfinite(v[k + 24])) v[k] = v[k + 12] = v[k + 24] = 0;
+            if (!isfinite(v[k]) || !isfinite(b[k]) || !isfinite(c[k])) v[k] = b[k] = c[k] = 0;
     }
     return top;
 }
@@ -634,25 +660,29 @@ uint32_t bc_metal_render(uint64_t handle, uint32_t w, uint32_t h, float logicalW
                          float inset, uint32_t bg, uint32_t shadow, uint32_t wire, uint32_t crtW, uint32_t crtH, uint32_t slot,
                          const uint8_t *direct, size_t directLength,
                          const float *vertices, size_t floats, const Draw *draws, size_t count,
+                         uint32_t fogRam, uint32_t fogVert, uint32_t clampMin, uint32_t clampMax,
+                         float fogDensity, const uint32_t *fogTable, size_t fogCount,
                          uint8_t *out, size_t length) {
     @autoreleasepool {
         Renderer *r = (Renderer *)(uintptr_t)handle;
         bool crt = crtW && crtH;
         uint32_t outW = crt ? crtW : w, outH = crt ? crtH : h;
         if (!w || !h || w > 3416 || h > 1920 || outW > 8192 || outH > 8192 || slot >= 5 ||
-            (!slot && length != outW * outH * 4) || (directLength && directLength != w * h * 4) || floats % 36 ||
-            floats > 262144 * 36 || count > 262144) return 0;
+            (!slot && length != outW * outH * 4) || (directLength && directLength != w * h * 4) ||
+            fogCount != 128 || floats % TriangleFloats || floats > 262144 * TriangleFloats || count > 262144) return 0;
         // The wireframe shader is bound to both color targets.
         bool accum = wire, stencil = false;
         for (size_t i = 0; i < count; i++) {
             const Draw *d = draws + i;
-            if (d->first % 3 || d->count % 3 || (size_t)d->first + d->count > floats / 12 ||
+            if (d->first % 3 || d->count % 3 || (size_t)d->first + d->count > floats / VertexFloats ||
                 (d->texture >= 0 && (size_t)d->texture >= r->textures.count)) return 0;
             if (d->list == 2 && (d->tsp & 0x03000000)) accum = true;
             if ((d->list & 1) && (shadow & 256)) stencil = true;
         }
         if (!targets(r, w, h, outW, outH, accum, stencil, crt, slot)) return 0;
-        Screen s = {logicalW, logicalH, inset, 1.f, logicalW / w, logicalH / h, shadow, wire};
+        Screen s = {logicalW, logicalH, inset, 1.f, logicalW / w, logicalH / h, shadow, wire,
+                    fogRam, fogVert, clampMin, clampMax, fogDensity, {0}};
+        memcpy(s.fogTable, fogTable, sizeof(s.fogTable));
         size_t bytes = floats * sizeof(float);
         if (bytes > r->vertices.length) {
             [r->vertices release];

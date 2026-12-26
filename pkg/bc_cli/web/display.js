@@ -4,6 +4,9 @@ const shader = `
 struct Screen {
   logical: vec2f, inset: f32, maxInvW: f32,
   pixel: vec2f, wire: f32, shadow: f32,
+  fogRam: u32, fogVert: u32, clampMin: u32, clampMax: u32,
+  fogDensity: f32,
+  fogTable: array<vec4u, 32>,
 }
 struct Draw {
   first: u32, count: u32, list: u32, isp: u32,
@@ -21,23 +24,35 @@ struct Varyings {
   @builtin(position) pos: vec4f,
   @location(0) uv: vec2f,
   @location(1) color: vec4f,
-  @location(2) offset: vec3f,
+  @location(2) offset: vec4f,
   @location(3) @interpolate(linear) bary: vec3f,
   @location(4) @interpolate(flat) draw: u32,
+  @location(5) @interpolate(linear) invW: f32,
 }
 @vertex fn vs_main(@location(0) xyz: vec3f, @location(1) uv: vec2f,
-                    @location(2) color: vec4f, @location(3) offset: vec3f,
+                    @location(2) color: vec4f, @location(3) offset: vec4f,
                     @builtin(vertex_index) i: u32, @builtin(instance_index) draw: u32) -> Varyings {
   let xy = (xyz.xy + vec2f(screen.inset, 0)) / screen.logical;
   let ndc = xy * vec2f(2, -2) + vec2f(-1, 1);
   let z = clamp(xyz.z, 1e-20, screen.maxInvW);
   let w = 1.0 / z;
-  // z/w interpolates linearly in screen space. The other attributes retain
-  // perspective interpolation, except for barycentric edge distances.
+  // Fog needs screen-linear reciprocal W before depth normalization.
+  // UV and both colors retain perspective interpolation.
   let pos = vec4f(ndc * w, min(w, (z / screen.maxInvW) * w), w);
   var bary = vec3f(0);
   bary[i % 3u] = 1.0;
-  return Varyings(pos, uv, color, offset, bary, draw);
+  return Varyings(pos, uv, color, offset, bary, draw, xyz.z);
+}
+
+fn argb(word: u32) -> vec4f {
+  return unpack4x8unorm(word).bgra;
+}
+
+fn fogFactor(invW: f32) -> f32 {
+  let bits = bitcast<u32>(clamp(invW * screen.fogDensity, 1.0, 255.99998)) - 0x3f800000u;
+  let i = bits >> 19u;
+  let word = screen.fogTable[i >> 2u][i & 3u];
+  return mix(f32(word >> 8u), f32(word & 255u), f32(bits & 0x7ffffu) / 524288.0) / 255.0;
 }
 
 @fragment fn fs_main(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
@@ -56,16 +71,25 @@ struct Varyings {
   if (d.list == 2u && (d.tsp & 0x02000000u) != 0u) {
     c = textureLoad(tex, vec2i(v.pos.xy), 0);
   } else {
+    let fog = (d.tsp >> 22u) & 3u;
+    if (fog == 3u) { c = vec4f(argb(screen.fogRam).rgb, fogFactor(v.invW)); }
     if (d.texIndex >= 0) {
       var t = textureSampleLevel(tex, smp, clamp(v.uv, vec2f(-65536), vec2f(65536)), 0.0);
       if ((d.tsp & 0x80000u) != 0u) { t.a = 1.0; }
       switch ((d.tsp >> 6u) & 3u) {
         case 0u: { c = t; }
+        case 1u: { c = vec4f(c.rgb * t.rgb, t.a); }
         case 2u: { c = vec4f(mix(c.rgb, t.rgb, t.a), c.a); }
         default: { c *= t; }
       }
     }
-    c = vec4f(c.rgb + v.offset, c.a);
+    c = vec4f(c.rgb + v.offset.rgb, c.a);
+    if ((d.tsp & 0x200000u) != 0u) { c = min(argb(screen.clampMax), max(argb(screen.clampMin), c)); }
+    if (fog == 0u) {
+      c = vec4f(mix(c.rgb, argb(screen.fogRam).rgb, fogFactor(v.invW)), c.a);
+    } else if (fog == 1u && (d.pcw & 12u) == 12u) {
+      c = vec4f(mix(c.rgb, argb(screen.fogVert).rgb, clamp(v.offset.a, 0.0, 1.0)), c.a);
+    }
   }
   if (d.list == 4u && c.a < f32(d.cutoff) / 255.0) { discard; }
   let edge = screen.wire != 0.0 && any(v.bary * screen.pixel.x <= sqrt(dx * dx + dy * dy));
@@ -85,6 +109,9 @@ struct Varyings {
   return vec4f(screen.shadow, screen.shadow, screen.shadow, 1);
 }`;
 
+const headerWords = 16 + 128;
+const vertexFloats = 13;
+const triangleFloats = vertexFloats * 3;
 const floatStencil = 'depth32float-stencil8';
 const comparisons = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
 const culling = ['none', 'none', 'back', 'front'];
@@ -103,11 +130,11 @@ function blend(tsp) {
 
 function pipelines(device, format, depthStencil, layout) {
   const module = device.createShaderModule({code: shader, label: 'PVR2'});
-  const buffers = [{arrayStride: 48, attributes: [
+  const buffers = [{arrayStride: vertexFloats * 4, attributes: [
     {shaderLocation: 0, offset: 0, format: 'float32x3'},
     {shaderLocation: 1, offset: 12, format: 'float32x2'},
     {shaderLocation: 2, offset: 20, format: 'float32x4'},
-    {shaderLocation: 3, offset: 36, format: 'float32x3'},
+    {shaderLocation: 3, offset: 36, format: 'float32x4'},
   ]}];
   const cache = new Map();
   function get(list, isp, tsp, stencil, outline = 0, warmup = false, pcw = 0) {
@@ -222,23 +249,24 @@ export function prepare(vertices, calls, threshold) {
   let data = vertices, maxInvW = 1e-20;
   for (let j = 0; j < calls.length; j += 12) {
     const small = ((calls[j + 3] >>> 27) & 3) === 1;
-    const end = (calls[j] + calls[j + 1]) * 12;
-    for (let i = calls[j] * 12; i < end; i += 36) {
-      const a = data[i + 2], b = data[i + 14], c = data[i + 26];
+    const end = (calls[j] + calls[j + 1]) * vertexFloats;
+    for (let i = calls[j] * vertexFloats; i < end; i += triangleFloats) {
+      const b = i + vertexFloats, c = b + vertexFloats;
+      const z0 = data[i + 2], z1 = data[b + 2], z2 = data[c + 2];
       // Reject the same f32 overflows as the software and Metal renderers.
-      const area = Math.fround((data[i + 12] - data[i]) * (data[i + 25] - data[i + 1]))
-                 - Math.fround((data[i + 13] - data[i + 1]) * (data[i + 24] - data[i]));
-      if (!Number.isFinite(area) || !Number.isFinite(a + b + c) || Math.max(a, b, c) <= 0
+      const area = Math.fround((data[b] - data[i]) * (data[c + 1] - data[i + 1]))
+                 - Math.fround((data[b + 1] - data[i + 1]) * (data[c] - data[i]));
+      if (!Number.isFinite(area) || !Number.isFinite(z0 + z1 + z2) || Math.max(z0, z1, z2) <= 0
           || (small && Math.abs(area) < threshold)) {
         if (data === vertices) data = vertices.slice();
-        data.fill(0, i, i + 36);
+        data.fill(0, i, i + triangleFloats);
         continue;
       }
-      maxInvW = Math.max(maxInvW, a, b, c);
-      for (let k = i + 3; k <= i + 4; k++) {
-        if (!Number.isFinite(data[k] + data[k + 12] + data[k + 24])) {
+      maxInvW = Math.max(maxInvW, z0, z1, z2);
+      for (let k = 3; k <= 4; k++) {
+        if (!Number.isFinite(data[i + k] + data[b + k] + data[c + k])) {
           if (data === vertices) data = vertices.slice();
-          data[k] = data[k + 12] = data[k + 24] = 0;
+          data[i + k] = data[b + k] = data[c + k] = 0;
         }
       }
     }
@@ -268,7 +296,9 @@ export async function webgpu(canvas, device, format) {
   const pipeline = pipelines(device, format, depthStencil, layout);
   await pipeline(0, 0xc0000000, 0, false, 0, true);
   const material = materials(device, textureLayout);
-  const screen = device.createBuffer({size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
+  const uniforms = new Float32Array(16 + 128);
+  const words = new Uint32Array(uniforms.buffer);
+  const screen = device.createBuffer({size: uniforms.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
   let vertexBuffer, callBuffer, frameGroup, depth, accum;
   function upload(buffer, usage, data) {
     if (!buffer || buffer.size < data.byteLength) {
@@ -281,16 +311,26 @@ export async function webgpu(canvas, device, format) {
   }
 
   return (e, id) => {
+    // An older cached Wasm binary may still supply 48-byte vertices.
+    // Let the guest render in software if the scene layout doesn't match.
+    if (e.bc_scene_meta_len(id) !== headerWords * 4) return false;
     // Any call into Wasm can grow memory and detach every existing view.
     // Copy the small draw table. View the vertices after the last call.
     const threshold = e.bc_scene_cull_threshold(id), meta = e.bc_scene_meta_ptr(id) >>> 0;
     const callsAt = e.bc_scene_calls_ptr(id) >>> 0, callsLen = e.bc_scene_calls_len(id);
     const verticesAt = e.bc_scene_vertices_ptr(id) >>> 0, verticesLen = e.bc_scene_vertices_len(id);
-    const [w, h, , , , bg, wire, shadow, , , textureCount] = new Uint32Array(e.memory.buffer, meta, 11);
+    const header = new Uint32Array(e.memory.buffer, meta, headerWords);
+    const [w, h, , , , bg, wire, shadow, vertexCount, callCount, textureCount] = header;
+    if (verticesLen !== vertexCount * vertexFloats * 4 || vertexCount % 3 || callsLen !== callCount * 48) return false;
     const [logicalW, logicalH, inset] = new Float32Array(e.memory.buffer, meta + 8, 3);
+    // Preserve the raw ARGB and density bits. The WGSL vec4u table begins
+    // on a 16-byte boundary, leaving three words of padding after density.
+    words.set(header.subarray(11, 16), 8);
+    words.set(header.subarray(16), 16);
     const calls = new Uint32Array(e.memory.buffer, callsAt, callsLen / 4).slice();
     let stencil = false, secondary = false;
     for (let j = 0; j < calls.length; j += 12) {
+      if (calls[j] % 3 || calls[j + 1] % 3 || calls[j] + calls[j + 1] > vertexCount) return false;
       const list = calls[j + 2], tsp = calls[j + 4];
       if ((list & 1) && (shadow & 256)) stencil = true;
       if (list === 2 && (tsp & 0x03000000)) {
@@ -303,9 +343,10 @@ export async function webgpu(canvas, device, format) {
     const textures = Array.from({length: textureCount}, (_, i) => material.lookup(e, id, i));
     const vertices = new Float32Array(e.memory.buffer, verticesAt, verticesLen / 4);
     const {data, maxInvW} = prepare(vertices, calls, threshold);
-    device.queue.writeBuffer(screen, 0, new Float32Array([
+    uniforms.set([
       logicalW, logicalH, inset, maxInvW, logicalW / w, logicalH / h, wire, (shadow & 255) / 256,
-    ]));
+    ]);
+    device.queue.writeBuffer(screen, 0, uniforms);
     vertexBuffer = upload(vertexBuffer, GPUBufferUsage.VERTEX, data);
     const next = upload(callBuffer, GPUBufferUsage.STORAGE, calls);
     if (callBuffer !== next) {
