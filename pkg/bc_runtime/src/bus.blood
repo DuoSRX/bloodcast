@@ -3,6 +3,7 @@ namespace bc_runtime
 pub const SB_C2DSTAT: u32 = 0x005F_6800u32
 pub const SB_C2DLEN: u32 = 0x005F_6804u32
 pub const SB_C2DST: u32 = 0x005F_6808u32
+pub const SB_TFREM: u32 = 0x005F_6880u32
 pub const SB_ISTNRM: u32 = 0x005F_6900u32
 pub const SB_ISTEXT: u32 = 0x005F_6904u32
 pub const SB_ISTERR: u32 = 0x005F_6908u32
@@ -11,6 +12,8 @@ pub const SAR2: u32 = 0xFFA0_0020u32
 pub const SCFTDR2: u32 = 0xFFE8_000Cu32
 pub const INTEVT: u32 = 0xFF00_0028u32
 const IPRA: u32 = 0xFFD0_0004u32
+pub const TOCR: u32 = 0xFFD8_0000u32
+pub const TCPR2: u32 = 0xFFD8_002Cu32
 const TSTR: u32 = 0xFFD8_0004u32
 priv const TCOR0: u32 = 0xFFD8_0008u32
 // Deterministic initial RTC value, in seconds since 1950.
@@ -25,7 +28,7 @@ pub struct RuntimeState {
     log_state: HardwareTrace = HardwareTrace {}
     yuv: [u8; 384] = [0u8; 384]
     yuv_used: u64 = 0u64
-    g2_pending: bool = false
+    dma_pending: bool = false
     rtc: u32 = RTC_EPOCH
     rtc_cycles: u64 = 0u64
     flash: Vec<u8>
@@ -47,6 +50,9 @@ pub struct RuntimeState {
     registers: std.Map<u32, u32>
     serial: Vec<u8> = []
     head: u64 = 0u64
+    // Transient slice accounting, reset at every retirement.
+    timer_origin: u64 = 0u64
+    timer_elapsed: u64 = 0u64
     timer_phase: [u64; 3] = [0u64; 3]
     line_phase: u64 = 0u64
     fps: u64 = 60u64
@@ -201,6 +207,9 @@ priv fn register_address(addr: u32) -> u32 {
 
 fn RuntimeState.read(s: RuntimeState, addr: u32) -> u32 {
     let key = register_address(addr)
+    // TA packets are drained synchronously. All eight FIFO slots are free
+    // by the time the SH-4 can poll the count again.
+    if key == SB_TFREM { return 8u32 >> ((addr & 3u32) * 8u32) }
     if key == 0x0071_0000u32 { return s.rtc >> 16u32 }
     if key == 0x0071_0004u32 { return s.rtc & 65535u32 }
     if key >= 0x0020_0000u32 && key < 0x0024_0000u32 {
@@ -272,7 +281,24 @@ fn RuntimeState.write(mut s: RuntimeState, addr: u32, val: u32, mask: u32) {
     }
     // Keep only real register windows. Boot ROM is read-only, and storing
     // every address a guest touches would let it exhaust host memory.
-    if key == ADST { s.g2_pending = (v & 1u32) != 0u32 }
+    if key == SB_TFREM { return }
+    if key == TOCR { v = v & 1u32 }
+    if key == TCPR2 { return } // Read-only latch. No external capture pin on Dreamcast.
+    if key == TSTR { v = v & 7u32 }
+    if key >= TCOR0 + 8u32 && key <= TCOR0 + 32u32 && (key - TCOR0) % 12u32 == 8u32 {
+        let channel = ((key - TCOR0) / 12u32).to_u64()
+        if ((old ^ v) & 7u32) != 0u32 { s.timer_phase[channel] = 0u64 }
+        // UNF and ICPF are hardware-set, software-clear flags.
+        v = v & ((old & 0x300u32) | 0xFFu32) & if channel == 2u64 { 0x3FFu32 } else { 0x13Fu32 }
+    }
+    if key >= SAR0 && key <= DMAOR {
+        if (key & 15u32) == 8u32 { v = v & 0x00FF_FFFFu32 }
+        if key == DMAOR { v = v & 0x8307u32 }
+        if key == DMAOR || (key & 15u32) == 12u32 { s.dma_pending = true }
+    }
+    if key == SB_SDST || key == SB_PDST || (key >= ADST && key <= ADST + 96u32 && (key & 31u32) == 24u32) {
+        if (v & 1u32) != 0u32 { s.dma_pending = true }
+    }
     let onchip = key >= 0xFF00_0000u32 && (key & 0xFFFFu32) < 0x100u32
     if onchip || (key >= 0x005F_6800u32 && key < 0x005F_8000u32) { s.store(key, v) }
 }
@@ -329,6 +355,16 @@ pub layer Bus.Live(rt: view Runtime): bc_core.Bus {
             }
         })
     }
+    fn sync_tmu(cycles: u64) {
+        rt.access({ mut s =>
+            let elapsed = std.num.min(cycles.wrapping_sub(s.timer_origin), 0xFFFF_FFFFu64)
+            if elapsed > s.timer_elapsed {
+                let delta = elapsed - s.timer_elapsed
+                s.timers(delta)
+                s.timer_elapsed = elapsed
+            }
+        })
+    }
     fn vblank_poll() -> bool { rt.access({ mut s => s.vblank }) }
 }
 
@@ -373,7 +409,10 @@ priv fn RuntimeState.advance(mut s: RuntimeState, cycles: u64, read_audio: |u32,
         s.rtc = s.rtc.wrapping_add((s.rtc_cycles / CPU_HZ).to_u32())
         s.rtc_cycles = s.rtc_cycles % CPU_HZ
     }
-    s.timers(cycles)
+    let remaining = cycles.saturating_sub(s.timer_elapsed)
+    s.timers(remaining)
+    s.timer_origin = s.timer_origin.wrapping_add(cycles)
+    s.timer_elapsed = 0u64
     s.aica.clock_audio(cycles, read_audio)
     s.sound_irq()
     let lines = ((s.pvr.reg(PVR_SPG_LOAD) >> 16u32) & 1023u32) + 1u32
@@ -462,7 +501,7 @@ fn Runtime.retire(rt: Runtime, mut ram: bc_core.GuestRam, cycles: u32, mut cpu: 
         // this lock before checking the CPU's interrupt mask.
         if queued is .Some(addr) { s.submit(ram.sq_words(addr)) }
         s.channel2(ram)
-        if s.g2_pending { s.aica_dma(mut ram) }
+        if s.dma_pending { s.drain_dma(mut ram) }
         s.advance(cycles.to_u64(), { fad, count => read_audio(mut disc, fad, count) })
         let halted = outcome is .Halt
         if s.interrupt(mut cpu) {
@@ -475,39 +514,6 @@ fn Runtime.retire(rt: Runtime, mut ram: bc_core.GuestRam, cycles: u32, mut cpu: 
         let remaining = if dirty || cycles.to_u64() >= deadline { s.next_event() } else { deadline - cycles.to_u64() }
         Schedule { spg: s.spg_status(), presented: std.mem.replace(mut s.presented, false), asleep: s.asleep, deadline: remaining }
     })
-}
-
-// G2 channel 0 transfers between main memory and the AICA wave RAM.
-// Like channel 2, complete at the triggering instruction boundary.
-const ADSTAG: u32 = 0x005F_7800u32
-const ADST: u32 = 0x005F_7818u32
-priv fn RuntimeState.aica_dma(mut s: RuntimeState, mut ram: bc_core.GuestRam) {
-    let wave = s.get(ADSTAG) & 0x1FFF_FFE0u32
-    let main = s.get(ADSTAG + 4u32) & 0x1FFF_FFE0u32
-    let len = s.get(ADSTAG + 8u32)
-    let size = len & 0x01FF_FFE0u32
-    let reverse = (s.get(ADSTAG + 12u32) & 1u32) != 0u32
-    if main_ram(main) && wave >= 0x0080_0000u32 && wave < 0x00A0_0000u32 {
-        let pos = 0u32
-        while pos < size {
-            let src = ((main + pos) & bc_core.RAM_MASK).to_u64()
-            let dst = ((wave + pos) & bc_core.AICA_RAM_MASK).to_u64()
-            let span = std.num.min((size - pos).to_u64(), std.num.min(bc_core.RAM_SIZE - src, s.aica.ram.len() - dst))
-            if reverse { ram.data.copy_from_slice(src, s.aica.ram, dst, span) }
-            else { s.aica.ram.copy_from_slice(dst, ram.data, src, span) }
-            pos = pos + span.to_u32()
-        }
-        s.store(ADSTAG, wave + size)
-        s.store(ADSTAG + 4u32, main + size)
-        s.raise_irq(1u32 << 15u32)
-    } else {
-        let errors = s.get(SB_ISTERR)
-        s.store(SB_ISTERR, errors | (1u32 << 15u32))
-    }
-    if (len >> 31u32) != 0u32 { s.store(ADSTAG + 20u32, 0u32) }
-    s.store(ADSTAG + 8u32, 0u32)
-    s.store(ADST, 0u32)
-    s.g2_pending = false
 }
 
 // Inclusive deadline. A taken branch and its slot remain a single step

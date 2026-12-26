@@ -108,6 +108,7 @@ struct TileAccelerator {
 pub struct PvrState {
     pub vram: Vec<u8>
     revision: u64 = 0u64
+    anamorphic: bool = false
     regs: Vec<u32>
     morton: Vec<u32>
     line: u32 = 0u32
@@ -452,4 +453,28 @@ priv fn TileAccelerator.packet(mut ta: TileAccelerator, w: [u32; 8]) -> u32 {
 fn RuntimeState.submit(mut s: RuntimeState, packet: [u32; 8]) {
     let irq = s.pvr.ta.packet(packet)
     if irq != 0u32 { s.raise_irq(irq) }
+}
+
+// TA vertices already contain projected guest coordinates. Preserve the
+// 640-pixel center for ordinary geometry. A patched camera instead packs
+// its wider frustum into 640 pixels and needs the inverse horizontal scale.
+// Work on a copy at draw time so toggling never modifies the latched scene.
+fn Triangle.widescreen(t: Triangle, anamorphic: bool) -> Triangle {
+    let result = t.clone()
+    let m = t.mat
+    if (m.pcw & 0x20000u32) != 0u32 {
+        // User clipping is inclusive in 32-pixel tiles. Leave partial HUD
+        // and split-screen rectangles in the original centered coordinates.
+        if m.clip[0] != 0u32 || m.clip[1] != 0u32 || m.clip[2] < 19u32 || m.clip[3] < 14u32 { return result }
+        // An unsigned guest scissor cannot start at -107. The viewport
+        // already provides that clip. Its complement covers no pixels.
+        if (m.pcw & 0x10000u32) != 0u32 { result.a = t.c }
+        result.mat.pcw = m.pcw & 0xFFFC_FFFFu32
+    }
+    if anamorphic {
+        result.a.x = (result.a.x - 320.0f32) * (854.0f32 / 640.0f32) + 320.0f32
+        result.b.x = (result.b.x - 320.0f32) * (854.0f32 / 640.0f32) + 320.0f32
+        result.c.x = (result.c.x - 320.0f32) * (854.0f32 / 640.0f32) + 320.0f32
+    }
+    result
 }

@@ -1,0 +1,69 @@
+namespace bc_runtime
+
+test "verified widescreen patches require all words and never restore over guest edits" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    assert m.game_id().is_empty() && m.widescreen_patch_name().is_empty() && !m.widescreen_patch_active()
+    assert widescreen_profile("MK-51000", "V1.005", 123u32).words.is_empty()
+    assert widescreen_profile("MK-51000", "V1.004", 4138261225u32).words.is_empty()
+    m.patch = widescreen_profile("MK-51000", "V1.005", 4138261225u32)
+    let a = m.patch.words[0]
+    let b = m.patch.words[1]
+    put(mut m.ram, a.addr, a.expected)
+    m.set_widescreen(true)
+    assert !m.widescreen_patch_active() && get(m.ram, a.addr) == a.expected
+    put(mut m.ram, b.addr, b.expected)
+    let clean = m.save_state()
+    m.sync_widescreen()
+    assert m.widescreen_patch_active() && get(m.ram, a.addr) == a.replacement && get(m.ram, b.addr) == b.replacement
+    assert std.bytes.eq(clean, m.save_state())
+    m.set_widescreen(false)
+    assert get(m.ram, a.addr) == a.expected && get(m.ram, b.addr) == b.expected
+    m.load_state(clean)?
+    assert m.widescreen_patch_active() && get(m.ram, b.addr) == b.replacement
+    put(mut m.ram, b.addr, 0x8000_0000u32)
+    m.enhancements.widescreen_16_9 = false
+    let _ = m.step_frame(0u64)?
+    assert get(m.ram, a.addr) == a.expected && get(m.ram, b.addr) == 0x8000_0000u32
+}
+
+test "widescreen full tile clip reaches both wings and partial clips remain centered" {
+    let m = DreamcastMachine.new(bc_core.Enhancements { widescreen_16_9: true })
+    defer m.release()
+    let a = Vertex { x: -107.0f32, y: 0.0f32, z: 1.0f32 }
+    let b = Vertex { x: 747.0f32, y: 0.0f32, z: 1.0f32 }
+    let c = Vertex { x: 320.0f32, y: 480.0f32, z: 1.0f32, color: Color { r: 1.0f32 } }
+    let mat = Material { pcw: 0x8002_0000u32, isp: 0xE000_0000u32, tsp: 0x2080_0000u32, clip: [0u32,0u32,19u32,14u32] }
+    m.rt.access({ mut s =>
+        s.pvr.rendered = true
+        s.pvr.scene.push(Triangle { a, b, c, mat })
+    })
+    let scene = m.extract_gpu_scene()
+    assert !scene.calls[0].has_clip && scene.vertices[0].x == -107.0f32 && scene.vertices[1].x == 747.0f32
+    let pixels = m.framebuffer_rgba()
+    assert pixels[40] == 255u8 && pixels[3372] == 255u8
+    m.rt.access({ mut s => s.pvr.scene[0].mat.clip[2] = 9u32 })
+    let half = m.extract_gpu_scene()
+    assert half.calls[0].has_clip && half.calls[0].clip_x1 == 320u32
+    m.render_into(mut pixels)
+    assert pixels[40] == 0u8 && pixels[428] == 255u8 && pixels[1708] == 0u8
+    m.rt.access({ mut s =>
+        s.pvr.scene[0].mat.clip = mat.clip
+        s.pvr.scene[0].mat.pcw = 0x8003_0000u32
+    })
+    m.render_into(mut pixels)
+    assert pixels[428] == 0u8 && pixels[40] == 0u8 && m.extract_gpu_scene().vertices[0].inv_w == 0.0f32
+}
+
+test "WinCE first boot sector loads separately from executable instructions" {
+    let bytes = std.Vec.filled(4096u64, 0u8)
+    bytes[1] = 23u8
+    bytes[2048] = 9u8
+    let image = bc_core.BinaryImage { name: "test", format: .GdiDisc, entry_pc: bc_core.DC_DEFAULT_ENTRY_PC,
+        segments: [bc_core.Segment { name: "kernel", vaddr: bc_core.DC_DEFAULT_ENTRY_PC, mem_size: 4096u32, data: move bytes }] }
+    split_wince_header(mut image)
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.load_binary(image)?
+    assert m.ram.read_ram_u16(m.cpu.pc)? == 9u16 && m.ram.read_ram_u8(0x8CE0_1001u32) == 23u8
+}

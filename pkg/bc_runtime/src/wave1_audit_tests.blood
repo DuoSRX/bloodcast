@@ -14,7 +14,7 @@ priv fn refused(mut m: DreamcastMachine, state: [u8]) -> SavestateError {
 priv fn packed(raw: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
     out.push_bytes(b"BCSS")
-    out.push_u32_le(1u32)
+    out.push_u32_le(STATE_VERSION)
     out.push_bytes(std.compress.deflate.deflate_zlib_level(raw, 1u8))
     out
 }

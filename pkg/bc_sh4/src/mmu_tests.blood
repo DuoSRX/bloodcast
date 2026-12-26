@@ -1,0 +1,114 @@
+namespace bc_sh4
+
+test "LDTLB via P4 registers wraps URC and invalidates stale instruction translations" {
+    let r = bc_core.GuestRam.new()
+    let c = bc_core.CpuState.new(0x8C00_0000u32)
+    provide { bc_core.StubHw } {
+        r.write_ram_u16(0u32, 0x0038u16)?
+        r.write_ram_u16(0x1000u32, 0xE12Au16)?
+        bc_core.mem_write_u32(mut r, 0xFF00_0000u32, 0x4000_0012u32)?
+        bc_core.mem_write_u32(mut r, 0xFF00_0004u32, 0x0C00_1134u32)?
+        bc_core.mem_write_u32(mut r, 0xFF00_0034u32, 9u32)?
+        bc_core.mem_write_u32(mut r, 0xFF00_0010u32, 0x0008_0401u32)?
+        let _ = step(mut c, mut r)?
+        assert r.mmu.utlb[1].ptea == 9u32 && r.mmu.mmucr == 0x80001u32
+        c.pc = 0x4000_0000u32
+        let _ = run_fast_slice(mut c, mut r, 10u64, 0u32)?
+        assert c.r[1] == 42u32 && c.pc == 0x4000_0002u32
+        c.pc = 0x8C00_0000u32
+        r.mmu.mmucr = 0xFC01u32
+        let _ = step(mut c, mut r)?
+        assert r.mmu.mmucr == 1u32 && (r.mmu.itlb[3].ptel & 256u32) == 0u32
+    }
+}
+
+test "MMU guest vectors restore the branch and bank before reporting a slot fault" {
+    let r = bc_core.GuestRam.new()
+    provide { bc_core.StubHw } {
+        for event in [0x40u32,0x60u32,0x80u32,0xA0u32,0xC0u32,0xE0u32,0x100u32] {
+            let read = event == 0x40u32 || event == 0xA0u32 || event == 0xE0u32
+            let c = bc_core.CpuState.new(0x4000u32)
+            c.set_sr(0u32)
+            c.vbr = 0x8C00_8000u32
+            c.pr = 123u32
+            let addr = if event >= 0xE0u32 { 0x8000_0001u32 } else { 0x1234_5678u32 }
+            c.r[2] = addr
+            r.mmu = bc_core.Mmu { mmucr: 1u32, pteh: 0x4055u32, ptel: 0x0C00_0174u32 }
+            r.mmu.ldtlb()
+            if event >= 0x80u32 {
+                r.mmu.pteh = 0x1234_5055u32
+                r.mmu.ptel = 0x0C01_0110u32 | if event == 0x80u32 { 0x60u32 } else if read { 0u32 } else { 0x40u32 }
+                r.mmu.ldtlb()
+            }
+            r.write_ram_u16(0u32, 0xB010u16)?
+            r.write_ram_u16(2u32, if read { 0x6126u16 } else { 0x2212u16 })?
+            let _ = step(mut c, mut r)?
+            assert r.mmu.expevt == event && r.mmu.tea == addr
+            assert r.mmu.pteh == ((addr & 0xFFFF_FC00u32) | 0x55u32)
+            assert c.spc == 0x4000u32 && c.ssr == 0u32 && c.pr == 123u32 && c.sgr == c.r[15]
+            assert !c.in_delay_slot && c.delay_target == 0u32 && c.r_bank[2] == addr
+            assert c.sr == 0x7000_0000u32 && c.pc == c.vbr + if event <= 0x60u32 { 0x400u32 } else { 0x100u32 }
+        }
+    }
+}
+
+test "MMU fetch miss P3 data and translated SQ writeback" {
+    let r = bc_core.GuestRam.new()
+    let c = bc_core.CpuState.new(0x1000u32)
+    c.vbr = 0x8C00_0000u32
+    r.mmu.mmucr = 1u32
+    provide { bc_core.StubHw } {
+        let _ = step(mut c, mut r)?
+        assert r.mmu.expevt == 64u32 && c.pc == c.vbr + 1024u32 && c.spc == 4096u32
+        r.mmu.pteh = 0xE000_0000u32
+        r.mmu.ptel = 0x0C02_0174u32
+        r.mmu.ldtlb()
+        r.mmu.pteh = 0xC000_0000u32
+        r.mmu.ldtlb()
+        c.r[0] = 0xE000_0020u32
+        c.r[1] = 345u32
+        c.r[2] = 0xC000_0020u32
+        r.write_ram_u16(c.pc, 0x2012u16)?
+        r.write_ram_u16(c.pc + 2u32, 0x0083u16)?
+        r.write_ram_u16(c.pc + 4u32, 0x6322u16)?
+        let _ = run_steps(mut c, mut r, 3u64)?
+        assert c.r[3] == 345u32 && r.read_ram_u32(0x20020u32)? == 345u32
+        r.mmu.mmucr = 513u32
+        assert (try r.mmu.translate(0xE000_0020u32, 4u32, .Write, false)) is .Err(_)
+    }
+}
+
+test "MMU RTE prefetches the P1 slot before returning to a user page" {
+    let r = bc_core.GuestRam.new()
+    let c = bc_core.CpuState.new(0x8C00_0000u32)
+    c.set_sr(0x7000_0000u32)
+    c.spc = 0x4000u32
+    r.mmu = bc_core.Mmu { mmucr: 1u32, pteh: 0x4000u32, ptel: 0x0C01_0174u32 }
+    r.mmu.ldtlb()
+    r.write_ram_u16(c.pc, 0x002Bu16)?
+    r.write_ram_u16(c.pc + 2u32, 0xE107u16)?
+    r.write_ram_u16(0x10000u32, 0x7101u16)?
+    provide { bc_core.StubHw } {
+        let _ = run_steps(mut c, mut r, 2u64)?
+        assert c.pc == 0x4002u32 && c.sr == 0u32 && c.r[1] == 8u32 && r.mmu.expevt == 0u32
+    }
+}
+
+test "MMU lazy FPU context switch vectors preserve the last TLB fault address" {
+    let r = bc_core.GuestRam.new()
+    r.mmu = bc_core.Mmu { mmucr: 1u32, pteh: 0x4000u32, ptel: 0x0C00_0174u32, tea: 55u32 }
+    r.mmu.ldtlb()
+    provide { bc_core.StubHw } {
+        for slot in [false, true] {
+            let c = bc_core.CpuState.new(0x4000u32)
+            c.vbr = 0x8C00_0000u32
+            c.set_sr(bc_core.SR_FD)
+            r.write_ram_u16(0u32, if slot { 0xA001u16 } else { 0xF08Du16 })?
+            r.write_ram_u16(2u32, 0xF08Du16)?
+            let _ = step(mut c, mut r)?
+            assert c.spc == 0x4000u32 && c.pc == c.vbr + 0x100u32 && c.ssr == bc_core.SR_FD
+            assert r.mmu.expevt == if slot { 0x820u32 } else { 0x800u32 }
+            assert r.mmu.tea == 55u32 && r.mmu.pteh == 0x4000u32
+        }
+    }
+}

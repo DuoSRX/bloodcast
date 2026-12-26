@@ -1,0 +1,154 @@
+namespace bc_runtime
+
+pub const SAR0: u32 = 0xFFA0_0000u32
+pub const DMAOR: u32 = 0xFFA0_0040u32
+pub const SB_SDSTAW: u32 = 0x005F_6810u32
+pub const SB_SDBAAW: u32 = 0x005F_6814u32
+pub const SB_SDWLT: u32 = 0x005F_6818u32
+pub const SB_SDLAS: u32 = 0x005F_681Cu32
+pub const SB_SDST: u32 = 0x005F_6820u32
+pub const SB_SDDIV: u32 = 0x005F_6860u32
+const ADSTAG: u32 = 0x005F_7800u32
+const ADST: u32 = 0x005F_7818u32
+pub const SB_PDSTAP: u32 = 0x005F_7C00u32
+pub const SB_PDST: u32 = 0x005F_7C18u32
+
+// Bus writes cannot borrow main memory. Complete pending requests once at
+// the retiring instruction, before the CPU can poll TE or interrupt status.
+fn RuntimeState.drain_dma(mut s: RuntimeState, mut ram: bc_core.GuestRam) {
+    s.dma_pending = false
+    for i in 0u32..4u32 {
+        let base = ADSTAG + i * 32u32
+        if (s.get(base + 24u32) & 1u32) != 0u32 { s.external_dma(mut ram, base, 15u32 + i) }
+        if (s.get(DMAOR) & 7u32) == 1u32 { s.auto_dma(mut ram, SAR0 + i * 16u32) }
+    }
+    if (s.get(SB_PDST) & 1u32) != 0u32 { s.external_dma(mut ram, SB_PDSTAP, 11u32) }
+    if (s.get(SB_SDST) & 1u32) != 0u32 { s.sort_dma(ram) }
+}
+
+priv fn stride(mode: u32, size: u32) -> u32 {
+    if mode == 1u32 { size } else if mode == 2u32 { 0u32.wrapping_sub(size) } else { 0u32 }
+}
+
+priv fn RuntimeState.auto_dma(mut s: RuntimeState, mut ram: bc_core.GuestRam, base: u32) {
+    let chcr = s.get(base + 12u32)
+    // RS = 4 is auto-request, dual-address. DDT belongs to the Holly
+    // handlers, in particular channel 2's existing polygon/YUV FIFO path.
+    if (chcr & 0xF03u32) != 0x401u32 { return }
+    let src = s.get(base)
+    let dst = s.get(base + 4u32)
+    let count = s.get(base + 8u32) & 0x00FF_FFFFu32
+    if count == 0u32 { count = 0x0100_0000u32 }
+    let size = [8u32,1u32,2u32,4u32,32u32,0u32,0u32,0u32][((chcr >> 4u32) & 7u32).to_u64()]
+    let sm = (chcr >> 12u32) & 3u32
+    let dm = (chcr >> 14u32) & 3u32
+    if size == 0u32 || sm == 3u32 || dm == 3u32 || ((src | dst) & (size - 1u32)) != 0u32 ||
+        !bc_core.is_main_ram(src) || !bc_core.is_main_ram(dst) {
+        let control = s.get(DMAOR)
+        s.store(DMAOR, control | 4u32)
+        return
+    }
+    let inc = stride(sm, size)
+    let out = stride(dm, size)
+    // Addresses alias every 16 MiB. Bound a single synchronous operation to
+    // one full RAM traversal, even for a zero count of 32-byte bursts.
+    let units = std.num.min(count, bc_core.RAM_SIZE.to_u32() / size)
+    for _ in 0u32..units {
+        let from = (src & bc_core.RAM_MASK).to_u64()
+        let to = (dst & bc_core.RAM_MASK).to_u64()
+        for j in 0u64..size.to_u64() { ram.data[to + j] = ram.data[from + j] }
+        src = src.wrapping_add(inc)
+        dst = dst.wrapping_add(out)
+    }
+    s.store(base, src)
+    s.store(base + 4u32, dst)
+    s.store(base + 8u32, 0u32)
+    s.store(base + 12u32, chcr | 2u32)
+}
+
+// Four G2 channels share the same register layout and direction bit with
+// PVR DMA. The emulated G2 target is AICA wave memory. Reject unbacked
+// expansion devices rather than treating arbitrary addresses as wave RAM.
+priv fn RuntimeState.external_dma(mut s: RuntimeState, mut ram: bc_core.GuestRam, base: u32, bit: u32) {
+    let ext = s.get(base) & 0x1FFF_FFE0u32
+    let main = s.get(base + 4u32) & 0x1FFF_FFE0u32
+    let len = s.get(base + 8u32)
+    let size = len & 0x01FF_FFE0u32
+    let reverse = (s.get(base + 12u32) & 1u32) != 0u32
+    let pvr = base == SB_PDSTAP
+    let valid = if pvr { ext >= 0x0400_0000u32 && ext < 0x0600_0000u32 }
+        else { ext >= 0x0080_0000u32 && ext < 0x00A0_0000u32 }
+    if main_ram(main) && valid {
+        if pvr {
+            if !reverse && size != 0u32 { s.pvr.changed() }
+            transfer_external(mut ram.data, mut s.pvr.vram, main, ext, size, reverse)
+            let chcr = s.get(SAR0 + 12u32)
+            s.store(SAR0, main + size)
+            s.store(SAR0 + 8u32, 0u32)
+            s.store(SAR0 + 12u32, chcr | 2u32)
+        } else { transfer_external(mut ram.data, mut s.aica.ram, main, ext, size, reverse) }
+        s.store(base, ext + size)
+        s.store(base + 4u32, main + size)
+        s.raise_irq(1u32 << bit)
+    } else {
+        let errors = s.get(SB_ISTERR)
+        s.store(SB_ISTERR, errors | (1u32 << if pvr { 6u32 } else { bit }))
+    }
+    if (len >> 31u32) != 0u32 { s.store(base + 20u32, 0u32) }
+    s.store(base + 8u32, 0u32)
+    s.store(base + 24u32, 0u32)
+}
+
+priv fn transfer_external(mut main: Vec<u8>, mut device: Vec<u8>, src: u32, dst: u32, size: u32, reverse: bool) {
+    let pos = 0u64
+    while pos < size.to_u64() {
+        let a = (src.to_u64() + pos) % main.len()
+        let b = (dst.to_u64() + pos) % device.len()
+        let span = std.num.min(size.to_u64() - pos, std.num.min(main.len() - a, device.len() - b))
+        if reverse { main.copy_from_slice(a, device, b, span) }
+        else { device.copy_from_slice(b, main, a, span) }
+        pos = pos + span
+    }
+}
+
+priv fn RuntimeState.sort_dma(mut s: RuntimeState, ram: bc_core.GuestRam) {
+    let table = s.get(SB_SDSTAW) & 0x1FFF_FFE0u32
+    let base = s.get(SB_SDBAAW) & 0x1FFF_FFE0u32
+    let width = if (s.get(SB_SDWLT) & 1u32) == 0u32 { 2u32 } else { 4u32 }
+    let shift = (s.get(SB_SDLAS) & 1u32) * 5u32
+    let link = 1u32
+    let index = 0u32
+    // One RAM's worth of packets bounds loops and malicious link chains.
+    let left = bc_core.RAM_SIZE.to_u32() / 32u32
+    while main_ram(table) && main_ram(base) && left > 0u32 {
+        if link == 1u32 {
+            let at = table + width * index
+            link = if width == 2u32 { std.bytes.load_u16_le(ram.data, (at & bc_core.RAM_MASK).to_u64()).to_u32() }
+                else { get(ram, at) }
+            index = index + 1u32
+            left = left - 1u32
+            if link == 1u32 { continue }
+        }
+        if link == 2u32 { break }
+        let offset = (link << shift) & 0x00FF_FFE0u32
+        let addr = base + offset
+        let count = get(ram, addr + 24u32)
+        if count == 0u32 || count > left { break }
+        link = get(ram, addr + 28u32)
+        left = left - count
+        for i in 0u32..count {
+            let packet = [0u32; 8]
+            for j in 0u32..8u32 { packet[j.to_u64()] = get(ram, addr + i * 32u32 + j * 4u32) }
+            s.submit(packet)
+        }
+    }
+    s.store(SB_SDDIV, index)
+    s.store(SB_SDST, 0u32)
+    if link == 2u32 {
+        s.store(SB_SDSTAW, table + 32u32)
+        s.raise_irq(1u32 << 20u32)
+    } else {
+        let errors = s.get(SB_ISTERR)
+        s.store(SB_ISTERR, errors | 64u32)
+    }
+}

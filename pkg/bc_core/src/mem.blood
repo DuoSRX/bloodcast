@@ -43,6 +43,7 @@ pub struct GuestRam {
     pub sq1: [u8; 32] = [0u8; 32]
     pub qacr0: u32 = 0u32
     pub qacr1: u32 = 0u32
+    pub mmu: Mmu = Mmu {}
 }
 
 pub fn GuestRam.new() -> GuestRam {

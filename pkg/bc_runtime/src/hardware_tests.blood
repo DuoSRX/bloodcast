@@ -1,0 +1,189 @@
+namespace bc_runtime
+
+test "TMU peripheral clock divisors sticky flags and priority for all channels" {
+    for channel in 0u32..3u32 {
+        let m = DreamcastMachine.new()
+        defer m.release()
+        let base = 0xFFD8_0008u32 + 12u32 * channel
+        provide { Bus.Live(m.rt) } {
+            bc_core.Bus.write8(TOCR, 255u8)?
+            bc_core.Bus.write32(TCPR2, 321u32)?
+            assert bc_core.Bus.read8(TOCR)? == 1u8 && bc_core.Bus.read32(TCPR2)? == 0u32
+            bc_core.Bus.write8(TSTR, (1u32 << channel).to_u8())?
+            bc_core.Bus.write16(IPRA, (7u32 << (12u32 - channel * 4u32)).to_u16())?
+            for mode in 0u32..5u32 {
+                let div = [16u32,64u32,256u32,1024u32,4096u32][mode.to_u64()]
+                bc_core.Bus.write32(base, 17u32)?
+                bc_core.Bus.write32(base + 4u32, 1u32)?
+                bc_core.Bus.write16(base + 8u32, (mode | 32u32).to_u16())?
+                let _ = m.rt.tick(m.ram, div - 1u32)
+                assert bc_core.Bus.read32(base + 4u32)? == 1u32
+                let _ = m.rt.tick(m.ram, 1u32)
+                assert bc_core.Bus.read32(base + 4u32)? == 0u32
+                let _ = m.rt.tick(m.ram, div)
+                assert bc_core.Bus.read32(base + 4u32)? == 17u32
+                assert (bc_core.Bus.read16(base + 8u32)? & 256u16) != 0u16
+            }
+            m.cpu.vbr = 0x8C00_0000u32
+            m.cpu.set_sr(bc_core.SR_MD | 0x70u32)
+            m.ram.write_ram_u16(m.cpu.pc, 9u16)?
+            m.ram.write_ram_u16(m.cpu.pc + 2u32, 9u16)?
+            let _ = m.step_frame(1u64)?
+            assert !m.cpu.bl_flag()
+            m.cpu.set_sr(bc_core.SR_MD | 0x60u32)
+            let _ = m.step_frame(1u64)?
+            assert m.cpu.pc == m.cpu.vbr + 0x600u32 && bc_core.Bus.read32(INTEVT)? == 0x400u32 + 32u32 * channel
+            bc_core.Bus.write16(base + 8u32, 0x20u16)?
+            assert bc_core.Bus.read16(base + 8u32)? == 0x20u16
+        }
+    }
+}
+
+test "TCNT reads observe a branch cycle and repeated loads within a batched dispatch exactly once" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.cpu.r[2] = 0xFFD8_000Cu32
+    for i in 0u32..48u32 { m.ram.write_ram_u16(m.cpu.pc + i * 2u32, 9u16)? }
+    m.ram.write_ram_u16(m.cpu.pc + 30u32, 0xA000u16)?
+    m.ram.write_ram_u16(m.cpu.pc + 32u32, 0x6822u16)?
+    m.ram.write_ram_u16(m.cpu.pc + 64u32, 0x6922u16)?
+    provide { Bus.Live(m.rt) } {
+        bc_core.Bus.write32(0xFFD8_000Cu32, 9u32)?
+        bc_core.Bus.write8(TSTR, 1u8)?
+    }
+    let _ = m.step_frame_with(33u64, { mut cpu, mut ram, rt =>
+        provide { Bus.Live(rt), Audio.Live(rt), Input.Live(rt), Pvr.Live(rt) } {
+            bc_sh4.run_steps(mut cpu, mut ram, 32u64)?
+        }
+    })?
+    assert m.cpu.r[8] == 8u32 && m.cpu.r[9] == 7u32
+    provide { Bus.Live(m.rt) } { assert bc_core.Bus.read32(0xFFD8_000Cu32)? == 7u32 }
+}
+
+test "auto request DMAC DME TE size and address modes across all channels" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    provide { Bus.Live(m.rt) } {
+        for ch in 0u32..4u32 {
+            let base = SAR0 + ch * 16u32
+            for ts in 0u32..5u32 {
+                let size = [8u32,1u32,2u32,4u32,32u32][ts.to_u64()]
+                let src = 0x0C00_1040u32
+                let dst = 0x0C00_2040u32
+                let sm = ch % 3u32
+                let dm = (ch + 1u32) % 3u32
+                let step = [0u32, size, 0u32.wrapping_sub(size)]
+                let inc = step[sm.to_u64()]
+                let out = step[dm.to_u64()]
+                for i in 0u32..128u32 {
+                    m.ram.write_ram_u8(0x1000u32 + i, i.to_u8())
+                    m.ram.write_ram_u8(0x2000u32 + i, 255u8)
+                }
+                let ctrl = 0x401u32 | (ts << 4u32) | (sm << 12u32) | (dm << 14u32)
+                bc_core.Bus.write32(DMAOR, 0u32)?
+                bc_core.Bus.write32(base, src)?
+                bc_core.Bus.write32(base + 4u32, dst)?
+                bc_core.Bus.write32(base + 8u32, 2u32)?
+                bc_core.Bus.write32(base + 12u32, ctrl)?
+                m.ram.write_ram_u16(m.cpu.pc, 9u16)?
+                let _ = m.step_frame(1u64)?
+                assert m.ram.read_ram_u8(dst) == 255u8
+                bc_core.Bus.write32(DMAOR, 1u32)?
+                m.ram.write_ram_u16(m.cpu.pc, 9u16)?
+                let _ = m.step_frame(1u64)?
+                assert bc_core.Bus.read32(base)? == src.wrapping_add(inc).wrapping_add(inc)
+                assert bc_core.Bus.read32(base + 4u32)? == dst.wrapping_add(out).wrapping_add(out)
+                assert bc_core.Bus.read32(base + 8u32)? == 0u32 && bc_core.Bus.read32(base + 12u32)? == (ctrl | 2u32)
+                for j in 0u32..size {
+                    if out != 0u32 { assert m.ram.read_ram_u8(dst + j) == m.ram.read_ram_u8(src + j) }
+                    assert m.ram.read_ram_u8(dst.wrapping_add(out) + j) == m.ram.read_ram_u8(src.wrapping_add(inc) + j)
+                }
+            }
+        }
+    }
+}
+
+test "G2 and PVR DMA direction registers completion and invalid address isolation" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    provide { Bus.Live(m.rt) } {
+        for ch in 0u32..5u32 {
+            let base = if ch == 4u32 { SB_PDSTAP } else { ADSTAG + ch * 32u32 }
+            let ext = if ch == 4u32 { 0x0400_0040u32 } else { 0x0080_0040u32 }
+            let irq = if ch == 4u32 { 2048u32 } else { 32768u32 << ch }
+            put(mut m.ram, 0x2000u32, 0x1122_3344u32 + ch)
+            for dir in 0u32..2u32 {
+                bc_core.Bus.write32(SB_ISTNRM, irq)?
+                bc_core.Bus.write32(base, ext)?
+                bc_core.Bus.write32(base + 4u32, 0x0C00_2000u32 + dir * 32u32)?
+                bc_core.Bus.write32(base + 8u32, 32u32)?
+                bc_core.Bus.write32(base + 12u32, dir)?
+                bc_core.Bus.write32(base + 20u32, 1u32)?
+                bc_core.Bus.write32(base + 24u32, 1u32)?
+                m.ram.write_ram_u16(m.cpu.pc, 9u16)?
+                let _ = m.step_frame(1u64)?
+                assert bc_core.Bus.read32(base + 24u32)? == 0u32 && (bc_core.Bus.read32(SB_ISTNRM)? & irq) != 0u32
+            }
+            assert get(m.ram, 0x2020u32) == 0x1122_3344u32 + ch
+        }
+        bc_core.Bus.write32(ADSTAG, 0x1FFF_FFFFu32)?
+        bc_core.Bus.write32(ADST, 1u32)?
+        m.ram.write_ram_u16(m.cpu.pc, 9u16)?
+        let _ = m.step_frame(1u64)?
+        assert (bc_core.Bus.read32(SB_ISTERR)? & 32768u32) != 0u32
+    }
+}
+
+test "Sort DMA follows narrow and wide links and submits TA parameters" {
+    for mode in 0u32..2u32 {
+        let m = DreamcastMachine.new()
+        defer m.release()
+        provide { Bus.Live(m.rt) } {
+            bc_core.Bus.write32(SB_TFREM, 0u32)?
+            assert bc_core.Bus.read32(SB_TFREM)? == 8u32
+            bc_core.Bus.write32(SB_SDSTAW, 0x0C00_1000u32)?
+            bc_core.Bus.write32(SB_SDBAAW, 0x0C00_2000u32)?
+            bc_core.Bus.write32(SB_SDWLT, mode)?
+            bc_core.Bus.write32(SB_SDLAS, mode)?
+            if mode == 0u32 { put(mut m.ram, 0x1000u32, 0x0002_0080u32) }
+            else {
+                put(mut m.ram, 0x1000u32, 4u32)
+                put(mut m.ram, 0x1004u32, 2u32)
+            }
+            put(mut m.ram, 0x2080u32, 0x8000_0000u32)
+            put(mut m.ram, 0x2098u32, 2u32)
+            put(mut m.ram, 0x209Cu32, 1u32)
+            bc_core.Bus.write32(SB_SDST, 1u32)?
+            m.ram.write_ram_u16(m.cpu.pc, 9u16)?
+            let _ = m.step_frame(1u64)?
+            assert bc_core.Bus.read32(SB_ISTNRM)? == 0x0010_0080u32
+            assert bc_core.Bus.read32(SB_SDST)? == 0u32 && bc_core.Bus.read32(SB_SDDIV)? == 2u32
+        }
+    }
+}
+
+test "DMAC bounds zero count bursts and flags misaligned requests without writing" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    provide { Bus.Live(m.rt) } {
+        let src = 0x0C00_0000u32
+        let dst = 0x0C00_0020u32
+        put(mut m.ram, src, 0xCAFE_BABEu32)
+        bc_core.Bus.write32(DMAOR, 1u32)?
+        bc_core.Bus.write32(SAR0, src + 1u32)?
+        bc_core.Bus.write32(SAR0 + 4u32, dst)?
+        bc_core.Bus.write32(SAR0 + 8u32, 0x0100_0000u32)?
+        bc_core.Bus.write32(SAR0 + 12u32, 0x4441u32)?
+        m.ram.write_ram_u16(m.cpu.pc, 9u16)?
+        let _ = m.step_frame(1u64)?
+        assert bc_core.Bus.read32(DMAOR)? == 5u32 && bc_core.Bus.read32(SAR0 + 8u32)? == 0u32
+        assert get(m.ram, dst) == 0u32 && bc_core.Bus.read32(SAR0 + 12u32)? == 0x4441u32
+        bc_core.Bus.write32(SAR0, src)?
+        bc_core.Bus.write32(DMAOR, 1u32)?
+        m.ram.write_ram_u16(m.cpu.pc, 9u16)?
+        let _ = m.step_frame(1u64)?
+        assert bc_core.Bus.read32(SAR0 + 4u32)? == dst + 0x0100_0000u32
+        assert bc_core.Bus.read32(SAR0 + 12u32)? == 0x4443u32
+        assert get(m.ram, dst) == 0xCAFE_BABEu32 && get(m.ram, 0x00FF_FFE0u32) == 0xCAFE_BABEu32
+    }
+}

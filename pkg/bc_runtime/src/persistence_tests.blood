@@ -38,7 +38,9 @@ test "VMU formatted root FAT chain and Maple A1 geometry" {
     }
     for i in (241u64 * 512u64)..(254u64 * 512u64) { assert data[i] == 0u8 }
     assert card_request(mut m, 1u32, 0u32)? == 0x1C01_0005u32
-    assert get(m.ram, 0x2004u32) == FT1_STORAGE && get(m.ram, 0x2008u32) == 0x0041_0F00u32
+    assert get(m.ram, 0x2004u32) == (FT1_STORAGE | FT2_LCD | FT3_CLOCK)
+    assert get(m.ram, 0x2008u32) == 0x403F_7E7Eu32
+    assert get(m.ram, 0x200Cu32) == 0x0010_0500u32 && get(m.ram, 0x2010u32) == 0x0041_0F00u32
     assert card_request(mut m, 10u32, 0u32)? == 0x0701_0008u32
     for i in 0u64..9u64 {
         let word = std.bytes.load_u16_le(m.ram.data, 0x2008u64 + i * 2u64)
@@ -109,4 +111,62 @@ test "snapshot validates header zlib and payload before touching live machine" {
     assert (try { m.load_state(bytes)?
         false } catch { SavestateError.Corrupt => true, _ => ? })
     assert m.cpu.pc == 55u32
+}
+
+priv fn lcd_request(mut m: DreamcastMachine, cmd: u32, len: u32) -> u32 fails { bc_core.GuestTrap } {
+    put(mut m.ram, 4096u32, 0x8000_0000u32 | len)
+    put(mut m.ram, 4100u32, 0x0C00_2000u32)
+    put(mut m.ram, 4104u32, (len << 24u32) | 0x100u32 | cmd)
+    put(mut m.ram, 4108u32, FT2_LCD)
+    put(mut m.ram, 4112u32, 0u32)
+    provide { Input.Live(m.rt) } { bc_core.Input.maple_dma(mut m.ram, 0x0C00_1000u32)? }
+    get(m.ram, 8192u32)
+}
+
+test "Maple LCD geometry byte orientation and atomic display updates survive BCSS" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    assert !m.vmu_lcd_active() && m.vmu_lcd_revision() == 0u64
+    assert lcd_request(mut m, 10u32, 2u32)? == 0x0201_0008u32
+    assert get(m.ram, 8196u32) == FT2_LCD && get(m.ram, 8200u32) == 0x0210_1F2Fu32
+    m.ram.data[4116] = 0x80u8
+    m.ram.data[4307] = 3u8
+    assert lcd_request(mut m, 12u32, 49u32)? == 0x0001_00FDu32
+    assert !m.vmu_lcd_active()
+    assert lcd_request(mut m, 12u32, 50u32)? == 0x0001_0007u32
+    assert m.vmu_lcd_active() && m.vmu_lcd_revision() == 1u64 && !m.vmu_dirty()
+    let raw = m.vmu_lcd_raw()
+    assert raw[0] == 128u8 && raw[191] == 3u8
+    let pixels = m.vmu_lcd_pixels()
+    assert pixels.len() == 1536u64
+    for i in 0u64..1536u64 { assert pixels[i] == if i < 2u64 || i == 1535u64 { 1u8 } else { 0u8 } }
+    let state = m.save_state()
+    m.ram.data[4307] = 0u8
+    let _ = lcd_request(mut m, 12u32, 50u32)?
+    assert m.vmu_lcd_revision() == 2u64 && m.vmu_lcd_pixels()[0] == 0u8
+    m.load_state(state)?
+    assert m.vmu_lcd_revision() == 3u64 && m.vmu_lcd_active() && std.bytes.eq(m.vmu_lcd_pixels(), pixels)
+    assert std.bytes.eq(state, m.save_state())
+}
+
+test "BCSS v2 MMU state round trips and v1 starts with empty translation and LCD" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.ram.mmu = bc_core.Mmu { pteh: 0x1000_0033u32, ptel: 0x0C00_0174u32, ptea: 11u32,
+        mmucr: 0xFC01u32, tea: 77u32, ttb: 123u32, tra: 100u32, expevt: 64u32 }
+    m.ram.mmu.ldtlb()
+    assert m.ram.mmu.translate(0x1000_0800u32, 2u32, .Fetch, false)? == 0x0C00_0800u32
+    let state = m.save_state()
+    m.ram.mmu = bc_core.Mmu {}
+    m.load_state(state)?
+    assert m.ram.mmu.utlb[63].ptea == 11u32 && m.ram.mmu.itlb[3].pteh == 0x1000_0033u32
+    assert std.bytes.eq(state, m.save_state())
+    let raw = std.compress.deflate.inflate_zlib(state[8..],
+        std.compress.deflate.Options { max_out: 64u64 * 1048576u64 })?
+    // v1 ends before eight MMU registers, 68 entries, LCD, active, RTC delta, PIO cursor and boot CRC.
+    let v1 = packed(raw[..raw.len() - (32u64 + 68u64 * 12u64 + 197u64 + 12u64)])
+    v1[4] = 1u8
+    m.load_state(v1)?
+    assert !m.ram.mmu.enabled() && !m.vmu_lcd_active()
+    assert m.ram.mmu.utlb[63].ptel == 0u32 && m.ram.mmu.itlb[3].ptel == 0u32
 }

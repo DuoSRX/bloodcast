@@ -559,3 +559,66 @@ test "CHD MIL-CD reports a CD, one TOC area and a second data session" {
         }
     }
 }
+
+test "WinCE BIOS retries virtual output faults and keeps DMA destinations physical" {
+    provide { std.sys.MemFs } {
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.load_bytes("guest.bin", [9u8, 0u8])?
+        m.cpu.pc = 0x8C00_10F0u32
+        m.cpu.r[4] = 0x3000u32
+        m.cpu.r[7] = 4u32
+        m.ram.mmu.mmucr = 1u32
+        let _ = m.step_frame(3u64)?
+        assert m.cpu.spc == BIOS_STUB + 24u32 && m.cpu.pc == m.cpu.vbr + 0x400u32
+        assert m.ram.mmu.tea == 0x3000u32 && m.ram.mmu.expevt == 0x60u32 && m.bios_calls == 0u64
+        m.ram.mmu.ptel = 0x0C04_0174u32
+        m.ram.mmu.ldtlb()
+        m.cpu.set_sr(bc_core.SR_MD)
+        assert syscall(mut m, 0xBCu32, 4u32, 0x3000u32)? == 0u32
+        assert get(m.ram, 0x40000u32) == 7u32 && m.bios_calls == 1u64
+        synthetic_gdi()?
+        m.attach_gdi("/test.gdi")?
+        let stream = submit_cmd(mut m, 39u32, [45169u32, 2u32, 0u32])?
+        assert write_words(mut m.ram, BUF, [0x3000u32, 2048u32]) == 0u32
+        assert syscall(mut m, 0xBCu32, 12u32, stream, BUF)? == 0u32
+        assert get(m.ram, 0x40000u32) == 9u32
+        assert write_words(mut m.ram, BUF, [0x0C05_0000u32, 2048u32]) == 0u32
+        assert syscall(mut m, 0xBCu32, 6u32, stream, BUF)? == 0u32
+        assert m.ram.read_ram_u8(0x50000u32) == 0xABu8 && m.sectors_read == 2u64
+    }
+}
+
+test "WinCE streamed PIO survives a page fault and snapshot without replaying earlier data" {
+    provide { std.sys.MemFs } {
+        synthetic_gdi()?
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.load_bytes("guest.bin", [9u8, 0u8])?
+        m.attach_gdi("/test.gdi")?
+        m.ram.mmu = bc_core.Mmu { mmucr: 1u32, pteh: 0x3000u32, ptel: 0x0C04_0174u32 }
+        m.ram.mmu.ldtlb()
+        let id = submit_cmd(mut m, 39u32, [45169u32, 2u32, 0u32])?
+        let callback = bc_core.DC_DEFAULT_ENTRY_PC
+        assert syscall(mut m, 0xBCu32, 11u32, callback, 42u32)? == 0u32
+        assert write_words(mut m.ram, BUF, [0x3800u32, 4096u32]) == 0u32
+        assert syscall(mut m, 0xBCu32, 12u32, id, BUF)? == 0u32
+        assert syscall(mut m, 0xBCu32, 1u32, id, BUF)? == BUSY
+        m.cpu.pc = m.ram.read_ram_u32(0xBCu32)?
+        m.cpu.r[7] = 2u32
+        let _ = m.step_disc_frame(1u64)?
+        assert m.ram.mmu.expevt == 0x60u32 && m.ram.mmu.tea == 0x4000u32
+        assert m.gdc.bytes == 2048u32 && m.ram.read_ram_u8(0x40800u32) == 9u8
+        m.ram.write_ram_u8(0x40800u32, 21u8)
+        let snapshot = m.save_state()
+        m.gdc = Gdc {}
+        m.load_state(snapshot)?
+        m.ram.mmu.ptel = 0x0C08_0174u32
+        m.ram.mmu.ldtlb()
+        m.cpu.set_sr(bc_core.SR_MD)
+        m.cpu.pc = m.cpu.spc
+        let _ = m.step_disc_frame(1u64)?
+        assert m.cpu.pc == callback && m.cpu.r[4] == 42u32 && m.gdc.status == COMPLETE
+        assert m.ram.read_ram_u8(0x40800u32) == 21u8 && m.ram.read_ram_u8(0x80000u32) == 0xABu8
+    }
+}
