@@ -189,7 +189,7 @@ typedef struct {
     NSMutableDictionary *pipelines, *previous, *current;
     NSMutableArray *textures;
     id<MTLSamplerState> samplers[32];
-    id<MTLDepthStencilState> depths[34];
+    id<MTLDepthStencilState> depths[38];
     uint32_t uploads;
 } Renderer;
 
@@ -207,7 +207,7 @@ void bc_metal_close(uint64_t handle) {
     if (!r) return;
     @autoreleasepool {
         for (int i = 0; i < 32; i++) [r->samplers[i] release];
-        for (int i = 0; i < 34; i++) [r->depths[i] release];
+        for (int i = 0; i < 38; i++) [r->depths[i] release];
         [r->pipelines release];
         [r->previous release];
         [r->current release];
@@ -313,27 +313,56 @@ static id<MTLSamplerState> sampler(Renderer *r, uint32_t tsp) {
     return r->samplers[key];
 }
 
-// The low stencil bit identifies receivers. Each passing volume crossing
-// toggles bit 1. A fullscreen pass darkens value 3 and clears both bits.
-enum Pass { Surface, Volume, Shadow };
-static id<MTLDepthStencilState> depthState(Renderer *r, enum Pass pass, uint32_t isp, bool stencil) {
+// Bit 0 identifies shadow receivers, bit 1 holds current volume parity or
+// open coverage, and bit 2 accumulates the shadow union across volumes.
+enum Pass { Surface = 0, Volume = 1, Shadow = 2, Fold = 3 };
+enum DepthKind {
+    DepthSurface = 0, DepthVolume = 32, DepthVolumeOpen = 33,
+    DepthFoldInclude = 34, DepthFoldExclude = 35, DepthClearParity = 36, DepthShadow = 37
+};
+static id<MTLDepthStencilState> depthState(Renderer *r, enum DepthKind kind, uint32_t isp, bool stencil) {
     unsigned mode = isp >> 29;
     bool write = !(isp & 0x04000000);
-    unsigned key = pass == Shadow ? 33 : pass == Volume ? 32 : mode + 8 * write + 16 * stencil;
+    unsigned key = kind == DepthSurface ? mode + 8 * write + 16 * stencil : (unsigned)kind;
     if (!r->depths[key]) {
         MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
         // Metal's eight comparison codes have the same order as ISP.
-        d.depthCompareFunction = pass == Surface ? (MTLCompareFunction)mode :
-            pass == Volume ? MTLCompareFunctionGreaterEqual : MTLCompareFunctionAlways;
-        d.depthWriteEnabled = pass == Surface && write;
+        bool vol = kind == DepthVolume || kind == DepthVolumeOpen;
+        d.depthCompareFunction = kind == DepthSurface ? (MTLCompareFunction)mode :
+            vol ? MTLCompareFunctionGreaterEqual : MTLCompareFunctionAlways;
+        d.depthWriteEnabled = kind == DepthSurface && write;
         if (stencil) {
             MTLStencilDescriptor *s = [MTLStencilDescriptor new];
-            s.readMask = 3;
-            s.writeMask = pass == Volume ? 2 : 3;
-            s.stencilCompareFunction = pass == Shadow ? MTLCompareFunctionEqual : MTLCompareFunctionAlways;
-            s.depthStencilPassOperation = pass == Volume ? MTLStencilOperationInvert :
-                pass == Shadow ? MTLStencilOperationZero : MTLStencilOperationReplace;
-            if (pass == Shadow) s.stencilFailureOperation = MTLStencilOperationZero;
+            if (kind == DepthSurface) {
+                s.readMask = 7; s.writeMask = 7;
+                s.stencilCompareFunction = MTLCompareFunctionAlways;
+                s.depthStencilPassOperation = MTLStencilOperationReplace;
+            } else if (kind == DepthVolume) {
+                s.readMask = 7; s.writeMask = 2;
+                s.stencilCompareFunction = MTLCompareFunctionAlways;
+                s.depthStencilPassOperation = MTLStencilOperationInvert;
+            } else if (kind == DepthVolumeOpen) {
+                s.readMask = 7; s.writeMask = 2;
+                s.stencilCompareFunction = MTLCompareFunctionAlways;
+                s.depthStencilPassOperation = MTLStencilOperationReplace;
+            } else if (kind == DepthFoldInclude) {
+                s.readMask = 3; s.writeMask = 4;
+                s.stencilCompareFunction = MTLCompareFunctionEqual;
+                s.depthStencilPassOperation = MTLStencilOperationReplace;
+            } else if (kind == DepthFoldExclude) {
+                s.readMask = 3; s.writeMask = 6;
+                s.stencilCompareFunction = MTLCompareFunctionEqual;
+                s.depthStencilPassOperation = MTLStencilOperationZero;
+            } else if (kind == DepthClearParity) {
+                s.readMask = 2; s.writeMask = 2;
+                s.stencilCompareFunction = MTLCompareFunctionAlways;
+                s.depthStencilPassOperation = MTLStencilOperationZero;
+            } else {
+                s.readMask = 5; s.writeMask = 7;
+                s.stencilCompareFunction = MTLCompareFunctionEqual;
+                s.depthStencilPassOperation = MTLStencilOperationZero;
+                s.stencilFailureOperation = MTLStencilOperationZero;
+            }
             d.frontFaceStencil = d.backFaceStencil = s;
             [s release];
         }
@@ -370,14 +399,14 @@ static id<MTLRenderPipelineState> pipeline(Renderer *r, enum Pass pass, bool tra
     bool dst = translucent && (tsp & 0x01000000);
     bool src = translucent && (tsp & 0x02000000);
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    d.vertexFunction = [[r->library newFunctionWithName:pass == Shadow ? @"fullscreen" : @"project"] autorelease];
-    NSString *name = pass == Shadow ? @"attenuate" : wire ? @"outline" : dst ? @"accumulate" : src ? @"resolve" : @"primary";
+    d.vertexFunction = [[r->library newFunctionWithName:(pass == Shadow || pass == Fold) ? @"fullscreen" : @"project"] autorelease];
+    NSString *name = (pass == Shadow || pass == Fold) ? @"attenuate" : wire ? @"outline" : dst ? @"accumulate" : src ? @"resolve" : @"primary";
     d.fragmentFunction = [[r->library newFunctionWithName:name] autorelease];
     d.depthAttachmentPixelFormat = r->depth.pixelFormat;
     if (stencil) d.stencilAttachmentPixelFormat = r->depth.pixelFormat;
     d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
     if (accum) d.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA8Unorm;
-    if (dst || pass == Volume) d.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+    if (dst || pass == Volume || pass == Fold) d.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
     if (accum && !dst && !wire) d.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
     if (translucent) {
         MTLRenderPipelineColorAttachmentDescriptor *target = d.colorAttachments[dst ? 1 : 0];
@@ -465,13 +494,30 @@ static bool phosphorPass(Renderer *r, id<MTLCommandBuffer> cmd, id<MTLTexture> o
     return true;
 }
 
+static bool foldVolume(Renderer *r, id<MTLCommandBuffer> cmd, id<MTLRenderCommandEncoder> enc, bool accum, bool exclude) {
+    (void)cmd;
+    id<MTLRenderPipelineState> p = pipeline(r, Fold, false, 0, accum, true, false);
+    id<MTLDepthStencilState> fold = depthState(r, exclude ? DepthFoldExclude : DepthFoldInclude, 0, true);
+    id<MTLDepthStencilState> clear = depthState(r, DepthClearParity, 0, true);
+    if (!p || !fold || !clear) return false;
+    [enc setRenderPipelineState:p];
+    [enc setCullMode:MTLCullModeNone];
+    [enc setDepthStencilState:fold];
+    [enc setStencilReferenceValue:exclude ? 3 : 7];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc setDepthStencilState:clear];
+    [enc setStencilReferenceValue:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    return true;
+}
+
 static bool shadowPass(Renderer *r, id<MTLRenderCommandEncoder> enc, bool accum) {
     id<MTLRenderPipelineState> p = pipeline(r, Shadow, false, 0, accum, true, false);
-    id<MTLDepthStencilState> depth = depthState(r, Shadow, 0, true);
+    id<MTLDepthStencilState> depth = depthState(r, DepthShadow, 0, true);
     if (!p || !depth) return false;
     [enc setRenderPipelineState:p];
     [enc setDepthStencilState:depth];
-    [enc setStencilReferenceValue:3];
+    [enc setStencilReferenceValue:5];
     [enc setCullMode:MTLCullModeNone];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     return true;
@@ -485,28 +531,45 @@ static bool encode(Renderer *r, id<MTLRenderCommandEncoder> enc, const Screen *s
     // Guest Y points down. Positive signed area is clockwise in the viewport.
     [enc setFrontFacingWinding:MTLWindingClockwise];
     bool translucentLists = false;
+    bool pendingVolume = false;
     for (size_t i = 0; i < n; i++) {
         const Draw *d = draws + i;
         if (stencil && !translucentLists && (d->list == 2 || d->list == 3)) {
+            if (pendingVolume) {
+                if (!foldVolume(r, nil, enc, accum, false)) return false;
+                pendingVolume = false;
+            }
             if (!shadowPass(r, enc, accum)) return false;
             translucentLists = true;
         }
         enum Pass pass = (d->list & 1) ? Volume : Surface;
         if (pass == Volume && !stencil) continue;
+        unsigned volMode = d->isp >> 29;
+        bool openVol = pass == Volume && !(d->pcw & 64) && volMode != 0;
+        enum DepthKind dk = pass == Surface ? DepthSurface : (openVol ? DepthVolumeOpen : DepthVolume);
         id<MTLRenderPipelineState> p = pipeline(r, pass, d->list == 2, d->tsp, accum, stencil, s->wire);
-        id<MTLDepthStencilState> depth = depthState(r, pass, d->isp, stencil);
+        id<MTLDepthStencilState> depth = depthState(r, dk, d->isp, stencil);
         id<MTLSamplerState> smp = sampler(r, d->tsp);
         if (!p || !depth || !smp) return false;
         [enc setRenderPipelineState:p];
         [enc setDepthStencilState:depth];
-        if (stencil) [enc setStencilReferenceValue:(d->pcw >> 7) & 1];
+        if (stencil) [enc setStencilReferenceValue:pass == Volume ? 2 : ((d->pcw >> 7) & 1)];
         unsigned cull = (d->isp >> 27) & 3;
         [enc setCullMode:cull == 2 ? MTLCullModeBack : cull == 3 ? MTLCullModeFront : MTLCullModeNone];
         [enc setFragmentBytes:d length:sizeof(*d) atIndex:1];
         [enc setFragmentTexture:d->texture < 0 ? r->white : r->textures[d->texture] atIndex:0];
         [enc setFragmentSamplerState:smp atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:d->first vertexCount:d->count];
+        if (pass == Volume) {
+            if (volMode != 0) {
+                if (!foldVolume(r, nil, enc, accum, volMode == 2)) return false;
+                pendingVolume = false;
+            } else {
+                pendingVolume = true;
+            }
+        }
     }
+    if (stencil && pendingVolume && !foldVolume(r, nil, enc, accum, false)) return false;
     return !stencil || shadowPass(r, enc, accum);
 }
 

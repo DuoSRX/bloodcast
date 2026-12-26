@@ -76,8 +76,8 @@ struct Varyings {
   return c;
 }
 
-// A modifier volume toggles stencil bit 1 over shadow receivers (bit 0).
-// The fullscreen pass attenuates only value 3 and resets both bits.
+// Bit 0 marks receivers, bit 1 tracks current volume parity/open coverage,
+// and bit 2 accumulates shadow union across volumes.
 @vertex fn fullscreen(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
   return vec4f(select(-1.0, 3.0, i == 1u), select(-1.0, 3.0, i == 2u), 0, 1);
 }
@@ -110,37 +110,49 @@ function pipelines(device, format, depthStencil, layout) {
     {shaderLocation: 3, offset: 36, format: 'float32x3'},
   ]}];
   const cache = new Map();
-  function get(list, isp, tsp, stencil, outline = 0, warmup = false) {
+  function get(list, isp, tsp, stencil, outline = 0, warmup = false, pcw = 0) {
     // Only the ISP compare, culling, Z write and translucent blend modes
     // change the pipeline. All other material state lives in the draw table.
-    const volume = Boolean(list & 1), shadow = list === -2;
+    const volume = list === 1 || list === 3;
+    const openVol = volume && !(pcw & 64) && (isp >>> 29) !== 0;
+    const shadow = list === -2;
+    const foldInc = list === -3, foldExc = list === -4, clearPar = list === -5;
+    const fold = foldInc || foldExc || clearPar;
+    const special = shadow ? 1 : foldInc ? 2 : foldExc ? 3 : clearPar ? 4 : 0;
     const key = (isp >>> 26) | (list === 2 ? 0x1000 | ((tsp >>> 26) << 6) : 0)
-      | (stencil ? 0x2000 : 0) | (volume ? 0x4000 : 0) | (shadow ? 0x8000 : 0) | (outline << 16);
+      | (stencil ? 0x2000 : 0) | (volume ? 0x4000 : 0) | (openVol ? 0x8000 : 0)
+      | (outline << 16) | (special << 18);
     if (cache.has(key)) return cache.get(key);
     const depthState = {
       format: stencil ? depthStencil : 'depth32float',
-      depthCompare: shadow ? 'always' : volume ? 'greater-equal' : comparisons[isp >>> 29],
-      depthWriteEnabled: !shadow && !volume && !(isp & 0x04000000),
+      depthCompare: (shadow || fold) ? 'always' : volume ? 'greater-equal' : comparisons[isp >>> 29],
+      depthWriteEnabled: !shadow && !fold && !volume && !(isp & 0x04000000),
     };
     if (stencil) {
-      const face = shadow ? {compare: 'equal', passOp: 'zero', failOp: 'zero'}
-        : {passOp: volume ? 'invert' : 'replace'};
+      let face, readMask = 7, writeMask = 7;
+      if (shadow) { face = {compare: 'equal', passOp: 'zero', failOp: 'zero'}; readMask = 5; writeMask = 7; }
+      else if (foldInc) { face = {compare: 'equal', passOp: 'replace'}; readMask = 3; writeMask = 4; }
+      else if (foldExc) { face = {compare: 'equal', passOp: 'zero'}; readMask = 3; writeMask = 6; }
+      else if (clearPar) { face = {compare: 'always', passOp: 'zero'}; readMask = 2; writeMask = 2; }
+      else if (volume) { face = {passOp: openVol ? 'replace' : 'invert'}; readMask = 7; writeMask = 2; }
+      else { face = {passOp: 'replace'}; readMask = 7; writeMask = 7; }
       Object.assign(depthState, {stencilFront: face, stencilBack: face,
-        stencilReadMask: 3, stencilWriteMask: volume ? 2 : 3});
+        stencilReadMask: readMask, stencilWriteMask: writeMask});
     }
     const target = {format};
-    if (volume) target.writeMask = 0;
+    if (volume || fold) target.writeMask = 0;
     if (list === 2 && outline !== 2) target.blend = blend(tsp);
     if (shadow) target.blend = {
       color: {srcFactor: 'zero', dstFactor: 'src'},
       alpha: {srcFactor: 'zero', dstFactor: 'one'},
     };
+    const full = shadow || fold;
     const desc = {
       layout, depthStencil: depthState,
-      vertex: {module, entryPoint: shadow ? 'fullscreen' : 'vs_main', buffers: shadow ? [] : buffers},
-      fragment: {module, entryPoint: shadow ? 'attenuate' : 'fs_main', targets: [target],
+      vertex: {module, entryPoint: full ? 'fullscreen' : 'vs_main', buffers: full ? [] : buffers},
+      fragment: {module, entryPoint: full ? 'attenuate' : 'fs_main', targets: [target],
         constants: {outline}},
-      primitive: {topology: 'triangle-list', frontFace: 'cw', cullMode: culling[(isp >>> 27) & 3]},
+      primitive: {topology: 'triangle-list', frontFace: 'cw', cullMode: full ? 'none' : culling[(isp >>> 27) & 3]},
     };
     if (warmup) return device.createRenderPipelineAsync(desc).then(p => cache.set(key, p));
     const pipeline = device.createRenderPipeline(desc);
@@ -337,19 +349,30 @@ export async function webgpu(canvas, device, format) {
       pass.setBindGroup(0, frameGroup);
       pass.setVertexBuffer(0, vertexBuffer);
     }
+    function foldVolume(exclude) {
+      if (toAccum) begin(false);
+      pass.setBindGroup(1, material.bind());
+      pass.setPipeline(pipeline(exclude ? -4 : -3, 0, 0, true));
+      pass.setStencilReference(exclude ? 3 : 7);
+      pass.draw(3);
+      pass.setPipeline(pipeline(-5, 0, 0, true));
+      pass.setStencilReference(0);
+      pass.draw(3);
+    }
     function applyShadow() {
       if (toAccum) begin(false);
       pass.setPipeline(pipeline(-2, 0, 0, true));
       pass.setBindGroup(1, material.bind());
-      pass.setStencilReference(3);
+      pass.setStencilReference(5);
       pass.draw(3);
     }
     begin(false, true);
-    let translucent = false;
+    let translucent = false, pendingVolume = false;
     for (let j = 0; j < calls.length; j += 12) {
-      const list = calls[j + 2], isp = calls[j + 3], tsp = calls[j + 4];
+      const list = calls[j + 2], isp = calls[j + 3], tsp = calls[j + 4], pcw = calls[j + 5];
       if ((list & 1) && !stencil) continue;
       if (stencil && !translucent && (list === 2 || list === 3)) {
+        if (pendingVolume) { foldVolume(false); pendingVolume = false; }
         applyShadow();
         translucent = true;
       }
@@ -357,10 +380,10 @@ export async function webgpu(canvas, device, format) {
       const dst = list === 2 && Boolean(tsp & 0x01000000);
       if (src && !cleared) begin(true);
       if (dst !== toAccum) begin(dst);
-      if (stencil) pass.setStencilReference((calls[j + 5] >>> 7) & 1);
+      if (stencil) pass.setStencilReference((list & 1) ? 2 : ((pcw >>> 7) & 1));
       pass.setBindGroup(1, material.bind(src ? accum : textures[calls[j + 6]], tsp));
       const triangles = (first, count, outline) => {
-        pass.setPipeline(pipeline(list, isp, tsp, stencil, outline));
+        pass.setPipeline(pipeline(list, isp, tsp, stencil, outline, false, pcw));
         pass.draw(count, 1, first, j / 12);
       };
       const first = calls[j], end = first + calls[j + 1];
@@ -372,7 +395,13 @@ export async function webgpu(canvas, device, format) {
           triangles(i, 3, 2);
         }
       } else triangles(first, end - first, 0);
+      if (list & 1) {
+        const volMode = isp >>> 29;
+        if (volMode !== 0) { foldVolume(volMode === 2); pendingVolume = false; }
+        else pendingVolume = true;
+      }
     }
+    if (stencil && pendingVolume) foldVolume(false);
     if (stencil) applyShadow();
     pass.end();
     device.queue.submit([encoder.finish()]);
