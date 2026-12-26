@@ -4,6 +4,15 @@ namespace bc_studio
 // beyond this many frames would only make the next one later still.
 priv const MAX_CATCH_UP: u64 = 3u64
 
+// Shared with the native player. A snapshot can have the opposite aspect
+// ratio, so reconcile the projection words before showing even a paused frame.
+fn apply_display(mut m: bc_runtime.DreamcastMachine, e: bc_core.Enhancements) {
+    m.enhancements.res_scale = e.res_scale
+    m.enhancements.fps_cap = e.fps_cap
+    m.enhancements.wireframe = e.wireframe
+    m.set_widescreen(e.widescreen_16_9)
+}
+
 // Guest time follows the wall clock, whatever rate the window redraws at.
 @derive(Copy)
 struct Pace {

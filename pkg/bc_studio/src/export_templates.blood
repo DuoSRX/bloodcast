@@ -79,6 +79,7 @@ priv const USAGE: str = "@NS@ [guest.bin] [--widescreen] [--scale 1|2|4] [--fps 
 
 struct Options {
     guest: Option<str> = .None
+    widescreen: bool = false
     crt: bool = false
     aniso: u32 = 16u32
     enh: bc_core.Enhancements = bc_core.Enhancements {}
@@ -93,7 +94,7 @@ priv fn options() -> Option<Options> needs { std.sys.Env } {
     while std.sys.Env.arg(at) is .Some(arg) {
         at = at + 1u64
         match arg {
-            "--widescreen" => o.enh.widescreen_16_9 = true
+            "--widescreen" => o.widescreen = true
             "--crt" => o.crt = true
             "--no-aniso" => o.aniso = 1u32
             "--aniso" => {
@@ -203,7 +204,7 @@ priv fn restore(mut m: bc_runtime.DreamcastMachine, paths: Paths) -> bool needs 
         std.sys.Stdio.eprintln("Cannot load ${paths.state}")
         return false
     }
-    m.enhancements = enh
+    apply_display(mut m, enh)
     if m.vmu_dirty() || m.vmu_bytes() != card { let _ = m.set_vmu_bytes(card) }
     true
 }
@@ -302,7 +303,7 @@ priv fn play(mut m: bc_runtime.DreamcastMachine, o: Options, binary: bc_core.Bin
                     p.revision = .None
                 }
                 .SetWidescreen(on) => {
-                    m.enhancements.widescreen_16_9 = on
+                    m.set_widescreen(on)
                     p.revision = .None
                 }
                 .SetCrt(on) => {
@@ -413,7 +414,8 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("Cannot load the guest into Dreamcast memory")
             return 1u8
         }
-@ATTACH@        try {
+@ATTACH@        m.set_widescreen(o.widescreen)
+        try {
             if std.sys.Fs.exists(paths.card)? { m.load_vmu_file(paths.card)? }
             else { m.save_vmu_file(paths.card)? }
         } catch {
@@ -585,6 +587,8 @@ The app saves `@NS@.vmu` and `@NS@.bcss` in
 `./saves/`. Loading an older state preserves the current card.
 
 - Choose `--widescreen`, `--scale 1|2|4`, `--crt` or `--fps 60|120` for playback.
+- In 16:9 the player adjusts the projection for verified disc revisions.
+  Quickload keeps your current aspect ratio and checks the restored RAM again.
 - Metal uses 16× anisotropic filtering by default. Use `--no-aniso` or
   `--aniso 1` to turn it off and `--aniso 16` to turn it on, including for snapshots.
 - Use `--cpu-render` for software rendering or `--interpret` for SH-4 interpretation.

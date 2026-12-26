@@ -60,6 +60,18 @@ Choose **Expand** in the viewport header to hide the workbench. Theater keeps
 playback, display settings and save states in the bottom bar. Choose **Studio**
 to return. You can also use `--theater` with `--headless-render`.
 
+## VMU A1 display
+
+The 48×32 LCD beside the SCIF console shows the pixels the game sends to
+the memory card in slot A1. It stays dim and marked **Idle** until the first
+complete bitmap arrives. Studio displays each dot at 2× and updates the
+texture only when the LCD revision changes, even if the main picture stays
+still. Theater shows a 1× preview in the bottom bar at window widths of
+1,380 points or more.
+
+Reset and opening another game clear the LCD. Quickload and rewind restore
+the captured LCD picture while keeping your current memory card saves.
+
 ## Inspecting a live guest
 
 Choose **Trace & Re-lift** after a game has unpacked its code. Studio traces
@@ -84,6 +96,18 @@ On Apple Silicon, Studio uses Metal by default. The viewport badge shows
 the active renderer. Choose CPU or Metal in the right rail, or start with
 `--cpu-render`. Direct framebuffer display uses the runtime's scanout pixels.
 Studio switches to software rendering if Metal is unavailable.
+
+Select **16:9**, press ⌘ 9 or start with `--widescreen` to widen the viewport.
+Studio and the exported native player also adjust the game's projection when
+the runtime recognizes the disc revision, executable and values in RAM.
+The green **16:9 patch** label appears in Studio and Theater only while that
+adjustment is active. Other games still get the wider viewport. Switching
+back to **4:3** restores the original projection values where the game has
+left the patch in place.
+
+Studio quickload restores the saved aspect ratio. Rewind and the exported
+player's quickload keep the current aspect ratio. In each case the runtime
+checks the restored RAM before applying the projection change.
 
 Metal defaults to **Aniso 16×**. It keeps floors and roads sharp at shallow
 angles by filtering along the longer axis of each pixel's texture footprint.
@@ -143,7 +167,7 @@ also reads the older `saves/<game>.bcss` until you save to that slot.
 Studio automatically saves the 128 KB VMU to
 `saves/<game>.vmu`. These paths are relative to the working directory.
 A missing card starts formatted. Reset keeps the card. A quickload restores
-the snapshot's guest and video settings while preserving the current VMU.
+the snapshot's guest and video settings while preserving the current VMU flash.
 
 Hold **Rewind** in either player bar or hold Backspace to move back through
 recent gameplay. Release to continue from that moment. Studio captures
@@ -151,7 +175,7 @@ compressed snapshots every 15 guest frames, switching to 30 when saving
 takes longer than 5 ms. It retains up to 120 snapshots (about 30 seconds
 at 60 FPS with the default interval) within a 128 MiB memory budget.
 Large snapshots shorten the history. Rewind silences audio and keeps the
-live VMU and the current display settings. It also works while paused and
+live VMU flash and the current display settings. It also works while paused and
 after a fault. Reset, opening another game and loading a slot clear the history.
 
 ## Sound

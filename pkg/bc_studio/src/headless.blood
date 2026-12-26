@@ -80,11 +80,8 @@ fn render_with(mut s: StudioState, width: f32, height: f32, retina: bool, sync: 
     if !s.debug.preview.is_none() { w.release_image(s.debug.preview) }
     s.debug.preview = ui.ImageId.none()
     s.debug.changed = s.debug.texture.is_some()
-    for slot in mut s.previews {
-        if !slot.texture.is_none() { w.release_image(slot.texture) }
-        slot.texture = ui.ImageId.none()
-        slot.changed = slot.picture.is_some()
-    }
+    s.vmu_lcd.release(mut w)
+    for slot in mut s.previews { slot.release(mut w) }
     if read == 0u64 { fail .Blank }
     // The host reads back BGRA.
     let at = 0u64

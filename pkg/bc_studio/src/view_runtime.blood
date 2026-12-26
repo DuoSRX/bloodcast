@@ -66,19 +66,19 @@ priv fn viewport_card(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
     }
 }
 
-priv fn control(mut v: ui.View<Msg>, key: str, label: str, body: |mut ui.View<Msg>| -> ()) {
+priv fn control(mut v: ui.View<Msg>, key: str, label: str, body: |mut ui.View<Msg>| -> (), accent: bool = false) {
     v.col(key, ui.Box { gap: 3.0f32 }) { mut v =>
-        write(mut v, "label", label, MUTED, sans(PT_SMALL))
+        write(mut v, "label", label, if accent { LCD_LIGHT } else { MUTED }, sans(PT_SMALL))
         segmented(mut v, "track", { mut v => body(mut v) })
     }
 }
 
 priv fn player_settings(mut v: ui.View<Msg>, s: StudioState) {
     let e = s.enhancements
-    control(mut v, "aspect", "Widescreen", { mut v =>
+    control(mut v, "aspect", if s.widescreen_patch_active { "●  16:9 patch" } else { "Widescreen" }, { mut v =>
         segment(mut v, "4:3", !e.widescreen_16_9, Msg.SetWidescreen(false))
         segment(mut v, "16:9", e.widescreen_16_9, Msg.SetWidescreen(true))
-    })
+    }, s.widescreen_patch_active)
     control(mut v, "scale", "Resolution", { mut v =>
         for scale in [1u8, 2u8, 4u8] {
             segment(mut v, "${scale}×", e.res_scale == scale, Msg.SetScale(scale))
@@ -132,7 +132,7 @@ priv fn save_controls(mut v: ui.View<Msg>, s: StudioState, width: f32) {
             action_button(mut v, "load", "arrow.uturn.backward", if button_w < 50.0f32 { "" } else { "Load" }, button_w, .Quiet, Msg.QuickLoad)
         }
     }
-    let preview: view SlotPreview = s.previews[s.save_slot.to_u64() - 1u64]
+    let preview: view Preview = s.previews[s.save_slot.to_u64() - 1u64]
     let style = v.style(ui.Style { clip_children: true, ..well_style(6.0f32) })
     v.col("preview", ui.Box { w: fixed(60.0f32), h: fixed(46.0f32), style, align: .Center, justify: .Center }) { mut v =>
         if !preview.changed && !preview.texture.is_none() && preview.picture is .Some(pic) {
@@ -179,7 +179,9 @@ fn theater_view(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
         player_title(mut v, s, at.stage_w)
     }
     display(mut v, s, at.stage_w, at.stage_h)
-    let gap = if at.inner_w < 1380.0f32 { 8.0f32 } else { 14.0f32 }
+    // Reserve the preview even before the first write so buttons stay put.
+    let roomy = at.inner_w >= 1380.0f32
+    let gap = if roomy { 14.0f32 } else { 8.0f32 }
     v.row("bar", ui.Box { style: bar, h: fixed(THEATER_BAR_H), align: .Center, gap, pad: ui.Insets.xy(16.0f32, 0.0f32) }) { mut v =>
         // A label over the transport puts every key in the bar on one line.
         v.col("playback", ui.Box { w: fixed(368.0f32), gap: 3.0f32 }) { mut v =>
@@ -190,21 +192,65 @@ fn theater_view(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
         player_settings(mut v, s)
         crt_control(mut v, s)
         vertical_rule(mut v, "save-rule", 42.0f32)
-        let saves_w = std.f32.min(460.0f32, at.inner_w * 0.27f32)
+        let saves_w = std.f32.min(460.0f32, at.inner_w * (if roomy { 0.25f32 } else { 0.27f32 }))
         v.row("saves", ui.Box { w: fixed(saves_w), gap: 10.0f32, align: .Center }) { mut v =>
             save_controls(mut v, s, saves_w)
+        }
+        if roomy {
+            v.col("vmu", ui.Box { w: fixed(56.0f32), align: .Center, gap: 1.0f32, pad: ui.Insets { top: 6.0f32 } }) { mut v =>
+                write(mut v, "label", "VMU A1", MUTED, sans(PT_SMALL))
+                lcd_screen(mut v, s.vmu_lcd, 1.0f32)
+            }
         }
     }
 }
 
-priv fn console_card(mut v: ui.View<Msg>, s: StudioState, height: f32) {
+priv fn lcd_screen(mut v: ui.View<Msg>, lcd: Preview, scale: f32) {
+    let size = ui.Size { w: 48.0f32 * scale, h: 32.0f32 * scale }
+    let live = !lcd.changed && !lcd.texture.is_none()
+    let glass = v.style(ui.Style {
+        bg: .Some(ink(if live { LCD_GLASS } else { LCD_IDLE })),
+        border: .Some(ink(LCD_INK)), border_w: 1.0f32, radius: 4.0f32
+    })
+    v.col("lcd", ui.Box {
+        style: glass, w: fixed(size.w + 8.0f32), h: fixed(size.h + 6.0f32), align: .Center, justify: .Center
+    }) { mut v =>
+        if live {
+            v.image("pixels", size, lcd.texture)
+            v.describe(0u8, "VMU A1 LCD")
+        }
+    }
+}
+
+priv const VMU_W: f32 = 124.0f32
+
+priv fn vmu_card(mut v: ui.View<Msg>, lcd: Preview, height: f32) {
+    let live = lcd.picture.is_some()
+    let top = std.f32.floor((height - 90.0f32) / 2.0f32)
+    v.col("vmu", ui.Box {
+        style: v.style(panel_style()), w: fixed(VMU_W), h: .Fill, align: .Center, pad: ui.Insets { top }, gap: 4.0f32
+    }) { mut v =>
+        v.row("title", ui.Box { w: fixed(102.0f32), h: fixed(14.0f32), align: .Center, gap: 4.0f32 }) { mut v =>
+            write(mut v, "name", "VMU A1", TEXT, sans(PT_BODY, ui.FACE_SEMIBOLD))
+            gap(mut v, "space")
+            let color = if live { LCD_LIGHT } else { MUTED }
+            let dot = v.style(ui.Style { bg: .Some(ink(color)), radius: 2.5f32 })
+            v.rect("dot", ui.Box { style: dot, w: fixed(5.0f32), h: fixed(5.0f32) })
+            write(mut v, "status", if live { "Live" } else { "Idle" }, color, sans(PT_SMALL))
+        }
+        lcd_screen(mut v, lcd, 2.0f32)
+    }
+}
+
+priv fn console_card(mut v: ui.View<Msg>, s: StudioState, width: f32, height: f32) {
     v.col("console", ui.Box { style: v.style(panel_style()), h: .Fill }) { mut v =>
         v.row("title", ui.Box { h: fixed(34.0f32), align: .Center, pad: ui.Insets.xy(12.0f32, 0.0f32) }) { mut v =>
             write(mut v, "name", "SCIF console", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
             gap(mut v, "space")
-            let stats = if s.bios_calls > 0u64 { "${grouped(s.bios_calls)} BIOS calls   ${grouped(s.sectors_read)} sectors" }
+            let stats = if s.bios_calls > 0u64 && width < 340.0f32 { "${grouped(s.bios_calls)} BIOS · ${grouped(s.sectors_read)} sectors" }
+                else if s.bios_calls > 0u64 { "${grouped(s.bios_calls)} BIOS calls   ${grouped(s.sectors_read)} sectors" }
                 else { plural(s.console.len(), "line", "lines") }
-            write(mut v, "count", stats, MUTED, sans(PT_BODY))
+            write(mut v, "count", stats, MUTED, sans(if width < 340.0f32 { PT_SMALL } else { PT_BODY }))
         }
         horizontal_rule(mut v, "rule")
         let well = v.style(ui.Style { bg: .Some(ink(WELL)) })
@@ -212,7 +258,7 @@ priv fn console_card(mut v: ui.View<Msg>, s: StudioState, height: f32) {
         let room = (std.f32.max(height - 52.0f32, CONSOLE_LINE) / CONSOLE_LINE).to_u64()
         v.col("log", ui.Box { style: well, h: .Fill, pad: ui.Insets.xy(12.0f32, 8.0f32) }) { mut v =>
             if s.console.len() == 0u64 {
-                let hint = if s.program.image.format is .GdiDisc { "⌘K  ·  Keyboard and controller bindings" }
+                let hint = if s.program.image.format is .GdiDisc { "⌘K  ·  Controller bindings" }
                     else { "No serial output yet" }
                 write(mut v, "empty", hint, FAINT, mono(PT_CODE))
             }
@@ -220,7 +266,7 @@ priv fn console_card(mut v: ui.View<Msg>, s: StudioState, height: f32) {
             for i in s.console.len() - count..s.console.len() {
                 let newest = i + 1u64 == s.console.len()
                 v.row_ix(i, ui.Box { h: fixed(CONSOLE_LINE), align: .Center }) { mut v =>
-                    write(mut v, "line", s.console[i], if newest { TEXT } else { MUTED }, mono(PT_CODE))
+                    paint(mut v, s.console[i], 0.0f32, 0.0f32, width - 26.0f32, CONSOLE_LINE, if newest { TEXT } else { MUTED }, mono(PT_CODE))
                 }
             }
         }
@@ -231,6 +277,9 @@ pub fn right_rail(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
     v.col("runtime", ui.Box { w: fixed(at.right_w), h: .Fill, gap: GUTTER }) { mut v =>
         viewport_card(mut v, s, at)
         enhancements_card(mut v, s, at.stage_w)
-        console_card(mut v, s, at.console_h)
+        v.row("devices", ui.Box { h: .Fill, gap: GUTTER }) { mut v =>
+            console_card(mut v, s, at.right_w - VMU_W - GUTTER, at.console_h)
+            vmu_card(mut v, s.vmu_lcd, at.console_h)
+        }
     }
 }

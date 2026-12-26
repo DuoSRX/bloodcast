@@ -1,0 +1,60 @@
+namespace bc_studio
+
+// The LCD and the slot thumbnails outlive the window that owns their textures.
+struct Preview {
+    picture: Option<image.Image> = .None
+    texture: ui.ImageId = ui.ImageId.none()
+    changed: bool = false
+}
+
+fn StudioState.previews_changed(s: StudioState) -> bool {
+    if s.vmu_lcd.changed { return true }
+    for slot in s.previews { if slot.changed { return true } }
+    false
+}
+
+fn StudioState.sync_previews(mut s: StudioState, mut w: ui.Window) needs { ui.WindowHost } {
+    s.vmu_lcd.sync(mut w)
+    for slot in mut s.previews { slot.sync(mut w) }
+}
+
+fn Preview.release(mut p: Preview, mut w: ui.Window) needs { ui.WindowHost } {
+    if !p.texture.is_none() { w.release_image(p.texture) }
+    p.texture = ui.ImageId.none()
+    p.changed = p.picture.is_some()
+}
+
+priv fn Preview.sync(mut p: Preview, mut w: ui.Window) needs { ui.WindowHost } {
+    if !p.changed { return }
+    if p.picture is .Some(pic) {
+        p.texture = w.replace_image(p.texture, pic.pixels, pic.w.to_u64(), pic.h.to_u64())
+        p.changed = false
+    } else { p.release(mut w) }
+}
+
+// Expand to four texels per dot. At 96 × 64 points this samples whole
+// blocks with the window's linear filter at both 1× and Retina 2×.
+priv fn Preview.draw_lcd(mut p: Preview, dots: [u8]) {
+    let pic = std.mem.replace(mut p.picture, .None) ?? image.Image {
+        w: 192u32, h: 128u32, pixels: std.Vec.with_capacity_u8(192u64 * 128u64 * 4u64)
+    }
+    pic.pixels.clear()
+    for y in 0u64..32u64 {
+        for _ in 0u64..4u64 {
+            for x in 0u64..48u64 {
+                let color = if dots[y * 48u64 + x] == 0u8 { LCD_GLASS } else { LCD_INK }
+                for _ in 0u64..4u64 { pic.pixels.push_u32_be((color << 8u32) | 255u32) }
+            }
+        }
+    }
+    p.picture = .Some(move pic)
+}
+
+fn StudioState.refresh_lcd(mut s: StudioState, m: bc_runtime.DreamcastMachine) {
+    let rev = m.vmu_lcd_revision()
+    if rev == s.vmu_lcd_rev { return }
+    s.vmu_lcd_rev = rev
+    if m.vmu_lcd_active() { s.vmu_lcd.draw_lcd(m.vmu_lcd_pixels()) }
+    else { s.vmu_lcd.picture = .None }
+    s.vmu_lcd.changed = true
+}

@@ -17,10 +17,10 @@ priv fn say(text: str) needs { std.sys.Stdio } {
 fn start(o: Options, mut m: bc_runtime.DreamcastMachine) -> Option<StudioState>
     needs { std.sys.Fs, std.sys.Stdio }
 {
-    m.enhancements = bc_core.Enhancements {
+    apply_display(mut m, bc_core.Enhancements {
         widescreen_16_9: o.widescreen, wireframe: o.wireframe, fps_cap: o.fps,
         res_scale: o.scale ?? if o.out is .Some(_) { 2u8 } else { 1u8 }
-    }
+    })
     let state = StudioState.demo(mut m, o.width, o.height) catch { err => {
         complain("the built-in demo guest failed to load: ${err.text()}")
         return .None

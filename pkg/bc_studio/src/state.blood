@@ -138,7 +138,10 @@ pub struct StudioState {
     pub theater: bool = false
     pub save_slot: u8 = 1u8
     pub slot_exists: [bool; 5] = [false; 5]
-    previews: [SlotPreview; 5] = [SlotPreview {}, SlotPreview {}, SlotPreview {}, SlotPreview {}, SlotPreview {}]
+    previews: [Preview; 5] = [Preview {}, Preview {}, Preview {}, Preview {}, Preview {}]
+    vmu_lcd_rev: u64 = 0u64
+    vmu_lcd: Preview = Preview {}
+    widescreen_patch_active: bool = false
     saved_frames: [Option<(u64, u64)>; 5] = [.None; 5]
     pub metal: bool = false
     pub crt: bool = false
@@ -304,6 +307,9 @@ fn StudioState.metal_display(s: StudioState) -> MetalDisplay {
 }
 
 fn StudioState.telemetry(mut s: StudioState, m: bc_runtime.DreamcastMachine) {
+    // Neither the LCD nor the game's projection depends on a PVR present.
+    s.refresh_lcd(m)
+    s.widescreen_patch_active = m.widescreen_patch_active()
     s.bios_calls = m.bios_calls
     s.sectors_read = m.sectors_read
     s.cpu = CpuSnapshot {
@@ -386,8 +392,8 @@ fn StudioState.stop_with(mut s: StudioState, move reason: str) {
 
 fn StudioState.set_enhancements(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, next: bc_core.Enhancements) {
     if next == s.enhancements { return }
-    m.enhancements = next
-    s.enhancements = next
+    apply_display(mut m, next)
+    s.enhancements = m.enhancements
     s.refresh(m)
 }
 
@@ -421,7 +427,7 @@ pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, 
         }
     }
     if !s.flush_vmu(mut m) { return }
-    let next = bc_runtime.DreamcastMachine.new(m.enhancements)
+    let next = bc_runtime.DreamcastMachine.new()
     defer next.release()
     mount_vmu(mut next, image.name) catch { std.sys.IoError { .. } => {
         s.notify(.Failure, "Could not read the 128 KB VMU for ${image.name}")
@@ -434,7 +440,10 @@ pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, 
         }
     }
     next.attach_disc(move disc)
+    apply_display(mut next, s.enhancements)
     std.mem.swap(mut m, mut next)
+    // The new machine has its own LCD revision sequence.
+    s.vmu_lcd_rev = 0u64
     s.saved_frames = [.None; 5]
     s.cut_sound()
     if s.debug.active { s.debug = PvrDebug { preview: s.debug.preview, changed: true } }
@@ -612,6 +621,12 @@ fn StudioState.relift(mut s: StudioState, m: bc_runtime.DreamcastMachine) needs 
     let sample = bc_runtime.DreamcastMachine.new()
     defer sample.release()
     if !s.disc_path.is_empty() {
+        // BCSS restores unpatched RAM. Identify this executable before
+        // loading it so the trace can use the live game's projection.
+        sample.load_binary(s.program.image) catch { trap => {
+            s.notify(.Failure, trap_text(trap))
+            return
+        } }
         sample.attach_disc_path(s.disc_path) catch { _ => {
             s.notify(.Failure, ExportError.DiscTrace.text())
             return

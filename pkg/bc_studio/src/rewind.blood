@@ -86,8 +86,8 @@ fn StudioState.rewind_step(mut s: StudioState, mut m: bc_runtime.DreamcastMachin
             return
         }
         // The display settings belong to the player, not to the moment.
-        m.enhancements = s.enhancements
-        s.restore_frame(mut m, card, last.frame)
+        let display = s.enhancements
+        s.restore_frame(mut m, card, last.frame, display)
         s.rewind.elapsed = 0u64
         return
     }

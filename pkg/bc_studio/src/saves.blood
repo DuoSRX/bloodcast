@@ -39,12 +39,6 @@ fn load_path(name: str, slot: u8) -> str needs { std.sys.Fs } {
     path
 }
 
-struct SlotPreview {
-    picture: Option<image.Image> = .None
-    texture: ui.ImageId = ui.ImageId.none()
-    changed: bool = false
-}
-
 priv fn preview_path(name: str, slot: u8) -> str { save_path(name, "slot$slot.png") }
 
 priv fn read_preview(path: str) -> Option<image.Image> needs { std.sys.Fs } {
@@ -64,40 +58,18 @@ priv fn StudioState.save_preview(mut s: StudioState, mut m: bc_runtime.Dreamcast
     needs { std.sys.Fs } fails { image.Error, std.sys.IoError }
 {
     let redraw = s.metal || s.debug.max_calls.is_some()
-    let chosen = m.enhancements
+    let chosen = m.enhancements.res_scale
     if redraw { m.enhancements.res_scale = 1u8 }
     let size = bc_runtime.frame_size(m.enhancements)
     let pixels = if redraw { m.framebuffer_rgba() } else { std.mem.replace(mut s.viewport.rgba, []) }
     let source = image.Image { w: size.width, h: size.height, pixels: move pixels }
     let h = (128u32 * source.h + source.w / 2u32) / source.w
     let result = try image.resize(source, 128u32, h)
-    m.enhancements = chosen
+    m.enhancements.res_scale = chosen
     if !redraw { s.viewport.rgba = move source.pixels }
     let pic = match move result { .Ok(pic) => move pic, .Err(err) => fail err }
     std.sys.Fs.write_atomic(path, image.png_encode(pic)?)?
     move pic
-}
-
-fn StudioState.previews_changed(s: StudioState) -> bool {
-    for slot in s.previews { if slot.changed { return true } }
-    false
-}
-
-fn StudioState.sync_previews(mut s: StudioState, mut w: ui.Window) needs { ui.WindowHost } {
-    for i in 0u64..5u64 {
-        if s.previews[i].changed { s.previews[i].upload(mut w) }
-    }
-}
-
-priv fn SlotPreview.upload(mut slot: SlotPreview, mut w: ui.Window) needs { ui.WindowHost } {
-    let next = if slot.picture is .Some(pic) {
-        w.replace_image(slot.texture, pic.pixels, pic.w.to_u64(), pic.h.to_u64())
-    } else {
-        if !slot.texture.is_none() { w.release_image(slot.texture) }
-        ui.ImageId.none()
-    }
-    slot.texture = next
-    slot.changed = false
 }
 
 fn StudioState.refresh_slots(mut s: StudioState) needs { std.sys.Fs } {
@@ -174,11 +146,13 @@ fn StudioState.quick_load(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
     // BCSS saves guest cycles. Only Studio knows the exact presentation count.
     let frame = m.cpu.cycles / (199999999u64 / m.frame_hz() + 1u64)
     if s.saved_frames[s.save_slot.to_u64() - 1u64] is .Some(saved) && saved.0 == m.cpu.cycles { frame = saved.1 }
-    s.restore_frame(mut m, card, frame)
+    let saved = m.enhancements
+    s.restore_frame(mut m, card, frame, saved)
     s.notify(.Success, "State loaded · ${base_name(path)}")
 }
 
-fn StudioState.restore_frame(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, card: [u8], frame: u64) {
+fn StudioState.restore_frame(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, card: [u8], frame: u64, display: bc_core.Enhancements) {
+    apply_display(mut m, display)
     if m.vmu_dirty() || !std.bytes.eq(m.vmu_bytes(), card) { let _ = m.set_vmu_bytes(card) }
     s.fault = .None
     s.measured_fps = 0u64

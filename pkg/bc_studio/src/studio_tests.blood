@@ -216,6 +216,7 @@ test "enhancements change the picture at once" {
         assert s.viewport.rgba == plain
         update(mut s, mut m, Msg.SetWidescreen(true))
         assert s.viewport.w == 854u32 && s.viewport.h == 480u32
+        assert m.enhancements.widescreen_16_9 && !m.widescreen_patch_active() && !s.widescreen_patch_active
         update(mut s, mut m, Msg.SetScale(2u8))
         assert s.viewport.w == 1708u32 && s.viewport.h == 960u32
         assert s.viewport.rgba.len() == 1708u64 * 960u64 * 4u64
@@ -225,6 +226,54 @@ test "enhancements change the picture at once" {
         let rev = s.viewport.rev
         update(mut s, mut m, Msg.SetFps(120u16))
         assert s.viewport.rev == rev && s.frame == 4u64
+    }
+}
+
+// Like the runtime's retail check, use a local supported disc when available.
+// Run the guest without Studio's autosave, then test the paused UI on MemFs.
+test "Studio widescreen patch follows live projection, quickload and rewind" {
+    let m = bc_runtime.DreamcastMachine.new()
+    defer m.release()
+    let s = session(mut m)?
+    let retail = false
+    provide { std.sys.Host } {
+        if std.sys.Env.var_non_empty("BC_RETAIL_DISC") is .Some(path) {
+            let (image, disc) = open_source(path)?
+            s = StudioState.new(move image, mut m)?
+            m.attach_disc(move disc)
+            retail = true
+            assert !m.widescreen_patch_name().is_empty()
+            update(mut s, mut m, Msg.SetWidescreen(true))
+            for i in 0u64..2100u64 {
+                if m.widescreen_patch_active() { break }
+                m.set_pad(0u8, bc_core.PadState { buttons: if i % 211u64 < 9u64 { 0xFFF7u16 } else { 0xFFFFu16 } })
+                let exit = m.step_disc_frame()?
+                assert !(exit is .Halt | .Trap { .. })
+                let _ = m.mix_audio_frames(800u64)
+            }
+            s.refresh(m)
+            assert s.widescreen_patch_active && m.widescreen_patch_active()
+        }
+    }
+    provide { std.sys.MemFs } {
+        update(mut s, mut m, Msg.SetWidescreen(false))
+        assert !s.widescreen_patch_active && !m.widescreen_patch_active()
+        let before = m.video_revision()
+        s.rewind.push(0u64, m.save_state())
+        s.frame = 1u64
+        update(mut s, mut m, Msg.SetWidescreen(true))
+        assert m.enhancements.widescreen_16_9 && s.widescreen_patch_active == retail
+        assert m.widescreen_patch_active() == retail && (m.video_revision() != before) == retail
+        update(mut s, mut m, Msg.Rewind(.Key, true))
+        assert s.frame == 0u64 && s.widescreen_patch_active == retail && m.enhancements.widescreen_16_9
+        update(mut s, mut m, Msg.Rewind(.Key, false))
+        update(mut s, mut m, Msg.QuickSave)
+        update(mut s, mut m, Msg.SetWidescreen(false))
+        assert !s.widescreen_patch_active && !m.widescreen_patch_active()
+        update(mut s, mut m, Msg.QuickLoad)
+        assert s.widescreen_patch_active == retail && m.widescreen_patch_active() == retail && s.enhancements.widescreen_16_9
+        update(mut s, mut m, Msg.Reset)
+        assert s.widescreen_patch_active == m.widescreen_patch_active()
     }
 }
 
@@ -442,6 +491,8 @@ test "export writes a complete project for each target" {
                 assert main.contains("playback_shortcuts(") && main.contains("MenuHost.toggle_fullscreen()")
                 assert main.contains("picture_raster(info.w, info.h, info.scale") && main.contains("center_picture(")
                 assert main.contains("p.scanout.bind(") && main.contains("m.enhancements.res_scale = scale")
+                assert main.contains("m.set_widescreen(o.widescreen)") && main.contains("m.set_widescreen(on)")
+                assert main.contains("apply_display(mut m, enh)")
                 assert main.contains("std.sys.Process.self_path()") && main.contains("../Resources")
                 assert main.contains("Library/Application Support/Bloodcast/bloodcast_demo")
             } else {
@@ -1092,6 +1143,65 @@ test "quicksave restores the guest, enhancements and picture, with atomic failur
     }
 }
 
+// A complete 192-byte LCD block sent to A1 through the input service.
+priv fn write_lcd(mut m: bc_runtime.DreamcastMachine, first: u8) fails { bc_core.GuestTrap } {
+    let words = [0x8000_0032u32, 0x0C00_2000u32, 0x3200_010Cu32, bc_runtime.FT2_LCD, 0u32]
+    for i in 0u64..words.len() { m.ram.write_ram_u32(0x1000u32 + i.to_u32() * 4u32, words[i])? }
+    m.ram.data[0x1014] = 0x80u8
+    m.ram.data[0x10D3] = first
+    provide { bc_runtime.Input.Live(m.rt) } { bc_core.Input.maple_dma(mut m.ram, 0x0C00_1000u32)? }
+}
+
+test "VMU LCD caches exact dots independently of PVR presents and refreshes on restore and open" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        let w = ui.Window.open(1240.0f32, 760.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+        defer w.close()
+        s.sync_viewport(mut w)
+        assert s.vmu_lcd.picture.is_none() && s.vmu_lcd.texture.is_none()
+        let viewport = s.viewport.rev
+        write_lcd(mut m, 3u8)?
+        s.advance(mut m, 0u64)
+        assert s.viewport.rev == viewport && s.previews_changed() && s.vmu_lcd_rev == m.vmu_lcd_revision()
+        let dots = m.vmu_lcd_pixels()
+        let .Some(pic) = s.vmu_lcd.picture else { assert false; return }
+        assert pic.w == 192u32 && pic.h == 128u32 && pic.pixels.len() == 192u64 * 128u64 * 4u64
+        for y in 0u64..128u64 {
+            for x in 0u64..192u64 {
+                let dark = dots[(y / 4u64) * 48u64 + x / 4u64] == 1u8
+                let rgba = std.bytes.load_u32_be(pic.pixels, (y * 192u64 + x) * 4u64)
+                assert rgba == if dark { 0x1D2A_1BFFu32 } else { 0x94AA_86FFu32 }
+            }
+        }
+        s.sync_viewport(mut w)
+        let rev = s.vmu_lcd_rev
+        s.advance(mut m, 0u64)
+        assert !s.vmu_lcd.texture.is_none() && !s.previews_changed() && rev == s.vmu_lcd_rev
+        update(mut s, mut m, Msg.QuickSave)
+        s.rewind.push(0u64, m.save_state())
+        s.frame = 1u64
+        write_lcd(mut m, 0u8)?
+        s.advance(mut m, 0u64)
+        assert s.vmu_lcd_rev != rev && s.vmu_lcd.changed
+        assert s.vmu_lcd.picture is .Some(next) && next.pixels[0] == 0x94u8
+        update(mut s, mut m, Msg.Rewind(.Key, true))
+        assert s.frame == 0u64 && s.vmu_lcd.picture is .Some(back) && back.pixels[0] == 0x1Du8
+        update(mut s, mut m, Msg.Reset)
+        s.sync_previews(mut w)
+        assert s.vmu_lcd.picture.is_none() && s.vmu_lcd.texture.is_none() && !s.previews_changed()
+        update(mut s, mut m, Msg.QuickLoad)
+        assert s.vmu_lcd_rev == m.vmu_lcd_revision() && s.vmu_lcd.picture is .Some(restored) && restored.pixels[0] == 0x1Du8
+        s.sync_previews(mut w)
+        assert !s.vmu_lcd.texture.is_none()
+        std.sys.Fs.write("/other.elf", demo_elf())?
+        s.open(mut m, "/other.elf")
+        s.sync_previews(mut w)
+        assert s.vmu_lcd_rev == m.vmu_lcd_revision() && s.vmu_lcd.picture.is_none() && s.vmu_lcd.texture.is_none()
+    }
+}
+
 // Write block 7 through the actual four-phase Maple protocol.
 priv fn dirty_card(mut m: bc_runtime.DreamcastMachine, value: u32) fails { bc_core.GuestTrap } {
     for phase in 0u32..4u32 {
@@ -1409,7 +1519,7 @@ test "AppKit text and key-up drive the focused root and controls while typing st
             assert rig.state.buttons == 0xFFFFu16
         }
         assert rig.state.path == "sonic" && rig.state.filter == "main"
-        click(mut scene, mut w, mut rig, mut m, rail.child("console").child("title"))
+        click(mut scene, mut w, mut rig, mut m, rail.child("devices").child("console").child("title"))
         host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_TEXT, 69i32)
         assert rig.state.r_trigger == 255u8 && rig.state.filter == "main"
         host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY_UP, 101i32)
@@ -1637,9 +1747,9 @@ test "a held shortcut fires once, and the file panel cannot strand a held button
     }
 }
 
-test "the player header, slot lamps and Theater bar line up at every size" {
+test "the player header, slot lamps, VMU LCD and Theater bar line up at every size" {
     provide { std.sys.MemFs, ui.WindowHost } {
-        for (width, height) in [(1240.0f32, 760.0f32), (1440.0f32, 900.0f32), (1920.0f32, 1200.0f32)] {
+        for (width, height) in [(1240.0f32, 760.0f32), (1380.0f32, 820.0f32), (1440.0f32, 900.0f32), (1920.0f32, 1200.0f32)] {
             let m = bc_runtime.DreamcastMachine.new()
             defer m.release()
             let rig = Rig { state: StudioState.demo(mut m, width, height)? }
@@ -1650,6 +1760,9 @@ test "the player header, slot lamps and Theater bar line up at every size" {
             rig.state.slot_exists = [false, true, false, false, true]
             let w = ui.Window.open(width, height, "test", .Dark, .Headless { scale: .Scale1x })
             defer w.close()
+            write_lcd(mut m, 3u8)?
+            rig.state.refresh_lcd(m)
+            rig.state.sync_previews(mut w)
             let scene = ui.Scene.open<Msg>(4096u64, width, height)
             defer scene.close()
             scene.prefer(.Instant)
@@ -1692,6 +1805,16 @@ test "the player header, slot lamps and Theater bar line up at every size" {
                     next = track.x + track.w
                 }
                 assert next <= row_box.x + row_box.w + 0.01f32
+                let bottom = if theater { page.child("bar") } else { rail.child("devices") }
+                let screen = scene.rect_of(bottom.child("vmu").child("lcd").child("pixels"))
+                assert screen.is_some() == (!theater || width >= 1380.0f32)
+                if screen is .Some(lcd) {
+                    let .Some(bounds) = scene.rect_of(bottom) else { assert false; return }
+                    let .Some(left) = scene.rect_of(if theater { saves } else { bottom.child("console") }) else { assert false; return }
+                    assert lcd.w == (if theater { 48.0f32 } else { 96.0f32 }) && lcd.h * 3.0f32 == lcd.w * 2.0f32
+                    assert lcd.x > left.x + left.w && lcd.x + lcd.w < bounds.x + bounds.w
+                    assert lcd.y > bounds.y && lcd.y + lcd.h < bounds.y + bounds.h
+                }
                 if !theater { continue }
                 // Every key in the bar shares one centre line, whatever its height.
                 let bar = page.child("bar")
