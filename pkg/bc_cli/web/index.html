@@ -1,108 +1,194 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#08080c">
 <title>Bloodcast · Dreamcast player</title>
 <style>
-  :root { color-scheme: dark; --edge: #32303d; --muted: #aca8ba; --accent: #ff536d; }
+  :root {
+    color-scheme: dark;
+    --canvas: #08080c; --panel: #101016; --raised: #16161f; --well: #0b0b10;
+    --edge: #262430; --line: #353343; --muted: #a4a4b5; --text: #f4f4f6;
+    --crimson: #dc1e3c; --ruby: #f43f5e; --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
   * { box-sizing: border-box; }
-  body { margin: 0; background: radial-gradient(ellipse at 28% 10%, #241824, #100f16 64%);
-    color: #faf6f7; font: 15px system-ui, sans-serif; min-height: 100vh; }
-  main { width: min(1180px, 94%); margin: auto; padding: 4vh 0; }
-  header, nav, .row, .status { display: flex; gap: 10px; align-items: center; }
-  header { margin-bottom: 26px; }
-  h1 { font-size: 23px; letter-spacing: -1px; margin: 0 auto 0 0; }
-  h2, .label, small { font: 600 11px ui-monospace, monospace; text-transform: uppercase;
-    letter-spacing: 1.5px; color: var(--muted); }
-  h2 { margin: 0 0 18px; }
-  .status { color: #83edd1; font: 13px ui-monospace, monospace; }
-  .status::before { content: ""; background: currentColor; width: 7px; height: 7px;
-    border-radius: 50%; box-shadow: 0 0 12px currentColor; }
-  .layout { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 22px; }
-  .screen { min-width: 0; }
-  .video { background: #090710; border-radius: 12px; overflow: hidden; aspect-ratio: 4/3;
-    display: grid; place-items: center; border: 1px solid #454051; box-shadow: 0 14px 60px #0004; }
-  canvas { display: block; width: 100%; }
-  nav { padding: 14px 0; flex-wrap: wrap; }
-  output { margin-left: auto; color: var(--muted); font: 12px ui-monospace, monospace; }
-  aside { align-self: start; background: #1a1922; border-radius: 12px; border: 1px solid var(--edge); }
-  section { padding: 22px; }
-  section + section { border-top: 1px solid var(--edge); }
-  button, select { border-radius: 7px; font: 600 14px system-ui, sans-serif; color: inherit;
-    border: 1px solid #423f50; background: #282632; min-height: 37px; padding: 6px 12px; cursor: pointer; }
-  button:hover, select:hover { border-color: var(--muted); }
-  button:active, button.held, button[aria-pressed=true] { background: var(--accent); color: #170915; }
-  #pause { min-width: 84px; background: #f8edf1; color: #170915; }
-  :focus-visible { outline: 2px solid #83edd1; outline-offset: 3px; }
-  select { width: 96px; }
-  input { accent-color: var(--accent); width: 20px; height: 20px; cursor: pointer; }
-  .row { justify-content: space-between; min-height: 44px; }
-  .controls { display: flex; align-items: center; gap: 14px; justify-content: space-between; }
-  .pad { display: grid; grid-template-columns: repeat(3,36px); gap: 3px; }
-  .pad button, .action { user-select: none; touch-action: none; padding: 0; font-size: 17px; }
-  .pad button:first-child { grid-column: 2; }
-  .pad button:nth-child(2) { grid-column: 1; }
-  .pad button:nth-child(3) { grid-column: 3; }
-  .pad button:last-child { grid-column: 2; }
-  .action { border-radius: 50%; width: 43px; height: 43px; color: #ff8695; }
-  .action + .action { transform: translateY(-16px); }
-  p { font-size: 13px; color: var(--muted); line-height: 1.7; margin-bottom: 0; }
-  pre { color: #e6dae8; font: 13px/1.6 ui-monospace, monospace; white-space: pre-wrap;
-    overflow-wrap: anywhere; max-height: 9em; overflow: auto; margin: 0; }
-  @media (max-width: 840px) {
-    main { padding-top: 16px; }
-    header { margin-bottom: 14px; }
-    .layout { grid-template-columns: 1fr; gap: 6px; }
-    aside { display: flex; flex-wrap: wrap; }
-    section { flex: 1 1 245px; padding: 16px; }
-    section + section { border-top: 0; }
-    .controls { justify-content: space-around; }
-    small { display: none; }
+  body { margin: 0; background: var(--canvas); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
+  header, .panel { background: var(--panel); border: 1px solid var(--edge); }
+  header { border-width: 0 0 1px; }
+  .bar, main { width: min(1200px, 94%, max(960px, 133.33vh + 60px)); margin: auto; }
+  .bar, .toolbar, nav, .row, .shoulders, .controls, h2, summary, button { display: flex; align-items: center; gap: 10px; }
+  .bar { height: 68px; }
+  h1, h2 { margin: 0; }
+  h1 { font-size: 18px; font-weight: 750; letter-spacing: -.65px; }
+  .product { border-left: 1px solid var(--line); padding-left: 14px; margin-left: 4px; color: var(--muted); font-size: 13px; }
+  .status, #gamepad { display: inline-flex; align-items: center; gap: 7px; font: 12px var(--mono); color: var(--muted); }
+  .status { margin-left: auto; color: var(--text); }
+  .status::before, #gamepad::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .status::before, #gamepad.connected::before { background: var(--ruby); box-shadow: 0 0 8px #dc1e3c87; }
+  main { padding: 24px 0 40px; display: grid; grid-template-columns: minmax(0, 1fr) 322px; gap: 18px; }
+  .screen, aside { display: grid; align-content: start; gap: 16px; min-width: 0; }
+  .panel { border-radius: 11px; overflow: hidden; }
+  .toolbar { padding: 0 16px; min-height: 46px; font: 12px var(--mono); color: var(--muted); }
+  .badge { border: 1px solid #5c2333; background: #25121b; color: #ff98a9; padding: 3px 7px; border-radius: 5px; font-size: 11px; }
+  .speed { margin-left: auto; }
+  #rate { color: var(--text); font-weight: 600; font-size: 14px; }
+  .video { display: grid; place-items: center; background: #030305; border-block: 1px solid var(--edge); }
+  canvas { width: 100%; height: auto; }
+  nav { padding: 12px 14px; gap: 8px; }
+  button, select, summary, .segments span { cursor: pointer; color: inherit; font: 600 13px system-ui, sans-serif; }
+  button, select { background: var(--raised); border: 1px solid var(--line); min-height: 36px; border-radius: 7px; padding: 6px 13px; }
+  button { justify-content: center; gap: 7px; }
+  button:disabled { opacity: .55; cursor: default; }
+  button:hover:enabled, select:hover { border-color: #716c80; }
+  button:active:enabled, button.held { background: #5c0d1c; color: #ff97a8; border-color: var(--crimson); }
+  #pause { background: var(--crimson); border-color: #fa3956; min-width: 100px; }
+  #pause:hover:enabled { background: #ea2343; }
+  #sound { margin-left: auto; }
+  .icon { width: 17px; height: 17px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-linejoin: round; stroke-linecap: round; stroke-width: 1.7; }
+  #pause.paused .pause, #pause:not(.paused) .play, #sound[aria-pressed=true] .waves, #sound[aria-pressed=false] .cross { display: none; }
+  :focus-visible, .segments input:focus-visible + span { outline: 2px solid #ff8fa1; outline-offset: 3px; }
+  section { padding: 18px; }
+  h2, summary { font-size: 14px; font-weight: 650; }
+  h2 .icon, summary .icon { color: var(--ruby); }
+  h2 { margin-bottom: 14px; }
+  .row { min-height: 46px; justify-content: space-between; font-size: 13px; }
+  .row + .row { border-top: 1px solid var(--edge); }
+  select { min-height: 30px; padding: 3px 7px; font-size: 12px; }
+  .segments { display: flex; padding: 3px; border-radius: 7px; background: var(--well); border: 1px solid var(--edge); }
+  .segments label { position: relative; }
+  .segments input { position: absolute; opacity: 0; width: 1px; }
+  .segments span { display: block; border-radius: 4px; color: var(--muted); padding: 5px 11px; font: 600 12px var(--mono); }
+  .segments input:checked + span { background: #b61933; color: white; }
+  input[type=checkbox] { appearance: none; margin: 0; cursor: pointer; width: 34px; height: 20px; border-radius: 12px; background: #373542; padding: 3px; }
+  input[type=checkbox]::before { content: ""; display: block; height: 14px; width: 14px; background: white; border-radius: 50%; }
+  input:checked { background: var(--crimson); }
+  input:checked::before { transform: translateX(14px); }
+  #gamepad { margin: -4px 0 17px; font-size: 11px; }
+  .shoulders, .controls { justify-content: space-between; }
+  .shoulders { margin-bottom: 13px; }
+  .controls { padding-bottom: 15px; border-bottom: 1px solid var(--edge); }
+  [data-bit] { touch-action: none; user-select: none; -webkit-user-select: none; font: 600 14px var(--mono); padding: 0; }
+  .shoulders button { min-width: 76px; min-height: 30px; border-radius: 9px 9px 5px 5px; }
+  .shoulders [data-bit="8"] { font: 600 11px system-ui; color: var(--muted); min-width: 54px; border-radius: 16px; min-height: 26px; }
+  .pad { display: grid; grid-template-columns: repeat(3, 36px); gap: 2px; }
+  .pad :first-child { grid-column: 2; }
+  .pad :nth-child(2) { grid-column: 1; }
+  .pad :nth-child(3) { grid-column: 3; }
+  .pad :last-child { grid-column: 2; }
+  .face button { border-radius: 50%; color: #ff8398; }
+  .face button.held { background: var(--crimson); color: white; }
+  .mapping { margin-top: 12px; display: grid; grid-template-columns: 1fr auto; gap: 8px; color: var(--muted); font-size: 12px; }
+  kbd { font: 12px var(--mono); color: #dad9e5; text-align: right; }
+  summary { min-height: 44px; padding: 0 16px; list-style: none; font-size: 13px; }
+  summary::-webkit-details-marker { display: none; }
+  summary::after { content: ""; width: 7px; height: 7px; border: solid var(--muted); border-width: 0 1.5px 1.5px 0; margin-left: auto; transform: rotate(45deg); }
+  details[open] summary::after { transform: rotate(225deg); }
+  pre { margin: 0; padding: 14px 16px; background: var(--well); color: #a9bbd6; border-top: 1px solid var(--edge);
+    font: 12px/1.6 var(--mono); min-height: 80px; max-height: 180px; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap; }
+  @media (max-width: 920px) {
+    .bar { height: 54px; }
+    main { grid-template-columns: 1fr; padding-top: 12px; gap: 12px; }
+    aside { grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); gap: 12px; }
+    .screen { gap: 12px; }
+    .controls, .shoulders { justify-content: space-around; }
+  }
+  @media (max-width: 520px) {
+    .product { display: none; }
+    nav, .toolbar { padding-inline: 9px; gap: 6px; }
+    nav button { padding-inline: 8px; min-height: 40px; font-size: 12px; }
+    #pause { min-width: 83px; }
+    section { padding: 14px; }
   }
 </style>
-<main>
-  <header>
-    <svg width="32" height="36" viewBox="0 0 32 36" aria-hidden="true">
-      <path fill="#ff536d" d="M16 0 31 18 16 36 1 18Z"/>
-      <path fill="#ffa4a9" d="M16 0 9 18H1Z"/><path fill="#a11240" d="M9 18H31L16 36Z"/>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <svg width="27" height="32" viewBox="0 0 26 30" aria-hidden="true">
+      <path fill="#dc1e3c" d="M13 1 5 14a9.3 9.3 0 1 0 16 0Z"/>
+      <path d="M10 14a8.5 8.5 0 0 1 8.5 8.5M10 17.5a5 5 0 0 1 5 5" fill="none" stroke="#101016" stroke-width="1.7"/>
+      <circle cx="10" cy="22.5" r="1.7" fill="#101016"/>
     </svg>
-    <h1>Bloodcast</h1><small>Dreamcast / SH-4</small>
+    <h1>Bloodcast</h1><span class="product">Dreamcast player</span>
     <span class="status" id="status" role="status">Loading…</span>
-  </header>
-  <div class="layout">
-    <div class="screen">
-      <div class="video"><canvas width="640" height="480" aria-label="Dreamcast video"></canvas></div>
+  </div>
+</header>
+<main>
+  <div class="screen">
+    <div class="panel">
+      <div class="toolbar">
+        <span id="backend" class="badge">Video</span>
+        <span id="stats">640 × 480</span>
+        <span class="speed" title="Guest frames per second"><span id="rate">—</span> FPS</span>
+      </div>
+      <div class="video">
+        <canvas id="gpu" hidden width="640" height="480" aria-label="Dreamcast video"></canvas>
+        <canvas id="software" width="640" height="480" aria-label="Dreamcast video"></canvas>
+      </div>
       <nav aria-label="Playback">
-        <button id="pause">Pause</button><button id="reset">Reset</button>
-        <button id="sound" aria-pressed="false">Sound off</button>
-        <output id="stats"></output>
+        <button id="pause" disabled>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" style="fill:currentColor;stroke:none">
+            <path class="pause" d="M5 4h5v16H5zm9 0h5v16h-5z"/><path class="play" d="M6 3v18l15-9z"/>
+          </svg><span id="pause-label">Pause</span>
+        </button>
+        <button id="reset" disabled>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v6h6M3 10a9 9 0 1 1 2 8"/></svg>Reset
+        </button>
+        <button id="sound" aria-pressed="true">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 9h4l6-5v16l-6-5H3z"/><path class="waves" d="M16 8q4 4 0 8m3-11q6 7 0 14"/>
+            <path class="cross" d="m17 10 5 5m0-5-5 5"/>
+          </svg><span id="sound-label">Unmute</span>
+        </button>
       </nav>
     </div>
-    <aside>
-      <section>
-        <h2>Maple · Port 1</h2>
-        <div class="controls">
-          <div class="pad">
-            <button data-bit="16" aria-label="Up">↑</button><button data-bit="64" aria-label="Left">←</button>
-            <button data-bit="128" aria-label="Right">→</button><button data-bit="32" aria-label="Down">↓</button>
-          </div>
-          <div><button class="action" data-bit="4">A</button> <button class="action" data-bit="2">B</button></div>
-        </div>
-        <p>Arrow keys to move · Z / X for A / B<br>Enter for Start · Gamepad supported</p>
-      </section>
-      <section>
-        <h2>Enhancements</h2>
-        <label class="row">Resolution <select id="scale"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
-        <label class="row">Frame cap <select id="fps"><option value="60">60 fps</option><option value="120">120 fps</option></select></label>
-        <label class="row">16:9 widescreen <input type="checkbox" id="wide"></label>
-        <label class="row">Wireframe <input type="checkbox" id="wire"></label>
-      </section>
-      <section>
-        <h2>SCIF console</h2>
-        <pre id="serial">Waiting for guest…</pre>
-      </section>
-    </aside>
+    <details class="panel" id="console">
+      <summary><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m4 6 6 6-6 6m9 0h7"/></svg>SCIF console</summary>
+      <pre id="serial">Waiting for guest…</pre>
+    </details>
   </div>
+  <aside>
+    <section class="panel">
+      <h2><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h10q3 0 4 5l1 6q0 4-5-1l-1-2H8l-1 2q-5 5-5 1l1-6q1-5 4-5ZM6 11h4M8 9v4m7-1h.1M18 10h.1"/></svg>Maple · Port 1</h2>
+      <span id="gamepad">Keyboard / touch</span>
+      <div class="shoulders">
+        <button data-bit="65536" aria-label="Left trigger">L</button>
+        <button data-bit="8">Start</button>
+        <button data-bit="131072" aria-label="Right trigger">R</button>
+      </div>
+      <div class="controls">
+        <div class="pad">
+          <button data-bit="16" aria-label="Up">↑</button><button data-bit="64" aria-label="Left">←</button>
+          <button data-bit="128" aria-label="Right">→</button><button data-bit="32" aria-label="Down">↓</button>
+        </div>
+        <div class="pad face">
+          <button data-bit="512">Y</button><button data-bit="1024">X</button>
+          <button data-bit="2">B</button><button data-bit="4">A</button>
+        </div>
+      </div>
+      <div class="mapping">
+        <span>D-pad &amp; stick</span><kbd>↑ ↓ ← → / I J K L</kbd>
+        <span>A / B / X / Y</span><kbd>Z X A S</kbd>
+        <span>L / R triggers</span><kbd>Q E</kbd>
+        <span>Start</span><kbd>Enter</kbd>
+      </div>
+    </section>
+    <section class="panel">
+      <h2><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4m-5 0h10"/></svg>Display</h2>
+      <div class="row">Resolution
+        <div class="segments" role="radiogroup" aria-label="Resolution">
+          <label><input type="radio" name="scale" value="1" checked><span>1×</span></label>
+          <label><input type="radio" name="scale" value="2"><span>2×</span></label>
+          <label><input type="radio" name="scale" value="4"><span>4×</span></label>
+        </div>
+      </div>
+      <label class="row">Frame cap <select id="fps"><option value="60">60 FPS</option><option value="120">120 FPS</option></select></label>
+      <label class="row">16:9 widescreen <input type="checkbox" id="wide"></label>
+      <label class="row">Wireframe <input type="checkbox" id="wire"></label>
+    </section>
+  </aside>
 </main>
 <script type="module" src="./boot.js"></script>
+</body>
 </html>

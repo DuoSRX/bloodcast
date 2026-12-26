@@ -1,15 +1,35 @@
 namespace game
 
-// One opaque i64 handle per machine. The host owns a single output allocation
-// in linear memory and supplies it as a checked mutable slice on each step.
-// These offsets leave room for UTF-8 replacement of every byte of the SCIF ring.
+// Each machine owns its scene. The host supplies a separate checked output
+// slice for SCIF, audio and the legacy software framebuffer.
 const AUDIO: u32 = 196608u32
 const FB: u32 = AUDIO + 6400u32
 const CAPACITY: u32 = FB + 3416u32 * 1920u32 * 4u32
+const HEADER: u32 = 44u32
+const STRIDE: u32 = 48u32
+
+// Both ends of this C ABI adapter are defined here. The linker resolves the
+// symbol locally (no host imports). Only expose static bytes or player-owned
+// heap buffers that remain alive until the next frame, extraction or reset.
+extern service Memory {
+    fn address(bytes: [u8]) -> u32 = "bc_span_ptr"
+}
+
+@export("bc_span_ptr")
+pub fn bc_span_ptr(ptr: std.ffi.Ptr<u8>, _len: std.ffi.CSize) -> u32 { ptr.raw().to_u32() }
+
+struct Scene {
+    packed: Vec<u8> = []
+    vertices: u32 = 0u32
+    calls: u32 = 0u32
+    textures: Vec<bc_runtime.GpuTexture> = []
+    direct: Vec<u8> = []
+}
 
 linear struct Player {
     machine: bc_runtime.DreamcastMachine
     pixels: Vec<u8> = []
+    scene: Scene = Scene {}
     base: u32
     serial: u32 = 0u32
     samples: u32 = 0u32
@@ -45,34 +65,82 @@ pub fn bc_init(base: u32) -> u64 {
 @export("bc_release")
 pub fn bc_release(id: u64) { close(std.hot.box_into_inner<Player>(id)) }
 
-@export("bc_step_frame")
-pub fn bc_step_frame(id: u64, mut output: [u8]) -> u32 {
-    if output.len() < CAPACITY.to_u64() { return 0u32 }
-    let player = std.hot.box_take<Player>(id)
-    let status = step_into(mut player, mut output)
-    std.hot.box_put(id, move player)
-    status
+@export("bc_reset")
+pub fn bc_reset(id: u64) -> u32 {
+    std.hot.with_box_mut<Player, u32>(id, { mut p =>
+        let fresh = bc_runtime.DreamcastMachine.new(p.machine.enhancements)
+        let ready: Option<()> = try boot(mut fresh)
+        if ready.is_some() {
+            std.mem.swap(mut p.machine, mut fresh)
+            p.scene = Scene {}
+            p.serial = 0u32
+            p.samples = 0u32
+        }
+        fresh.release()
+        if ready.is_some() { 1u32 } else { 0u32 }
+    })
 }
 
-fn step_into(mut p: Player, mut output: [u8]) -> u32 {
+// Separate advancement from presentation so WebGPU never pays for a CPU
+// raster pass. bc_step_frame retains the original all-in-one behavior.
+@export("bc_advance")
+pub fn bc_advance(id: u64, mut output: [u8]) -> u32 {
+    if output.len() < CAPACITY.to_u64() { return 0u32 }
+    let p = std.hot.box_take<Player>(id)
     let result = try step(mut p.machine)
-    let .Ok(status) = result else { return 0u32 }
-    p.machine.render_into(mut p.pixels)
-    let _ = std.slice.copy_bytes(mut output[FB.to_u64()..], p.pixels)
     let log = p.machine.scif_output()
     p.serial = std.slice.copy_bytes(mut output[..AUDIO.to_u64()], log).to_u32()
+    std.hot.box_put(id, move p)
+    let .Ok(status) = result else { return 0u32 }
+    if status is .Trap { .. } | .Halt { 2u32 } else { 1u32 }
+}
+
+@export("bc_render_frame")
+pub fn bc_render_frame(id: u64, mut output: [u8]) {
+    if output.len() < CAPACITY.to_u64() { return }
+    let p = std.hot.box_take<Player>(id)
+    p.scene.direct.clear()
+    p.machine.render_into(mut p.pixels)
+    let _ = std.slice.copy_bytes(mut output[FB.to_u64()..], p.pixels)
+    std.hot.box_put(id, move p)
+}
+
+@export("bc_audio_mix")
+pub fn bc_audio_mix(id: u64, mut output: [u8]) -> u32 {
+    if output.len() < FB.to_u64() { return 0u32 }
+    let p = std.hot.box_take<Player>(id)
     let audio = p.machine.mix_audio_frames(48000u64 / p.machine.frame_hz())
-    p.samples = audio.samples.len().to_u32()
+    let count = audio.samples.len().to_u32()
+    p.samples = count
+    std.hot.box_put(id, move p)
     for i in 0u64..audio.samples.len() {
         std.bytes.store_u32_le_slice(mut output, AUDIO.to_u64() + i * 4u64, std.f32.to_bits(audio.samples[i]))
     }
-    if status is .Trap { .. } | .Halt { 2u32 } else { 1u32 }
+    count
+}
+
+@export("bc_step_frame")
+pub fn bc_step_frame(id: u64, mut output: [u8]) -> u32 {
+    let status = bc_advance(id, mut output)
+    if status != 0u32 {
+        bc_render_frame(id, mut output)
+        let _ = bc_audio_mix(id, mut output)
+    }
+    status
 }
 
 @export("bc_set_pad")
 pub fn bc_set_pad(id: u64, buttons: u32) {
+    bc_set_pad_full(id, buttons, 0u32, 0u32, 128u32, 128u32)
+}
+
+@export("bc_set_pad_full")
+pub fn bc_set_pad_full(id: u64, buttons: u32, l_trigger: u32, r_trigger: u32, joy_x: u32, joy_y: u32) {
     std.hot.with_box<Player, ()>(id, { p =>
-        p.machine.set_pad(0u8, bc_core.PadState { buttons: buttons.to_u16() })
+        p.machine.set_pad(0u8, bc_core.PadState {
+            buttons: buttons.to_u16(), l_trigger: l_trigger.to_u8(), r_trigger: r_trigger.to_u8(),
+            joy_x: joy_x.to_u8(), joy_y: joy_y.to_u8()
+        })
     })
 }
 
@@ -87,7 +155,19 @@ pub fn bc_set_enhancements(id: u64, wide: u32, scale: u32, fps: u32, wire: u32) 
 }
 
 @export("bc_fb_ptr")
-pub fn bc_fb_ptr(id: u64) -> u32 { std.hot.with_box<Player, u32>(id, { p => p.base + FB }) }
+pub fn bc_fb_ptr(id: u64) -> u32 needs { Memory } {
+    std.hot.with_box<Player, u32>(id, { p =>
+        if p.scene.direct.is_empty() { p.base + FB } else { Memory.address(p.scene.direct) }
+    })
+}
+
+@export("bc_fb_len")
+pub fn bc_fb_len(id: u64) -> u32 {
+    std.hot.with_box<Player, u32>(id, { p =>
+        let size = bc_runtime.frame_size(p.machine.enhancements)
+        size.width * size.height * 4u32
+    })
+}
 
 @export("bc_fb_width")
 pub fn bc_fb_width(id: u64) -> u32 {
@@ -114,7 +194,123 @@ pub fn bc_audio_len(id: u64) -> u32 { std.hot.with_box<Player, u32>(id, { p => p
 @export("bc_wgsl_len")
 pub fn bc_wgsl_len() -> u32 { bc_runtime.PVR2_WGSL_SOURCE.len().to_u32() }
 
+@export("bc_wgsl_ptr")
+pub fn bc_wgsl_ptr() -> u32 needs { Memory } { Memory.address(bc_runtime.PVR2_WGSL_SOURCE) }
+
 @export("bc_wgsl")
 pub fn bc_wgsl(mut dst: [u8]) -> u32 {
     std.slice.copy_bytes(mut dst, bc_runtime.PVR2_WGSL_SOURCE).to_u32()
 }
+
+// Explicit LE words keep the wire format independent of Blood record padding.
+// A single allocation is reused across frames. Decoded textures stay in their
+// original allocations so even a large warm texture needs no staging copy.
+fn Scene.pack(mut s: Scene, move frame: bc_runtime.GpuScene) -> u32 {
+    s.packed.clear()
+    s.direct = []
+    s.vertices = frame.vertices.len().to_u32() * STRIDE
+    s.calls = frame.calls.len().to_u32() * STRIDE
+    s.packed.reserve((HEADER + s.vertices + s.calls).to_u64())
+    for word in [frame.width, frame.height, std.f32.to_bits(frame.logical_w), std.f32.to_bits(frame.logical_h),
+        std.f32.to_bits(frame.x_offset), frame.bg_rgba, if frame.wireframe { 1u32 } else { 0u32 },
+        frame.shadow_scale, frame.vertices.len().to_u32(), frame.calls.len().to_u32(), frame.textures.len().to_u32()] {
+        s.packed.push_u32_le(word)
+    }
+    for v in frame.vertices {
+        for value in [v.x, v.y, v.inv_w, v.u, v.v, v.r, v.g, v.b, v.a, v.or, v.og, v.ob] {
+            s.packed.push_u32_le(std.f32.to_bits(value))
+        }
+    }
+    for c in frame.calls {
+        for word in [c.first_vertex, c.vertex_count, c.list_type.to_u32(), c.isp, c.tsp, c.pcw,
+            c.tex_index.to_u32(), c.pt_alpha_ref.to_u32(), c.clip_x0, c.clip_y0, c.clip_x1, c.clip_y1] {
+            s.packed.push_u32_le(word)
+        }
+    }
+    let bc_runtime.GpuScene { textures, direct_fb, .. } = move frame
+    s.textures = move textures
+    if direct_fb is .Some(fb) {
+        s.direct = move fb
+        return 0u32
+    }
+    1u32
+}
+
+@export("bc_extract_scene")
+pub fn bc_extract_scene(id: u64) -> u32 {
+    std.hot.with_box_mut<Player, u32>(id, { mut p =>
+        p.scene.pack(p.machine.extract_gpu_scene())
+    })
+}
+
+fn Scene.address(s: Scene, offset: u32) -> u32 needs { Memory } {
+    if s.packed.is_empty() { 0u32 } else { Memory.address(s.packed) + offset }
+}
+
+@export("bc_scene_meta_ptr")
+pub fn bc_scene_meta_ptr(id: u64) -> u32 needs { Memory } {
+    std.hot.with_box<Player, u32>(id, { p => p.scene.address(0u32) })
+}
+
+@export("bc_scene_meta_len")
+pub fn bc_scene_meta_len(id: u64) -> u32 {
+    std.hot.with_box<Player, u32>(id, { p => if p.scene.packed.is_empty() { 0u32 } else { HEADER } })
+}
+
+@export("bc_scene_vertices_ptr")
+pub fn bc_scene_vertices_ptr(id: u64) -> u32 needs { Memory } {
+    std.hot.with_box<Player, u32>(id, { p => p.scene.address(HEADER) })
+}
+
+@export("bc_scene_vertices_len")
+pub fn bc_scene_vertices_len(id: u64) -> u32 { std.hot.with_box<Player, u32>(id, { p => p.scene.vertices }) }
+
+@export("bc_scene_calls_ptr")
+pub fn bc_scene_calls_ptr(id: u64) -> u32 needs { Memory } {
+    std.hot.with_box<Player, u32>(id, { p => p.scene.address(HEADER + p.scene.vertices) })
+}
+
+@export("bc_scene_calls_len")
+pub fn bc_scene_calls_len(id: u64) -> u32 { std.hot.with_box<Player, u32>(id, { p => p.scene.calls }) }
+
+// The small-polygon area threshold lives in a register outside GpuScene.
+@export("bc_scene_cull_threshold")
+pub fn bc_scene_cull_threshold(id: u64) -> f32 {
+    std.hot.with_box<Player, f32>(id, { p =>
+        provide { bc_runtime.Pvr.Live(p.machine.rt) } {
+            std.f32.from_bits(bc_core.Pvr.reg_read(0x78u32) ?? 0u32)
+        }
+    })
+}
+
+@export("bc_scene_tex_count")
+pub fn bc_scene_tex_count(id: u64) -> u32 {
+    std.hot.with_box<Player, u32>(id, { p => p.scene.textures.len().to_u32() })
+}
+
+fn texture_field(id: u64, i: u32, read: |bc_runtime.GpuTexture| -> u32) -> u32 {
+    let p = std.hot.box_take<Player>(id)
+    let value = if i.to_u64() >= p.scene.textures.len() { 0u32 } else { read(p.scene.textures[i.to_u64()]) }
+    std.hot.box_put(id, move p)
+    value
+}
+
+@export("bc_scene_tex_id_lo")
+pub fn bc_scene_tex_id_lo(id: u64, i: u32) -> u32 { texture_field(id, i, { t => t.id.to_u32() }) }
+
+@export("bc_scene_tex_id_hi")
+pub fn bc_scene_tex_id_hi(id: u64, i: u32) -> u32 { texture_field(id, i, { t => (t.id >> 32u64).to_u32() }) }
+
+@export("bc_scene_tex_width")
+pub fn bc_scene_tex_width(id: u64, i: u32) -> u32 { texture_field(id, i, { t => t.width }) }
+
+@export("bc_scene_tex_height")
+pub fn bc_scene_tex_height(id: u64, i: u32) -> u32 { texture_field(id, i, { t => t.height }) }
+
+@export("bc_scene_tex_ptr")
+pub fn bc_scene_tex_ptr(id: u64, i: u32) -> u32 needs { Memory } {
+    texture_field(id, i, { t => Memory.address(t.rgba) })
+}
+
+@export("bc_scene_tex_len")
+pub fn bc_scene_tex_len(id: u64, i: u32) -> u32 { texture_field(id, i, { t => t.rgba.len().to_u32() }) }

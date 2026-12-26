@@ -1,17 +1,25 @@
-import {webgpu, canvas2d} from './display.js';
+import {display} from './display.js';
 
 const $ = selector => document.querySelector(selector);
 const status = $('#status');
 const decoder = new TextDecoder();
 
+const keys = {
+  ArrowLeft: 64, ArrowRight: 128, ArrowUp: 16, ArrowDown: 32,
+  KeyJ: 64, KeyL: 128, KeyI: 16, KeyK: 32,
+  KeyZ: 4, KeyX: 2, KeyA: 1024, KeyS: 512, Enter: 8, KeyQ: 65536, KeyE: 131072,
+};
+const gamepadBits = [[0, 4], [1, 2], [2, 1024], [3, 512], [9, 8],
+  [12, 16], [13, 32], [14, 64], [15, 128]];
+
 function controller() {
-  const keys = {ArrowLeft: 64, ArrowRight: 128, ArrowUp: 16, ArrowDown: 32,
-                KeyZ: 4, KeyX: 2, Enter: 8};
   const held = new Map();
   const buttons = [...document.querySelectorAll('[data-bit]')];
+  const indicator = $('#gamepad');
   window.addEventListener('keydown', e => {
-    if (!keys[e.code] || e.metaKey || e.altKey || e.ctrlKey || e.target.matches('select,input')) return;
-    if (e.code === 'Enter' && e.target.matches('button')) return;
+    if (!keys[e.code] || e.metaKey || e.altKey || e.ctrlKey) return;
+    if (e.code.startsWith('Arrow') && e.target.matches('input,select')) return;
+    if (e.code === 'Enter' && e.target.matches('button,summary,select')) return;
     e.preventDefault();
     held.set(e.code, keys[e.code]);
   });
@@ -19,79 +27,237 @@ function controller() {
   window.addEventListener('blur', () => held.clear());
   for (const button of buttons) {
     button.onpointerdown = e => {
+      e.preventDefault();
       button.setPointerCapture(e.pointerId);
       held.set(e.pointerId, Number(button.dataset.bit));
     };
     button.onlostpointercapture = e => held.delete(e.pointerId);
+    button.oncontextmenu = e => e.preventDefault();
   }
-  let pollGamepads = Boolean(navigator.getGamepads);
-  return () => {
-    let pressed = 0;
-    for (const bit of held.values()) pressed |= bit;
-    let pad;
-    if (pollGamepads) {
+  let poll = Boolean(navigator.getGamepads), connected;
+  return (e, id) => {
+    let bits = 0, pad;
+    for (const bit of held.values()) bits |= bit;
+    if (poll) {
       try {
-        pad = Array.from(navigator.getGamepads()).find(Boolean);
+        const pads = Array.from(navigator.getGamepads()).filter(p => p && p.connected !== false);
+        pad = pads.find(p => p.mapping === 'standard') ?? pads[0];
       } catch (error) {
-        // A host can disable gamepads through Permissions Policy.
-        pollGamepads = false;
+        poll = false;
         console.warn('Gamepad access unavailable', error);
       }
     }
-    if (pad) {
-      for (const [i, bit] of [[0,4], [1,2], [9,8], [12,16], [13,32], [14,64], [15,128]]) {
-        if (pad.buttons[i]?.pressed) pressed |= bit;
-      }
-      if (pad.axes[0] < -0.45) pressed |= 64;
-      if (pad.axes[0] > 0.45) pressed |= 128;
-      if (pad.axes[1] < -0.45) pressed |= 16;
-      if (pad.axes[1] > 0.45) pressed |= 32;
+    if (connected !== pad?.id) {
+      connected = pad?.id;
+      indicator.textContent = pad ? 'Gamepad connected' : 'Keyboard / touch';
+      indicator.title = connected ?? '';
+      indicator.classList.toggle('connected', Boolean(pad));
     }
-    for (const b of buttons) b.classList.toggle('held', Boolean(pressed & b.dataset.bit));
-    return 0xffff ^ pressed;
+    // Keyboard directions drive both Maple's digital pad and its analog stick.
+    const axis = (neg, pos) => (bits & (neg | pos)) === neg ? 0 : (bits & (neg | pos)) === pos ? 255 : 128;
+    let x = axis(64, 128), y = axis(16, 32);
+    let left = bits & 65536 ? 255 : 0, right = bits & 131072 ? 255 : 0;
+    if (pad) {
+      for (const [i, bit] of gamepadBits) if (pad.buttons[i]?.pressed) bits |= bit;
+      left = Math.max(left, Math.round(255 * (pad.buttons[6]?.value || 0)));
+      right = Math.max(right, Math.round(255 * (pad.buttons[7]?.value || 0)));
+      const dx = pad.axes[0] || 0, dy = pad.axes[1] || 0;
+      const radius = Math.hypot(dx, dy);
+      if (radius > 0.12) {
+        const scale = Math.min(1, (radius - 0.12) / 0.88) / radius;
+        x = Math.round(127.5 * (1 + dx * scale));
+        y = Math.round(127.5 * (1 + dy * scale));
+        // Keep stick control in digital-only guests such as kos_demo.
+        if (dx < -0.45) bits |= 64;
+        if (dx > 0.45) bits |= 128;
+        if (dy < -0.45) bits |= 16;
+        if (dy > 0.45) bits |= 32;
+      }
+    }
+    const active = bits | (left ? 65536 : 0) | (right ? 131072 : 0);
+    for (const b of buttons) b.classList.toggle('held', Boolean(active & b.dataset.bit));
+    e.bc_set_pad_full(id, (~bits) & 0xffff, left, right, x, y);
+  };
+}
+
+// A single consumer owns the ring. Transfer PCM blocks over the worklet port
+// so plain static hosts need neither SharedArrayBuffer nor isolation headers.
+class StereoRing {
+  constructor() {
+    this.samples = new Float32Array(8192);
+    this.clear();
+  }
+  clear() {
+    this.read = this.write = 0;
+    this.primed = false;
+  }
+  push(block) {
+    for (let i = 0; i < block.length; i++) this.samples[this.write++ & 8191] = block[i];
+    this.read = Math.max(this.read, this.write - this.samples.length);
+  }
+  pull(left, right) {
+    // Start with two 60 Hz frames of headroom and re-prime on underrun.
+    if (this.write - this.read >= 3200) this.primed = true;
+    for (let i = 0; i < left.length; i++) {
+      if (this.read === this.write) this.primed = false;
+      left[i] = this.primed ? this.samples[this.read++ & 8191] : 0;
+      right[i] = this.primed ? this.samples[this.read++ & 8191] : 0;
+    }
+  }
+}
+
+async function audioSink(context) {
+  if (context.sampleRate === 48000 && context.audioWorklet && window.AudioWorkletNode) {
+    const source = StereoRing.toString() + `
+      class AicaOutput extends AudioWorkletProcessor {
+        constructor() {
+          super();
+          this.ring = new StereoRing();
+          this.port.onmessage = ({data}) => data ? this.ring.push(data) : this.ring.clear();
+        }
+        process(_, outputs) {
+          this.ring.pull(outputs[0][0], outputs[0][1]);
+          return true;
+        }
+      }
+      registerProcessor('aica-output', AicaOutput);`;
+    let url;
+    try {
+      url = URL.createObjectURL(new Blob([source], {type: 'text/javascript'}));
+      await context.audioWorklet.addModule(url);
+      const node = new AudioWorkletNode(context, 'aica-output', {
+        numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2],
+      });
+      node.connect(context.destination);
+      return {
+        push(samples) {
+          const block = samples.slice();
+          node.port.postMessage(block, [block.buffer]);
+        },
+        clear() { node.port.postMessage(null); },
+      };
+    } catch (error) {
+      console.warn('AudioWorklet unavailable', error);
+    } finally {
+      if (url) URL.revokeObjectURL(url);
+    }
+  }
+  if (context.sampleRate === 48000 && context.createScriptProcessor) {
+    try {
+      const ring = new StereoRing();
+      const node = context.createScriptProcessor(1024, 0, 2);
+      node.onaudioprocess = ({outputBuffer}) => ring.pull(outputBuffer.getChannelData(0), outputBuffer.getChannelData(1));
+      node.connect(context.destination);
+      return ring;
+    } catch (error) {
+      console.warn('ScriptProcessor unavailable', error);
+    }
+  }
+  // AudioBufferSourceNode also handles devices fixed to another sample rate.
+  const active = new Set();
+  let next = 0;
+  return {
+    push(samples) {
+      if (next > context.currentTime + 0.1) return;
+      const clip = context.createBuffer(2, samples.length / 2, 48000);
+      for (let channel = 0; channel < 2; channel++) {
+        const data = clip.getChannelData(channel);
+        for (let i = 0; i < data.length; i++) data[i] = samples[i * 2 + channel];
+      }
+      const node = context.createBufferSource();
+      node.buffer = clip;
+      node.connect(context.destination);
+      node.onended = () => active.delete(node);
+      active.add(node);
+      if (next < context.currentTime) next = context.currentTime + 0.03;
+      node.start(next);
+      next += clip.duration;
+    },
+    clear() {
+      for (const node of active) node.stop();
+      active.clear();
+      next = 0;
+    },
   };
 }
 
 function mixer() {
-  let context, next = 0;
   const sound = $('#sound');
-  sound.onclick = async () => {
-    if (context) {
-      await context.close();
-      context = undefined;
-      next = 0;
-    } else {
-      context = new AudioContext();
+  const Audio = window.AudioContext || window.webkitAudioContext;
+  let context, sink, muted = false;
+  const pending = [];
+  function clear() {
+    pending.length = 0;
+    sink?.clear();
+  }
+  function label() {
+    if (sound.disabled) return;
+    const quiet = muted || context?.state !== 'running';
+    $('#sound-label').textContent = quiet ? 'Unmute' : 'Mute';
+    sound.setAttribute('aria-pressed', String(quiet));
+  }
+  async function unlock() {
+    if (!Audio || muted || context?.state === 'running') return;
+    try {
+      if (!context) {
+        try { context = new Audio({sampleRate: 48000, latencyHint: 'interactive'}); }
+        catch { context = new Audio(); }
+        context.onstatechange = label;
+        audioSink(context).then(output => {
+          sink = output;
+          for (const samples of pending) sink.push(samples);
+          pending.length = 0;
+        }).catch(error => {
+          console.warn('Audio output unavailable', error);
+          sound.disabled = true;
+          $('#sound-label').textContent = 'No audio';
+        });
+      }
       await context.resume();
+      label();
+    } catch (error) {
+      console.warn('Audio suspended', error);
     }
-    sound.textContent = context ? 'Sound on' : 'Sound off';
-    sound.setAttribute('aria-pressed', String(Boolean(context)));
+  }
+  if (!Audio) {
+    sound.disabled = true;
+    $('#sound-label').textContent = 'No audio';
+  }
+  const interact = e => { if (!sound.contains(e.target)) unlock(); };
+  window.addEventListener('pointerdown', interact);
+  window.addEventListener('pointerup', interact);
+  window.addEventListener('keydown', interact);
+  sound.onclick = () => {
+    muted = !muted && context?.state === 'running';
+    if (muted) clear();
+    else unlock();
+    label();
   };
-  return (e, id) => {
-    if (!context || context.state !== 'running' || next > context.currentTime + 0.15) return;
-    const ptr = e.bc_audio_ptr(id) >>> 0, count = e.bc_audio_len(id);
-    const samples = new Float32Array(e.memory.buffer, ptr, count);
-    const clip = context.createBuffer(2, count / 2, 48000);
-    for (let channel = 0; channel < 2; channel++) {
-      const values = clip.getChannelData(channel);
-      for (let i = 0; i < values.length; i++) values[i] = samples[i * 2 + channel];
-    }
-    const source = context.createBufferSource();
-    source.buffer = clip;
-    source.connect(context.destination);
-    if (next < context.currentTime) next = context.currentTime + 0.03;
-    source.start(next);
-    next += clip.duration;
+  return {
+    clear,
+    mix(e, id, base, size) {
+      // Keep the emulated AICA clock moving even while output is muted.
+      const count = e.bc_audio_mix(id, base, size);
+      if (!muted && !sound.disabled && context?.state === 'running' && count) {
+        const ptr = e.bc_audio_ptr(id) >>> 0;
+        const samples = new Float32Array(e.memory.buffer, ptr, count);
+        if (sink) sink.push(samples);
+        // A first-gesture reset can start a chime while addModule is pending.
+        else if (pending.length < 5) pending.push(samples.slice());
+      }
+    },
   };
 }
 
 function report(error) {
   status.textContent = 'Stopped';
   $('#serial').textContent = error.message;
+  $('#console').open = true;
   console.error(error);
 }
 
 async function boot() {
+  const audio = mixer();
   const response = await fetch('./game.wasm');
   if (!response.ok) throw new Error('Could not load web/game.wasm. Build the exported package first.');
   const {instance} = await WebAssembly.instantiate(await response.arrayBuffer(), {});
@@ -100,89 +266,87 @@ async function boot() {
   const size = e.bc_output_size();
   const base = e.blood_alloc(size, 16) >>> 0;
   if (!base) throw new Error('Output allocation failed');
-  const shaderSize = e.bc_wgsl(base, e.bc_wgsl_len());
-  const shader = decoder.decode(new Uint8Array(e.memory.buffer, base, shaderSize));
-  let canvas = $('canvas'), present, backend = 'WebGPU';
-  function fallback(reason) {
-    console.warn('Switching to Canvas2D', reason);
-    // A canvas cannot switch its context type after getContext succeeds.
-    const fresh = canvas.cloneNode();
-    canvas.replaceWith(fresh);
-    canvas = fresh;
-    present = canvas2d(canvas);
-    backend = 'Canvas2D';
-    status.textContent = backend;
-  }
-  try {
-    if (!navigator.gpu) throw new Error('WebGPU unavailable');
-    present = await webgpu(canvas, navigator.gpu, shader, fallback);
-  } catch (error) {
-    fallback(error);
-  }
-  const pad = controller(), play = mixer();
-  let id, paused, stopped, hz, deadline = 0, last = 0, frames = 0;
+  const id = e.bc_init(base);
+  if (!id) throw new Error('The guest could not start');
+  const present = await display($('#gpu'), $('#software'), $('#backend'), e, id, base, size);
+  const pad = controller();
+  let paused = false, stopped = false, hz, deadline = 0, last = 0, frames = 0;
   function configure() {
     hz = Number($('#fps').value);
-    e.bc_set_enhancements(id, Number($('#wide').checked), Number($('#scale').value),
+    e.bc_set_enhancements(id, Number($('#wide').checked), Number($('[name=scale]:checked').value),
                           hz, Number($('#wire').checked));
     deadline = 0;
+    if (paused) paint();
   }
   function pause(value) {
     paused = value;
-    $('#pause').textContent = paused ? 'Resume' : 'Pause';
-    status.textContent = paused ? 'Paused' : backend;
-    deadline = 0;
-    last = 0;
+    $('#pause-label').textContent = paused ? 'Play' : 'Pause';
+    $('#pause').classList.toggle('paused', paused);
+    status.textContent = paused ? 'Paused' : 'Running';
+    $('#rate').textContent = '—';
+    deadline = last = frames = 0;
+    audio.clear();
   }
   function reset() {
-    if (id) e.bc_release(id);
-    id = e.bc_init(base);
-    if (!id) throw new Error('The guest could not start');
+    if (!e.bc_reset(id)) return report(new Error('The guest could not restart'));
     stopped = false;
-    configure();
     pause(false);
+  }
+  function paint() {
+    const [w, h] = present();
+    const dimensions = w + ' × ' + h;
+    if ($('#stats').textContent !== dimensions) $('#stats').textContent = dimensions;
   }
   $('#pause').onclick = () => stopped ? reset() : pause(!paused);
   $('#reset').onclick = reset;
   for (const el of document.querySelectorAll('input,select')) el.onchange = configure;
-  reset();
+  document.addEventListener('visibilitychange', () => {
+    deadline = last = frames = 0;
+    audio.clear();
+  });
+  configure();
+  pause(false);
+  $('#pause').disabled = $('#reset').disabled = false;
+
   function tick(now) {
     requestAnimationFrame(tick);
-    if (paused || document.hidden || now + 0.5 < deadline) return;
-    const interval = 1000 / hz;
-    deadline = Math.max(deadline + interval, now + interval * 0.5);
+    if (document.hidden) return;
     try {
-      e.bc_set_pad(id, pad());
-      const result = e.bc_step_frame(id, base, size);
-      if (!result) throw new Error('Guest execution failed');
-      const w = e.bc_fb_width(id), h = e.bc_fb_height(id), ptr = e.bc_fb_ptr(id) >>> 0;
-      if (canvas.width !== w || canvas.height !== h) {
-        canvas.width = w;
-        canvas.height = h;
-        $('.video').style.aspectRatio = w + '/' + h;
-      }
-      // Reacquire all views after calls that can grow Wasm memory.
-      present(new Uint8ClampedArray(e.memory.buffer, ptr, w * h * 4), w, h);
-      play(e, id);
+      pad(e, id);
+      if (paused || now + 0.5 < deadline) return;
+      // A 60 Hz display can run two 120 Hz guest steps per animation frame.
+      // Bound catch-up after a stall and present only the latest scene.
+      const interval = 1000 / hz;
+      if (!deadline || now - deadline > interval * 4) deadline = now;
+      do {
+        const result = e.bc_advance(id, base, size);
+        if (!result) throw new Error('Guest execution failed');
+        audio.mix(e, id, base, size);
+        deadline += interval;
+        frames++;
+        stopped = result === 2;
+      } while (!stopped && now + 0.5 >= deadline);
+      paint();
       const serial = e.bc_scif_ptr(id) >>> 0, length = e.bc_scif_len(id);
       const log = decoder.decode(new Uint8Array(e.memory.buffer, serial, length));
-      if ($('#serial').textContent !== log) $('#serial').textContent = log;
-      frames++;
+      if ($('#serial').textContent !== log) {
+        $('#serial').textContent = log;
+        $('#serial').scrollTop = $('#serial').scrollHeight;
+      }
       if (!last || now - last >= 750) {
-        const speed = last ? ' · ' + Math.round(frames * 1000 / (now - last)) + ' fps' : '';
-        $('#stats').textContent = w + ' × ' + h + speed;
+        if (last) $('#rate').textContent = Math.round(frames * 1000 / (now - last));
         frames = 0;
         last = now;
       }
-      if (result === 2) {
-        stopped = true;
+      if (stopped) {
         pause(true);
         status.textContent = 'Guest halted';
-        $('#pause').textContent = 'Restart';
+        $('#pause-label').textContent = 'Restart';
       }
     } catch (error) {
-      stopped = paused = true;
-      $('#pause').textContent = 'Restart';
+      stopped = true;
+      pause(true);
+      $('#pause-label').textContent = 'Restart';
       report(error);
     }
   }
