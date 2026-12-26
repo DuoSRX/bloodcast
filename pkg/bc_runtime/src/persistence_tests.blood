@@ -49,8 +49,8 @@ test "VMU formatted root FAT chain and Maple A1 geometry" {
     assert get(m.ram, 0x2008u32) == 0xFF00_0000u32
     for i in 0u32..16u32 { assert m.ram.read_ram_u8(0x200Cu32 + i) == 0x55u8 }
     assert get(m.ram, 0x203Cu32) == 0x0101_0020u32
-    assert card_request(mut m, 11u32, 0x0001_0000u32)? == 0x0001_00FCu32
-    assert card_request(mut m, 11u32, 1u32)? == 0x0001_00FCu32
+    assert card_request(mut m, 11u32, 0x0001_0000u32)? == 0x0001_00FBu32
+    assert card_request(mut m, 11u32, 1u32)? == 0x0001_00FBu32
 }
 
 test "VMU phased writes are atomic across save restore reset and file reload" {

@@ -47,10 +47,10 @@ fn CallRecorder.step(mut calls: CallRecorder, mut cpu: bc_core.CpuState, mut ram
     result
 }
 
-fn record_calls(mut m: bc_runtime.DreamcastMachine, options: RunOptions, max_seeds: u64)
-    -> CallRecorder needs { std.sys.Fs } fails { bc_core.GuestTrap }
+// The caller keeps everything recorded before a guest fault.
+fn record_calls(mut m: bc_runtime.DreamcastMachine, options: RunOptions, mut calls: CallRecorder)
+    needs { std.sys.Fs } fails { bc_core.GuestTrap }
 {
-    let calls = CallRecorder { targets: std.Set.new<u32>(), limit: max_seeds }
     m.set_pad(0u8, bc_core.PadState { buttons: options.pad })
     let budget = 199999999u64 / m.frame_hz() + 1u64
     for i in 0u64..options.frames {
@@ -67,7 +67,6 @@ fn record_calls(mut m: bc_runtime.DreamcastMachine, options: RunOptions, max_see
         let _ = m.mix_audio_frames(48000u64 / m.frame_hz())
         if result is .Trap { .. } | .Halt { break }
     }
-    calls
 }
 
 /// Run a loaded machine and return distinct, sorted call and tail-call PCs.
@@ -76,7 +75,8 @@ pub fn trace_disc_calls(mut m: bc_runtime.DreamcastMachine, frames: u64, press_s
 {
     let options = RunOptions { frames }
     if press_start_at is .Some(at) { options.press_start.push(at) }
-    let calls = record_calls(mut m, options, max_seeds)?
+    let calls = CallRecorder { targets: std.Set.new<u32>(), limit: max_seeds }
+    record_calls(mut m, options, mut calls)?
     let seeds = calls.targets.items()
     seeds.sort()
     seeds
@@ -88,7 +88,9 @@ fn trace_image(path: str, scrambled: bool, options: RunOptions) -> str needs { s
     let m = bc_runtime.DreamcastMachine.new()
     defer m.release()
     let _ = load_machine(mut m, path, scrambled)?
-    let calls = record_calls(mut m, options, 4096u64)?
+    let calls = CallRecorder { targets: std.Set.new<u32>(), limit: 4096u64 }
+    let outcome = try record_calls(mut m, options, mut calls)
     std.sys.write_text(options.seeds_out, bc_lift.format_seed_file(calls.targets.items_view()))?
+    if outcome is .Err(trap) { fail trap }
     "${calls.frames} frames, ${m.bios_calls} BIOS calls, ${m.sectors_read} sectors, ${calls.targets.len()} unique targets (limit ${calls.limit})\n"
 }

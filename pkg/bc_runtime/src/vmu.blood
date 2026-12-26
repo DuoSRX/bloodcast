@@ -89,7 +89,8 @@ fn Vmu.reply(mut card: Vmu, mut ram: bc_core.GuestRam, dst: u32, req: u32, src: 
     let phase = (id >> 8u32) & 255u32
     let start = block.to_u64() * 512u64
     if (id & 0x00FF_00FFu32) != 0u32 {
-        put(mut ram, dst, address | 252u32)
+        // File error. 252 means "try again", which drivers obey forever.
+        put(mut ram, dst, address | 251u32)
         return
     }
     match cmd {

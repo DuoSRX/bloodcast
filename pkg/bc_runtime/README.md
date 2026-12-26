@@ -76,8 +76,15 @@ BIOS vectors for SYSINFO, ROMFONT, FLASHROM, GD-ROM and SYSTEM. Only the
 installed trap instructions inside those stubs invoke the host services.
 The HLE uses synthetic settings, volatile flash and blank font and icon data.
 The drive handles command and transfer status, DMA and PIO reads, TOCs,
-sessions and subcode. CD audio commands update drive state without playing
-audio. No VMU is attached.
+sessions and subcode. CD audio plays from raw 2352-byte
+tracks at 75 sectors per second, with silence for pregaps missing from the
+dump. Port 0 holds a VMU with storage only. Load and save its 128 KiB image
+with `load_vmu_file` and `save_vmu_file`, and write it when `vmu_dirty()`.
+
+`save_state` captures the whole machine except the disc, which must have the
+same track layout on `load_state`. A refused state leaves the machine alone.
+Loading a state with a different memory card marks the card dirty, since it
+no longer matches the host's file.
 
 `m.bios_calls` and `m.sectors_read` report guest activity since load.
 `m.presented` distinguishes a present or VBlank from a short cycle slice.
@@ -151,8 +158,8 @@ reports even if the host never drains the mixer. The old Katana mailbox
 simulation requires explicit activation while reset is asserted.
 
 The 64 slots support signed PCM16, signed PCM8 and Yamaha ADPCM, loop
-predictors, pitch, amplitude envelopes and the direct stereo send. The
-effects DSP, filter envelopes, LFO and Thumb instructions are outside this
+predictors, pitch, amplitude envelopes, the direct stereo send and the
+128-step effects DSP. Filter envelopes, LFO and Thumb instructions are outside this
 model. The mixer applies a stereo limiter and converts 44.1 kHz to 48 kHz
 with linear interpolation. Its queue retains the newest 8192 stereo frames.
 An underrun while the ARM is running produces silence for the missing
