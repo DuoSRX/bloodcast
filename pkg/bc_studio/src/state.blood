@@ -361,7 +361,7 @@ fn StudioState.reboot(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) ne
 pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, path: str) needs { std.sys.Fs } {
     let wanted = path.trim()
     if wanted.len() == 0u64 {
-        s.notify(.Info, "Type a path to an .elf, .bin or .gdi file, or browse for one")
+        s.notify(.Info, "Type a path to an .elf, .bin, .gdi or .chd file, or browse for one")
         return
     }
     let (image, disc) = open_source(wanted) catch {

@@ -31,7 +31,8 @@ pub fn open_binary(path: str) -> bc_core.BinaryImage needs { std.sys.Fs } fails 
 fn open_source(path: str) -> (bc_core.BinaryImage, Option<bc_runtime.GdromDisc>)
     needs { std.sys.Fs } fails { OpenError }
 {
-    if std.text.ascii_lower_str(path).ends_with(".gdi") {
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".gdi") || lower.ends_with(".chd") {
         return try {
             let disc = bc_runtime.GdromDisc.open(path)?
             let image = disc.boot_image()?

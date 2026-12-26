@@ -38,7 +38,7 @@ priv const RESERVED: [str; 44] = [
 /// A valid Blood namespace for `name`: `Sonic 2.elf` becomes `sonic_2`.
 pub fn namespace_for(name: str) -> str {
     let stem = std.text.ascii_lower_str(name)
-    for ext in [".elf", ".bin", ".gdi"] {
+    for ext in [".elf", ".bin", ".gdi", ".chd"] {
         if stem.ends_with(ext) { stem = stem[..stem.len() - ext.len()].clone() }
     }
     let out = std.text.Builder.new()

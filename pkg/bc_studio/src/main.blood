@@ -100,7 +100,7 @@ priv fn export_and_exit(target: ExportTarget, mut s: StudioState, mut m: bc_runt
 
 priv fn browse(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) needs { std.sys.Fs, ui.desktop.Host } {
     let picked = ui.desktop.Host.open_files(ui.desktop.OpenFileOptions {
-        title: .Some("Open a Dreamcast binary"), prompt: .Some("Open"), allowed_extensions: ["elf", "bin", "gdi"]
+        title: .Some("Open a Dreamcast binary"), prompt: .Some("Open"), allowed_extensions: ["elf", "bin", "gdi", "chd"]
     }) catch { err => {
         s.notify(.Failure, "The file picker failed ($err). Type a path instead.")
         return

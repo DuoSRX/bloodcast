@@ -48,7 +48,7 @@ pub fn header(mut v: ui.View<Msg>, s: StudioState) {
         binary_badge(mut v, s)
         gap(mut v, "space")
         let field = v.style(field_style(mono(PT_CODE), PT_CODE, s.path.len() == 0u64))
-        v.field("path", "Path to .elf, .bin or .gdi", s.path, ui.FieldSpec { w: fixed(238.0f32), h: fixed(FIELD_H), style: field }, { move text => Msg.PathChanged(move text) })
+        v.field("path", "Path to .elf, .bin, .gdi or .chd", s.path, ui.FieldSpec { w: fixed(238.0f32), h: fixed(FIELD_H), style: field }, { move text => Msg.PathChanged(move text) })
         v.on_key(.Enter, ui.Mods {}, Msg.OpenPath)
         action_button(mut v, "open", "folder", "Open", 78.0f32, .Quiet, if s.path.len() == 0u64 { Msg.Browse } else { Msg.OpenPath })
         vertical_rule(mut v, "rule2", 30.0f32)

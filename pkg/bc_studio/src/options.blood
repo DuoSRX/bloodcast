@@ -2,7 +2,7 @@ namespace bc_studio
 
 pub const USAGE: str = "Usage: bc_studio [binary] [options]
 
-Opens an .elf, .bin or .gdi file, or the built-in demo guest when none is given.
+Opens an .elf, .bin, .gdi or .chd file, or the built-in demo guest when none is given.
 
   --binary <path>           guest binary, same as the positional argument
   --headless-render <png>   render one studio frame to a PNG and exit
