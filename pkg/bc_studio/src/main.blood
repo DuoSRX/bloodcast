@@ -31,6 +31,11 @@ fn start(o: Options, mut m: bc_runtime.DreamcastMachine) -> Option<StudioState>
         complain("Could not read the demo VMU")
         return .None
     } }
+    state.program.load_symbols()
+    if !state.program.symbols.is_empty() {
+        state.filter_functions()
+        state.select(state.selected, m)
+    }
     state.keymap = KeyMap.load()
     state.refresh_slots()
     if o.binary is .Some(path) {
@@ -40,6 +45,7 @@ fn start(o: Options, mut m: bc_runtime.DreamcastMachine) -> Option<StudioState>
             if o.out is .Some(_) || o.bench != 0u64 || o.export is .Some(_) { return .None }
         }
     }
+    for pc in o.breaks { let _ = state.debugger.points.insert(pc) }
     state.crt = o.crt
     state.aniso = o.aniso
     state.theater = o.theater
@@ -58,14 +64,15 @@ priv fn warm_up(o: Options, mut s: StudioState, mut m: bc_runtime.DreamcastMachi
     s.playing = true
     s.notice = .None
     for at in o.press_start {
-        if at >= o.frames || s.fault.is_some() { break }
+        if at >= o.frames || !s.playing || s.fault.is_some() { break }
         if at > s.frame { s.advance(mut m, at - s.frame) }
+        if !s.playing { break }
         update(mut s, mut m, Msg.PadDown(3u8))
         let end = std.num.min(at + 4u64, o.frames)
         if s.fault is .None && end > s.frame { s.advance(mut m, end - s.frame) }
         update(mut s, mut m, Msg.PadUp(3u8))
     }
-    if s.fault is .None && o.frames > s.frame { s.advance(mut m, o.frames - s.frame) }
+    if s.playing && s.fault is .None && o.frames > s.frame { s.advance(mut m, o.frames - s.frame) }
 }
 
 // Include the guest CPU, GD-ROM, mixer, extraction, uploads and GPU wait.
@@ -105,6 +112,7 @@ priv fn render_still(gpu: MetalRenderer, o: Options, out: str, mut s: StudioStat
         }
     }
     if o.pvr { update(mut s, mut m, Msg.SetDebug(true)) }
+    if o.memory { update(mut s, mut m, Msg.Hex(.Open)) }
     if o.controls { s.toggle_controls() }
     s.follow_window(if o.retina { 2.0f32 } else { 1.0f32 })
     let frame = render_with(mut s, o.width, o.height, o.retina, { mut state, mut w => state.sync_window(mut w, m, gpu) }) catch { err => {
@@ -230,6 +238,7 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
         warm_up(o, mut s, mut m)
         update(mut s, mut m, Msg.SetDebug(true))
     }
+    if o.memory { update(mut s, mut m, Msg.Hex(.Open)) }
     if o.controls { s.toggle_controls() }
     while runner.next(mut s,
         { state, mut shell =>
@@ -245,6 +254,10 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
         },
         { _id, state, mut v => studio_view(mut v, state) },
         { mut state, move msg, mut cmds =>
+            let editing = msg is .Rename | .CommitName
+            let executing = (msg is .Tick && state.playing) || msg is .StepFrame
+            if editing || msg is .Hex(.Pick(_)) { initial_focus = false }
+            focus_editor(msg, mut cmds)
             if (initial_focus && msg is .Tick) || returns_to_pad(msg) {
                 cmds.focus(ui.key("root"))
                 initial_focus = false
@@ -269,6 +282,9 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
                     }
                     update(mut state, mut m, move other)
                 }
+            }
+            if (editing && state.renaming.is_none()) || (executing && !state.playing && state.debugger.hit.is_some() && !state.controls.open) {
+                cmds.focus(ui.key("root"))
             }
             if was_rewinding != state.rewind.held() { pace = Pace {} }
             player.follow(state)

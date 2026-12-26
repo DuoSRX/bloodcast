@@ -1,0 +1,142 @@
+namespace bc_studio
+
+priv const BYTE_H: f32 = 21.0f32
+priv const JUMP_H: f32 = 43.0f32
+priv const PATCH_H: f32 = 49.0f32
+priv const EDITS_H: f32 = 43.0f32
+
+fn Layout.hex_rows(at: Layout) -> u64 {
+    // Two borders and the rules above and below the dump.
+    let area = at.main_h - CODE_HEAD_H - JUMP_H - COLUMN_HEAD_H - PATCH_H - EDITS_H - 4.0f32
+    std.f32.clamp(std.f32.floor(area / BYTE_H), 1.0f32, 192.0f32).to_u64()
+}
+
+priv fn hex_scroll(mut v: ui.View<Msg>) {
+    v.on_input({ move event =>
+        match event.kind {
+            .Wheel { dy, .. } => {
+                let rows = std.f32.ceil(std.f32.abs(dy) / BYTE_H).to_i64()
+                ui.Reply.Send(Msg.Hex(.Scroll(if dy < 0.0f32 { -rows } else { rows })))
+            }
+            _ => studio_input(event.kind, event.mods)
+        }
+    })
+}
+
+priv fn hex_toolbar(mut v: ui.View<Msg>, s: StudioState) {
+    let h: view HexEditor = s.memory
+    let inset = ui.Insets.xy(11.0f32, 0.0f32)
+    v.row("head", ui.Box { h: fixed(CODE_HEAD_H), pad: inset, align: .Center, gap: 10.0f32 }) { mut v =>
+        mode_switch(mut v, s)
+        write(mut v, "title", "Main RAM", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
+        write(mut v, "size", "16 MiB", MUTED, sans(PT_SMALL))
+        gap(mut v, "fill")
+        write(mut v, "live", "Changed", AMBER, sans(PT_SMALL))
+        write(mut v, "patched", "Patched", 0xFF_879Au32, sans(PT_SMALL))
+    }
+    v.row("jump", ui.Box { h: fixed(JUMP_H), pad: inset, align: .Center, gap: 6.0f32 }) { mut v =>
+        write(mut v, "label", "Addr", MUTED, sans(PT_SMALL))
+        let field = v.style(field_style(mono(PT_BODY), PT_BODY, h.addr.is_empty()))
+        v.field("addr", "8C010000", h.addr, ui.FieldSpec { style: field, w: fixed(106.0f32), h: fixed(FIELD_H) }, { move text => Msg.Hex(.Address(move text)) })
+        v.on_key(.Enter, ui.Mods {}, Msg.Hex(.Go))
+        v.on_key(.Escape, ui.Mods {}, Msg.FocusPad)
+        small_button(mut v, "go", "Go", 38.0f32, Msg.Hex(.Go), .Tinted)
+        vertical_rule(mut v, "rule", 16.0f32)
+        small_button(mut v, "pc", "PC", 36.0f32, Msg.Hex(.Jump(s.cpu.pc)))
+        small_button(mut v, "sp", "SP", 36.0f32, Msg.Hex(.Jump(s.cpu.r[15])))
+        small_button(mut v, "pr", "PR", 36.0f32, Msg.Hex(.Jump(s.cpu.pr)))
+        small_button(mut v, "start", "0x8C010000", 88.0f32, Msg.Hex(.Jump(0x8C01_0000u32)))
+        gap(mut v, "space")
+        let page = h.bytes.len().to_i64() / 16i64
+        small_button(mut v, "prev", "↑", 30.0f32, Msg.Hex(.Scroll(-page)))
+        small_button(mut v, "next", "↓", 30.0f32, Msg.Hex(.Scroll(page)))
+    }
+}
+
+priv fn hex_row(mut v: ui.View<Msg>, h: HexEditor, row: u64, cell: f32, patched: std.Set<u32>) {
+    let header = row == 0u64
+    let start = if header { 0u64 } else { (row - 1u64) * 16u64 }
+    let base = h.top + start.to_u32()
+    let bg = if header { WELL } else if row % 2u64 == 0u64 { 0x14_141Cu32 } else { PANEL }
+    let style = v.style(ui.Style { bg: .Some(ink(bg)) })
+    v.row_ix(row, ui.Box { style, h: fixed(if header { COLUMN_HEAD_H } else { BYTE_H }), align: .Center, pad: ui.Insets { left: 12.0f32 } }) { mut v =>
+        let addr = if header { "Address" } else { hex(ram_address(base)) }
+        v.text_box("address", addr, fixed(70.0f32), .Hug, v.style(text_style(if header { MUTED } else { STEEL_LIGHT }, mono(PT_CODE))))
+        let ascii = std.text.Builder.new()
+        for i in 0u64..16u64 {
+            if i == 8u64 { v.spacer("mid", fixed(7.0f32), fixed(1.0f32)) }
+            let pc = base + i.to_u32()
+            let b = if header { i.to_u8() } else { h.bytes[start + i] }
+            let selected = !header && pc == h.selected
+            let marked = !header && patched.contains(pc)
+            let color = if header { MUTED } else if marked { 0xFF_879Au32 } else if selected { TEXT }
+                else if h.changed[start + i] { AMBER } else if b == 0u8 { FAINT } else { TEXT }
+            let key = v.style(ui.Style {
+                bg: .Some(ink(if marked { 0x40_101Bu32 } else if selected { CRIMSON } else { bg })),
+                border: .Some(ink(RUBY)), border_w: if selected && marked { 1.0f32 } else { 0.0f32 },
+                hover_bg: .Some(ink(ARTERIAL)), color: .Some(ink(color)), radius: 3.0f32,
+                font: ui.Font.aligned(PT_CODE, ui.FACE_MONO, .Center), pad: control_pad(BYTE_H, PT_CODE)
+            })
+            let byte = hex(b.to_u32(), 2u64)
+            if header { v.text_box(byte, byte, fixed(cell), fixed(BYTE_H), key) }
+            else {
+                v.button_box("$i", byte, fixed(cell), fixed(BYTE_H), key, Msg.Hex(.Pick(pc)))
+                hex_scroll(mut v)
+                ascii.push_byte(if b >= 32u8 && b < 127u8 { b } else { '.' })
+            }
+        }
+        v.spacer("sep", fixed(11.0f32), fixed(1.0f32))
+        write(mut v, "ascii", if header { "ASCII" } else { ascii.finish() }, MUTED, mono(PT_CODE))
+    }
+}
+
+priv fn patch_bar(mut v: ui.View<Msg>, h: HexEditor) {
+    let inset = ui.Insets.xy(11.0f32, 0.0f32)
+    v.row("patch", ui.Box { h: fixed(PATCH_H), align: .Center, gap: 7.0f32, pad: inset }) { mut v =>
+        let pc = if parse_hex(h.addr.trim()) is .Some(addr) { hex(ram_address(addr)) } else { "--------" }
+        write(mut v, "target", pc, STEEL_LIGHT, mono(PT_BODY))
+        v.row("width", ui.Box { w: fixed(142.0f32), h: .Hug }) { mut v =>
+            segmented(mut v, "track", { mut v =>
+                for w in [1u32, 2u32, 4u32] { segment(mut v, "u${w * 8u32}", h.width == w, Msg.Hex(.Width(w))) }
+            })
+        }
+        gap(mut v, "space")
+        write(mut v, "label", "Value", MUTED, sans(PT_SMALL))
+        let field = v.style(field_style(mono(PT_BODY), PT_BODY, h.value.is_empty()))
+        v.field("value", "Hex", h.value, ui.FieldSpec { style: field, w: fixed(103.0f32), h: fixed(FIELD_H) }, { move text => Msg.Hex(.Value(move text)) })
+        v.on_key(.Enter, ui.Mods {}, Msg.Hex(.Patch))
+        v.on_key(.Escape, ui.Mods {}, Msg.FocusPad)
+        small_button(mut v, "apply", "Patch", 66.0f32, Msg.Hex(.Patch), .Primary)
+    }
+    v.row("edits", ui.Box { h: fixed(EDITS_H), align: .Center, gap: 6.0f32, pad: ui.Insets { left: 12.0f32, right: 11.0f32, bottom: 8.0f32 } }) { mut v =>
+        write(mut v, "count", plural(h.patches.len(), "patch", "patches"), TEXT, sans(PT_BODY, ui.FACE_MEDIUM))
+        if !h.patches.is_empty() {
+            let p = h.patches[h.patches.len() - 1u64]
+            let digits = p.width.to_u64() * 2u64
+            write(mut v, "last", "${hex(p.original, digits)} → ${hex(p.value, digits)}", STEEL_LIGHT, mono(PT_CODE))
+        }
+        gap(mut v, "space")
+        small_button(mut v, "undo", "Undo", 52.0f32, Msg.Hex(.Undo))
+        small_button(mut v, "revert", "Revert All", 72.0f32, Msg.Hex(.Revert))
+        vertical_rule(mut v, "divider", 16.0f32)
+        small_button(mut v, "save", "Save", 52.0f32, Msg.Hex(.Save))
+        small_button(mut v, "load", "Load", 52.0f32, Msg.Hex(.Load))
+    }
+}
+
+fn hex_inspector(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
+    let h: view HexEditor = s.memory
+    let cell = (at.code_w - 224.0f32) / 16.0f32
+    let patched = std.Set.new<u32>()
+    for p in h.patches {
+        for i in 0u32..p.width { let _ = patched.insert(p.offset + i) }
+    }
+    hex_toolbar(mut v, s)
+    horizontal_rule(mut v, "top")
+    v.col("dump", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        for row in 0u64..=h.bytes.len() / 16u64 { hex_row(mut v, h, row, cell, patched) }
+    }
+    hex_scroll(mut v)
+    horizontal_rule(mut v, "bottom")
+    patch_bar(mut v, h)
+}

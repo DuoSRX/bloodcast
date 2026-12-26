@@ -43,6 +43,14 @@ pub enum Msg {
     SetAniso(u32)
     ToggleFullscreen
     ToggleMute
+    Rename
+    EditName(str)
+    CommitName
+    CancelName
+    Navigate(bool)
+    Breakpoint(u32)
+    ClearBreakpoints
+    Hex(HexAction)
     Select(u64)
     GoTo(u32)
     SelectBy(i64)
@@ -80,7 +88,8 @@ pub enum Msg {
 // Messages after which the keyboard belongs to the guest again. Their sender
 // is a finished text field or a node that this message removes.
 fn returns_to_pad(msg: Msg) -> bool {
-    msg is .ToggleDebug | .SetDebug(_) | .ToggleControls | .EscapeControls | .FocusPad | .ToggleTheater | .OpenPath | .Browse | .GoTo(_) | .Select(_)
+    msg is .CancelName | .Navigate(_) | .Hex(.Open) | .Hex(.Toggle) | .ToggleDebug | .SetDebug(_)
+        | .ToggleControls | .EscapeControls | .FocusPad | .ToggleTheater | .OpenPath | .Browse | .GoTo(_) | .Select(_) | .SelectBy(_)
 }
 
 pub struct CpuSnapshot {
@@ -118,6 +127,10 @@ pub struct FunctionList {
 
 pub struct StudioState {
     pub program: Program
+    nav: Navigation = Navigation {}
+    renaming: Option<str> = .None
+    memory: HexEditor = HexEditor {}
+    debugger: Debugger = Debugger {}
     debug: PvrDebug = PvrDebug {}
     pub listing: Listing = Listing {}
     pub selected: u64 = 0u64
@@ -206,7 +219,9 @@ pub fn StudioState.demo(mut m: bc_runtime.DreamcastMachine, width: f32 = 1440.0f
 
 pub fn Program.index_of(program: Program, name: str) -> Option<u64> {
     for i in 0u64..program.graph.functions.len() {
-        if program.graph.functions[i].name == name { return .Some(i) }
+        let func: view bc_core.FunctionIr = program.graph.functions[i]
+        if func.name == name { return .Some(i) }
+        if program.symbols.lookup(func.entry_pc) is .Some(custom) && custom == name { return .Some(i) }
     }
     .None
 }
@@ -217,7 +232,13 @@ fn StudioState.start_at_entry(mut s: StudioState, m: bc_runtime.DreamcastMachine
 
 pub fn StudioState.select(mut s: StudioState, index: u64, m: bc_runtime.DreamcastMachine) {
     if index >= s.program.graph.functions.len() { return }
+    if !s.filter.is_empty() && !s.functions.visible.contains(index) {
+        s.filter = ""
+        s.filter_functions()
+    }
+    s.renaming = .None
     s.selected = index
+    s.debugger.focus = s.program.graph.functions[index].entry_pc
     s.listing = build_listing(s.program, index, m.ram)
     s.code_scroll = 0.0f32
     s.measure_code()
@@ -237,7 +258,7 @@ fn StudioState.filter_functions(mut s: StudioState) {
     list.tops.push(LIST_PAD)
     for i in 0u64..s.program.graph.functions.len() {
         let func: view bc_core.FunctionIr = s.program.graph.functions[i]
-        if std.text.ascii_lower_str(func.name).contains(wanted) || std.text.ascii_lower_str(address(func.entry_pc)).contains(wanted) {
+        if std.text.ascii_lower_str(s.program.display_name(func)).contains(wanted) || std.text.ascii_lower_str(address(func.entry_pc)).contains(wanted) {
             list.visible.push(i)
             list.tops.push(FUNCTION_ROW_H)
         }
@@ -308,6 +329,7 @@ fn StudioState.metal_display(s: StudioState) -> MetalDisplay {
 
 fn StudioState.telemetry(mut s: StudioState, m: bc_runtime.DreamcastMachine) {
     // Neither the LCD nor the game's projection depends on a PVR present.
+    if s.memory.active { s.memory.capture(m.ram, Layout.of(s.width, s.height).hex_rows()) }
     s.refresh_lcd(m)
     s.widescreen_patch_active = m.widescreen_patch_active()
     s.bios_calls = m.bios_calls
@@ -318,7 +340,7 @@ fn StudioState.telemetry(mut s: StudioState, m: bc_runtime.DreamcastMachine) {
     s.console = m.scif_output().lines()
 }
 
-// A tick always finishes its guest frames. Sample the pad once per batch
+// Sample the pad once per batch, stop early on an execution breakpoint
 // and rasterize only the last presentation before returning to the UI.
 fn StudioState.tick_guest(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, count: u64,
     yield_at: u64 = 0xFFFF_FFFF_FFFF_FFFFu64)
@@ -349,14 +371,25 @@ priv fn StudioState.run_frames(mut s: StudioState, mut m: bc_runtime.DreamcastMa
     m.set_pad(0u8, pad)
     let budget = 199999999u64 / m.frame_hz() + 1u64
     let disc = s.program.image.format is .GdiDisc
+    // The normal path keeps the runtime's batched fast interpreter. Only
+    // an armed breakpoint or a partially completed frame needs the debugger.
+    let watching = !s.debugger.points.is_empty() || s.debugger.remaining != 0u64
     let presented = false
     for i in 0u64..count {
         if i > 0u64 && std.perf.now_ns() >= yield_at { break }
-        let exit = m.step_disc_frame(budget, disc) catch {
+        let exit = try {
+            if !watching { m.step_disc_frame(budget, disc)? }
+            else { s.debugger.run(mut m, budget, disc)? }
+        } catch {
             trap => {
                 s.stop_with(trap_text(trap))
                 break
             }
+        }
+        if watching && s.debugger.hit is .Some(pc) {
+            s.break_at(m, pc)
+            let _ = s.flush_vmu(mut m)
+            return presented || m.presented
         }
         match exit {
             .Halt => s.stop_with("Guest halted at ${address(m.cpu.pc)}")
@@ -368,6 +401,12 @@ priv fn StudioState.run_frames(mut s: StudioState, mut m: bc_runtime.DreamcastMa
                 if audible { s.sound.samples.append_copy(sound.samples) }
                 if !s.flush_vmu(mut m) { return presented }
                 if live { s.rewind.capture(m, s.frame) }
+                // The very last instruction can have landed on a watched
+                // address at the same time as a presentation or VBlank.
+                if watching && s.debugger.points.contains(m.cpu.pc) {
+                    s.break_at(m, m.cpu.pc)
+                    return presented
+                }
                 continue
             }
         }
@@ -405,6 +444,7 @@ fn StudioState.set_enhancements(mut s: StudioState, mut m: bc_runtime.DreamcastM
 fn StudioState.reboot(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) needs { std.sys.Fs } {
     if !s.flush_vmu(mut m) { return }
     s.rewind = RewindRing {}
+    s.reset_edits()
     s.frame = 0u64
     s.measured_fps = 0u64
     s.fault = .None
@@ -455,6 +495,11 @@ pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, 
     s.traced = []
     s.boot_traced = false
     s.program = move program
+    s.program.load_symbols()
+    s.nav = Navigation {}
+    s.debugger = Debugger {}
+    s.memory = HexEditor {}
+    s.renaming = .None
     s.refresh_slots()
     s.rewind = RewindRing {}
     s.frame = 0u64
@@ -512,6 +557,8 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
         .ToggleTheater => {
             // The inspector stays behind, and so would its partial frame.
             s.set_debug(m, false)
+            s.memory.active = false
+            s.renaming = .None
             s.theater = !s.theater
             s.hover = .None
         }
@@ -531,7 +578,12 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
             s.cut_sound()
             if s.fault is .None { s.advance(mut m, 1u64) }
         }
-        .QuickSave => s.quick_save(mut m)
+        .QuickSave => {
+            // BCSS stores interpreter boundaries, never a slot preview.
+            s.debugger.swap_preview(mut m.cpu)
+            s.quick_save(mut m)
+            s.debugger.swap_preview(mut m.cpu)
+        }
         .QuickLoad => s.quick_load(mut m)
         .ToggleFullscreen => {} // The window shell owns AppKit.
         .SetCrt(on) => if s.crt != on {
@@ -551,24 +603,36 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
             if s.fault is .None && !m.vmu_dirty() { s.notify(.Info, "Guest reset") }
         }
         .ToggleMute => s.muted = !s.muted
-        .Select(index) => s.select(index, m)
-        .GoTo(addr) => if s.program.function_at(addr) is .Some(index) { s.select(index, m) }
+        .Rename => s.begin_rename(m)
+        .EditName(text) => if s.selected < s.program.graph.functions.len() { s.renaming = .Some(move text) }
+        .CommitName => s.commit_rename(m)
+        .CancelName => s.renaming = .None
+        .Navigate(forward) => s.navigate(forward, m)
+        .Breakpoint(pc) => s.debugger.toggle(pc)
+        .ClearBreakpoints => s.debugger.clear()
+        .Hex(action) => s.hex_action(mut m, move action)
+        .Select(index) => s.jump(index, m)
+        .GoTo(addr) => if s.program.function_at(addr) is .Some(index) { s.jump(index, m) } else { s.notify(.Info, "No recovered function at ${address(addr)}") }
         .SelectBy(by) => {
             let count = s.program.graph.functions.len()
-            if count > 0u64 { s.select(neighbor(s.selected, by, count), m) }
+            if count > 0u64 { s.jump(neighbor(s.selected, by, count), m) }
         }
         .SetWidescreen(on) => s.set_enhancements(mut m, bc_core.Enhancements { widescreen_16_9: on, ..s.enhancements })
         .SetScale(scale) => s.set_enhancements(mut m, bc_core.Enhancements { res_scale: scale, ..s.enhancements })
         .SetFps(fps) => s.set_enhancements(mut m, bc_core.Enhancements { fps_cap: fps, ..s.enhancements })
         .SetWireframe(on) => s.set_enhancements(mut m, bc_core.Enhancements { wireframe: on, ..s.enhancements })
-        .ToggleDebug => s.set_debug(m, !s.debug.active)
-        .SetDebug(active) => s.set_debug(m, active)
+        .ToggleDebug => s.switch_debug(m, !s.debug.active)
+        .SetDebug(active) => s.switch_debug(m, active)
         .Scrub(limit) => s.scrub(m, limit)
         .StepDraw(by) => s.step_draw(m, by)
         .SelectTexture(i) => s.debug.select_texture(i, Layout.of(s.width, s.height).debug_sizes().textures)
         .ScrollDraws(top) => s.debug.draw_scroll = top
         .ScrollTextures(top) => s.debug.texture_scroll = top
-        .Relift => s.relift(m)
+        .Relift => {
+            s.debugger.swap_preview(mut m.cpu)
+            s.relift(m)
+            s.debugger.swap_preview(mut m.cpu)
+        }
         .ToggleGuards => {
             s.show_guards = !s.show_guards
             s.measure_code()
@@ -600,6 +664,7 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
             let previous = Layout.of(s.width, s.height).code_metrics().source_cols
             s.width = width
             s.height = height
+            if s.memory.active { s.memory.capture(m.ram, Layout.of(width, height).hex_rows()) }
             if Layout.of(width, height).code_metrics().source_cols != previous { s.measure_code() }
         }
     }
@@ -676,7 +741,9 @@ fn StudioState.relift(mut s: StudioState, m: bc_runtime.DreamcastMachine) needs 
     let pc = if s.selected < s.program.graph.functions.len() { s.program.graph.functions[s.selected].entry_pc } else { m.cpu.pc }
     s.traced = move seeds
     s.boot_traced = s.boot_traced || traced_boot
-    s.program = Program.index(s.program.image.clone(), move graph)
+    let program = Program.index(s.program.image.clone(), move graph)
+    std.mem.swap(mut program.symbols, mut s.program.symbols)
+    s.program = move program
     s.hover = .None
     s.filter_functions()
     let index = s.program.function_at(m.cpu.pc) ?? s.program.function_at(pc) ?? 0u64

@@ -16,9 +16,11 @@ pub struct Program {
     pub graph: bc_core.ProgramGraph
     /// Function and symbol names by address.
     pub names: std.Map<u32, str>
+    symbols: std.Map<u32, str> = std.Map.new<u32, str>()
     pub strip: Strip
     /// Every byte the image maps, including BSS.
     pub mapped_bytes: u64
+    entries: std.Map<u32, u64>
     blocks: Vec<BlockSpan>
 }
 
@@ -37,9 +39,11 @@ fn Program.index(move image: bc_core.BinaryImage, move graph: bc_core.ProgramGra
     for sym in image.symbols {
         if sym.name.len() > 0u64 { names.insert(sym.addr, sym.name.clone()) }
     }
+    let entries = std.Map.new<u32, u64>()
     let blocks: Vec<BlockSpan> = []
     for i in 0u64..graph.functions.len() {
         let func: view bc_core.FunctionIr = graph.functions[i]
+        entries.insert(func.entry_pc, i)
         names.insert(func.entry_pc, func.name.clone())
         for block in func.blocks { blocks.push(BlockSpan { start: block.start_pc, end: block.end_pc, func: i }) }
     }
@@ -47,11 +51,13 @@ fn Program.index(move image: bc_core.BinaryImage, move graph: bc_core.ProgramGra
     let mapped_bytes = 0u64
     for seg in image.segments { mapped_bytes = mapped_bytes + std.num.max(seg.mem_size.to_u64(), seg.data.len()) }
     let strip = layout_strip(graph.coverage.spans, STRIP_UNITS)
-    Program { image: move image, graph: move graph, names: move names, strip: move strip, mapped_bytes, blocks: move blocks }
+    Program { image: move image, graph: move graph, names: move names, strip: move strip, mapped_bytes, entries: move entries, blocks: move blocks }
 }
 
 /// Index of the function whose recovered blocks contain `addr`.
 pub fn Program.function_at(program: Program, addr: u32) -> Option<u64> {
+    // Exact entry PCs win even when functions share recovered blocks.
+    if program.entries.lookup(addr) is .Some(i) { return .Some(i) }
     let low = 0u64
     let high = program.blocks.len()
     while low < high {

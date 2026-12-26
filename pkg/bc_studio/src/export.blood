@@ -290,6 +290,8 @@ pub fn export_project(program: Program, ram: bc_core.GuestRam, target: ExportTar
     w.put("build.sh", fill_template(if native { NATIVE_BUILD } else { WASM_BUILD }, ns, title, disc))?
     w.put("src/main.blood", fill_template(if native { NATIVE_MAIN } else { WASM_MAIN }, ns, title, disc))?
     w.put("src/guest.blood", guest)?
+    w.put("symbols.txt", symbol_text(program.symbols))?
+    if !program.symbols.is_empty() { source = annotate_symbols(source, program.symbols) }
     w.lifted(source, ns)?
     w.put(if native { "guest.bin" } else { "web/guest.bin" }, packed)?
     if native {
@@ -298,4 +300,26 @@ pub fn export_project(program: Program, ram: bc_core.GuestRam, target: ExportTar
     } else { w.put("web/index.html", fill_template(WEB_PAGE, ns, title))? }
     for name in TOOLKIT { vendor(mut w, std.path.join(toolkit, name), "vendor/$name")? }
     ExportResult { dir: w.root.clone(), files: w.files }
+}
+
+// Both emitters use the same entry point spelling. Keep the identifiers,
+// dispatch calls and any immediately preceding overflow annotation intact.
+fn annotate_symbols(source: str, symbols: std.Map<u32, str>) -> str {
+    let out = std.text.Builder.new()
+    let prefix = "pub fn fn_"
+    let annotation = "@overflow(wrap)\n"
+    let start = 0u64
+    let search = 0u64
+    while std.text.find_sub_in(source, search, source.len(), prefix) is .Some(pos) {
+        search = pos + prefix.len()
+        if search + 8u64 >= source.len() || source.byte(search + 8u64) != '(' { continue }
+        let .Some(pc) = parse_hex(source[search..search + 8u64]) else { continue }
+        let .Some(name) = symbols.lookup(pc) else { continue }
+        let at = if source[..pos].ends_with(annotation) { pos - annotation.len() } else { pos }
+        out.push_str(source[start..at])
+        out.push_line("// symbol: $name")
+        start = at
+    }
+    out.push_str(source[start..])
+    out.finish()
 }

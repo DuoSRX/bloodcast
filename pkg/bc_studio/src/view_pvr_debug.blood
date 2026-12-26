@@ -17,11 +17,14 @@ fn Layout.debug_sizes(at: Layout) -> DebugSizes {
     DebugSizes { draw: available - textures, textures }
 }
 
-fn mode_switch(mut v: ui.View<Msg>, active: bool) {
-    v.row("switcher", ui.Box { w: fixed(126.0f32), h: .Hug }) { mut v =>
+fn mode_switch(mut v: ui.View<Msg>, s: StudioState) {
+    let active = s.debug.active
+    let memory = s.memory.active
+    v.row("switcher", ui.Box { w: fixed(161.0f32), h: .Hug }) { mut v =>
         segmented(mut v, "view", { mut v =>
-            segment(mut v, "Code", !active, Msg.SetDebug(false))
+            segment(mut v, "Code", !active && !memory, Msg.SetDebug(false))
             segment(mut v, "PVR2", active, Msg.SetDebug(true))
+            segment(mut v, "Hex", memory, Msg.Hex(.Open))
         })
     }
 }
@@ -42,7 +45,7 @@ priv fn frame_stats(mut v: ui.View<Msg>, s: StudioState) {
     let d: view PvrDebug = s.debug
     let inset = ui.Insets.xy(12.0f32, 0.0f32)
     v.row("head", ui.Box { h: fixed(CODE_HEAD_H), pad: inset, align: .Center, gap: 10.0f32 }) { mut v =>
-        mode_switch(mut v, true)
+        mode_switch(mut v, s)
         write(mut v, "frame", "Frame ${grouped(s.frame)}", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
         write(mut v, "tris", plural(d.triangles, "triangle", "triangles"), MUTED, sans(PT_BODY))
         gap(mut v, "space")

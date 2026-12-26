@@ -12,6 +12,8 @@ Opens an .elf, .bin, .gdi or .chd file, or the built-in demo guest when none is 
   --bench-metal <count>     time this many guest frames and Metal renders after warm-up
   --frames <count>          guest frames to run before rendering, default 60
   --press-start <frame>     press Start for four frames, repeatable in headless mode
+  --hex                     inspect live guest RAM
+  --break <pc>              break at this hexadecimal SH-4 PC (repeatable)
   --pvr                     pause and inspect the PVR2 frame
   --relift                  trace and recover from live RAM before headless rendering
   --function <name>         function to open in the split view
@@ -43,6 +45,8 @@ pub struct Options {
     pub function: Option<str> = .None
     pub controls: bool = false
     pub theater: bool = false
+    pub memory: bool = false
+    pub breaks: Vec<u32> = []
     pub pvr: bool = false
     pub relift: bool = false
     pub full: bool = false
@@ -97,6 +101,7 @@ pub fn parse_options(args: Vec<str>) -> Options fails { UsageError } {
             "--help" | "-h" => o.help = true
             "--controls" => o.controls = true
             "--theater" => o.theater = true
+            "--hex" => o.memory = true
             "--pvr" => o.pvr = true
             "--relift" => o.relift = true
             "--full" => o.full = true
@@ -124,13 +129,18 @@ pub fn parse_options(args: Vec<str>) -> Options fails { UsageError } {
 priv fn takes_value(flag: str) -> bool {
     match flag {
         "--binary" | "--headless-render" | "--width" | "--height" | "--dpr" | "--frames" | "--function" | "--scale" | "--fps"
-            | "--bench-metal" | "--export" | "--export-dir" | "--press-start" | "--aniso" => true
+            | "--break" | "--bench-metal" | "--export" | "--export-dir" | "--press-start" | "--aniso" => true
         _ => false
     }
 }
 
 priv fn Options.set(mut o: Options, flag: str, value: str) fails { UsageError } {
     match flag {
+        "--break" => {
+            let .Some(pc) = parse_hex(value) else { fail .BadValue { flag: flag.clone(), value: value.clone() } }
+            if pc & 1u32 != 0u32 { fail .BadValue { flag: flag.clone(), value: value.clone() } }
+            o.breaks.push(pc)
+        }
         "--binary" => o.binary = .Some(value.clone())
         "--headless-render" => o.out = .Some(value.clone())
         "--width" => o.width = number(flag, value, 1240u32, 4096u32)?.to_f32()
