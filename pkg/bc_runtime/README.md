@@ -133,6 +133,32 @@ the illegal-address bit in `SB_ISTERR`. A chain without an end marker fails with
 `GuestTrap.HostFault`. Channel 2 DMA from outside main RAM moves no data.
 The machine runner also vectors enabled Holly and TMU interrupts into the CPU.
 
+## Inspecting PVR2 frames
+
+`m.extract_gpu_scene()` returns draw calls in ISP order. To inspect the first
+`n` calls, use `m.extract_gpu_scene_limited(n)` or render the same prefix on
+the CPU with `m.render_calls_into(n, mut pixels)`. Consecutive triangles with
+the same material form one call. Zero calls show the background. Direct
+framebuffer scanout has no calls and always returns the complete picture.
+
+`GpuScene.translucent_autosort` records the sort mode at STARTRENDER.
+Hosts can sort translucent fragments per pixel when it is true. When false,
+preserve the submitted order. The first region selects the mode for type 2
+region arrays. Other arrays use ISP_FEED_CFG bit 0.
+
+`GpuTexture.rgba` holds the top level. `mip_levels` holds tightly packed
+RGBA8 buffers from half size through 1×1. All levels count toward the
+128 MiB texture budget and the content ID. Multiply the screen-space texel
+footprint by `GpuDrawCall.mip_d_adjust / 4.0` before selecting a level.
+
+When `is_bump` is true, the texture contains bytes `(S, R, 0, 255)`.
+For normalized samples, elevation is `red * π/2` and azimuth is
+`green * (255/256) * 2π`. The third vertex supplies K1, K2, K3 and Q
+in the offset ARGB channels for the whole triangle. Use white RGB and
+the computed intensity as texture alpha. See the [Dreamcast System
+Architecture manual](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=118)
+for the bump equations and [mip offsets](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=148).
+
 ## WebGPU
 
 `PVR2_WGSL_SOURCE` exposes `vs_main` and `fs_main`. `pvr_pipeline(translucent)`
@@ -153,12 +179,14 @@ host framebuffer. It supports single-volume shadows and two accumulation
 buffers for translucent blending. The first region selects submission order
 or back-to-front sorting for the frame. Sorting by the farthest vertex is
 exact for flat layers and approximate for intersecting surfaces.
-Textures may be twiddled, linear, VQ, paletted or mipmapped, and
-always sample the top mip level. The YUV converter writes planar 4:2:0 input
+Twiddled, VQ and paletted textures support complete mip chains. The CPU
+selects one level using perspective-correct UV derivatives, then uses
+point or bilinear filtering within it. Linear textures use level zero.
+The YUV converter writes planar 4:2:0 input
 to linear UYVY textures. Linear textures support programmable row stride.
 
-The runtime does not implement bump maps, render-to-texture,
-dual-volume shading or order-independent transparency.
+Render-to-texture, dual-volume shading and per-pixel order-independent
+transparency are outside the CPU renderer's scope.
 
 ## AICA audio
 

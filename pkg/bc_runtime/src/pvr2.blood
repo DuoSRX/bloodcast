@@ -44,7 +44,7 @@ struct Vertex {
     offset: Color = Color {}
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 struct Material {
     pcw: u32 = 0u32
     isp: u32 = 0u32
@@ -59,6 +59,38 @@ struct Triangle {
     b: Vertex
     c: Vertex
     mat: Material
+}
+
+// Both renderers count consecutive equal materials as one draw call.
+// Count even culled triangles and disabled modifier lists so a debugger
+// prefix has exactly the same boundaries as the exported vertex ranges.
+const ISP_ORDER: [u32; 5] = [0u32, 4u32, 1u32, 2u32, 3u32]
+const ALL_CALLS: u32 = 0xFFFF_FFFFu32
+
+@derive(Copy)
+struct DrawList {
+    list: u32
+    pos: u64 = 0u64
+    previous: Option<u64> = .None
+}
+
+fn DrawList.next(mut draws: DrawList, p: PvrState, mut remaining: u32) -> Option<(u64, bool)> {
+    let translucent = draws.list == 2u32
+    let end = if translucent { p.translucent.len() } else { p.scene.len() }
+    while draws.pos < end {
+        let pos = draws.pos
+        draws.pos = pos + 1u64
+        if !translucent && p.scene[pos].mat.list != draws.list { continue }
+        let i = if translucent { p.translucent[pos] & 0xFFFF_FFFFu64 } else { pos }
+        if draws.previous is .Some(prev) {
+            if p.scene[prev].mat == p.scene[i].mat { return .Some((i, false)) }
+        }
+        if remaining == 0u32 { break }
+        remaining = remaining - 1u32
+        draws.previous = .Some(i)
+        return .Some((i, true))
+    }
+    .None
 }
 
 struct TileAccelerator {
@@ -82,6 +114,7 @@ pub struct PvrState {
     ta: TileAccelerator = TileAccelerator {}
     scene: Vec<Triangle> = []
     translucent: Vec<u64> = []
+    translucent_autosort: bool = true
     accumulation: bool = false
     rendered: bool = false
 }
@@ -105,15 +138,22 @@ fn PvrState.changed(mut p: PvrState) { p.revision = p.revision.wrapping_add(1u64
 fn PvrState.set(mut p: PvrState, offset: u32, val: u32) { p.regs[((offset & 8191u32) >> 2u32).to_u64()] = val }
 fn PvrState.reg(p: PvrState, offset: u32) -> u32 { p.regs[((offset & 8191u32) >> 2u32).to_u64()] }
 
+// Type 2 region arrays override ISP_FEED_CFG with the first region's
+// presort bit. Latch this alongside the prepared order at STARTRENDER.
+fn PvrState.autosort_enabled(p: PvrState) -> bool {
+    if (p.reg(PVR_FPU_PARAM_CFG) & 0x0020_0000u32) != 0u32 {
+        let base = (p.reg(PVR_REGION_BASE) & 0x7F_FFFCu32).to_u64()
+        return (std.bytes.load_u32_le(p.vram, base) & 0x2000_0000u32) == 0u32
+    }
+    (p.reg(PVR_ISP_FEED_CFG) & 1u32) == 0u32
+}
+
 // Sort once per scene, before handing immutable triangles to the workers.
 // The software renderer uses the first region's mode and the farthest
 // vertex as a depth key. This is exact for flat layers, approximate for
 // intersecting surfaces. The low word preserves submission order at ties.
 priv fn PvrState.prepare_translucent(mut p: PvrState) {
-    let presort = if (p.reg(PVR_FPU_PARAM_CFG) & 0x0020_0000u32) != 0u32 {
-        let base = (p.reg(PVR_REGION_BASE) & 0x7F_FFFCu32).to_u64()
-        (std.bytes.load_u32_le(p.vram, base) & 0x2000_0000u32) != 0u32
-    } else { (p.reg(PVR_ISP_FEED_CFG) & 1u32) != 0u32 }
+    p.translucent_autosort = p.autosort_enabled()
     p.translucent.clear()
     p.accumulation = false
     for i in 0u64..p.scene.len() {
@@ -123,7 +163,7 @@ priv fn PvrState.prepare_translucent(mut p: PvrState) {
         let z = std.f32.max(0.0f32, std.f32.min(t.a.z, std.f32.min(t.b.z, t.c.z)))
         p.translucent.push((std.f32.to_bits(z).to_u64() << 32u64) | i)
     }
-    if !presort { p.translucent.sort_u64() }
+    if p.translucent_autosort { p.translucent.sort_u64() }
 }
 
 fn RuntimeState.pvr_write(mut s: RuntimeState, offset: u32, val: u32) {

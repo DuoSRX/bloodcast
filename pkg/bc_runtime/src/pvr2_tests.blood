@@ -267,3 +267,281 @@ test "punch-through texels which pass the alpha test become opaque" {
     m.rt.access({ mut s => s.pvr.translucent.push(1u64) })
     assert std.bytes.load_u32_le(m.framebuffer_rgba(), 0u64) == 0xFF00_FFFFu32
 }
+
+test "PVR2 bump angles use K1 K2 K3 Q in packed ARGB order and saturate" {
+    let light = argb(0x2040_8000u32)
+    // A horizontal normal along, across and against the light.
+    assert rgba(bump_color(decode16(0u32, 4u32), light)) == 0xA0FF_FFFFu32
+    assert rgba(bump_color(decode16(64u32, 4u32), light)) == 0x20FF_FFFFu32
+    assert rgba(bump_color(decode16(128u32, 4u32), light)) == 0x00FF_FFFFu32
+    assert rgba(bump_color(decode16(128u32, 4u32), argb(0x2040_8080u32))) == 0xA0FF_FFFFu32
+    // At the pole, only K1 and K2 contribute. Test an intermediate
+    // elevation as well, where both sine and cosine terms must contribute.
+    assert rgba(bump_color(decode16(0xFF80u32, 4u32), light)) == 0x60FF_FFFFu32
+    assert bump_color(decode16(0xFF00u32, 4u32), argb(0x80FF_0000u32)).a == 1.0f32
+    let tilted = bump_color(decode16(0x5500u32, 4u32), light)
+    assert std.f32.abs(tilted.a - (64.0f32 + 128.0f32 * 0.8660254f32) / 255.0f32) < 0.00001f32
+}
+
+test "PVR2 bump export keeps twiddled SR and shading consumes offset only once" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.rt.access({ mut s =>
+        s.pvr.rendered = true
+        s.pvr.vram.put_u16_le(0u64, 0xFF80u16)
+        s.pvr.vram.put_u16_le(twiddle(3u32, 2u32).to_u64() * 2u64, 0x1234u16)
+        let t = fog_triangle(Material { pcw: 14u32, isp: 0xE000_0000u32, tsp: 0x0090_00C0u32, tcw: 0x2000_0000u32 })
+        t.c.offset = argb(0x4040_FF80u32)
+        s.pvr.scene.push(move t)
+    })
+    let frame = m.extract_gpu_scene()
+    let tex: view GpuTexture = frame.textures[0]
+    assert tex.is_bump && tex.mip_levels.len() == 0u64
+    assert std.bytes.load_u32_le(tex.rgba, 0u64) == 0xFF00_80FFu32
+    assert std.bytes.load_u32_le(tex.rgba, 76u64) == 0xFF00_3412u32
+    for v in frame.vertices {
+        assert v.oa == byte_unit(64u32) && v.or == v.oa && v.og == 1.0f32 && v.ob == byte_unit(128u32)
+    }
+    // Modulate alpha multiplies red's alpha by I. Decal alpha mixes
+    // red toward white by I while keeping the vertex alpha.
+    assert std.bytes.load_u32_le(m.framebuffer_rgba(), 0u64) == 0x4000_00FFu32
+    m.rt.access({ mut s => s.pvr.scene[0].mat.tsp = 0x0090_0080u32 })
+    assert std.bytes.load_u32_le(m.framebuffer_rgba(), 0u64) == 0x8080_80FFu32
+}
+
+test "PVR2 mip offsets match every 1 to 1024 side in texels and VQ index bytes" {
+    let plain = [3u32, 4u32, 8u32, 24u32, 88u32, 344u32, 1368u32, 5464u32, 21848u32, 87384u32, 349528u32]
+    let vq = [0u32, 1u32, 2u32, 6u32, 22u32, 86u32, 342u32, 1366u32, 5462u32, 21846u32, 87382u32]
+    for i in 0u32..11u32 {
+        assert mip_offset(1u32 << i, false) == plain[i.to_u64()]
+        assert mip_offset(1u32 << i, true) == vq[i.to_u64()]
+    }
+}
+
+test "PVR2 GPU budget includes every RGBA8 mip even for compressed inputs" {
+    let p = PvrState.new()
+    for tcw in [0x8800_0000u32, 0xA800_0000u32, 0xB000_0000u32, 0xC800_0000u32] {
+        let tex = sampler(p, Material { tcw, tsp: 56u32 })
+        assert tex.max_mip == 10u32 && tex.rgba_bytes() == 5592404u64
+        assert tex.at_mip(7u32).rgba_bytes() == 340u64
+    }
+    assert sampler(p, Material { tcw: 0x0800_0000u32, tsp: 56u32 }).rgba_bytes() == 32768u64
+}
+
+// Red, green, blue, white from the largest level to the smallest. Keep
+// these offsets independent of the sampler, including the VQ 1x1 slot.
+priv fn write_mips(mut p: PvrState, tcw: u32) {
+    let colors = [0xF800u16, 0x07E0u16, 0x001Fu16, 0xFFFFu16]
+    let starts = [24u64, 8u64, 4u64, 3u64]
+    let indices = [6u64, 2u64, 1u64, 0u64]
+    p.set(0x108u32, 1u32)
+    for i in 0u64..4u64 {
+        let n = 64u64 >> (i * 2u64)
+        let code = i + 1u64
+        if tcw == 0xC800_0000u32 {
+            for j in 0u64..((n + 3u64) / 4u64) { p.vram[2048u64 + indices[i] + j] = code.to_u8() }
+            for j in 0u64..4u64 {
+                if n != 1u64 || j == 3u64 { p.vram.put_u16_le(code * 8u64 + j * 2u64, colors[i]) }
+            }
+        } else {
+            p.set(0x1000u32 + code.to_u32() * 4u32, colors[i].to_u32())
+            for j in 0u64..n {
+                let at = starts[i] + j
+                match tcw {
+                    0xA800_0000u32 => p.vram[at / 2u64] = p.vram[at / 2u64] | (code << ((at & 1u64) * 4u64)).to_u8()
+                    0xB000_0000u32 => p.vram[at] = code.to_u8()
+                    _ => p.vram.put_u16_le(at * 2u64, colors[i])
+                }
+            }
+        }
+    }
+}
+
+test "PVR2 RGB565 PAL4 PAL8 and VQ mip chains decode and export all four levels" {
+    for tcw in [0x8800_0000u32, 0xA800_0000u32, 0xB000_0000u32, 0xC800_0000u32] {
+        let m = DreamcastMachine.new()
+        defer m.release()
+        let expected = [0xFF00_00FFu32, 0xFF00_FF00u32, 0xFFFF_0000u32, 0xFFFF_FFFFu32]
+        let mat = Material { pcw: 8u32, tcw, tsp: 0x0407u32 }
+        m.rt.access({ mut s =>
+            s.pvr.rendered = true
+            write_mips(mut s.pvr, tcw)
+            s.pvr.scene.push(gpu_test_triangle(mat))
+            for i in 0u32..4u32 {
+                let sub = sampler(s.pvr, mat).at_mip(i)
+                assert sub.width == (8u32 >> i) && sub.height == sub.width
+                assert rgba(sub.sample(s.pvr, 0.875f32, 0.875f32)) == expected[i.to_u64()]
+            }
+            assert rgba(sample_texture(s.pvr, mat, 0.0f32, 0.0f32, 0xFFFF_FFFFu32)) == expected[3]
+        })
+        let frame = m.extract_gpu_scene()
+        let tex: view GpuTexture = frame.textures[0]
+        assert !tex.is_bump && tex.width == 8u32 && tex.height == 8u32 && tex.mip_levels.len() == 3u64
+        assert frame.calls[0].mip_d_adjust == 4u8
+        for i in 0u64..4u64 {
+            let level: view Vec<u8> = if i == 0u64 { tex.rgba } else { tex.mip_levels[i - 1u64] }
+            assert level.len() == (256u64 >> (2u64 * i))
+            for j in 0u64..(level.len() / 4u64) {
+                assert std.bytes.load_u32_le(level[..], j * 4u64) == expected[i]
+            }
+        }
+    }
+}
+
+test "PVR2 screen-space mip choice follows D adjust, resolution and perspective" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.rt.access({ mut s =>
+        s.pvr.rendered = true
+        write_mips(mut s.pvr, 0x8800_0000u32)
+        let t = fog_triangle(Material { pcw: 8u32, isp: 0xE000_0000u32, tcw: 0x8800_0000u32 })
+        t.c.v = 1.0f32
+        s.pvr.scene.push(move t)
+    })
+    // Eight texels across four pixels. Only V changes, along screen Y.
+    for adjust in [0u32, 2u32, 4u32, 8u32] {
+        m.rt.access({ mut s => s.pvr.scene[0].mat.tsp = adjust << 8u32 })
+        let expected = match adjust { 4u32 => 0xFF00_FF00u32, 8u32 => 0xFFFF_0000u32, _ => 0xFF00_00FFu32 }
+        assert std.bytes.load_u32_le(m.framebuffer_rgba(), 0u64) == expected
+        assert m.extract_gpu_scene().calls[0].mip_d_adjust == adjust.to_u8()
+    }
+    m.enhancements.res_scale = 2u8
+    assert std.bytes.load_u32_le(m.framebuffer_rgba(), 0u64) == 0xFF00_FF00u32
+    m.enhancements.res_scale = 1u8
+    m.rt.access({ mut s =>
+        s.pvr.scene[0].mat.tsp = 0x0400u32
+        s.pvr.scene[0].c.v = 0.0f32
+        s.pvr.scene[0].b.u = 1.0f32
+        s.pvr.scene[0].b.z = 4.0f32
+    })
+    // U = x / (1 + 3x/4). D goes from 4.23 to 0.97 within this row.
+    let pixels = m.framebuffer_rgba()
+    assert std.bytes.load_u32_le(pixels, 0u64) == 0xFFFF_0000u32
+    assert std.bytes.load_u32_le(pixels, 8u64) == 0xFF00_00FFu32
+    m.rt.access({ mut s => s.pvr.scene[0].b.u = 1024.0f32 })
+    assert std.bytes.load_u32_le(m.framebuffer_rgba(), 0u64) == 0xFFFF_FFFFu32
+}
+
+test "PVR2 linear stride and plain textures ignore minification and absent levels" {
+    let p = PvrState.new()
+    p.set(0xE4u32, 1u32)
+    for tcw in [0x0800_0000u32, 0x8E00_0000u32] {
+        let mat = Material { pcw: 8u32, tsp: 0xF00u32, tcw }
+        let tex = sampler(p, mat).at_mip(10u32)
+        assert tex.max_mip == 0u32 && tex.level == 0u32 && tex.width == 8u32
+        assert tex.pitch == if tcw == 0x0800_0000u32 { 0u32 } else { 32u32 }
+        let at = if tex.pitch == 0u32 { 2u64 } else { 64u64 }
+        p.vram.put_u16_le(at, 0xF800u16)
+        assert rgba(tex.sample(p, 0.0f32, 0.125f32)) == 0xFF00_00FFu32
+    }
+}
+
+test "PVR2 wrapped bump chain invalidates the GPU cache on a 1x1-only edit" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.rt.access({ mut s =>
+        s.pvr.rendered = true
+        // Base is eight bytes before the wrap. The 1x1 level ends at
+        // VRAM's last byte and the 8x8 level starts at address 40.
+        s.pvr.vram.put_u16_le(0x7F_FFFEu64, 0xAB12u16)
+        s.pvr.vram.put_u16_le(40u64, 0xCDEFu16)
+        s.pvr.scene.push(gpu_test_triangle(Material { pcw: 8u32, tcw: 0xA00F_FFFFu32 }))
+    })
+    let before = m.extract_gpu_scene()
+    assert before.textures[0].is_bump
+    assert std.bytes.load_u32_le(before.textures[0].rgba, 0u64) == 0xFF00_EFCDu32
+    assert std.bytes.load_u32_le(before.textures[0].mip_levels[2], 0u64) == 0xFF00_12ABu32
+    m.rt.access({ mut s => s.pvr.vram.put_u16_le(0x7F_FFFEu64, 0x4321u16) })
+    let after = m.extract_gpu_scene()
+    assert before.textures[0].id != after.textures[0].id
+    assert std.bytes.eq(before.textures[0].rgba, after.textures[0].rgba)
+    assert std.bytes.load_u32_le(after.textures[0].mip_levels[2], 0u64) == 0xFF00_2143u32
+}
+
+test "PVR2 autosort metadata follows the latched ISP register or first region order" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    assert m.extract_gpu_scene().translucent_autosort
+    m.rt.access({ mut s => s.pvr_write(0x98u32, 1u32) })
+    assert !m.extract_gpu_scene().translucent_autosort
+    for mode in 0u32..4u32 {
+        let disable = mode & 1u32
+        m.rt.access({ mut s =>
+            s.pvr_write(0x005F_8098u32, if mode < 2u32 { disable } else { disable ^ 1u32 })
+            s.pvr_write(0x7Cu32, if mode < 2u32 { 0u32 } else { 0x20_0000u32 })
+            s.pvr_write(0x2Cu32, 32u32)
+            s.pvr.vram.put_u32_le(32u64, disable << 29u32)
+            for z in [2.0f32, 1.0f32] {
+                let t = fog_triangle(Material { list: 2u32, isp: 0xE000_0000u32, tsp: 0x2080_0000u32 | z.to_u32() })
+                t.a.z = z
+                t.b.z = z
+                t.c.z = z
+                if z == 1.0f32 { t.c.color = argb(0xFF00_00FFu32) }
+                s.pvr.ta.triangles.push(move t)
+            }
+            s.pvr_write(PVR_STARTRENDER, 1u32)
+            // A write for the next frame must not alter this scene.
+            s.pvr_write(0x98u32, disable ^ 1u32)
+            s.pvr.vram.put_u32_le(32u64, (disable ^ 1u32) << 29u32)
+        })
+        let scene = m.extract_gpu_scene_limited(1u32)
+        assert scene.translucent_autosort == (disable == 0u32)
+        assert scene.calls.len() == 1u64 && scene.vertices[0].inv_w == (1u32 + disable).to_f32()
+        let pixels: Vec<u8> = []
+        m.render_calls_into(1u32, mut pixels)
+        assert std.bytes.load_u32_le(pixels, 0u64) == if disable == 0u32 { 0xFFFF_0000u32 } else { 0xFF00_00FFu32 }
+    }
+    let state = m.save_state()
+    m.load_state(state)?
+    assert !m.extract_gpu_scene().translucent_autosort
+}
+
+test "PVR2 debugger prefixes share merged calls, texture reachability and modifier boundaries" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.rt.access({ mut s =>
+        let opaque = Material { isp: 0xE000_0000u32, tsp: 0x0090_0000u32 }
+        s.pvr.ta.triangles.push(fog_triangle(opaque))
+        s.pvr.ta.triangles.push(fog_triangle(Material { list: 2u32, isp: 0xE000_0000u32, tsp: 0x2080_0000u32 }))
+        let green = fog_triangle(opaque)
+        green.c.color = argb(0x8000_FF00u32)
+        s.pvr.ta.triangles.push(move green)
+        // A disabled modifier still occupies its exported call.
+        s.pvr.ta.triangles.push(fog_triangle(Material { list: 1u32, isp: 0x2000_0000u32 }))
+        s.pvr.vram.put_u16_le(0u64, 0x801Fu16)
+        s.pvr.ta.triangles.push(fog_triangle(Material { list: 4u32, pcw: 8u32, isp: 0xE000_0000u32 }))
+        s.pvr_write(PVR_STARTRENDER, 1u32)
+    })
+    let revision = m.video_revision()
+    let expected = [0xFF00_0000u32, 0x8000_FF00u32, 0xFFFF_0000u32, 0xFFFF_0000u32, 0xFF00_00FFu32]
+    let pixels: Vec<u8> = []
+    for n in 0u32..5u32 {
+        let scene = m.extract_gpu_scene_limited(n)
+        assert scene.calls.len() == n.to_u64()
+        assert scene.vertices.len() == if n == 0u32 { 0u64 } else { (n + 1u32).to_u64() * 3u64 }
+        assert scene.textures.len() == if n >= 2u32 { 1u64 } else { 0u64 }
+        if n > 0u32 { assert scene.calls[0].vertex_count == 6u32 }
+        if n >= 2u32 { assert scene.calls[1].list_type == 4u8 && scene.calls[1].tex_index == 0i32 }
+        m.render_calls_into(n, mut pixels)
+        assert std.bytes.load_u32_le(pixels, 0u64) == expected[n.to_u64()]
+    }
+    let complete = m.framebuffer_rgba()
+    assert std.bytes.eq(pixels, complete)
+    m.render_calls_into(99u32, mut pixels)
+    assert std.bytes.eq(pixels, complete) && m.extract_gpu_scene_limited(99u32).calls.len() == 4u64
+    assert revision == m.video_revision()
+}
+
+test "PVR2 direct scanout has no draw calls to truncate" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.rt.access({ mut s =>
+        s.pvr_write(PVR_FB_R_CTRL, 5u32)
+        s.pvr.vram.put_u16_le(0u64, 0xF800u16)
+    })
+    let scene = m.extract_gpu_scene_limited(0u32)
+    let pixels: Vec<u8> = []
+    m.render_calls_into(0u32, mut pixels)
+    assert std.bytes.load_u32_le(pixels, 0u64) == 0xFF00_00FFu32
+    assert scene.calls.len() == 0u64 && std.bytes.eq(pixels, scene.direct_fb ?? [])
+}
