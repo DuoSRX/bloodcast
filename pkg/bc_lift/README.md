@@ -64,26 +64,34 @@ interpreter.
 - Large programs and native disc exports use a balanced dispatch tree and
   compile each distinct block start once, including return continuations.
   Long blocks split at 64 instructions, keeping a delayed transfer and its
-  slot together. Local branches can chain up to 64 blocks per dispatch,
-  subject to the hardware deadline and poll threshold. The disc host
-  handles misses with a bounded interpreter slice that stops at BIOS stubs.
+  slot together. A group can run up to 64 local blocks per invocation.
+  BSR, branches and fallthroughs to known leaders can invoke another
+  group directly. JSR and BSRF take this path when the function has one
+  recovered call target and the live destination matches. A matching RTS
+  can resume a local continuation in the caller.
+- Each direct call or cross-group jump consumes one of 32 native nesting
+  levels. Nested groups and resumed callers share the original cycle and
+  poll deadlines. On a depth limit or unexpected return, dispatch resumes
+  from the live guest PC. The disc host handles guard misses with a bounded
+  interpreter slice that stops at BIOS stubs.
   `emit_counted_disc` emits the same disc dispatch with a final
   `mut entries: u64` argument. It counts each block that retires at least
-  one instruction, including local branches within a single dispatch.
+  one instruction, including local branches and nested invocations.
 - Lifted code advances `cpu.cycles` by one per retired instruction, slots
   included, exactly like `bc_sh4.step`. `cpu.pc` is always the next
   instruction on exit, or the faulting one when a trap propagates.
-- Instruction guards detect overlays and modified delay slots. Some system
-  and floating-point operations, including FIPR and FTRV, use the public
-  interpreter step to preserve hardware-specific arithmetic and exceptions.
+- Instruction guards detect overlays and modified delay slots. The compact
+  emitter uses SH-4 helpers for FIPR and FTRV. Unsupported modes and
+  operations return to the interpreter for precise exceptions.
 
 ## Compiled fixtures
 
 The tests compile and execute `src/fixture_tests.blood`,
-`src/audit_fixture_tests.blood` and `src/compact_fixture_tests.blood`, and check their contents against fresh
-emitter output. The second holds delay-slot, FPSCR, switch and
-self-modification hazards. After an intentional emitter change regenerate
-them from the workspace root and rerun the tests.
+`src/audit_fixture_tests.blood`, `src/compact_fixture_tests.blood` and
+`src/direct_fixture_tests.blood`, checking each against fresh emitter
+output. The last exercises nested calls, return continuations, guard
+refusals and entry counts. After an intentional emitter change regenerate
+the fixtures from the workspace root and rerun the tests.
 
 ```sh
 BC_UPDATE_LIFT_FIXTURE=1 blood test pkg/bc_lift -k 'exactly the emitted'
