@@ -23,7 +23,7 @@ fn RuntimeState.drain_dma(mut s: RuntimeState, mut ram: bc_core.GuestRam) {
     }
     for i in 0u32..4u32 {
         let base = ADSTAG + i * 32u32
-        if (s.get(base + 24u32) & 1u32) != 0u32 { s.external_dma(mut ram, base, 15u32 + i) }
+        if (s.get(base + 24u32) & s.get(base + 20u32) & 1u32) != 0u32 { s.external_dma(mut ram, base, 15u32 + i) }
         if (s.get(DMAOR) & 7u32) == 1u32 { s.auto_dma(mut ram, SAR0 + i * 16u32) }
     }
     if (s.get(SB_PDST) & 1u32) != 0u32 { s.external_dma(mut ram, SB_PDSTAP, 11u32) }

@@ -12,15 +12,19 @@ test "SH4 TLB arrays alias address and data flags and honor associative invalida
             assert mem_read_u32(r, base + 0x0100_0000u32)? == if code { 0x0C01_0158u32 } else { 0x0C01_017Cu32 }
             assert mem_read_u32(r, base + 0x0180_0000u32)? == 13u32
         }
-        mem_write_u32(mut r, 0xF600_0080u32, 0x1234_502Bu32)?
-        assert mem_read_u32(r, 0xF600_3F00u32)? == 0x1234_532Au32
+        // The association compares PTEH.ASID and ignores the written one.
+        mem_write_u32(mut r, 0xFF00_0000u32, 0x2Bu32)?
         mem_write_u32(mut r, 0xF600_0080u32, 0x1234_502Au32)?
+        assert mem_read_u32(r, 0xF600_3F00u32)? == 0x1234_532Au32
+        mem_write_u32(mut r, 0xFF00_0000u32, 0x2Au32)?
+        mem_write_u32(mut r, 0xF600_0080u32, 0x1234_502Bu32)?
         assert mem_read_u32(r, 0xF600_3F00u32)? == 0x1234_502Au32
         assert mem_read_u32(r, 0xF200_0300u32)? == 0x1234_502Au32
         mem_write_u32(mut r, 0xF200_0300u32, 0x1234_512Au32)?
+        // Bit 7 is not decoded in the ITLB array. This names entry zero.
         mem_write_u32(mut r, 0xF200_0080u32, 0x1234_502Au32)?
-        assert mem_read_u32(r, 0xF200_0300u32)? == 0x1234_502Au32
-        mem_write_u32(mut r, 0xF200_0300u32, 0x1234_512Au32)?
+        assert mem_read_u32(r, 0xF200_0000u32)? == 0x1234_502Au32
+        assert mem_read_u32(r, 0xF200_0300u32)? == 0x1234_512Au32
         mem_write_u32(mut r, 0xF600_3F00u32, 0x1234_532Au32)?
         mem_write_u32(mut r, 0xFF00_0010u32, 5u32)?
         assert mem_read_u32(r, 0x1F00_0010u32)? == 1u32
@@ -60,4 +64,64 @@ test "operand cache RAM bypasses translation without aliasing physical area seve
     assert (try mmu.translate(0x7BFF_FFFCu32, 4u32, .Write, true)) is .Err(_)
     assert classify_addr(0xBC60_E73Cu32) == AddrSpace.MmioSh4 { offset: 0x1C60_E73Cu32 }
     assert classify_addr(0x8BFF_F1C0u32) is .Unmapped { .. }
+}
+
+test "LDTLB leaves URC alone so a reload replaces the same entry" {
+    let m = Mmu { mmucr: 0x0008_0401u32, pteh: 0x1230_0000u32, ptel: 0x0C00_0174u32 }
+    m.ldtlb()
+    m.ptel = 0x0C01_0174u32
+    m.ldtlb()
+    assert m.mmucr == 0x0008_0401u32 && m.utlb[1].ptel == 0x0C01_0174u32 && m.utlb[2].ptel == 0u32
+    // One lookup advances it, and URB wraps it before entry two.
+    assert m.translate(0x1230_0000u32, 4u32, .Read, true)? == 0x0C01_0000u32
+    assert m.mmucr == 0x0008_0001u32
+}
+
+test "a store queue burst is judged as a read and its stores as writes" {
+    // Read-only, then writable but clean.
+    for (pr, write) in [(0x40u32, 0xC0u32), (0x60u32, 0x80u32)] {
+        let m = Mmu { mmucr: 1u32, pteh: 0xE000_0000u32, ptel: 0x0C02_0110u32 | pr }
+        m.ldtlb()
+        assert (try m.translate(0xE000_0020u32, 4u32, .Write, true)) == .Err(MmuFault { addr: 0xE000_0020u32, event: write })
+        assert m.translate(0xE000_0020u32, 4u32, .Flush, true)? == 0x0C02_0020u32
+    }
+    let m = Mmu { mmucr: 1u32, pteh: 0xE000_0000u32, ptel: 0x0C02_0134u32 }
+    let miss = 0xE010_0000u32
+    assert (try m.translate(miss, 4u32, .Flush, true)) == .Err(MmuFault { addr: miss, event: 0x40u32 })
+    m.ldtlb()
+    assert (try m.translate(0xE000_0000u32, 4u32, .Flush, false)) == .Err(MmuFault { addr: 0xE000_0000u32, event: 0xA0u32 })
+}
+
+test "guest writes always leave a canonical MMU and planted reserved bits do not" {
+    let r = GuestRam.new()
+    provide { StubHw } {
+        for offset in [0u32, 4u32, 16u32, 32u32, 36u32, 52u32] {
+            mem_write_u32(mut r, 0xFF00_0000u32 + offset, 0xFFFF_FFFBu32)?
+        }
+        for i in 0u32..64u32 {
+            for array in [0xF600_0000u32, 0xF700_0000u32, 0xF780_0000u32, 0xF200_0000u32, 0xF300_0000u32, 0xF380_0000u32] {
+                mem_write_u32(mut r, array | (i << 8u32), 0xFFFF_FFFFu32)?
+            }
+        }
+    }
+    r.mmu.ldtlb()
+    assert r.mmu.canonical()
+    for i in 0u64..12u64 {
+        let m = r.mmu.clone()
+        match i {
+            0u64 => m.pteh = 0x100u32
+            1u64 => m.ptel = 0x200u32
+            2u64 => m.mmucr = 2u32
+            3u64 => m.tra = 1u32
+            4u64 => m.expevt = 0x1000u32
+            5u64 => m.ptea = 16u32
+            6u64 => m.utlb[63].pteh = 0x200u32
+            7u64 => m.utlb[63].ptel = 0x2000_0000u32
+            8u64 => m.utlb[63].ptea = 16u32
+            9u64 => m.itlb[3].pteh = 0x100u32
+            10u64 => m.itlb[3].ptel = 4u32
+            _ => m.itlb[3].ptea = 16u32
+        }
+        assert !m.canonical()
+    }
 }

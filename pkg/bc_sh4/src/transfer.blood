@@ -11,6 +11,15 @@ fn data_address(cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, addr: u32, siz
     phys
 }
 
+// Read-modify-write instructions check their load before their store. A TLB
+// miss is therefore reported as a read, even though a store follows.
+fn modify_address(cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, addr: u32) -> u32
+    needs { bc_core.Bus } fails { bc_core.MmuFault }
+{
+    let _ = ram.mmu.translate(addr, 1u32, .Read, cpu.md_flag())?
+    data_address(cpu, mut ram, addr, 1u32, .Write)?
+}
+
 @overflow(wrap)
 fn address(cpu: bc_core.CpuState, addr: Address, size: u32) -> u32 {
     match addr {
@@ -73,8 +82,7 @@ fn logic_imm(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, op: Logic, im
 {
     let addr = cpu.gbr + cpu.r[0]
     if memory {
-        let access: bc_core.Access = if op is .Tst { .Read } else { .Write }
-        addr = data_address(cpu, mut ram, addr, 1u32, access)?
+        addr = if op is .Tst { data_address(cpu, mut ram, addr, 1u32, .Read)? } else { modify_address(cpu, mut ram, addr)? }
     }
     let a = if memory { bc_core.mem_read_u8(ram, addr)?.to_u32() } else { cpu.r[0] }
     let b = imm.to_u32()

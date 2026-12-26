@@ -1,0 +1,313 @@
+namespace bc_runtime
+
+// Adversarial tests for the widescreen patches, translation state in
+// snapshots, G2 and SH-4 DMA control and the raster interrupt modes.
+
+priv fn verdict(mut m: DreamcastMachine, state: [u8]) -> Option<SavestateError> {
+    let result = try m.load_state(state)
+    match result {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+}
+
+priv fn payload(state: [u8]) -> Vec<u8> {
+    std.compress.deflate.inflate_zlib(state[8..], std.compress.deflate.Options { max_out: 64u64 * 1048576u64 }) ?? []
+}
+
+priv fn versioned(raw: [u8], version: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"BCSS")
+    out.push_u32_le(version)
+    out.push_bytes(std.compress.deflate.deflate_zlib_level(raw, 1u8))
+    out
+}
+
+priv fn render(m: DreamcastMachine) {
+    m.rt.access({ mut s =>
+        s.pvr.ta.triangles.push(Triangle { a: Vertex { x: 0.0f32, z: 1.0f32 }, b: Vertex { x: 640.0f32, z: 1.0f32 },
+            c: Vertex { x: 320.0f32, y: 480.0f32, z: 1.0f32, color: Color { r: 1.0f32 } }, mat: Material { isp: 0xE000_0000u32 } })
+        s.pvr_write(PVR_STARTRENDER, 1u32)
+    })
+}
+
+// The left edge of the only triangle: 0 as submitted, -107 when expanded.
+priv fn left(m: DreamcastMachine) -> f32 { m.extract_gpu_scene().vertices[0].x }
+
+priv fn sonic() -> DreamcastMachine {
+    let m = DreamcastMachine.new()
+    m.boot_crc = 4138261225u32
+    m.patch = widescreen_profile("MK-51000", "V1.005", 4138261225u32)
+    for w in m.patch.words { put(mut m.ram, w.addr, w.expected) }
+    m
+}
+
+test "a widescreen toggle while paused never reprojects the scene on screen" {
+    let m = sonic()
+    defer m.release()
+    render(m)
+    assert left(m) == 0.0f32
+    // Rendered in 4:3. The patch only reaches the next scene.
+    let rev = m.video_revision()
+    m.set_widescreen(true)
+    assert m.widescreen_patch_active() && m.video_revision() != rev && left(m) == 0.0f32
+    let held = m.framebuffer_rgba()
+    render(m)
+    assert left(m) == -107.0f32 && m.framebuffer_rgba() != held
+    // Rendered in 16:9, and seen again in 16:9 after two toggles.
+    let wide = m.framebuffer_rgba()
+    m.set_widescreen(false)
+    assert !m.widescreen_patch_active()
+    m.enhancements.widescreen_16_9 = true
+    assert left(m) == -107.0f32 && m.framebuffer_rgba() == wide
+    m.set_widescreen(false)
+    render(m)
+    m.set_widescreen(true)
+    assert left(m) == 0.0f32 && m.framebuffer_rgba() == held
+}
+
+test "snapshots keep the projection of the scene on screen and v2 follows the patch" {
+    let m = sonic()
+    defer m.release()
+    render(m)
+    m.set_widescreen(true)
+    let narrow = m.save_state()
+    render(m)
+    let wide = m.save_state()
+    m.load_state(narrow)?
+    assert m.widescreen_patch_active() && left(m) == 0.0f32 && std.bytes.eq(narrow, m.save_state())
+    m.load_state(wide)?
+    assert m.widescreen_patch_active() && left(m) == -107.0f32 && std.bytes.eq(wide, m.save_state())
+    // The restored game keeps rendering in 16:9.
+    m.load_state(narrow)?
+    render(m)
+    assert left(m) == -107.0f32
+    // Version 2 lacks the final flag. Nothing else can stand in for it.
+    let raw = payload(narrow)
+    assert raw[raw.len() - 1u64] == 0u8
+    m.load_state(versioned(raw[..raw.len() - 1u64], 2u32))?
+    assert left(m) == -107.0f32
+    m.set_widescreen(false)
+    let off = payload(m.save_state())
+    m.load_state(versioned(off[..off.len() - 1u64], 2u32))?
+    m.enhancements.widescreen_16_9 = true
+    assert left(m) == 0.0f32
+    raw[raw.len() - 1u64] = 2u8
+    assert verdict(mut m, versioned(raw, 3u32)) == .Some(.Corrupt)
+    raw[raw.len() - 1u64] = 1u8
+    assert verdict(mut m, versioned(raw, 2u32)) == .Some(.Corrupt)
+    assert verdict(mut m, versioned(raw[..raw.len() - 1u64], 3u32)) == .Some(.Corrupt)
+    assert verdict(mut m, versioned(raw, 0u32)) == .Some(.UnsupportedVersion)
+    assert verdict(mut m, versioned(raw, 4u32)) == .Some(.UnsupportedVersion)
+}
+
+test "a state from another executable does not disable the widescreen profile for good" {
+    let m = sonic()
+    defer m.release()
+    m.set_widescreen(true)
+    let good = m.save_state()
+    m.boot_crc = 123u32
+    let other = m.save_state()
+    m.boot_crc = 4138261225u32
+    m.load_state(other)?
+    assert m.boot_crc == 123u32 && m.patch.words.is_empty() && !m.widescreen_patch_active()
+    m.load_state(good)?
+    // The profile also needs a disc. The executable's identity is enough here.
+    assert m.boot_crc == 4138261225u32 && std.bytes.eq(good, m.save_state())
+}
+
+test "snapshots refuse translation state which no SH-4 can hold" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.ram.mmu = bc_core.Mmu { mmucr: 0xFCFC_FF01u32, pteh: 0xFFFF_FCFFu32, ptel: 0x1FFF_FDFFu32, ptea: 15u32 }
+    m.ram.mmu.ldtlb()
+    let good = m.save_state()
+    let raw = payload(good)
+    // From the end: flag, CRC, PIO cursor, clock, LCD flag, LCD, 68 entries.
+    let entries = raw.len() - 1u64 - 4u64 - 8u64 - 5u64 - 192u64 - 68u64 * 12u64
+    assert std.bytes.load_u32_le(raw, entries + 63u64 * 12u64) == 0xFFFF_FCFFu32
+    let registers = entries - 32u64
+    for (at, bad) in [(registers, 0x300u32), (registers + 4u64, 0x200u32), (registers + 16u64, 4u32),
+        (registers + 16u64, 0x0003_0000u32), (registers + 20u64, 0x400u32), (registers + 24u64, 0x1000u32),
+        (registers + 28u64, 0x10u32), (entries, 0x100u32), (entries + 4u64, 0xE000_0000u32),
+        (entries + 8u64, 0xFFFF_FFF0u32), (entries + 67u64 * 12u64 + 4u64, 5u32)] {
+        let old = std.bytes.load_u32_le(raw, at)
+        raw.put_u32_le(at, bad)
+        assert verdict(mut m, versioned(raw, 3u32)) == .Some(.Corrupt)
+        raw.put_u32_le(at, old)
+    }
+    assert verdict(mut m, versioned(raw, 3u32)).is_none() && std.bytes.eq(good, m.save_state())
+}
+
+test "snapshots refuse scenes which would index a missing render buffer" {
+    for (list, tsp, order) in [(2u32, 0x0100_0000u32, 0u64), (2u32, 0x0200_0000u32, 0u64), (1u32, 0u32, 0u64),
+        (3u32, 0u32, 0u64), (0u32, 0u32, 0u64), (2u32, 0u32, 1u64)] {
+        let m = DreamcastMachine.new()
+        defer m.release()
+        render(m)
+        m.rt.access({ mut s =>
+            s.pvr.scene[0].mat.list = list
+            s.pvr.scene[0].mat.tsp = tsp
+            s.pvr.translucent = [order]
+        })
+        assert verdict(mut m, m.save_state()) == .Some(.Corrupt)
+    }
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.rt.access({ mut s =>
+        let t = gpu_test_triangle(Material { list: 2u32, tsp: 0x0300_0000u32 })
+        s.pvr.ta.triangles.push(move t)
+        s.pvr_write(PVR_STARTRENDER, 1u32)
+    })
+    m.load_state(m.save_state())?
+    assert m.framebuffer_rgba().len() == 1228800u64
+}
+
+test "restoring a snapshot arbitrates interrupts from their sources" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.load_bytes("nops.bin", [9u8, 0u8, 9u8, 0u8])?
+    m.cpu.set_sr(bc_core.SR_MD)
+    m.rt.access({ mut s =>
+        s.priority = 15u32
+        s.event = 0xFFFF_FFFFu32
+    })
+    m.load_state(m.save_state())?
+    assert m.rt.access({ mut s => s.priority == 0u32 && s.event == 0u32 })
+    let pc = m.cpu.pc
+    let _ = m.step_frame(1u64)?
+    assert m.cpu.pc == pc + 2u32
+    // A pending source survives a planted idle cache.
+    m.rt.access({ mut s =>
+        s.store(SB_IML6NRM, 8u32)
+        s.raise_irq(8u32)
+        s.priority = 0u32
+        s.event = 0u32
+    })
+    m.load_state(m.save_state())?
+    let _ = m.step_frame(1u64)?
+    assert m.cpu.pc == m.cpu.vbr + 0x600u32
+}
+
+test "a disabled G2 channel ignores its start request" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    put(mut m.ram, 0x2000u32, 0x1122_3344u32)
+    provide { Bus.Live(m.rt), Audio.Live(m.rt) } {
+        for ch in 0u32..4u32 {
+            let base = ADSTAG + ch * 32u32
+            let irq = 0x8000u32 << ch
+            bc_core.Bus.write32(base, 0x0080_0040u32 + ch * 32u32)?
+            bc_core.Bus.write32(base + 4u32, 0x0C00_2000u32)?
+            bc_core.Bus.write32(base + 8u32, 0x8000_0020u32)?
+            bc_core.Bus.write32(base + 24u32, 1u32)?
+            for enable in 0u32..2u32 {
+                // Enabling the channel later does not revive the request.
+                bc_core.Bus.write32(base + 20u32, enable)?
+                m.ram.write_ram_u16(m.cpu.pc, 9u16)?
+                let _ = m.step_frame(1u64)?
+                assert bc_core.Bus.read32(base + 24u32)? == 0u32 && bc_core.Bus.read32(base + 8u32)? == 0x8000_0020u32
+                assert (bc_core.Bus.read32(SB_ISTNRM)? & irq) == 0u32
+            }
+            bc_core.Bus.write32(base + 24u32, 1u32)?
+            m.ram.write_ram_u16(m.cpu.pc, 9u16)?
+            let _ = m.step_frame(1u64)?
+            assert (bc_core.Bus.read32(SB_ISTNRM)? & irq) != 0u32 && bc_core.Bus.read32(base + 20u32)? == 0u32
+            assert m.rt.access({ mut s => std.bytes.load_u32_le(s.aica.ram, 64u64 + ch.to_u64() * 32u64) }) == 0x1122_3344u32
+        }
+    }
+}
+
+test "software cannot set the DMAC transfer end, address error or NMI flags" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    provide { Bus.Live(m.rt) } {
+        for ch in 0u32..4u32 {
+            let chcr = SAR0 + ch * 16u32 + 12u32
+            bc_core.Bus.write32(chcr, 0x5402u32)?
+            assert bc_core.Bus.read32(chcr)? == 0x5400u32
+            m.rt.access({ mut s => s.store(chcr, 0x5402u32) })
+            bc_core.Bus.write32(chcr, 0x5402u32)?
+            assert bc_core.Bus.read32(chcr)? == 0x5402u32
+            bc_core.Bus.write32(chcr, 0x5400u32)?
+            assert bc_core.Bus.read32(chcr)? == 0x5400u32
+        }
+        bc_core.Bus.write32(DMAOR, 0x8207u32)?
+        assert bc_core.Bus.read32(DMAOR)? == 0x8201u32
+        m.rt.access({ mut s => s.store(DMAOR, 0x8205u32) })
+        bc_core.Bus.write32(DMAOR, 0x8205u32)?
+        assert bc_core.Bus.read32(DMAOR)? == 0x8205u32
+        bc_core.Bus.write32(DMAOR, 0x8201u32)?
+        assert bc_core.Bus.read32(DMAOR)? == 0x8201u32
+    }
+}
+
+test "horizontal blank mode one interrupts at its interval and wakes SLEEP" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.load_bytes("sleep.bin", [0x1Bu8, 0u8])?
+    m.rt.access({ mut s =>
+        s.pvr.set(PVR_SPG_HBLANK_INT, 0x1000u32 | 100u32)
+        s.pvr.line = 98u32
+        s.store(SB_IML6NRM, 32u32)
+    })
+    let hits: Vec<u32> = []
+    for _ in 0u32..525u32 {
+        let _ = m.rt.tick(m.ram, 6349u32)
+        m.rt.access({ mut s =>
+            if (s.irq[0] & 32u32) != 0u32 { hits.push(s.pvr.line) }
+            s.write(SB_ISTNRM, 32u32, 0xFFFF_FFFFu32)
+        })
+    }
+    assert hits == [100u32, 200u32, 300u32, 400u32, 500u32, 0u32]
+    m.cpu.set_sr(bc_core.SR_MD)
+    assert !(m.step_frame(1u64)? is .Halt)
+    // An interval of zero lines never elapses.
+    m.rt.access({ mut s =>
+        s.asleep = false
+        s.pvr.set(PVR_SPG_HBLANK_INT, 0x1000u32)
+    })
+    m.load_bytes("sleep.bin", [0x1Bu8, 0u8])?
+    m.cpu.set_sr(bc_core.SR_MD)
+    m.rt.access({ mut s =>
+        s.pvr.set(PVR_SPG_HBLANK_INT, 0x1000u32)
+        s.store(SB_IML6NRM, 32u32)
+    })
+    assert m.step_frame(1u64)? is .Halt
+}
+
+// Every field ahead of and behind the bulk memories takes hostile words.
+// Refusal is fine, and so is a machine which keeps running and rendering.
+test "translation, VMU and scene state survives hostile words" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.load_bytes("loop.bin", [0xFEu8, 0xAFu8, 9u8, 0u8])?
+    render(m)
+    let raw = payload(m.save_state())
+    let tail = 1u64 + 12u64 + 197u64 + 68u64 * 12u64 + 32u64
+    let rng = std.rand.seeded(7201u64)
+    let accepted = 0u64
+    for i in 0u64..48u64 {
+        let at = raw.len() - 4u64 - rng.below(tail - 4u64)
+        if i % 8u64 == 0u64 { at = raw.len() - 1u64 - 12u64 - 4u64 - rng.below(190u64) }
+        let old = std.bytes.load_u32_le(raw, at)
+        raw.put_u32_le(at, [0xFFFF_FFFFu32, 0x7FFF_FFFFu32, 1u32, rng.next().to_u32()][rng.below(4u64)])
+        if verdict(mut m, versioned(raw, 3u32)).is_none() {
+            accepted = accepted + 1u64
+            assert m.ram.mmu.canonical()
+            let _: Option<bc_core.StepExit> = try m.step_frame(2000u64)
+            let _ = m.extract_gpu_scene()
+            for cmd in [10u32, 11u32, 12u32, 13u32] {
+                put(mut m.ram, 0x1000u32, 0x8000_0002u32)
+                put(mut m.ram, 0x1004u32, 0x0C00_2000u32)
+                put(mut m.ram, 0x1008u32, 0x0200_0100u32 | cmd)
+                put(mut m.ram, 0x100Cu32, FT3_CLOCK)
+                put(mut m.ram, 0x1010u32, 0xFFFF_FFFFu32)
+                provide { Input.Live(m.rt) } { bc_core.Input.maple_dma(mut m.ram, 0x0C00_1000u32)? }
+            }
+            m.load_state(m.save_state())?
+        }
+        raw.put_u32_le(at, old)
+    }
+    assert accepted > 8u64 && accepted < 48u64
+}

@@ -127,9 +127,11 @@ starting at the top left. One means dark and zero means off.
 `save_state` captures the whole machine except the disc, which must have the
 same track layout on `load_state`. A refused state leaves the machine alone.
 Loading a state with a different memory card marks the card dirty, since it
-no longer matches the host's file. BCSS v2 stores the MMU, TLBs, VMU
+no longer matches the host's file. BCSS v2 added the MMU, TLBs, VMU
 LCD and VMU clock offset. V1 snapshots still load with reset defaults for
-those fields. Saved RAM contains original projection words. The machine
+those fields. BCSS v3 added the projection of the scene on screen, which a
+v2 snapshot takes from its game's patch. States with reserved TLB or MMUCR
+bits are refused. Saved RAM contains original projection words. The machine
 checks the signatures again on restore.
 
 `m.bios_calls` and `m.sectors_read` report guest activity since load.
@@ -169,6 +171,8 @@ let exit = m.step_frame_with(budget, { mut cpu, mut ram, rt =>
 When `m.ram.mmu.enabled()` is true, the machine uses the SH-4 interpreter
 for translated fetches and data accesses. CPU translation faults enter the
 guest handler at VBR + 0x400 for misses or VBR + 0x100 for other faults.
+A TLB multiple hit resets the CPU to 0xA0000000 as on hardware. No boot ROM
+is mapped there, so the next step reports a trap.
 DMA and host memory helpers use physical addresses. The HLE BIOS resolves
 small, physically contiguous CPU buffers and leaves DMA addresses untouched.
 GD command and transfer packets can span discontiguous virtual memory
@@ -190,7 +194,9 @@ the illegal-address bit in `SB_ISTERR`. A chain without an end marker signals
 an error and software-triggered DMA also reports `GuestTrap.HostFault`.
 Channel 2 DMA from outside main RAM moves no data. The machine runner vectors
 enabled Holly and TMU interrupts into the CPU. Horizontal blank interrupts
-use the selected raster line in mode 0 or every line in mode 2.
+use the selected raster line in mode 0, every `line_comp_val` lines from the
+top of the field in mode 1 or every line in mode 2. A G2 channel ignores a
+start request while its enable register is clear.
 
 ## Inspecting PVR2 frames
 

@@ -149,7 +149,7 @@ test "Maple LCD geometry byte orientation and atomic display updates survive BCS
     assert std.bytes.eq(state, m.save_state())
 }
 
-test "BCSS v2 MMU state round trips and v1 starts with empty translation and LCD" {
+test "BCSS MMU state round trips and v1 starts with empty translation and LCD" {
     let m = DreamcastMachine.new()
     defer m.release()
     m.ram.mmu = bc_core.Mmu { pteh: 0x1000_0033u32, ptel: 0x0C00_0174u32, ptea: 11u32,
@@ -163,8 +163,9 @@ test "BCSS v2 MMU state round trips and v1 starts with empty translation and LCD
     assert std.bytes.eq(state, m.save_state())
     let raw = std.compress.deflate.inflate_zlib(state[8..],
         std.compress.deflate.Options { max_out: 64u64 * 1048576u64 })?
-    // v1 ends before eight MMU registers, 68 entries, LCD, active, RTC delta, PIO cursor and boot CRC.
-    let v1 = packed(raw[..raw.len() - (32u64 + 68u64 * 12u64 + 197u64 + 12u64)])
+    // v1 ends before eight MMU registers, 68 entries, LCD, active, RTC delta,
+    // PIO cursor, boot CRC and v3's scene projection.
+    let v1 = packed(raw[..raw.len() - (32u64 + 68u64 * 12u64 + 197u64 + 12u64 + 1u64)])
     v1[4] = 1u8
     m.load_state(v1)?
     assert !m.ram.mmu.enabled() && !m.vmu_lcd_active()

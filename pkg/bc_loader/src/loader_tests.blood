@@ -351,3 +351,29 @@ test "GD bootstrap keeps IP.BIN and splits only flagged WinCE kernels" {
         } catch { LoadError.TooShort => true, _ => ? }
     }
 }
+
+test "WinCE bootstrap refuses truncated tracks and hostile kernel lengths" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/w.gdi", "1\n1 45000 4 2048 game.iso 0\n")?
+        let track = sample_track(2048u64, 0u64, 45000u32)
+        track.copy_from_str(0u64, "SEGA SEGAKATANA ", 0u64, 16u64)
+        track.copy_from_str(96u64, "0WINCEOS.BIN", 0u64, 12u64)
+        let record = 20u64 * 2048u64
+        track.copy_from_str(record + 33u64, "0WINCEOS.BIN;1", 0u64, 14u64)
+        track[0x3E] = '1'
+        let whole = track.len()
+        for sectors in 0u64..whole / 2048u64 {
+            for extra in [0u64, 1u64, 2047u64] {
+                std.sys.Fs.write("/game.iso", std.slice.to_vec(track[..sectors * 2048u64 + extra]))?
+                let image: Option<bc_core.BinaryImage> = try open_gdi("/w.gdi")?.boot_image()
+                assert image.is_none()
+            }
+        }
+        for length in [0u32, 1u32, 2047u32, 2048u32, 0x00DF_1801u32, 0x0100_0000u32, 0x7FFF_FFFFu32, 0xFFFF_FFFFu32] {
+            track.put_u32_le(record + 10u64, length)
+            std.sys.Fs.write("/game.iso", track)?
+            let image: Option<bc_core.BinaryImage> = try open_gdi("/w.gdi")?.boot_image()
+            assert image.is_none()
+        }
+    }
+}

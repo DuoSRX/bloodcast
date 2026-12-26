@@ -54,7 +54,7 @@ fn execute(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, inst: Inst, raw
         .Store { width, m, addr } => store_reg(mut cpu, mut ram, width, addr, m)?
         .Mova { disp } => cpu.r[0] = address(cpu, .Pc(disp), 4u32)
         .Tas { n } => {
-            let ptr = data_address(cpu, mut ram, cpu.r[n.to_u64()], 1u32, .Write)?
+            let ptr = modify_address(cpu, mut ram, cpu.r[n.to_u64()])?
             let old = bc_core.mem_read_u8(ram, ptr)?
             bc_core.mem_write_u8(mut ram, ptr, old | 0x80u8)?
             cpu.set_t(old == 0u8)
@@ -212,6 +212,18 @@ pub fn mmu_exception(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, addr:
 
 priv fn exception_entry(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, event: u32) -> bc_core.StepExit {
     ram.mmu.expevt = event
+    if event == 0x140u32 {
+        // A TLB multiple hit is a reset. It saves no context, turns address
+        // translation off and starts at the boot ROM, not at VBR.
+        ram.mmu.mmucr = 0u32
+        cpu.vbr = 0u32
+        cpu.in_delay_slot = false
+        cpu.delay_target = 0u32
+        cpu.set_sr(bc_core.SR_MD | bc_core.SR_RB | bc_core.SR_BL | bc_core.SR_IMASK)
+        cpu.pc = 0xA000_0000u32
+        cpu.cycles = cpu.cycles.wrapping_add(1u64)
+        return bc_core.StepExit.Branch { target: cpu.pc }
+    }
     cpu.spc = if cpu.in_delay_slot { cpu.pc.wrapping_sub(2u32) } else { cpu.pc }
     cpu.ssr = cpu.sr
     cpu.sgr = cpu.r[15]

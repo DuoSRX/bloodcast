@@ -109,6 +109,9 @@ struct TileAccelerator {
 pub struct PvrState {
     pub vram: Vec<u8>
     revision: u64 = 0u64
+    // The live guest projection is patched for 16:9. A scene keeps the
+    // projection it was rendered with, however long it stays on screen.
+    patched: bool = false
     anamorphic: bool = false
     regs: Vec<u32>
     morton: Vec<u32>
@@ -200,6 +203,7 @@ fn RuntimeState.pvr_write(mut s: RuntimeState, offset: u32, val: u32) {
         std.mem.swap(mut s.pvr.scene, mut s.pvr.ta.triangles)
         s.pvr.ta.triangles.clear()
         s.pvr.prepare_translucent()
+        s.pvr.anamorphic = s.pvr.patched
         s.pvr.rendered = true
         s.pvr.changed()
         s.presented = true

@@ -1,6 +1,6 @@
 namespace bc_sh4
 
-test "LDTLB via P4 registers wraps URC and invalidates stale instruction translations" {
+test "LDTLB via P4 registers loads the URC entry and invalidates stale instruction translations" {
     let r = bc_core.GuestRam.new()
     let c = bc_core.CpuState.new(0x8C00_0000u32)
     provide { bc_core.StubHw } {
@@ -11,14 +11,14 @@ test "LDTLB via P4 registers wraps URC and invalidates stale instruction transla
         bc_core.mem_write_u32(mut r, 0xFF00_0034u32, 9u32)?
         bc_core.mem_write_u32(mut r, 0xFF00_0010u32, 0x0008_0401u32)?
         let _ = step(mut c, mut r)?
-        assert r.mmu.utlb[1].ptea == 9u32 && r.mmu.mmucr == 0x80001u32
+        assert r.mmu.utlb[1].ptea == 9u32 && r.mmu.mmucr == 0x80401u32
         c.pc = 0x4000_0000u32
         let _ = run_fast_slice(mut c, mut r, 10u64, 0u32)?
         assert c.r[1] == 42u32 && c.pc == 0x4000_0002u32
         c.pc = 0x8C00_0000u32
         r.mmu.mmucr = 0xFC01u32
         let _ = step(mut c, mut r)?
-        assert r.mmu.mmucr == 1u32 && (r.mmu.itlb[3].ptel & 256u32) == 0u32
+        assert r.mmu.mmucr == 0xFC01u32 && r.mmu.utlb[63].ptea == 9u32 && (r.mmu.itlb[3].ptel & 256u32) == 0u32
     }
 }
 
@@ -37,6 +37,7 @@ test "MMU guest vectors restore the branch and bank before reporting a slot faul
             r.mmu.ldtlb()
             if event >= 0x80u32 {
                 r.mmu.pteh = 0x1234_5055u32
+                r.mmu.mmucr = 0x401u32
                 r.mmu.ptel = 0x0C01_0110u32 | if event == 0x80u32 { 0x60u32 } else if read { 0u32 } else { 0x40u32 }
                 r.mmu.ldtlb()
             }
@@ -64,6 +65,7 @@ test "MMU fetch miss P3 data and translated SQ writeback" {
         r.mmu.ptel = 0x0C02_0174u32
         r.mmu.ldtlb()
         r.mmu.pteh = 0xC000_0000u32
+        r.mmu.mmucr = 0x801u32
         r.mmu.ldtlb()
         c.r[0] = 0xE000_0020u32
         c.r[1] = 345u32
@@ -111,4 +113,55 @@ test "MMU lazy FPU context switch vectors preserve the last TLB fault address" {
             assert r.mmu.tea == 55u32 && r.mmu.pteh == 0x4000u32
         }
     }
+}
+
+test "read-modify-write instructions report a missing page as a read" {
+    let r = bc_core.GuestRam.new()
+    provide { bc_core.StubHw } {
+        // TAS.B @R1, AND.B, XOR.B and OR.B #1,@(R0,GBR), then TST.B.
+        for op in [0x411Bu16, 0xCD01u16, 0xCE01u16, 0xCF01u16, 0xCC01u16] {
+            for (ptel, event) in [(0u32, 0x40u32), (0x0C01_0110u32, 0xA0u32), (0x0C01_0154u32, 0xC0u32)] {
+                let c = bc_core.CpuState.new(0x8C00_0000u32)
+                c.set_sr(bc_core.SR_MD)
+                c.vbr = 0x8C00_8000u32
+                c.r[1] = 0x4000u32
+                c.gbr = 0x4000u32
+                let user = event == 0xA0u32
+                r.mmu = bc_core.Mmu { mmucr: 1u32, pteh: 0x4000u32, ptel }
+                r.mmu.ldtlb()
+                r.write_ram_u16(0u32, op)?
+                if user {
+                    // Fetch from a user page, then touch a privileged one.
+                    c.set_sr(0u32)
+                    r.mmu.mmucr = 0x401u32
+                    r.mmu.pteh = 0x8000u32
+                    r.mmu.ptel = 0x0C00_0174u32
+                    r.mmu.ldtlb()
+                    c.pc = 0x8000u32
+                }
+                let _ = step(mut c, mut r)?
+                if op == 0xCC01u16 && event == 0xC0u32 { assert r.mmu.expevt == 0u32; continue }
+                assert r.mmu.expevt == event && r.mmu.tea == 0x4000u32
+                assert c.pc == c.vbr + if event == 0x40u32 { 0x400u32 } else { 0x100u32 }
+            }
+        }
+    }
+}
+
+test "a TLB multiple hit resets the CPU instead of entering a guest handler" {
+    let r = bc_core.GuestRam.new()
+    let c = bc_core.CpuState.new(0x8C00_0000u32)
+    c.set_sr(bc_core.SR_MD | bc_core.SR_FD)
+    c.vbr = 0x8C00_8000u32
+    c.spc = 77u32
+    c.r[2] = 0x4004u32
+    r.mmu = bc_core.Mmu { mmucr: 1u32, pteh: 0x4000u32, ptel: 0x0C00_0174u32 }
+    r.mmu.ldtlb()
+    r.mmu.mmucr = 0x401u32
+    r.mmu.ldtlb()
+    r.write_ram_u16(0u32, 0x6122u16)?
+    provide { bc_core.StubHw } { let _ = step(mut c, mut r)? }
+    assert r.mmu.expevt == 0x140u32 && r.mmu.tea == 0x4004u32 && !r.mmu.enabled()
+    assert c.pc == 0xA000_0000u32 && c.vbr == 0u32 && c.spc == 77u32
+    assert c.sr == bc_core.SR_MD | bc_core.SR_RB | bc_core.SR_BL | bc_core.SR_IMASK
 }

@@ -36,6 +36,7 @@ priv const DIRTY: u32 = 4u32
 priv const HI_MASK: u32 = 0xFFFF_FCFFu32
 priv const LO_MASK: u32 = 0x1FFF_FDFFu32
 priv const INSTR_MASK: u32 = 0x1FFF_FDDAu32
+priv const CONTROL_MASK: u32 = 0xFCFC_FF01u32
 
 @inline
 pub fn Mmu.enabled(m: Mmu) -> bool { (m.mmucr & 1u32) != 0u32 }
@@ -67,6 +68,8 @@ priv fn Mmu.invalidate_code(mut m: Mmu, tag: u32) {
     }
 }
 
+// Load the entry selected by URC. Only UTLB lookups advance URC, so a
+// handler which loads the same entry twice replaces it.
 pub fn Mmu.ldtlb(mut m: Mmu) {
     let i = ((m.mmucr >> 10u32) & 63u32).to_u64()
     let old = m.utlb[i]
@@ -74,7 +77,6 @@ pub fn Mmu.ldtlb(mut m: Mmu) {
     let tag = m.pteh & HI_MASK
     m.invalidate_code(tag)
     m.utlb[i] = TlbEntry { pteh: tag, ptel: m.ptel & LO_MASK, ptea: m.ptea & 15u32 }
-    m.advance()
 }
 
 // Array index bits are 13:8 (ITLB 9:8). Bit 23 selects data array 2.
@@ -129,7 +131,7 @@ fn Mmu.write(mut m: Mmu, offset: u32, value: u32) -> bool {
                 for e in mut m.utlb { e.ptel = e.ptel & 0xFFFF_FEFFu32 }
                 for e in mut m.itlb { e.ptel = e.ptel & 0xFFFF_FEFFu32 }
             }
-            m.mmucr = value & 0xFCFC_FF01u32
+            m.mmucr = value & CONTROL_MASK
         }
         32u32 => m.tra = value & 0x3FCu32
         36u32 => m.expevt = value & 0xFFFu32
@@ -137,21 +139,38 @@ fn Mmu.write(mut m: Mmu, offset: u32, value: u32) -> bool {
         _ => {
             let bank = offset & 0xFE00_0000u32
             if bank != 0xF200_0000u32 && bank != 0xF600_0000u32 { return false }
-            if (offset & 0x0100_0080u32) == 128u32 {
+            // Only the UTLB address array has an association bit. It takes
+            // the page from the data and the ASID from PTEH, then updates
+            // V and D in both TLBs. ITLB writes always name an entry.
+            if bank == 0xF600_0000u32 && (offset & 0x0100_0080u32) == 128u32 {
                 let single = (m.mmucr & 256u32) != 0u32
-                if bank == 0xF600_0000u32 {
-                    for e in mut m.utlb {
-                        if e.matches(value, value, single) { e.flags(value, false) }
-                    }
+                let asid = m.pteh
+                for e in mut m.utlb {
+                    if e.matches(value, asid, single) { e.flags(value, false) }
                 }
                 for e in mut m.itlb {
-                    if e.matches(value, value, single) { e.flags(value, true) }
+                    if e.matches(value, asid, single) { e.flags(value, true) }
                 }
             } else if bank == 0xF200_0000u32 { m.itlb[((offset >> 8u32) & 3u32).to_u64()].write(offset, value, true) }
             else { m.utlb[((offset >> 8u32) & 63u32).to_u64()].write(offset, value, false) }
         }
     }
     true
+}
+
+/// Whether every register and entry holds only bits which the SH-4
+/// implements. Guest writes cannot store any others.
+pub fn Mmu.canonical(m: Mmu) -> bool {
+    let extra = (m.pteh & (HI_MASK ^ 0xFFFF_FFFFu32)) | (m.ptel & (LO_MASK ^ 0xFFFF_FFFFu32)) |
+        (m.mmucr & (CONTROL_MASK ^ 0xFFFF_FFFFu32)) | (m.tra & 0xFFFF_FC03u32) |
+        (m.expevt & 0xFFFF_F000u32) | (m.ptea & 0xFFFF_FFF0u32)
+    for e in m.utlb { extra = extra | e.reserved(LO_MASK) }
+    for e in m.itlb { extra = extra | e.reserved(INSTR_MASK) }
+    extra == 0u32
+}
+
+priv fn TlbEntry.reserved(e: TlbEntry, data: u32) -> u32 {
+    (e.pteh & (HI_MASK ^ 0xFFFF_FFFFu32)) | (e.ptel & (data ^ 0xFFFF_FFFFu32)) | (e.ptea & 0xFFFF_FFF0u32)
 }
 
 // Six pairwise ordering bits in LRUI. Each access changes just the three
@@ -207,7 +226,9 @@ pub fn Mmu.translate(mut m: Mmu, addr: u32, size: u32, access: Access, privilege
 priv fn Mmu.translate_enabled(mut m: Mmu, addr: u32, size: u32, access: Access, privileged: bool) -> u32 fails { MmuFault } {
     let sq = (addr & 0xFC00_0000u32) == 0xE000_0000u32
     let fetch = access is .Fetch
-    let write = access is .Write | .Flush
+    // PREF checks its store queue burst as a read. The stores which filled
+    // the queue have already passed the write and initial page checks.
+    let write = access is .Write
     if size == 0u32 || (addr & (size - 1u32)) != 0u32 || (sq && (size < 4u32 || fetch)) ||
         (!privileged && addr >= 0x8000_0000u32 && (!sq || (m.mmucr & 512u32) != 0u32)) {
         fail MmuFault { addr, event: if write { 0x100u32 } else { 0xE0u32 } }
