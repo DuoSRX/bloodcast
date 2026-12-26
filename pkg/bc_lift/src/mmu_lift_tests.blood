@@ -556,3 +556,130 @@ test "MMU full RAM interpreter warmup enables a native retry with precise URC" {
     assert exit is .Return { .. } && entries == 1u64 && cpu.cycles == 11u64
     assert replay(cpu, ram, mut c, mut r)?
 }
+
+test "MMU snapshot tables end at a P1 case body even when read through P2" {
+    // The first case starts CLRT / BRA, which also reads as the plausible
+    // pointer AC000008. P1 and P2 share RAM whatever the TLB holds.
+    let code = capture(BASE, [
+        0xD103u16, 0x4208u16, 0x312Cu16, 0x6312u16, 0x432Bu16, NOP, 0u16, 0u16,
+        20u16, 0xAC00u16, 28u16, 0x8C00u16, 36u16, 0x8C00u16,
+        0x0008u16, 0xAC00u16, NOP, NOP, RTS, NOP
+    ])
+    let uncached = MappedCodeRegion { vaddr: 0xAC00_0000u32, bytes: code.bytes.clone() }
+    let image = test_image([])
+    for size in [0u32, 4u32] {
+        // A P1 object symbol sizes the same bytes through either alias.
+        if size != 0u32 { image.symbols.push(bc_core.Symbol { name: "cases", addr: BASE + 20u32, size, kind: .Object }) }
+        let graph = recover_from_mapped_code([code.clone(), uncached.clone()], BASE, [], .Some(image.clone()))?
+        assert graph.functions[0].blocks[0].term is .IndirectJump { table: .Some(t), .. } &&
+            t.targets.len() == if size == 0u32 { 2u64 } else { 1u64 } && t.targets[0] == BASE + 28u32
+    }
+}
+
+test "MMU recovery bounds hostile regions at address space edges" {
+    let regions: Vec<MappedCodeRegion> = []
+    for shape in [(0xFFFF_FFFFu32, 1u64), (0xFFFF_FFFEu32, 64u64), (0xE000_0010u32, 64u64), (0xDFFF_FFFCu32, 64u64),
+        (USER + 16u32, 0u64), (0u32, 0u64), (USER + 1u32, 7u64), (USER + 1023u32, 3u64)] {
+        let bytes = std.Vec.filled<u8>(shape.1, 0u8)
+        for i in 0u64..shape.1 { if ((shape.0.to_u64() + i) & 1u64) == 0u64 { bytes[i] = 9u8 } }
+        regions.push(MappedCodeRegion { vaddr: shape.0, bytes })
+        let seeds: Vec<u32> = []
+        for i in 0u32..8u32 { seeds.push(shape.0.wrapping_add(i).wrapping_sub(2u32)) }
+        let graph = recover_from_mapped_code(regions, shape.0, seeds)?
+        assert !emit_counted_disc_mmu(graph, "game.lifted").is_empty()
+        for func in graph.functions {
+            assert func.entry_pc < 0xE000_0000u32 && (func.entry_pc & 1u32) == 0u32
+        }
+        if shape.0 < 0xE000_0000u32 && shape.1 > 2u64 { assert !graph.functions.is_empty() }
+        else if regions.len() < 4u64 { assert graph.functions.is_empty() }
+    }
+}
+
+test "MMU live recovery drops only the overlap of two page sizes and unbacked frames" {
+    // A 4 KiB page over the third 1 KiB slice of a 64 KiB page. A second
+    // mapping names VRAM and a third RAM beyond the supplied buffer.
+    let ram = bc_core.GuestRam { data: std.Vec.zeroed_u8(0x2_0000u64) }
+    for i in 0u32..0x8000u32 { ram.write_ram_u16(i * 4u32, RTS)?; ram.write_ram_u16(i * 4u32 + 2u32, NOP)? }
+    ram.mmu.mmucr = 1u32
+    ram.mmu.pteh = 7u32
+    ram.mmu.utlb[0] = mapping(USER, 0u32, 0x1E4u32)
+    ram.mmu.utlb[1] = mapping(USER + 0x2000u32, 0x1_0000u32, 0x174u32)
+    ram.mmu.utlb[2] = bc_core.TlbEntry { pteh: HEAP | 7u32, ptel: 0x0500_0174u32 }
+    ram.mmu.utlb[3] = mapping(HEAP + 0x1000u32, 0x10_0000u32, 0x174u32)
+    let image = bc_core.BinaryImage { name: "overlap", format: .RawBin, entry_pc: USER }
+    let seeds = [USER + 0x1FFCu32, USER + 0x2000u32, USER + 0x2FFCu32, USER + 0x3000u32, USER + 0x1_0000u32,
+        HEAP, HEAP + 0x1000u32]
+    let graph = recover_from_ram(image, ram, seeds)?
+    let found: Vec<u32> = []
+    for func in graph.functions { found.push(func.entry_pc) }
+    assert found == [USER, USER + 0x1FFCu32, USER + 0x3000u32]
+}
+
+test "flat emitters never vouch for a virtual PC which only shares RAM's low bits" {
+    // With AT clear, U0 names the boot ROM. A folded guard would read the
+    // unrelated main RAM at the same offset and run it in place of a fault.
+    let graph = recover_from_mapped_code([capture(USER, [0x7001u16, RTS, NOP]), capture(BASE, [0x7001u16, RTS, NOP])],
+        USER, [BASE])?
+    for source in [emit_counted_disc(graph, "game.lifted"), emit_compact(graph, "game.lifted"),
+        emit_program(graph, mmu_ram(), "game.lifted")] {
+        assert source.contains("fn fn_01000000(") && source.contains("fn fn_8c000000(")
+        let user = source.split("0x01000000u32 => {")[1].split("            }")[0]
+        let boot = source.split("0x8c000000u32 => {")[1].split("            }")[0]
+        assert !user.contains("ram_u16(") && !user.contains("load_u") && !user.contains("cpu.cycles =")
+        assert boot.contains("ram_u16(") || boot.contains("load_u")
+    }
+    assert emit_counted_disc_mmu(graph, "game.lifted").contains("retire_fetch(0x01000000u32")
+}
+
+test "the IR evaluator leaves translated code to the interpreter" {
+    // MOV.L R2,@R4 / ADD #1,R0 / RTS / NOP, at a virtual PC and in P1. The
+    // store then sets AT halfway through a user program running in P1.
+    // Both PCs name the same bytes in mmu_ram.
+    for pc in [USER + 0x40u32, BASE + 0x40u32] {
+        let graph = recover_from_mapped_code(captures(), USER, roots(), .Some(boot_image()))?
+        let ram = mmu_ram()
+        if pc < 0x8000_0000u32 { warm(mut ram)? }
+        else {
+            graph = recover_from_mapped_code([capture(pc, [0x2422u16, 0x7001u16, RTS, NOP])], pc, [])?
+            ram.mmu.mmucr = 0u32
+        }
+        let cpu = mmu_cpu(pc)
+        if pc >= 0x8000_0000u32 {
+            cpu.set_sr(0u32)
+            cpu.r[4] = 0xFF00_0010u32
+            cpu.r[2] = 1u32
+            cpu.vbr = BASE
+            ram.write_ram_u16(BASE + 0x100u32, NOP)?
+        }
+        let c = cpu.clone()
+        let r = ram.clone()
+        provide { bc_core.StubHw } {
+            let a = eval_steps(graph, mut cpu, mut ram, 3u64)?
+            let b = bc_sh4.run_steps(mut c, mut r, 3u64)?
+            assert a == b
+        }
+        assert c == cpu && same_mmu(r.mmu, ram.mmu) && r.data == ram.data
+        if pc >= 0x8000_0000u32 { assert ram.mmu.enabled() && ram.mmu.expevt == 0xE0u32 }
+    }
+}
+
+test "a flat function stops lowering as soon as one of its stores sets AT" {
+    // SWAP.B / EXTS.B / ROTR / XOR / STS.L PR,@-R4 repeats from BASE+100.
+    // The first STS.L writes MMUCR. User code may not then fetch from P1.
+    let ram = arena()
+    bc_core.load_image_into_ram(audit_image(), mut ram)?
+    let cpu = mmu_cpu(BASE + 0x100u32)
+    cpu.set_sr(0u32)
+    cpu.vbr = BASE + 0x1000u32
+    cpu.pr = 1u32
+    cpu.r[4] = 0xFF00_0014u32
+    let c = cpu.clone()
+    let r = ram.clone()
+    provide { bc_core.StubHw } {
+        let a = bc_lift.audit_fixture.dispatch(mut cpu, mut ram)?
+        let b = bc_sh4.run_steps(mut c, mut r, 6u64)?
+        assert a == b && a == bc_core.StepExit.Branch { target: cpu.vbr + 0x100u32 }
+    }
+    assert cpu == c && cpu.cycles == 6u64 && cpu.spc == BASE + 0x10Au32
+    assert ram.mmu.expevt == 0xE0u32 && same_mmu(r.mmu, ram.mmu)
+}

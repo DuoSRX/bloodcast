@@ -20,10 +20,11 @@ fn table_word(mem: CodeView, addr: u32, size: u32) -> Option<u32> fails { bc_cor
 }
 
 // Only flat RAM mirrors share a backing offset. Unrelated virtual pages
-// may have identical low bits, even within a single switch.
+// may have identical low bits, even within a single switch. A snapshot
+// mixes both, but P1 and P2 are never translated.
 fn table_address(mem: CodeView, addr: u32) -> u32 {
     match mem.source {
-        .Snapshot(_) => addr
+        .Snapshot(_) if translated_page(addr) => addr
         .Live { ram, .. } if ram.mmu.enabled() && translated_page(addr) => addr
         _ => if bc_core.is_main_ram(addr) { 0x8C00_0000u32 | (addr & bc_core.RAM_MASK) } else { addr }
     }
