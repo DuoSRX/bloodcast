@@ -88,7 +88,13 @@ pub fn trigger_of(key: ui.KeyIn) -> Option<u8> {
 fn pad_input(kind: ui.InputKind, mods: ui.Mods) -> ui.Reply<Msg> {
     let up = kind is .KeyUp { .. }
     let key: ui.KeyIn = match kind {
-        .Key { key, .. } | .KeyUp { key } => key
+        .Key { key, repeat } => {
+            // Holding a toggle must not strobe it or rewrite a save on every
+            // auto-repeat. Stepping frames and walking functions still repeat.
+            if repeat && (key is .F { .. } || mods.cmd && !(key is .Up | .Down | .Char { ch: 46u32 })) { return .Take }
+            key
+        }
+        .KeyUp { key } => key
         .Text { text } => {
             if text.len() != 1u64 { return .Pass }
             .Char { ch: text.byte(0u64).to_u32() }

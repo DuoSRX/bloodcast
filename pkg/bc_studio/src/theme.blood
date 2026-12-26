@@ -27,6 +27,9 @@ pub const PT_CODE: f32 = 11.0f32
 pub const CODE_LINE: f32 = 17.0f32
 pub const CONTROL_H: f32 = 32.0f32
 pub const SEGMENT_H: f32 = 26.0f32
+/// A row that mixes buttons with segmented tracks is one track tall. Buttons
+/// overhang it by a point each way, so labels and keys line up in every row.
+pub const TRACK_H: f32 = SEGMENT_H + 4.0f32
 pub const FIELD_H: f32 = 32.0f32
 pub const GUTTER: f32 = 10.0f32
 

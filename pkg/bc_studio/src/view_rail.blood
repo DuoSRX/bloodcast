@@ -41,6 +41,8 @@ priv fn functions_card(mut v: ui.View<Msg>, s: StudioState, list_h: f32) {
             }
             let field = v.style(field_style(sans(PT_BODY), PT_BODY, s.filter.len() == 0u64))
             v.field("filter", "Filter by name or address", s.filter, ui.FieldSpec { h: fixed(FIELD_H), style: field }, { move text => Msg.FilterChanged(move text) })
+            v.on_key(.Enter, ui.Mods {}, Msg.FocusPad)
+            v.on_key(.Escape, ui.Mods {}, Msg.FocusPad)
         }
         horizontal_rule(mut v, "rule")
         if s.functions.visible.len() == 0u64 {

@@ -7,8 +7,12 @@ priv const COMMAND: ui.Mods = ui.Mods { cmd: true }
 priv fn shortcuts(mut v: ui.View<Msg>, s: StudioState) {
     playback_shortcuts(mut v, s.enhancements.widescreen_16_9, s.crt, s.speed)
     v.key(.Char { ch: 92u32 }, COMMAND, Msg.ToggleTheater)
+    // macOS keeps Shift-Command-3, 4 and 5 for screenshots, so the advertised
+    // chord uses Option. The Shift chord works where those are turned off.
     for slot in 1u8..6u8 {
-        v.key(.Char { ch: 48u32 + slot.to_u32() }, ui.Mods { cmd: true, shift: true }, Msg.SetSlot(slot))
+        let digit = ui.KeyIn.Char { ch: 48u32 + slot.to_u32() }
+        v.key(digit, ui.Mods { cmd: true, opt: true }, Msg.SetSlot(slot))
+        v.key(digit, ui.Mods { cmd: true, shift: true }, Msg.SetSlot(slot))
     }
     v.key(.Enter, COMMAND, Msg.TogglePlay)
     v.key(.Char { ch: 46u32 }, COMMAND, Msg.StepFrame)
