@@ -149,3 +149,32 @@ test "a lifted slice that overshoots its deadline cannot give the interpreter an
         assert m.cpu.cycles <= 101u64 && m.cpu.pc == 0x8C00_0000u32 + m.cpu.cycles.to_u32() * 2u32
     }
 }
+
+test "MMU-aware lifted dispatch yields an unmapped fetch to the guest TLB handler" {
+    provide { std.sys.MemFs } {
+        for allow in [false, true] {
+            let m = DreamcastMachine.new()
+            defer m.release()
+            m.cpu.pc = 0x4000u32
+            m.cpu.vbr = 0x8C01_0000u32
+            m.cpu.set_sr(bc_core.SR_MD)
+            m.ram.mmu.mmucr = 1u32
+            let called = false
+            if allow {
+                let _ = m.step_disc_frame_lifted_mmu(1u64, { mut cpu, mut ram, _limit, _probe =>
+                    assert ram.mmu.enabled() && cpu.pc == 0x4000u32
+                    called = true
+                    bc_core.StepExit.FallbackInterp { pc: cpu.pc }
+                })?
+            } else {
+                let _ = m.step_disc_frame_lifted(1u64, { mut cpu, mut _ram, _limit, _probe =>
+                    called = true
+                    bc_core.StepExit.FallbackInterp { pc: cpu.pc }
+                })?
+            }
+            assert called == allow
+            assert m.cpu.spc == 0x4000u32 && m.cpu.pc == m.cpu.vbr + 0x400u32
+            assert m.ram.mmu.tea == 0x4000u32 && m.ram.mmu.expevt == 0x40u32
+        }
+    }
+}

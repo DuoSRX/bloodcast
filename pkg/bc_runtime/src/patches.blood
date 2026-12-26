@@ -14,6 +14,7 @@ struct PatchWord {
 struct WidePatch {
     name: str = ""
     words: Vec<PatchWord> = []
+    guards: Vec<(u32, u32)> = []
     applied: bool = false
 }
 
@@ -83,6 +84,9 @@ fn WidePatch.restore(mut patch: WidePatch, mut ram: bc_core.GuestRam) {
 fn WidePatch.sync(mut patch: WidePatch, mut ram: bc_core.GuestRam, enabled: bool) {
     if patch.words.is_empty() { return }
     if !enabled { patch.restore(mut ram); return }
+    for (addr, value) in patch.guards {
+        if get(ram, addr) != value { patch.restore(mut ram); return }
+    }
     if patch.applied {
         for w in patch.words {
             if get(ram, w.addr) != w.replacement { patch.restore(mut ram); break }
@@ -101,9 +105,15 @@ fn WidePatch.sync(mut patch: WidePatch, mut ram: bc_core.GuestRam, enabled: bool
 
 fn DreamcastMachine.select_patch(mut m: DreamcastMachine) {
     m.patch.restore(mut m.ram)
+    m.fps60.release_timing(mut m.ram)
     m.rt.access({ mut s => s.pvr.patched = false })
     m.patch = WidePatch {}
-    if m.disc is .Some(d) { m.patch = widescreen_profile(d.product, d.version, m.boot_crc) }
+    m.fps60 = WidePatch {}
+    if m.disc is .Some(d) {
+        m.patch = widescreen_profile(d.product, d.version, m.boot_crc)
+        m.fps60 = fps60_profile(d.product, d.version, m.boot_crc)
+    }
+    m.sync_fps60()
     m.sync_widescreen()
 }
 
@@ -140,4 +150,53 @@ pub fn DreamcastMachine.widescreen_patch_name(m: DreamcastMachine) -> str { m.pa
 
 pub fn DreamcastMachine.widescreen_patch_active(m: DreamcastMachine) -> bool {
     m.enhancements.widescreen_16_9 && m.patch.applied
+}
+
+// Sonic's interval and simulation step are a pair. The menu already uses
+// 1/1 and the introductory movie uses 2/1. Only 2/2 is 30 Hz gameplay.
+// The US addresses were identified from live menu/game transitions and
+// the paired writes at 8C051760, then tested against the Chaos 0 timer.
+fn fps60_profile(product: str, version: str, crc: u32) -> WidePatch {
+    if product == "MK-51000" && version == "V1.005" && crc == 4138261225u32 {
+        return WidePatch { name: "Sonic Adventure (USA v1.005 gameplay)", guards: [
+            // Mode 4 (in level), the interval/step setter and its literals.
+            (0x760970u32, 4u32), (0x5176Cu32, 0x2642_4F22u32), (0x51770u32, 0xD447_2242u32),
+            (0x51774u32, 0x2032_2152u32), (0x51880u32, 0x8C75_4EBCu32), (0x51888u32, 0x8C75_4EC4u32)
+        ], words: [
+            PatchWord { addr: 0x754EBCu32, expected: 2u32, replacement: 1u32 },
+            PatchWord { addr: 0x754EC4u32, expected: 2u32, replacement: 1u32 }
+        ] }
+    }
+    WidePatch {}
+}
+
+fn WidePatch.check_timing(mut patch: WidePatch, ram: bc_core.GuestRam) {
+    // The title reinitializes both words together. If the guest has
+    // switched modes, neither word belongs to the old patch any longer.
+    if patch.applied {
+        for w in patch.words {
+            if get(ram, w.addr) != w.replacement { patch.applied = false; break }
+        }
+    }
+}
+
+priv fn WidePatch.release_timing(mut patch: WidePatch, mut ram: bc_core.GuestRam) {
+    patch.check_timing(ram)
+    patch.restore(mut ram)
+}
+
+fn DreamcastMachine.sync_fps60(mut m: DreamcastMachine) {
+    m.fps60.check_timing(m.ram)
+    m.fps60.sync(mut m.ram, m.fps60_enabled)
+}
+
+pub fn DreamcastMachine.set_fps60_patch(mut m: DreamcastMachine, enabled: bool) {
+    m.fps60_enabled = enabled
+    m.sync_fps60()
+}
+
+pub fn DreamcastMachine.fps60_patch_name(m: DreamcastMachine) -> str { m.fps60.name.clone() }
+
+pub fn DreamcastMachine.fps60_patch_active(m: DreamcastMachine) -> bool {
+    m.fps60_enabled && m.fps60.applied
 }

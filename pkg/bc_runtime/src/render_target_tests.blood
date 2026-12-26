@@ -1,0 +1,237 @@
+namespace bc_runtime
+
+priv fn target_triangle(color: u32) -> Triangle {
+    let mat = Material { isp: 0xE000_0000u32, tsp: 0x0090_0000u32 }
+    Triangle { a: Vertex { z: 1.0f32 }, b: Vertex { x: 32.0f32, z: 1.0f32 },
+        c: Vertex { y: 32.0f32, z: 1.0f32, color: argb(color) }, mat }
+}
+
+test "RTT packs all seven formats with a pitched clip and leaves the displayed scene intact" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.rt.access({ mut s =>
+        s.pvr.ta.triangles.push(target_triangle(0xFFFF_0000u32))
+        s.pvr_write(PVR_STARTRENDER, 1u32)
+        s.pvr_write(PVR_FB_X_CLIP, 0x0003_0001u32)
+        s.pvr_write(PVR_FB_Y_CLIP, 0x0002_0001u32)
+        s.pvr_write(PVR_FB_W_LINESTRIDE, 3u32)
+        s.presented = false
+    })
+    let display = m.framebuffer_rgba()
+    let packed = [0xD184u32, 0xA304u32, 0x7A62u32, 0x5184u32, 0xA06020u32, 0x88A06020u32, 0x7FA06020u32]
+    for mode in 0u32..7u32 {
+        m.rt.access({ mut s =>
+            let base = 0x1000u32 + mode * 128u32
+            s.pvr_write(PVR_BKG_COLOR, 0x00FF_FF00u32)
+            s.pvr_write(PVR_FB_W_SOF1, 0x0100_0000u32 | base)
+            s.pvr_write(PVR_FB_W_CTRL, 0x0080_8800u32 | mode)
+            s.pvr.ta.triangles.push(target_triangle(0x7FA0_6020u32))
+            s.write(SB_ISTNRM, 7u32, std.u32.MAX)
+            s.pvr_write(PVR_STARTRENDER, 1u32)
+            assert !s.presented && (s.get(SB_ISTNRM) & 4u32) != 0u32
+            assert s.pvr.scene.len() == 1u64 && s.pvr.ta.triangles.is_empty()
+            let bpp = if mode < 4u32 { 2u32 } else if mode == 4u32 { 3u32 } else { 4u32 }
+            for i in 0u32..96u32 {
+                let x = i % 24u32
+                let wanted = i >= 24u32 && i < 72u32 && x >= bpp && x < 4u32 * bpp
+                let byte = if wanted { (packed[mode.to_u64()] >> (8u32 * (x % bpp))).to_u8() } else { 0u8 }
+                assert s.pvr.vram[(base + i).to_u64()] == byte
+            }
+        })
+        assert m.framebuffer_rgba() == display
+    }
+    assert m.pvr_rtt_count() == 7u64
+    let save = m.save_state()
+    m.rt.access({ mut s => s.pvr.vram[4122] = 0u8; s.pvr.rtt_count = 0u64 })
+    m.load_state(save)?
+    assert m.pvr_rtt_count() == 7u64 && m.rt.access({ mut s => s.pvr.vram[4122] == 0x84u8 })
+    assert pack_target(0x8012_3456u32, 0x0080_0003u32) >= 32768u32
+}
+
+test "RTT immediately invalidates overlapping GPU content and CPU samples but skips double buffers" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    let mat = Material { pcw: 8u32, isp: 0xE000_0000u32, tcw: 0x0C00_0200u32 }
+    m.rt.access({ mut s =>
+        s.pvr_write(PVR_FB_W_LINESTRIDE, 2u32)
+        s.pvr_write(PVR_FB_W_CTRL, 1u32)
+        s.pvr_write(PVR_FB_X_CLIP, 7u32 << 16u32)
+        s.pvr_write(PVR_FB_Y_CLIP, 7u32 << 16u32)
+        for base in [0u32, 614400u32, 0u32] {
+            s.pvr_write(PVR_FB_R_SOF1, 614400u32 - base)
+            s.pvr_write(PVR_FB_W_SOF1, base)
+            let t = target_triangle(0u32)
+            t.mat = mat
+            s.pvr.ta.triangles.push(move t)
+            s.pvr_write(PVR_STARTRENDER, 1u32)
+        }
+    })
+    let old = m.extract_gpu_scene()
+    assert m.pvr_rtt_count() == 0u64 && old.textures[0].rgba[1] == 0u8
+    m.rt.access({ mut s =>
+        s.pvr_write(PVR_FB_W_SOF1, 0x0100_1000u32)
+        s.pvr.ta.triangles.push(target_triangle(0xFF00_FF00u32))
+        s.pvr_write(PVR_STARTRENDER, 1u32)
+        assert sample_texture(s.pvr, mat, 0.5f32, 0.5f32).g == 1.0f32
+    })
+    let new = m.extract_gpu_scene()
+    assert new.textures[0].id != old.textures[0].id && new.textures[0].rgba[1] == 255u8
+}
+
+test "RTT ignores reversed clips, reserved formats and incomplete pixels at the VRAM boundary" {
+    let s = RuntimeState.new()
+    s.pvr.vram[0] = 77u8
+    s.pvr_write(PVR_FB_W_SOF1, std.u32.MAX)
+    s.pvr_write(PVR_FB_W_LINESTRIDE, std.u32.MAX)
+    s.pvr_write(PVR_FB_X_CLIP, std.u32.MAX)
+    s.pvr_write(PVR_FB_Y_CLIP, std.u32.MAX)
+    s.pvr_write(PVR_STARTRENDER, 1u32)
+    s.pvr_write(PVR_FB_X_CLIP, 4u32)
+    s.pvr_write(PVR_STARTRENDER, 1u32)
+    s.pvr_write(PVR_FB_X_CLIP, 7u32 << 16u32)
+    s.pvr_write(PVR_FB_Y_CLIP, 7u32 << 16u32)
+    for mode in [7u32, 6u32, 3u32] {
+        s.pvr_write(PVR_FB_W_CTRL, mode)
+        s.pvr_write(PVR_STARTRENDER, 1u32)
+    }
+    assert s.pvr.vram[0] == 77u8 && s.pvr.vram[8388607] == 0u8 && !s.pvr.rendered && !s.presented
+}
+
+priv fn dual_strip(mut s: RuntimeState, list: u32, mode: u32, textured: bool, uv16: bool) {
+    let one = 0x3F80_0000u32
+    let side = 0x4200_0000u32
+    let pcw = 0x8000_00C0u32 | (list << 24u32) | (mode << 4u32) |
+        (if textured { 12u32 } else { 0u32 }) | (if uv16 { 1u32 } else { 0u32 })
+    let inside = if list == 2u32 { 0x9490_0000u32 } else { 0x2090_0300u32 }
+    s.submit([pcw, 0xC000_0000u32, 0x2090_0400u32, 0x0C00_0000u32, inside, 0x0C00_0100u32, 0u32, 0u32])
+    if mode == 2u32 { s.submit([one, one, 0u32, 0u32, one, 0u32, one, 0u32]) }
+    let first = if mode == 0u32 { 0xFFFF_0000u32 } else { one }
+    let second = if mode == 0u32 { 0x8000_FF00u32 } else { one }
+    s.pvr.vram.put_u16_le(0u64, 0xF800u16)
+    s.pvr.vram.put_u16_le(0x848u64, 0x07E0u16)
+    for i in 0u32..4u32 {
+        let cmd = if i == 3u32 { 0xF000_0000u32 } else { 0xE000_0000u32 }
+        let x = if (i & 1u32) != 0u32 { side } else { 0u32 }
+        let y = if i >= 2u32 { side } else { 0u32 }
+        if textured {
+            s.submit([cmd, x, y, one, 0u32, 0u32, first, 0u32])
+            s.submit([if uv16 { 0x3F00_3F00u32 } else { 0x3F00_0000u32 }, 0x3F00_0000u32,
+                second, 0u32, 0u32, 0u32, 0u32, 0u32])
+        } else { s.submit([cmd, x, y, one, first, second, 0u32, 0u32]) }
+    }
+    s.submit([0u32; 8])
+    let z = 0x4000_0000u32
+    s.submit([0x8100_0040u32 | (list << 24u32), 0x2000_0000u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32])
+    s.submit([0xF000_0000u32, 0u32, 0u32, z, side, 0u32, z, 0u32])
+    s.submit([side, z, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32])
+    s.submit([0u32; 8])
+}
+
+test "two-volume types 9 to 14 use separate UVs colors textures and paired stencil calls" {
+    for mode in [0u32, 2u32] {
+        for kind in 0u32..3u32 {
+            let m = DreamcastMachine.new()
+            defer m.release()
+            m.rt.access({ mut s =>
+                dual_strip(mut s, 0u32, mode, kind != 0u32, kind == 2u32)
+                s.pvr_write(PVR_STARTRENDER, 1u32)
+            })
+            let frame = m.extract_gpu_scene()
+            assert frame.calls.len() == 3u64 && frame.vertices.len() == 15u64
+            assert frame.calls[0].stencil_mode == 1u8 && frame.calls[1].stencil_mode == 2u8 && frame.calls[2].stencil_mode == 0u8
+            assert frame.calls[0].vertex_count == 6u32 && frame.calls[1].first_vertex == 6u32
+            assert frame.calls[0].mip_d_adjust == 4u8 && frame.calls[1].mip_d_adjust == 3u8
+            assert frame.vertices[0].r == 1.0f32 && frame.vertices[6].g == 1.0f32
+            assert frame.vertices[1].x == frame.vertices[7].x && frame.vertices[2].y == frame.vertices[8].y
+            if kind != 0u32 {
+                assert frame.vertices[6].u == 0.5f32 && frame.vertices[6].v == 0.5f32
+                assert frame.textures.len() == 2u64 && frame.calls[1].tex_index == 1i32
+            }
+            let pixels = m.framebuffer_rgba()
+            assert pixels[0] == 0u8 && pixels[1] == 255u8
+            let outside = (24u64 * 640u64 + 24u64) * 4u64
+            assert pixels[outside] == 255u8 && pixels[outside + 1u64] == 0u8
+            assert m.extract_gpu_scene_limited(1u32).calls.len() == 1u64
+            m.render_calls_into(2u32, mut pixels)
+            assert pixels[0] == 255u8 && pixels[1] == 0u8
+        }
+    }
+}
+
+test "two-volume translucent receivers blend only once at their own depth and survive BCSS" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.rt.access({ mut s =>
+        s.pvr_write(0x74u32, 0x140u32)
+        dual_strip(mut s, 2u32, 0u32, false, false)
+        s.pvr_write(PVR_STARTRENDER, 1u32)
+        dual_strip(mut s, 0u32, 2u32, true, true)
+    })
+    let state = m.save_state()
+    m.load_state(state)?
+    assert m.save_state() == state
+    let scene = m.extract_gpu_scene()
+    assert scene.translucent_autosort && scene.calls[0].list_type == 2u8 && scene.calls[1].tsp == 0x9490_0000u32
+    let pixels = m.framebuffer_rgba()
+    assert pixels[0] == 0u8 && pixels[1] == 128u8
+    m.rt.access({ mut s =>
+        // Move the modifier behind both receiver triangles.
+        s.pvr.scene[2].a.z = 0.5f32
+        s.pvr.scene[2].b.z = 0.5f32
+        s.pvr.scene[2].c.z = 0.5f32
+    })
+    m.render_into(mut pixels)
+    assert pixels[0] == 255u8 && pixels[1] == 0u8
+    m.rt.access({ mut s => s.pvr_write(PVR_STARTRENDER, 1u32) })
+    assert m.extract_gpu_scene().calls[1].stencil_mode == 2u8 && m.framebuffer_rgba()[1] == 255u8
+}
+
+test "dual-volume autosort keeps overlapping receivers on opposite sides of a modifier in depth order" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.rt.access({ mut s =>
+        dual_strip(mut s, 2u32, 0u32, false, false)
+        // Add a nearer copy behind which the modifier is invisible.
+        // Without a pair boundary its outside color could blend first.
+        let t = s.pvr.ta.triangles[0].clone()
+        t.a.z = 3.0f32
+        t.b.z = 3.0f32
+        t.c.z = 3.0f32
+        let second = s.pvr.ta.inside[0]
+        for v in mut second { v.z = 3.0f32 }
+        s.pvr.ta.inside.push(move second)
+        t.inside = 3u32
+        s.pvr.ta.triangles.push(move t)
+        s.pvr_write(PVR_STARTRENDER, 1u32)
+    })
+    let frame = m.extract_gpu_scene()
+    assert frame.calls.len() == 5u64 && frame.calls[2].stencil_mode == 1u8 && frame.calls[3].stencil_mode == 2u8
+    let pixels = m.framebuffer_rgba()
+    assert pixels[0] == 255u8 && pixels[1] == 0u8
+}
+
+test "BCSS resumes a split textured two-volume parameter and preserves its second strip history" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    let one = 0x3F80_0000u32
+    let side = 0x4200_0000u32
+    m.rt.access({ mut s =>
+        s.submit([0x8000_00CCu32, 0xE000_0000u32, 0u32, 0u32, 0x2090_0000u32, 0x0C00_0020u32, 0u32, 0u32])
+        for x in [0u32, side] {
+            s.submit([0xE000_0000u32, x, 0u32, one, 0u32, 0u32, 0u32, 0u32])
+            s.submit([one, 0u32, 0xFF00_FF00u32, 0xFF00_0080u32, 0u32, 0u32, 0u32, 0u32])
+        }
+        s.submit([0xF000_0000u32, 0u32, side, one, 0u32, 0u32, 0u32, 0u32])
+    })
+    let save = m.save_state()
+    m.rt.access({ mut s => s.pvr_write(PVR_TA_LIST_INIT, 1u32) })
+    m.load_state(save)?
+    m.rt.access({ mut s =>
+        s.submit([0u32, one, 0xFF00_FF00u32, 0xFF00_0080u32, 0u32, 0u32, 0u32, 0u32])
+        s.pvr_write(PVR_STARTRENDER, 1u32)
+    })
+    let frame = m.extract_gpu_scene()
+    assert frame.calls.len() == 2u64 && frame.calls[1].tcw == 0x0C00_0020u32
+    assert frame.vertices[3].u == 1.0f32 && frame.vertices[4].u == 1.0f32 && frame.vertices[5].v == 1.0f32
+    assert frame.vertices[3].g == 1.0f32 && frame.vertices[3].ob == byte_unit(128u32)
+}

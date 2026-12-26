@@ -57,6 +57,8 @@ pub struct GpuDrawCall {
     pub pcw: u32 = 0u32
     // Raw TSP bits 11:8. Multiply the texel footprint by this value / 4.
     pub mip_d_adjust: u8 = 4u8
+    // 0: ordinary call, 1: outside modifier, 2: inside modifier.
+    pub stencil_mode: u8 = 0u8
 }
 
 /// Draw calls are in ISP order. For direct display modes direct_fb contains
@@ -212,7 +214,7 @@ priv fn DrawBuilder.texture(mut b: DrawBuilder, mut frame: GpuScene, s: RuntimeS
     index
 }
 
-priv fn DrawBuilder.add(mut b: DrawBuilder, mut frame: GpuScene, s: RuntimeState, t: Triangle, new_call: bool) {
+priv fn DrawBuilder.add(mut b: DrawBuilder, mut frame: GpuScene, s: RuntimeState, t: Triangle, new_call: bool, stencil: u8) {
     let m = t.mat
     let first = frame.vertices.len().to_u32()
     let smooth = (m.pcw & 2u32) != 0u32
@@ -243,7 +245,7 @@ priv fn DrawBuilder.add(mut b: DrawBuilder, mut frame: GpuScene, s: RuntimeState
         clip_x0: m.clip[0] * 32u32, clip_y0: m.clip[1] * 32u32,
         clip_x1: (m.clip[2] + 1u32) * 32u32, clip_y1: (m.clip[3] + 1u32) * 32u32,
         has_clip: (m.pcw & 0x20000u32) != 0u32, pt_alpha_ref: s.pvr.reg(PVR_PT_ALPHA_REF).to_u8(),
-        mip_d_adjust: m.d_adjust().to_u8()
+        mip_d_adjust: m.d_adjust().to_u8(), stencil_mode: stencil
     })
 }
 
@@ -279,9 +281,14 @@ pub fn DreamcastMachine.extract_gpu_scene_limited(m: DreamcastMachine, max_calls
                 let draws = DrawList { list }
                 while !builder.overflowed {
                     let .Some((i, new_call)) = draws.next(s.pvr, mut remaining) else { break }
-                    if size.inset != 0u32 {
-                        builder.add(mut frame, s, s.pvr.scene[i].widescreen(s.pvr.anamorphic), new_call)
-                    } else { builder.add(mut frame, s, s.pvr.scene[i], new_call) }
+                    let t: view Triangle = s.pvr.scene[i]
+                    if draws.stencil == 2u8 {
+                        let second = t.secondary(s.pvr)
+                        if size.inset != 0u32 { second = second.widescreen(s.pvr.anamorphic) }
+                        builder.add(mut frame, s, second, new_call, draws.stencil)
+                    } else if size.inset != 0u32 {
+                        builder.add(mut frame, s, t.widescreen(s.pvr.anamorphic), new_call, draws.stencil)
+                    } else { builder.add(mut frame, s, t, new_call, draws.stencil) }
                 }
             }
             if builder.overflowed {

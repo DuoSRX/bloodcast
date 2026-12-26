@@ -1,6 +1,6 @@
 # Dreamcast runtime
 
-Add the runtime to the host package alongside `bc_core`. Blood 0.0.19 requires
+Add the runtime to the host package alongside `bc_core`. Blood 0.0.23 requires
 the filesystem capability on the dependency because the first-party `audio`
 package declares it. Rendering, mixing and loading from memory perform no
 filesystem calls.
@@ -77,6 +77,44 @@ camera into the original viewport, so the renderer stretches that viewport
 and may also scale HUD elements. A renderer cannot reconstruct geometry a
 game omitted. Other revisions use the universal viewport expansion alone.
 
+### Gameplay timing
+
+Call `m.set_fps60_patch(true)` to opt into verified game timing changes.
+`m.fps60_patch_name()` returns the profile for the mounted product, version
+and boot executable CRC, or an empty string. `m.fps60_patch_active()` reports
+whether the live RAM checks passed and the patch is applied. Setting this
+option leaves the guest clock, audio rate and host `frame_hz()` unchanged.
+
+Sonic Adventure USA V1.005 is the only verified profile. It checks the
+level mode, SH-4 setter instructions, literal addresses and both 30 Hz
+timing words. It changes both the frame interval and simulation step.
+The opening sequence uses a different timing pair and keeps its original
+cadence. Disable with `m.set_fps60_patch(false)` to restore the words.
+The [retail results](RETAIL.md#gameplay-timing-and-render-targets) describe
+the tested scene and how to repeat the comparison.
+
+### Changing media
+
+For a running game, call `m.open_disc_tray()` to eject the disc, cancel
+transfers and stop CD audio. `m.disc_tray_open()` then returns true.
+Both BIOS drive status paths report 6 (open). Media commands complete
+with NOT READY (2). Initializing the drive while open leaves the lid open.
+
+```blood
+m.open_disc_tray()
+// Continue stepping until the game asks for the next disc.
+m.swap_disc_path(next_path)?
+```
+
+`m.swap_disc(move disc)` accepts an already opened `GdromDisc`. Both swap
+methods close the tray, update `game_id()` and `disc_title()`, and recheck
+patch selection against the running executable. A path error leaves the
+drive as it was. The guest keeps running with its CPU, memory, audio and
+VMU intact. Until the guest initializes the replacement, media commands
+report UNIT ATTENTION (6). Command 24 or a BIOS drive initialization
+acknowledges the change. Subsequent TOC and sector requests use the new
+medium. Use `attach_disc` for a mount that needs no change notification.
+
 If the image is already loaded, call `m.attach_disc_path(path)?`. The existing
 `m.attach_gdi(path)?` accepts either extension. For a differential CHD, use
 `m.attach_chd(path, parent_path)?` with its standalone parent. Eject with
@@ -131,8 +169,13 @@ no longer matches the host's file. BCSS v2 added the MMU, TLBs, VMU
 LCD and VMU clock offset. V1 snapshots still load with reset defaults for
 those fields. BCSS v3 added the projection of the scene on screen, which a
 v2 snapshot takes from its game's patch. States with reserved TLB or MMUCR
-bits are refused. Saved RAM contains original projection words. The machine
-checks the signatures again on restore.
+bits are refused. Saved RAM contains original projection and timing words.
+The machine checks the signatures again on restore. BCSS v4 extends v3
+with tray and media-change status, the 60 FPS setting, the RTT counter,
+the display clear color and secondary TA attributes, including partial
+strips. Machines without extended state still write v3. An open-tray
+snapshot requires an ejected drive. A closed-tray snapshot needs the
+corresponding disc mounted before restore.
 
 `m.bios_calls` and `m.sectors_read` report guest activity since load.
 `m.presented` distinguishes a present or VBlank from a short cycle slice.
@@ -168,8 +211,17 @@ let exit = m.step_frame_with(budget, { mut cpu, mut ram, rt =>
 })?
 ```
 
-When `m.ram.mmu.enabled()` is true, the machine uses the SH-4 interpreter
-for every dispatcher. It batches instructions up to the hardware deadline
+When `m.ram.mmu.enabled()` is true, the default dispatchers use the SH-4
+interpreter. An MMU-aware host can opt in with
+`m.step_disc_frame_lifted_mmu(budget, dispatch, full_period)?`. It takes
+the same callback and optional `full_period` argument as
+`step_disc_frame_lifted`. The callback must honor translation, permissions
+and TLB side effects. Return `.FallbackInterp { pc }` at the first
+unexecuted instruction on a translation miss. The interpreter retries it
+and delivers the guest exception. Both entry points keep delay slots and
+BIOS vector handling in the runtime.
+
+The interpreter batches instructions up to the hardware deadline
 using verified 1 KiB slices of main RAM. A cold page, a device access or
 an instruction that could change translation ends the batch before the
 ordinary interpreter step. Cached data accesses advance URC. A fetch
@@ -209,9 +261,34 @@ start request while its enable register is clear.
 
 ## Inspecting PVR2 frames
 
+### Render to texture
+
+At STARTRENDER, bit 24 of `FB_W_SOF1` selects a texture target, as in
+[Flycast's render dispatch](https://github.com/flyinghead/flycast/blob/master/core/hw/pvr/Renderer_if.cpp#L534).
+Normal double buffering may alternate write and scanout addresses, and
+the two sizes may differ. Neither condition triggers a texture pass.
+`m.pvr_rtt_count()` counts flagged starts. Hardware tracing records the
+write, clip, scaler and scanout registers under `rtt`.
+
+An offscreen pass runs synchronously at guest resolution, leaving the
+display list, translucent order and projection in place. The pass fires
+render completion without a host presentation. Feedback samples see the
+old VRAM until the pass finishes. The next draw reads the new bytes, and
+GPU extraction hashes the affected texture data again. As with other
+VRAM writes, re-extracting a scene that samples that memory can change
+the sampled pixels.
+
+Clip endpoints are inclusive. Row pitch uses eight-byte units, with tight
+packing for a zero stride. The pack modes are KRGB1555, RGB565, ARGB4444,
+thresholded ARGB1555, RGB888, KRGB8888 and ARGB8888. Writes stop at the
+row and VRAM boundaries. The texture path does not emulate output
+dithering or video field scaling.
+
+### Draw inspection
+
 `m.extract_gpu_scene()` returns draw calls in ISP order. To inspect the first
 `n` calls, use `m.extract_gpu_scene_limited(n)` or render the same prefix on
-the CPU with `m.render_calls_into(n, mut pixels)`. Consecutive triangles with
+the CPU with `m.render_calls_into(n, mut pixels)`. Consecutive compatible triangles with
 the same material form one call. Zero calls show the background. Direct
 framebuffer scanout has no calls and always returns the complete picture.
 
@@ -219,6 +296,37 @@ framebuffer scanout has no calls and always returns the complete picture.
 Hosts can sort translucent fragments per pixel when it is true. When false,
 preserve the submitted order. In type 2 region arrays, the first region with
 a translucent list selects the mode. Other arrays use ISP_FEED_CFG bit 0.
+
+### Modifier volumes
+
+A shadow-enabled two-volume polygon produces an adjacent pair of calls
+in the usual `GpuVertex` format. Both describe identical positions and
+reciprocal depth. Each has its own UVs, colors, TSP, TCW, texture index,
+mipmap settings and blend factors. `GpuDrawCall.stencil_mode` selects the
+modifier comparison.
+
+| Value | Coverage |
+| --- | --- |
+| 0 | Ordinary draw or modifier geometry |
+| 1 | Outside, accumulated modifier bit clear |
+| 2 | Inside, accumulated modifier bit set |
+
+Build the modifier mask from list 1 for opaque and punch-through draws,
+and list 3 for translucent draws. These lists follow their receivers in
+the exported ISP order, so a stencil host needs a prepass or a deferred
+resolve. Test coverage at the receiver's depth before blending or writing
+depth. Only one half contributes per sample. Keep the pair at the same
+position in the autosort or OIT order. Do not apply the single-volume
+shadow multiplier to either half. Flat receivers at the same depth can
+share one pair. Separate depths retain their original triangle order.
+Debugger limits count each half as a call.
+
+The software path bins modifier crossings by pixel for dual-volume
+scenes. It bounds storage to 16 crossings per pixel on average, at most
+8,388,608 per worker, and inspects up to 256 crossings per sample.
+Single-volume receivers retain the `FPU_SHAD_SCALE` attenuation path.
+
+### Texture and pipeline fields
 
 Bits 31:29 of `GpuDrawCall.isp` hold the depth comparison in effect. For
 punch-through and autosorted translucent calls this is always greater or
@@ -264,8 +372,8 @@ bindings and submission. Hosts can also upload the CPU framebuffer directly.
 
 This is an instruction-clocked runtime. It models the two VRAM
 aliases with the common offset supplied by `bc_core`. TA output goes to the
-host framebuffer. It supports single-volume shadows and two accumulation
-buffers for translucent blending. One region selects submission order
+host framebuffer or a texture in VRAM. The software renderer supports
+both modifier modes and two accumulation buffers for translucent blending. One region selects submission order
 or back-to-front sorting for the frame. Sorting by the farthest vertex is
 exact for flat layers and approximate for intersecting surfaces.
 Twiddled, VQ and paletted textures support complete mip chains. The CPU
@@ -275,8 +383,8 @@ levels. Linear textures use level zero.
 The YUV converter writes planar 4:2:0 input
 to linear UYVY textures. Linear textures support programmable row stride.
 
-Texture super-sampling, render-to-texture, dual-volume shading and per-pixel order-independent
-transparency are outside the CPU renderer's scope.
+Texture super-sampling and per-pixel order-independent transparency are
+outside the CPU renderer's scope.
 
 ## AICA audio
 
