@@ -11,8 +11,9 @@ pub fn parse_pc(text: str) -> Option<u32> {
     .Some(pc)
 }
 
-/// Ignore blank or malformed lines. Executability is image-dependent and
-/// checked during CFG discovery, not when reading a trace.
+/// Preserve the virtual address, even when several PCs share physical RAM.
+/// Ignore blank or malformed lines. Discovery checks each PC against the
+/// selected source of code, either the original segments or a live snapshot.
 pub fn parse_seed_file(text: str) -> Vec<u32> {
     let pcs: Vec<u32> = []
     for line in text.lines() {

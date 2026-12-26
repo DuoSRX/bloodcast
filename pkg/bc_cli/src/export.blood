@@ -92,7 +92,7 @@ fn copy_runtime(root: str, dir: str) needs { std.sys.Fs } fails { std.sys.IoErro
     copy_file("$root/$license", "$dir/$license")?
 }
 
-fn export_package(dir: str, image: bc_core.BinaryImage, source: str, wasm: bool, gdi: str)
+fn export_package(dir: str, image: bc_core.BinaryImage, source: str, wasm: bool, disc: str)
     needs { std.sys.Fs } fails { std.sys.IoError, Usage }
 {
     let root = workspace_root()?
@@ -107,18 +107,18 @@ fn export_package(dir: str, image: bc_core.BinaryImage, source: str, wasm: bool,
     copy_runtime(root, dir)?
     std.sys.write_text("$dir/package.blood", manifest.replace("TARGET", target))?
     write_lifted(dir, source)?
-    if gdi.is_empty() {
+    if disc.is_empty() {
         std.sys.write_text("$dir/src/guest.blood", boot_source(image))?
         copy_file("$templates/host.blood", "$dir/src/host.blood")?
     } else {
-        write_disc_guest(dir, image, gdi)?
+        write_disc_guest(dir, image, disc)?
     }
     if wasm {
         copy_file("$templates/wasm_entry.blood", "$dir/src/wasm_entry.blood")?
         std.sys.Fs.make_dir_all("$dir/web")?
         for file in ["index.html", "boot.js", "display.js"] { copy_file("$cli/web/$file", "$dir/web/$file")? }
     } else {
-        let host = if gdi.is_empty() { "main" } else { "disc_main" }
+        let host = if disc.is_empty() { "main" } else { "disc_main" }
         copy_file("$templates/$host.blood", "$dir/src/main.blood")?
         let options = std.sys.Fs.read_text("$cli/src/options.blood") ?? fail Usage { message: "Cannot load run options" }
         std.sys.write_text("$dir/src/options.blood", options.replace("namespace bc_cli", "namespace game"))?
@@ -127,7 +127,7 @@ fn export_package(dir: str, image: bc_core.BinaryImage, source: str, wasm: bool,
 
 // The descriptor path is data too. A filename containing quotes, backslashes
 // or Blood interpolation syntax must never be spliced into generated source.
-fn write_disc_guest(dir: str, image: bc_core.BinaryImage, gdi: str) needs { std.sys.Fs }
+fn write_disc_guest(dir: str, image: bc_core.BinaryImage, disc: str) needs { std.sys.Fs }
     fails { std.sys.IoError }
 {
     let data: Vec<u8> = []
@@ -155,7 +155,7 @@ fn write_disc_guest(dir: str, image: bc_core.BinaryImage, gdi: str) needs { std.
     body.push_line("    image")
     body.push_line("}")
     std.sys.Fs.write("$dir/guest.bin", data)?
-    std.sys.write_text("$dir/disc.path", gdi)?
+    std.sys.write_text("$dir/disc.path", disc)?
     std.sys.write_text("$dir/src/guest.blood", body.finish())?
 }
 
@@ -177,4 +177,29 @@ fn write_lifted(dir: str, source: str, size: u64 = 2_000_000u64) needs { std.sys
         start = end
         part = part + 1u64
     }
+}
+
+// Only the graph snapshots post-boot words. The host must start from the
+// original guest and let its loader populate (and possibly reuse) RAM.
+fn export_traced(path: str, scrambled: bool, dir: str, override_path: str,
+    options: RunOptions, seeds: [u32]) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, Usage, bc_core.GuestTrap, bc_loader.LoadError }
+{
+    let m = bc_runtime.DreamcastMachine.new()
+    defer m.release()
+    let image = load_machine(mut m, path, scrambled)?
+    let disc = override_path.clone()
+    if image.format is .GdiDisc {
+        if disc.is_empty() { disc = std.sys.Fs.resolve(path)? }
+    } else if !disc.is_empty() { m.attach_disc_path(disc)? }
+    let calls = CallRecorder { targets: std.Set.new<u32>(), limit: 16384u64 }
+    record_calls(mut m, options, mut calls)?
+    if calls.trap is .Some(code) { fail Usage { message: "Guest trap $code during export trace" } }
+    let observed = calls.targets.len()
+    for pc in seeds { let _ = calls.targets.insert(pc) }
+    let graph = bc_lift.recover_from_ram(image, m.ram, calls.targets.items_view())?
+    let source = if disc.is_empty() { bc_lift.emit_compact(graph, "game.lifted") }
+        else { bc_lift.emit_counted_disc(graph, "game.lifted") }
+    export_package(dir, image, source, false, disc)?
+    "${calls.frames} frames, $observed trace targets, ${graph.functions.len()} live RAM functions, ${graph.coverage.block_count} blocks\n"
 }

@@ -16,7 +16,7 @@ elf=fixtures/kos_demo.elf
 ```
 
 - `inspect`, `disasm`, `lift`, `trace`, `run` and both exports accept SH-4 ELF32, raw
-  binaries and GDI descriptors. For GDI, keep the tracks beside the
+  binaries, GDI descriptors and CHD images. For GDI, keep the tracks beside the
   descriptor. The loader reads the boot filename in IP.BIN when present,
   otherwise `1ST_READ.BIN`. It supports contiguous ISO9660 root files.
   For scrambled raw or disc boot files put `--scrambled` after the input.
@@ -51,8 +51,8 @@ and a marker if truncated.
 The `trace` command records the destinations of BSR, BSRF, JSR and JMP.
 It writes up to 4,096 distinct aligned RAM addresses in numerical order,
 one hexadecimal PC per line. BIOS stubs and BRAF switch cases are excluded.
-The trace can include overlays loaded after boot. Recovery only uses PCs
-backed by executable bytes in the original image.
+The trace can include overlays loaded after boot. With only `--seeds`,
+recovery uses PCs backed by executable bytes in the original image.
 
 ```sh
 disc="path/to/game.gdi"
@@ -78,6 +78,34 @@ Concatenate seed files from several runs to combine paths. Blank lines,
 malformed addresses and duplicates are ignored. `run --trace` produces a
 separate hardware log and does not generate seeds.
 
+## Exporting unpacked or relocated code
+
+Use `--trace-frames N` to boot the game, trace calls and recover functions
+directly from RAM at the end of the trace. Choose a frame after the game
+loads the code of interest. Repeat `--press-start F` or use `--pad` to reach
+a particular screen. Passing `--seeds` adds extra roots to the trace, which
+records up to 16,384 distinct targets. Both GDI and CHD inputs work.
+
+```sh
+disc="path/to/game.chd"
+./bloodcast export-native "$disc" --trace-frames 600 --press-start 80 -o native
+(
+  cd native
+  blood build game.main --release --opt 3 --lto thin -o game
+  ./game --frames 600 --press-start 80 --png lifted.png
+  ./game --interp --frames 600 --press-start 80 --png reference.png
+  cmp lifted.png reference.png
+)
+```
+
+The export retains the original boot executable. At runtime the loader
+runs again, and each compiled block checks its instruction words against
+RAM. Earlier or later overlays at the same address use interpreter fallback
+while their bytes differ. The disc host defaults to lifted execution and
+reports frames, presentations, lifted block entries, lifted cycles and disc
+activity on stderr. A refused block that retires no instructions counts as
+zero entries.
+
 ## Standalone builds
 
 Run both exports from the repository into new or empty directories.
@@ -87,9 +115,9 @@ lockfile, guest segments and emitted functions. The host calls
 fetchable. See [lifter notes](../bc_lift/README.md) for execution limits.
 Use trusted inputs.
 
-Native GDI exports store the executable segments in `guest.bin` and the
-absolute source descriptor path in `disc.path`. Run the game from the export
-directory and keep the original tracks available for streaming. Pass
+Native GDI and CHD exports store the executable segments in `guest.bin` and the
+absolute disc path in `disc.path`. Run the game from the export directory
+and keep the CHD or original GDI tracks available for streaming. Pass
 `--gdi <path>` at export time to supply a different path, or edit `disc.path`
 after moving the disc. The override is used verbatim, so relative paths
 start at the game's working directory. Large exports split the lifted

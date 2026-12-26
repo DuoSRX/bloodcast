@@ -55,3 +55,59 @@ test "large programs dispatch distinct named entries and yield on long blocks" {
     assert source.contains("0x8c004080u32 => {") && source.contains("return .Continue")
     assert !source.contains("0x8c004100u32 => {") && !source.contains("unsafe")
 }
+
+test "live RAM follows literals outside the image and preserves each virtual PC" {
+    let image = test_image([RTS, NOP])
+    let ram = test_ram()
+    bc_core.load_image_into_ram(image, mut ram)?
+    // MOV.L @(8,pc),R2 / JSR @R2 / NOP / RTS / NOP. Only the P0
+    // alias is written. The literal targets a separate P2 routine.
+    let words = [0xD202u16, 0x420Bu16, NOP, RTS, NOP]
+    for i in 0u64..words.len() {
+        ram.write_ram_u16(0x0C00_0040u32 + 2u32 * i.to_u32(), words[i])?
+    }
+    let target = 0xAC00_0080u32
+    ram.write_ram_u32(0x0C00_004Cu32, target)?
+    ram.write_ram_u16(target, RTS)?
+    ram.write_ram_u16(target + 2u32, NOP)?
+    let pcs = [0x0C00_0040u32, 0x8C00_0040u32, 0xAC00_0040u32, 0xCC00_0040u32]
+    let seeds = parse_seed_file(format_seed_file(pcs))
+    seeds.push(pcs[0])
+    // Odd, MMIO, P4 control space, outside the supplied short backing.
+    for pc in [BASE + 1u32, 0xA05F_8000u32, 0xEC00_0040u32, BASE + 512u32] { seeds.push(pc) }
+    assert recover_program_with_seeds(image, ram, seeds)?.functions.len() == 1u64
+    let graph = recover_from_ram(image, ram, seeds)?
+    assert graph.functions.len() == 6u64 && graph.functions[5].entry_pc == target
+    for i in 0u64..4u64 {
+        let f: view bc_core.FunctionIr = graph.functions[i + 1u64]
+        assert f.entry_pc == pcs[i] && f.calls.len() == 1u64 && f.calls[0] == target
+        assert f.blocks[0].insns[0].raw == 0xD202u16 && f.blocks[1].start_pc == pcs[i] + 6u32
+    }
+    let source = emit_compact(graph, "game.lifted", true)
+    assert source.contains("0x0c000040u32 => {") && source.contains("0xac000040u32 => {")
+    assert source.contains("0xac00004cu32") && source.contains("0xcc00004cu32")
+    assert recover_from_ram(image, ram, seeds, 0u64)?.functions.is_empty()
+}
+
+test "an overlaid loader falls back, installs a loop and reenters compiled code" {
+    // The compact fixture at +F8 is ADD #1,R0 / BRA -6 / NOP. Replace
+    // it with a stub that writes the first two words back through P2.
+    let pc = BASE + 0xF8u32
+    let ram = test_ram()
+    ram.write_ram_u16(pc, 0x2122u16)?
+    ram.write_ram_u16(pc + 2u32, 0x432Bu16)?
+    ram.write_ram_u16(pc + 4u32, NOP)?
+    let cpu = bc_core.CpuState.new(pc)
+    cpu.r[1] = 0xAC00_00F8u32
+    cpu.r[2] = 0xAFFD_7001u32
+    let refused = bc_lift.compact_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64)
+    assert refused == bc_core.StepExit.FallbackInterp { pc } && cpu.cycles == 0u64
+    provide { bc_core.StubHw } {
+        let _ = bc_sh4.step(mut cpu, mut ram)?
+        let _ = bc_sh4.step(mut cpu, mut ram)?
+    }
+    assert cpu.pc == pc && cpu.cycles == 3u64 && ram.read_ram_u32(pc)? == cpu.r[2]
+    let lifted = bc_lift.compact_fixture.dispatch(mut cpu, mut ram, 64u64, 6u64)
+    assert lifted == bc_core.StepExit.Branch { target: pc }
+    assert cpu.r[0] == 2u32 && cpu.cycles == 9u64
+}

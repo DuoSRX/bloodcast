@@ -4,26 +4,35 @@ fn hex_pc(pc: u32) -> str {
     std.text.fmt_hex_u64(pc.to_u64(), 8u64)
 }
 
-// Only file-backed bytes can hold instructions or table entries. Do not
-// speculate across a segment boundary or into the zero-filled BSS tail.
+// Keep the virtual PC for branches, PC-relative loads and dispatch. Only the
+// RAM access itself folds aliases onto the physical backing buffer.
+@derive(Copy)
+struct CodeView {
+    image: view bc_core.BinaryImage
+    ram: view bc_core.GuestRam
+    live: bool
+}
+
+// Static recovery cannot speculate across segments or into BSS.
 fn contains_bytes(seg: bc_core.Segment, addr: u32, size: u32) -> bool {
     addr >= seg.vaddr && (addr - seg.vaddr).to_u64() + size.to_u64() <= seg.data.len()
 }
 
 // Segment headers are untrusted. Anything outside the main RAM window or
 // past the end of the backing buffer is unresolved, not a recovery failure.
-fn readable(image: bc_core.BinaryImage, ram: bc_core.GuestRam, addr: u32, size: u32, code: bool) -> bool {
+fn readable(mem: CodeView, addr: u32, size: u32, code: bool) -> bool {
     if (addr & (size - 1u32)) != 0u32 { return false }
     let .MainRam { offset } = bc_core.classify_addr(addr) else { return false }
-    if offset.to_u64() + size.to_u64() > ram.data.len() { return false }
-    for seg in image.segments {
+    if offset.to_u64() + size.to_u64() > mem.ram.data.len() { return false }
+    if mem.live { return true }
+    for seg in mem.image.segments {
         if (seg.executable || !code) && contains_bytes(seg, addr, size) { return true }
     }
     false
 }
 
-fn executable(image: bc_core.BinaryImage, ram: bc_core.GuestRam, pc: u32) -> bool {
-    readable(image, ram, pc, 2u32, true)
+fn executable(mem: CodeView, pc: u32) -> bool {
+    readable(mem, pc, 2u32, true)
 }
 
 // Bound both long straight-line runs and dense graphs of tiny blocks.
@@ -55,8 +64,8 @@ struct Body {
     unresolved: u64 = 0u64
 }
 
-fn Body.edge(mut body: Body, image: bc_core.BinaryImage, ram: bc_core.GuestRam, entries: Set<u32>, pc: u32) {
-    if !executable(image, ram, pc) {
+fn Body.edge(mut body: Body, mem: CodeView, entries: Set<u32>, pc: u32) {
+    if !executable(mem, pc) {
         body.unresolved = body.unresolved + 1u64
     } else if !entries.contains(pc) || body.heads.contains(pc) {
         let _ = body.heads.insert(pc)
@@ -64,12 +73,12 @@ fn Body.edge(mut body: Body, image: bc_core.BinaryImage, ram: bc_core.GuestRam, 
 }
 
 @overflow(wrap)
-fn scan(mut body: Body, mut discovery: Discovery, image: bc_core.BinaryImage,
-    ram: bc_core.GuestRam, start: u32) -> bc_core.BasicBlock fails { bc_core.GuestTrap }
+fn scan(mut body: Body, mut discovery: Discovery, mem: CodeView,
+    start: u32) -> bc_core.BasicBlock fails { bc_core.GuestTrap }
 {
     let block = bc_core.BasicBlock { id: 0u32, start_pc: start, end_pc: start }
     loop (pc: u32 = start) {
-        if block.insns.len() >= discovery.budget || !executable(image, ram, pc) {
+        if block.insns.len() >= discovery.budget || !executable(mem, pc) {
             block.term = .Unresolved { pc }
             body.unresolved = body.unresolved + 1u64
             break
@@ -79,7 +88,7 @@ fn scan(mut body: Body, mut discovery: Discovery, image: bc_core.BinaryImage,
             break
         }
         let _ = body.visited.insert(pc)
-        let raw = ram.read_ram_u16(pc)?
+        let raw = mem.ram.read_ram_u16(pc)?
         let inst = decode_static(raw)
         block.insns.push(bc_core.InsnSlot { pc, raw })
         let delayed = inst.has_delay_slot()
@@ -88,8 +97,8 @@ fn scan(mut body: Body, mut discovery: Discovery, image: bc_core.BinaryImage,
         block.end_pc = next
         let can_take = true
         if delayed {
-            let present = executable(image, ram, next)
-            let word = if present { ram.read_ram_u16(next)? } else { 0u16 }
+            let present = executable(mem, next)
+            let word = if present { mem.ram.read_ram_u16(next)? } else { 0u16 }
             if present && !decode_static(word).is_illegal_in_delay_slot() {
                 block.insns.push(bc_core.InsnSlot { pc: next, raw: word, is_delay_slot: true })
                 next = pc + 4u32
@@ -108,38 +117,38 @@ fn scan(mut body: Body, mut discovery: Discovery, image: bc_core.BinaryImage,
             .Bra { disp } => {
                 let target = bc_sh4.branch_target(pc, disp)
                 block.term = .Jump { target, delayed }
-                body.edge(image, ram, discovery.entries, target)
+                body.edge(mem, discovery.entries, target)
             }
             .Bf { disp } | .Bt { disp } | .BfS { disp } | .BtS { disp } => {
                 let taken = bc_sh4.branch_target(pc, disp)
                 block.term = .CondBranch { taken, fallthrough: next, delayed }
-                record_bound(mut body, image, ram, block, inst, taken, next)?
-                if can_take { body.edge(image, ram, discovery.entries, taken) }
-                body.edge(image, ram, discovery.entries, next)
+                record_bound(mut body, mem, block, inst, taken, next)?
+                if can_take { body.edge(mem, discovery.entries, taken) }
+                body.edge(mem, discovery.entries, next)
             }
             .Bsr { disp } => {
                 let target = bc_sh4.branch_target(pc, disp)
                 block.term = .Call { target, ret_pc: next }
                 let _ = body.calls.insert(target)
-                if executable(image, ram, target) {
+                if executable(mem, target) {
                     let _ = discovery.entries.insert(target)
                 } else {
                     body.unresolved = body.unresolved + 1u64
                 }
-                body.edge(image, ram, discovery.entries, next)
+                body.edge(mem, discovery.entries, next)
             }
             .Jsr { m } | .Bsrf { m } => {
                 block.term = .IndirectCall { reg: m, ret_pc: next }
                 // Targets are discovery hints only. The live register still
                 // decides the call before its delay slot runs.
-                recover_call(image, ram, block, mut body, mut discovery, pc, m, inst is .Bsrf { .. })?
-                body.edge(image, ram, discovery.entries, next)
+                recover_call(mem, block, mut body, mut discovery, pc, m, inst is .Bsrf { .. })?
+                body.edge(mem, discovery.entries, next)
             }
             .Jmp { m } | .Braf { m } => {
                 body.indirect = true
-                let table = recover_table(image, ram, block, mut body, mut discovery, pc, m, inst is .Braf { .. })?
+                let table = recover_table(mem, block, mut body, mut discovery, pc, m, inst is .Braf { .. })?
                 if table is .Some(found) {
-                    for target in found.targets { body.edge(image, ram, discovery.entries, target) }
+                    for target in found.targets { body.edge(mem, discovery.entries, target) }
                 }
                 block.term = .IndirectJump { reg: m, table }
             }
@@ -149,7 +158,7 @@ fn scan(mut body: Body, mut discovery: Discovery, image: bc_core.BinaryImage,
             // both backends return the actual Halt. An interrupt resumes there.
             .Sleep => {
                 block.term = .Fallthrough { next_pc: next }
-                body.edge(image, ram, discovery.entries, next)
+                body.edge(mem, discovery.entries, next)
             }
             .Unknown { .. } => {
                 body.unresolved = body.unresolved + 1u64
@@ -231,22 +240,38 @@ pub fn recover_program_with_seeds(image: bc_core.BinaryImage, ram: bc_core.Guest
     extra_seeds: [u32], max_functions: u64 = 4096u64) -> bc_core.ProgramGraph
     fails { bc_core.GuestTrap }
 {
-    let graph = bc_core.ProgramGraph { entry_pc: image.entry_pc }
     let words = 0u64
     for seg in image.segments { if seg.executable { words = words + seg.data.len() / 2u64 } }
     let budget = std.num.min(65536u64 + words * 16u64, MAX_WORK)
+    recover(CodeView { image, ram, live: false }, extra_seeds, budget, max_functions)?
+}
+
+/// Discover code and literal pools anywhere in a post-boot RAM snapshot.
+/// Seeds use the exact PCs observed by the guest, including P0/P1/P2/P3
+/// aliases. The work budget includes block, function and table costs.
+pub fn recover_from_ram(image: bc_core.BinaryImage, ram: bc_core.GuestRam,
+    seeds: [u32], budget: u64 = MAX_WORK) -> bc_core.ProgramGraph fails { bc_core.GuestTrap }
+{
+    recover(CodeView { image, ram, live: true }, seeds, std.num.min(budget, MAX_WORK), MAX_WORK)?
+}
+
+fn recover(mem: CodeView, extra_seeds: [u32], budget: u64, max_functions: u64)
+    -> bc_core.ProgramGraph fails { bc_core.GuestTrap }
+{
+    let image: view bc_core.BinaryImage = mem.image
+    let graph = bc_core.ProgramGraph { entry_pc: image.entry_pc }
     let discovery = Discovery { entries: std.Set.new<u32>(), budget }
     let names = std.Map.new<u32, str>()
-    if executable(image, ram, image.entry_pc) { let _ = discovery.entries.insert(image.entry_pc) }
+    if executable(mem, image.entry_pc) { let _ = discovery.entries.insert(image.entry_pc) }
     else { graph.coverage.unresolved_count = 1u64 }
     for sym in image.symbols {
-        if sym.kind == bc_core.SymbolKind.Function && executable(image, ram, sym.addr) {
+        if sym.kind == bc_core.SymbolKind.Function && executable(mem, sym.addr) {
             let _ = discovery.entries.insert(sym.addr)
             names.insert(sym.addr, sym.name.clone())
         }
     }
     for pc in extra_seeds {
-        if executable(image, ram, pc) { let _ = discovery.entries.insert(pc) }
+        if executable(mem, pc) { let _ = discovery.entries.insert(pc) }
     }
     loop (i: u64 = 0u64) {
         if i == discovery.entries.len() { break }
@@ -273,7 +298,7 @@ pub fn recover_program_with_seeds(image: bc_core.BinaryImage, ram: bc_core.Guest
                     body.unresolved = body.unresolved + 1u64
                     break
                 }
-                blocks.push(scan(mut body, mut discovery, image, ram, head)?)
+                blocks.push(scan(mut body, mut discovery, mem, head)?)
             }
             continue(j + 1u64)
         }

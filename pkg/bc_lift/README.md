@@ -16,6 +16,19 @@ limits recovered functions to 4,096 by default. Ordinary `recover_program`
 retains the original work budget. `format_seed_file` emits sorted, distinct
 hexadecimal PCs suitable for the [CLI](../bc_cli/README.md).
 
+For relocated or unpacked code, run the loader first, then call
+`bc_lift.recover_from_ram(image, machine.ram, seeds)?`. Recovery borrows the
+RAM snapshot for instructions, PC-relative literals and jump tables. It
+keeps P0, P1, P2 and P3 virtual PCs distinct, even when their reads share
+physical memory. The optional fourth argument caps work in instruction
+slots, including block, table and function costs, up to 1,048,576. Coverage
+tracks virtual addresses and can include code outside the original image.
+
+Boot the exported program from the original image. An instruction guard
+returns control to the interpreter if the loader has yet to install that
+code or another overlay has replaced it. A single snapshot can only
+specialize one version of each PC.
+
 A BT/S or BF/S whose next word is illegal in a delay slot ends its block
 without a slot. Taking it faults, and the untaken path continues at that word
 as an ordinary instruction. Other transfers with a missing or illegal slot are
@@ -50,10 +63,13 @@ interpreter.
   have no step budget. Use the bounded evaluator for potentially infinite loops.
 - Large programs and native disc exports use a balanced dispatch tree and
   compile each distinct block start once, including return continuations.
-  They yield to the runtime after each block or 64 instructions, keeping a
-  delayed transfer and its slot together. Unknown PCs step the interpreter.
-  The disc host handles these misses with a bounded fast slice that stops
-  at the BIOS stubs.
+  Long blocks split at 64 instructions, keeping a delayed transfer and its
+  slot together. Local branches can chain up to 64 blocks per dispatch,
+  subject to the hardware deadline and poll threshold. The disc host
+  handles misses with a bounded interpreter slice that stops at BIOS stubs.
+  `emit_counted_disc` emits the same disc dispatch with a final
+  `mut entries: u64` argument. It counts each block that retires at least
+  one instruction, including local branches within a single dispatch.
 - Lifted code advances `cpu.cycles` by one per retired instruction, slots
   included, exactly like `bc_sh4.step`. `cpu.pc` is always the next
   instruction on exit, or the faulting one when a trap propagates.

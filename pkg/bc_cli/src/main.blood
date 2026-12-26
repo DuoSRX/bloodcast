@@ -7,6 +7,7 @@ bloodcast lift <binary> [--seeds <file>] [-o <file>] [--module <namespace>]
 bloodcast run <binary> [--frames N] [--png <file>] [--pad a,right]
     [--press-start N] [--trace <file>] [--widescreen] [--scale 1|2|4] [--wireframe] [--fps 60|120] [--lifted|--interp]
 bloodcast export-native <binary> -o <dir> [--seeds <file>] [--gdi <path>]
+    [--trace-frames N [--press-start F] [--pad a,right]]
 bloodcast export-wasm <binary> -o <dir>
 bloodcast make-demo -o <file>
 Place --scrambled immediately after the input to descramble a raw or disc boot file.
@@ -160,11 +161,19 @@ fn execute(args: [str]) -> str needs { std.sys.Fs }
     let output = ""
     let name = ""
     let seeds_path = ""
-    let gdi = ""
+    let disc = ""
+    let trace = RunOptions { frames: 0u64 }
     while i < args.len() {
         let opt = args[i]
         if opt == "-o" && (cmd == "lift" || export) { output = argument(args, mut i)? }
-        else if opt == "--gdi" && cmd == "export-native" { gdi = argument(args, mut i)? }
+        else if opt == "--gdi" && cmd == "export-native" { disc = argument(args, mut i)? }
+        else if opt == "--trace-frames" && cmd == "export-native" {
+            trace.frames = frame_count(argument(args, mut i)?)?
+        }
+        else if opt == "--press-start" && cmd == "export-native" {
+            trace.press_start.push(frame_number(argument(args, mut i)?)?)
+        }
+        else if opt == "--pad" && cmd == "export-native" { trace.pad = pad_buttons(argument(args, mut i)?)? }
         else if opt == "--seeds" && (cmd == "inspect" || cmd == "lift" || cmd == "export-native") {
             seeds_path = argument(args, mut i)?
         }
@@ -174,29 +183,36 @@ fn execute(args: [str]) -> str needs { std.sys.Fs }
         i = i + 1u64
     }
     if export && output.is_empty() { fail Usage { message: "$cmd requires -o <dir>" } }
+    if trace.frames == 0u64 && (!trace.press_start.is_empty() || trace.pad != 65535u16) {
+        fail Usage { message: "Export input options require --trace-frames N" }
+    }
     check_namespace(module_name)?
-    let image = read_binary(args[1], scrambled)?
-    let ram = bc_core.GuestRam.new()
-    bc_core.load_image_into_ram(image, mut ram)?
-    let graph = if seeds_path.is_empty() { bc_lift.recover_program(image, ram)? } else {
+    let seeds: Vec<u32> = []
+    if !seeds_path.is_empty() {
         let text = std.sys.Fs.read_text(seeds_path) catch {
             std.Malformed { .. } => fail Usage { message: "Seed file is not valid UTF-8" }
             _ => ?
         }
-        // Seeds add functions. The work budget alone limits both paths, or a
-        // large program would lose code by supplying a trace.
-        bc_lift.recover_program_with_seeds(image, ram, bc_lift.parse_seed_file(text), 0xFFFF_FFFFu64)?
+        seeds = bc_lift.parse_seed_file(text)
     }
+    if trace.frames != 0u64 {
+        return export_traced(args[1], scrambled, output, disc, trace, seeds)?
+    }
+    let image = read_binary(args[1], scrambled)?
+    let ram = bc_core.GuestRam.new()
+    bc_core.load_image_into_ram(image, mut ram)?
+    // Use the same work limit with or without seeds.
+    let graph = bc_lift.recover_program_with_seeds(image, ram, seeds, 0xFFFF_FFFFu64)?
     if cmd == "inspect" { return inspect(image, graph) }
     if cmd == "disasm" { return disasm(graph, name)? }
-    if cmd == "export-native" && image.format is .GdiDisc && gdi.is_empty() {
-        gdi = std.sys.Fs.resolve(args[1])?
+    if cmd == "export-native" && image.format is .GdiDisc && disc.is_empty() {
+        disc = std.sys.Fs.resolve(args[1])?
     }
-    let source = if !gdi.is_empty() { bc_lift.emit_compact(graph, module_name, true) }
+    let source = if !disc.is_empty() { bc_lift.emit_counted_disc(graph, module_name) }
         else { bc_lift.emit_program(graph, ram, module_name) }
     if output.is_empty() { return source }
     if export {
-        export_package(output, image, source, cmd == "export-wasm", gdi)?
+        export_package(output, image, source, cmd == "export-wasm", disc)?
         return ""
     }
     std.sys.write_text(output, source)?

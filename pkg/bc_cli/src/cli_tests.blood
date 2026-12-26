@@ -101,27 +101,33 @@ test "guest actually renders a rotating crystal, updates position and keys on PC
     }
 }
 
+// A 20-sector ISO with a 16-byte file prefix and a single boot file.
+fn boot_track(base: u32, boot: [u8]) -> Vec<u8> {
+    let track = std.Vec.filled(16u64 + 20u64 * 2048u64, 0u8)
+    track.copy_from_str(16u64, "SEGA SEGAKATANA", 0u64, 15u64)
+    track.copy_from_str(112u64, "GAME.BIN", 0u64, 8u64)
+    let pvd = 16u64 + 16u64 * 2048u64
+    track.copy_from_slice(pvd, b"\x01CD001\x01", 0u64, 7u64)
+    track.put_u16_le(pvd + 128u64, 2048u16)
+    track[pvd + 156u64] = 34u8
+    track.put_u32_le(pvd + 158u64, base + 18u32)
+    track.put_u32_le(pvd + 166u64, 2048u32)
+    let record = 16u64 + 18u64 * 2048u64
+    track[record] = 44u8
+    track.put_u32_le(record + 2u64, base + 19u32)
+    track.put_u32_le(record + 10u64, boot.len().to_u32())
+    track[record + 32u64] = 10u8
+    track.copy_from_str(record + 33u64, "GAME.BIN;1", 0u64, 10u64)
+    track.copy_from_slice(record + 2048u64, boot, 0u64, boot.len())
+    track
+}
+
 test "GDI locates IP.BIN boot file relative to the descriptor and honors the track offset" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let desc = temp.join("demo.GDI")?
-        let track = std.Vec.filled(16u64 + 20u64 * 2048u64, 0u8)
-        track.copy_from_str(16u64, "SEGA SEGAKATANA", 0u64, 15u64)
-        track.copy_from_str(112u64, "GAME.BIN", 0u64, 8u64)
-        let pvd = 16u64 + 16u64 * 2048u64
-        track.copy_from_slice(pvd, b"\x01CD001\x01", 0u64, 7u64)
-        track.put_u16_le(pvd + 128u64, 2048u16)
-        track[pvd + 156u64] = 34u8
-        track.put_u32_le(pvd + 158u64, 45018u32)
-        track.put_u32_le(pvd + 166u64, 2048u32)
-        let record = 16u64 + 18u64 * 2048u64
-        track[record] = 44u8
-        track.put_u32_le(record + 2u64, 45019u32)
-        track.put_u32_le(record + 10u64, 2u32)
-        track[record + 32u64] = 10u8
-        track.copy_from_str(record + 33u64, "GAME.BIN;1", 0u64, 10u64)
-        track.put_u16_le(record + 2048u64, 0x001Bu16)
+        let track = boot_track(45000u32, [27u8, 0u8])
         std.sys.Fs.write(temp.join("Track 03.iso")?, track)?
         std.sys.write_text(desc, "2\n1 0 4 2352 unused.bin 0\n2 45000 4 2048 \"Track 03.iso\" 16\n")?
         assert execute(["inspect", desc.clone()])?.contains("GDI disc")
@@ -138,7 +144,7 @@ test "GDI locates IP.BIN boot file relative to the descriptor and honors the tra
         assert std.bytes.eq(std.sys.Fs.read("$export/guest.bin")?, [27u8, 0u8])
         assert std.sys.Fs.read_text("$export/disc.path")? == std.sys.Fs.resolve(desc)?
         let main = std.sys.Fs.read_text("$export/src/main.blood")?
-        assert main.contains("m.attach_gdi(") && main.contains("m.step_disc_frame_lifted(")
+        assert main.contains("m.attach_disc_path(") && main.contains("m.step_disc_frame_lifted(")
         assert main.contains("game.lifted.dispatch(") && !main.contains("Bus.Live(")
         assert main.contains("m.load_binary(") && main.contains("std.sys.Fs.read(\"guest.bin\")")
         assert !std.sys.Fs.read_text("$export/src/guest.blood")?.contains("hex_decode")
@@ -159,6 +165,13 @@ test "invalid flags fail before attempting to read guest bytes" {
                      ["--pad", "unknown"], ["--png", "--lifted"]] {
             let invalid: Option<RunOptions> = try run_options(args, .Run)
             assert invalid.is_none()
+        }
+        for args in [["--trace-frames", "0"], ["--trace-frames", "x"], ["--press-start", "0"], ["--pad", "a"]] {
+            let rejected = try {
+                let _ = execute(["export-native", "missing.chd", "-o", "unused", args[0].clone(), args[1].clone()])?
+                false
+            } catch { Usage { .. } => true, _ => ? }
+            assert rejected
         }
         let invalid: Option<()> = try check_namespace("a\nnamespace bad")
         assert invalid.is_none()
@@ -289,5 +302,77 @@ test "seeds never cost a large program its statically recovered functions" {
         std.sys.write_text(seeds, "0x8c010000\n0x8c010010\n")?
         assert execute(["inspect", path.clone()])?.contains("4201 functions")
         assert execute(["inspect", path.clone(), "--seeds", seeds.clone()])?.contains("4201 functions")
+    }
+}
+
+// One uncompressed CHD v5 data track with five four-sector hunks.
+fn boot_chd(boot: [u8]) -> Vec<u8> {
+    let track = boot_track(0u32, boot)
+    let unit = 2448u64
+    let bytes = std.Vec.zeroed_u8(24u64 * unit)
+    bytes.copy_from_str(0u64, "MComprHD", 0u64, 8u64)
+    bytes.put_u32_be(8u64, 124u32)
+    bytes.put_u32_be(12u64, 5u32)
+    bytes.put_u64_be(32u64, 20u64 * unit)
+    bytes.put_u64_be(40u64, 1024u64)
+    bytes.put_u64_be(48u64, 124u64)
+    bytes.put_u32_be(56u64, 9792u32)
+    bytes.put_u32_be(60u64, unit.to_u32())
+    let info = "TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:20 PAD:0 PREGAP:0"
+    bytes.copy_from_str(124u64, "CHGD", 0u64, 4u64)
+    bytes.put_u32_be(128u64, 1u32 + info.len().to_u32())
+    bytes.copy_from_str(140u64, info, 0u64, info.len())
+    for i in 0u64..5u64 { bytes.put_u32_be(1024u64 + 4u64 * i, i.to_u32() + 1u32) }
+    for i in 0u64..20u64 {
+        bytes.copy_from_slice((4u64 + i) * unit, track, 16u64 + i * 2048u64, 2048u64)
+    }
+    bytes
+}
+
+test "CHD export traces a P2 relocation and retains the original boot bytes and disc" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("relocate.CHD")?
+        let out = temp.join("native")?
+        // Copy MOV #42,R0 / SLEEP to P0, overwrite the boot entry with
+        // the same code, then JMP to the P2 alias of the first copy.
+        let boot: Vec<u8> = []
+        for word in [0xD103u16, 0xD204u16, 0xD304u16, 0xD405u16, 0x2122u16, 0x2422u16, 0x432Bu16, NOP,
+                     0x4000u16, 0x0C00u16, 0xE02Au16, 0x001Bu16, 0x4000u16, 0xAC00u16, 0u16, 0x8C01u16] {
+            boot.push_u16_le(word)
+        }
+        std.sys.Fs.write(path, boot_chd(boot))?
+        let seeds = temp.join("seeds.txt")?
+        let _ = execute(["trace", path.clone(), "-o", seeds.clone()])?
+        assert std.sys.Fs.read_text(seeds)? == "0xac004000\n"
+        std.sys.write_text(seeds, "0x0c004000\n")?
+        let summary = execute(["export-native", path.clone(), "--press-start", "0", "--trace-frames", "1",
+            "--pad", "a", "--seeds", seeds.clone(), "-o", out.clone()])?
+        assert summary.contains("1 trace targets") && summary.contains("3 live RAM functions")
+        assert std.bytes.eq(std.sys.Fs.read("$out/guest.bin")?, boot)
+        assert std.sys.Fs.read_text("$out/disc.path")? == std.sys.Fs.resolve(path)?
+        let source = std.sys.Fs.read_text("$out/src/lifted.blood")?
+        assert source.contains("fn_ac004000") && source.contains("fn_0c004000")
+        assert source.contains("8c010000: mov #42, r0")
+        assert source.contains("ram.data, 16384u64)") && source.contains("cpu.r[0] = 0x0000002au32")
+        let main = std.sys.Fs.read_text("$out/src/main.blood")?
+        assert main.contains("m.attach_disc_path(") && main.contains("lifted block entries")
+        assert run_options(["--interp"], .Disc)?.engine == "--interp"
+    }
+}
+
+test "a guest trap stops trace-guided export before writing a package" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("trap.bin")?
+        let out = temp.join("native")?
+        std.sys.Fs.write(path, [42u8, 0xC3u8])?
+        let trapped = try {
+            let _ = execute(["export-native", path.clone(), "--trace-frames", "1", "-o", out.clone()])?
+            false
+        } catch { Usage { message } => message.contains("Guest trap 42"), _ => ? }
+        assert trapped && !std.sys.Fs.exists(out)?
     }
 }

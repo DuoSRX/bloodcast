@@ -10,8 +10,8 @@ fn pc_address(pc: u32, disp: u32, width: bc_sh4.Width) -> u32 {
     if width == bc_sh4.Width.Word { base + disp } else { (base & 0xFFFF_FFFCu32) + disp }
 }
 
-fn mapped(image: bc_core.BinaryImage, ram: bc_core.GuestRam, addr: u32, size: u32) -> bool {
-    readable(image, ram, addr, size, false)
+fn mapped(mem: CodeView, addr: u32, size: u32) -> bool {
+    readable(mem, addr, size, false)
 }
 
 fn table_word(ram: bc_core.GuestRam, addr: u32, size: u32) -> u32 fails { bc_core.GuestTrap } {
@@ -91,7 +91,7 @@ fn clobber(mut regs: [Value; 16], n: u8) {
 
 // Apply one straight-line instruction to the symbolic register file.
 @overflow(wrap)
-fn define(mut regs: [Value; 16], image: bc_core.BinaryImage, ram: bc_core.GuestRam, slot: bc_core.InsnSlot)
+fn define(mut regs: [Value; 16], mem: CodeView, slot: bc_core.InsnSlot)
     fails { bc_core.GuestTrap }
 {
     match decode_static(slot.raw) {
@@ -124,7 +124,7 @@ fn define(mut regs: [Value; 16], image: bc_core.BinaryImage, ram: bc_core.GuestR
             let value = Value.Unknown
             if addr is .Pc(disp) {
                 let ptr = pc_address(slot.pc, disp, width)
-                if mapped(image, ram, ptr, size) { value = .Literal { ptr, size, value: table_word(ram, ptr, size)? } }
+                if mapped(mem, ptr, size) { value = .Literal { ptr, size, value: table_word(mem.ram, ptr, size)? } }
             } else {
                 let ptr = match addr {
                     .Indexed(m) => combine(regs[0], regs[m.to_u64()])
@@ -163,22 +163,22 @@ struct Bound {
     slot: Option<bc_core.InsnSlot>
 }
 
-fn trace(image: bc_core.BinaryImage, ram: bc_core.GuestRam, block: bc_core.BasicBlock, stop: u32,
+fn trace(mem: CodeView, block: bc_core.BasicBlock, stop: u32,
     bound: Option<Bound>) -> [Value; 16] fails { bc_core.GuestTrap }
 {
     let regs = [Value.Unknown; 16]
     for i in 0u64..16u64 { regs[i] = .Index { reg: i.to_u8(), scale: 1u32, base: 0u32, live_in: true } }
-    if bound is .Some(check) && check.slot is .Some(slot) { define(mut regs, image, ram, slot)? }
+    if bound is .Some(check) && check.slot is .Some(slot) { define(mut regs, mem, slot)? }
     for slot in block.insns {
         if slot.pc == stop { break }
-        define(mut regs, image, ram, slot)?
+        define(mut regs, mem, slot)?
     }
     regs
 }
 
 // CMP/HI excludes indices greater than the last case, CMP/HS excludes the
 // limit itself. The compare must directly precede the branch.
-fn record_bound(mut body: Body, image: bc_core.BinaryImage, ram: bc_core.GuestRam, block: bc_core.BasicBlock,
+fn record_bound(mut body: Body, mem: CodeView, block: bc_core.BasicBlock,
     branch: bc_sh4.Inst, taken: u32, next: u32) fails { bc_core.GuestTrap }
 {
     let last = block.insns.len() - 1u64
@@ -191,7 +191,7 @@ fn record_bound(mut body: Body, image: bc_core.BinaryImage, ram: bc_core.GuestRa
     let check = block.insns[last - 1u64]
     let .Alu { op, m, n } = decode_static(check.raw) else { return }
     if !(op is .CmpHi | .CmpHs) || m == n { return }
-    let regs = trace(image, ram, block, check.pc, .None)?
+    let regs = trace(mem, block, check.pc, .None)?
     let limit = match regs[m.to_u64()] {
         .Constant(x) | .Literal { value: x, .. } => x
         _ => return
@@ -202,22 +202,22 @@ fn record_bound(mut body: Body, image: bc_core.BinaryImage, ram: bc_core.GuestRa
     if count > 0u32 { body.bounds.insert(head, Bound { reg: n, count, slot }) }
 }
 
-fn recover_call(image: bc_core.BinaryImage, ram: bc_core.GuestRam, block: bc_core.BasicBlock,
+fn recover_call(mem: CodeView, block: bc_core.BasicBlock,
     mut body: Body, mut discovery: Discovery, pc: u32, reg: u8, relative: bool)
     fails { bc_core.GuestTrap }
 {
     let bound = body.bounds.lookup(block.start_pc)
-    let regs = trace(image, ram, block, pc, bound)?
+    let regs = trace(mem, block, pc, bound)?
     match regs[reg.to_u64()] {
         .Literal { value, .. } | .Constant(value) => {
             let target = if relative { block.end_pc.wrapping_add(value) } else { value }
-            if executable(image, ram, target) {
+            if executable(mem, target) {
                 let _ = body.calls.insert(target)
                 let _ = discovery.entries.insert(target)
             } else { body.unresolved = body.unresolved + 1u64 }
         }
         .Loaded(entry) => {
-            let table = read_table(image, ram, mut body, mut discovery, pc, relative, entry, bound)?
+            let table = read_table(mem, mut body, mut discovery, pc, relative, entry, bound)?
             if table is .Some(found) {
                 for target in found.targets {
                     let _ = body.calls.insert(target)
@@ -231,12 +231,12 @@ fn recover_call(image: bc_core.BinaryImage, ram: bc_core.GuestRam, block: bc_cor
 
 // Every incomplete recovery is counted as unresolved. The branch itself
 // always reads the live table, so a missed target only costs a dispatch.
-fn recover_table(image: bc_core.BinaryImage, ram: bc_core.GuestRam, block: bc_core.BasicBlock,
+fn recover_table(mem: CodeView, block: bc_core.BasicBlock,
     mut body: Body, mut discovery: Discovery, pc: u32, reg: u8, relative: bool)
     -> Option<bc_core.JumpTable> fails { bc_core.GuestTrap }
 {
     let bound = body.bounds.lookup(block.start_pc)
-    let regs = trace(image, ram, block, pc, bound)?
+    let regs = trace(mem, block, pc, bound)?
     let entry = match regs[reg.to_u64()] {
         .Loaded(entry) => entry
         .Literal { ptr, size, .. } => Entry { addr: ptr, size, index: reg }
@@ -245,11 +245,11 @@ fn recover_table(image: bc_core.BinaryImage, ram: bc_core.GuestRam, block: bc_co
             return .None
         }
     }
-    read_table(image, ram, mut body, mut discovery, pc, relative, entry, bound)?
+    read_table(mem, mut body, mut discovery, pc, relative, entry, bound)?
 }
 
 @overflow(wrap)
-fn read_table(image: bc_core.BinaryImage, ram: bc_core.GuestRam, mut body: Body, mut discovery: Discovery,
+fn read_table(mem: CodeView, mut body: Body, mut discovery: Discovery,
     pc: u32, relative: bool, entry: Entry, bound: Option<Bound>)
     -> Option<bc_core.JumpTable> fails { bc_core.GuestTrap }
 {
@@ -266,7 +266,7 @@ fn read_table(image: bc_core.BinaryImage, ram: bc_core.GuestRam, mut body: Body,
         limit = (check.count - 1u32) * entry.stride / size + 1u32
         cases = .Some(limit)
     }
-    for sym in image.symbols {
+    for sym in mem.image.symbols {
         if sym.addr == addr && sym.kind == bc_core.SymbolKind.Object && sym.size >= size {
             let count = sym.size / size
             limit = std.num.min(cases ?? count, count)
@@ -276,10 +276,10 @@ fn read_table(image: bc_core.BinaryImage, ram: bc_core.GuestRam, mut body: Body,
     let end = addr
     let ceiling = 0xFFFF_FFFFu32
     for _ in 0u32..std.num.min(limit, MAX_TARGETS) {
-        if end >= ceiling || !mapped(image, ram, end, size) { break }
-        let target = base + entry.target(table_word(ram, end, size)?)
-        if !executable(image, ram, target) || (target >= addr && target < end + size) { break }
-        if decode_static(ram.read_ram_u16(target)?) is .Unknown { .. } { break }
+        if end >= ceiling || !mapped(mem, end, size) { break }
+        let target = base + entry.target(table_word(mem.ram, end, size)?)
+        if !executable(mem, target) || (target >= addr && target < end + size) { break }
+        if decode_static(mem.ram.read_ram_u16(target)?) is .Unknown { .. } { break }
         if target > addr { ceiling = std.num.min(ceiling, target) }
         table.targets.push(target)
         end = end + size

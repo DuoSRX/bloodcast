@@ -4,31 +4,38 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs }
     fails { bc_core.GuestTrap, std.sys.IoError, std.Malformed, bc_loader.LoadError }
 {
     try {
-        let options = run_options(std.os.args(), .Compiled)?
+        let options = run_options(std.os.args(), .Disc)?
         let m = bc_runtime.DreamcastMachine.new(options.enhancements)
         defer m.release()
         m.load_binary(guest(std.sys.Fs.read("guest.bin")?)?)?
-        let gdi_path = std.sys.Fs.read_text("disc.path")?
-        m.attach_gdi(gdi_path)?
+        let disc_path = std.sys.Fs.read_text("disc.path")?
+        m.attach_disc_path(disc_path)?
         m.set_pad(0u8, bc_core.PadState { buttons: options.pad })
         let budget = 199999999u64 / m.frame_hz() + 1u64
+        let entries = 0u64
+        let frames = 0u64
         let lifted_cycles = 0u64
         let presented = 0u64
         for i in 0u64..options.frames {
             update_pad(m, options, i)
-            let result = m.step_disc_frame_lifted(budget, { mut cpu, mut ram, limit, probe =>
-                let before = cpu.cycles
-                let exit = game.lifted.dispatch(mut cpu, mut ram, limit, probe)
-                lifted_cycles = lifted_cycles + cpu.cycles.wrapping_sub(before)
-                exit
-            })?
+            let result = if options.engine == "--interp" {
+                m.step_disc_frame(budget)?
+            } else {
+                m.step_disc_frame_lifted(budget, { mut cpu, mut ram, limit, probe =>
+                    let before = cpu.cycles
+                    let exit = game.lifted.dispatch(mut cpu, mut ram, limit, probe, mut entries)
+                    lifted_cycles = lifted_cycles.wrapping_add(cpu.cycles.wrapping_sub(before))
+                    exit
+                })?
+            }
+            frames = i + 1u64
             if m.presented { presented = presented + 1u64 }
             let _ = m.mix_audio_frames(48000u64 / m.frame_hz())
             if result is .Trap { code } { fail Usage { message: "Guest trap $code" } }
             if result is .Halt { break }
         }
         std.sys.Stdio.write_out(m.scif_output())?
-        std.sys.Stdio.eprintln("$presented presentations, $lifted_cycles lifted cycles, ${m.bios_calls} BIOS calls, ${m.sectors_read} sectors")
+        std.sys.Stdio.eprintln("$frames frames, $presented presentations, $entries lifted block entries, $lifted_cycles lifted cycles, ${m.bios_calls} BIOS calls, ${m.sectors_read} sectors")
         save_frame(m, options.png)?
         0u8
     } catch {

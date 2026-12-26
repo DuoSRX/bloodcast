@@ -7,8 +7,9 @@ const CHUNK: u64 = 64u64
 const GROUP_SLOTS: u64 = 192u64
 const REFUSE: str = "return .FallbackInterp { pc: cpu.pc }"
 
-fn slice_signature(mut out: std.text.Builder, name: str) {
-    out.push_line("pub fn ${name}(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget: u64, probe: u64) -> bc_core.StepExit {")
+fn slice_signature(mut out: std.text.Builder, name: str, counted: bool) {
+    let counter = if counted { ", mut entries: u64" } else { "" }
+    out.push_line("pub fn ${name}(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget: u64, probe: u64$counter) -> bc_core.StepExit {")
 }
 
 @derive(Copy)
@@ -40,24 +41,25 @@ fn compact_needed(prog: bc_core.ProgramGraph) -> bool {
 
 // Emit balanced range tests, with an exact match in each leaf. Gaps and
 // addresses below the lowest entry always reach the same fallback.
-fn route(mut out: std.text.Builder, groups: [Group], indent: str) {
+fn route(mut out: std.text.Builder, groups: [Group], indent: str, counted: bool) {
     if groups.len() == 1u64 {
-        out.push_line("$indent${groups[0].name}(mut cpu, mut ram, budget, probe)")
+        let counter = if counted { ", mut entries" } else { "" }
+        out.push_line("$indent${groups[0].name}(mut cpu, mut ram, budget, probe$counter)")
         return
     }
     let mid = groups.len() / 2u64
     out.push_line("${indent}if cpu.pc < ${literal(groups[mid].pc)} {")
-    route(mut out, groups[..mid], "$indent    ")
+    route(mut out, groups[..mid], "$indent    ", counted)
     out.push_line("$indent} else {")
-    route(mut out, groups[mid..], "$indent    ")
+    route(mut out, groups[mid..], "$indent    ", counted)
     out.push_line("$indent}")
 }
 
-fn emit_routes(mut out: std.text.Builder, groups: [Group], name: str, level: u64 = 0u64) {
+fn emit_routes(mut out: std.text.Builder, groups: [Group], name: str, counted: bool, level: u64 = 0u64) {
     if groups.len() <= CHUNK {
-        slice_signature(mut out, name)
+        slice_signature(mut out, name, counted)
         if groups.is_empty() { out.push_line("    .FallbackInterp { pc: cpu.pc }") }
-        else { route(mut out, groups, "    ") }
+        else { route(mut out, groups, "    ", counted) }
         out.push_line("}\n")
         return
     }
@@ -66,11 +68,11 @@ fn emit_routes(mut out: std.text.Builder, groups: [Group], name: str, level: u64
     while i < groups.len() {
         let end = std.num.min(i + CHUNK, groups.len())
         let sub = "${name}_${level}_${hex_pc(groups[i].pc)}"
-        emit_routes(mut out, groups[i..end], sub)
+        emit_routes(mut out, groups[i..end], sub, counted)
         upper.push(Group { pc: groups[i].pc, name: sub })
         i = end
     }
-    emit_routes(mut out, upper, name, level + 1u64)
+    emit_routes(mut out, upper, name, counted, level + 1u64)
 }
 
 // The caller can retire the preceding RAM-only prefix and retry a refused
@@ -174,10 +176,24 @@ fn emit_slice(mut out: FunctionSource, block: bc_core.BasicBlock, at: Leader) {
     follow(mut out, at.pc + (at.end - at.first).to_u32() * 2u32, false)
 }
 
+@derive(Copy)
+priv enum DispatchMode { Standalone, Disc, CountedDisc }
+
 /// Compile each distinct leader once, including return continuations. Split
 /// at every function entry and at most every CHUNK blocks, even if many
 /// recovered functions share the same suffix.
 pub fn emit_compact(prog: bc_core.ProgramGraph, module_name: str, disc: bool = false) -> str {
+    emit_slices(prog, module_name, if disc { .Disc } else { .Standalone })
+}
+
+/// The disc host receives one additional mut u64 argument for the number
+/// of block entries that retired at least one instruction.
+pub fn emit_counted_disc(prog: bc_core.ProgramGraph, module_name: str) -> str {
+    emit_slices(prog, module_name, .CountedDisc)
+}
+
+priv fn emit_slices(prog: bc_core.ProgramGraph, module_name: str, mode: DispatchMode) -> str {
+    let counted = mode is .CountedDisc
     let entries = std.Set.new<u32>()
     let seen = std.Set.new<u32>()
     let leaders: Vec<Leader> = []
@@ -216,10 +232,15 @@ pub fn emit_compact(prog: bc_core.ProgramGraph, module_name: str, disc: bool = f
             end = end + 1u64
             if end == leaders.len() || end - i == CHUNK || slots >= GROUP_SLOTS || entries.contains(leaders[end].pc) { break }
         }
-        slice_signature(mut chunk.body, name)
+        slice_signature(mut chunk.body, name, counted)
         groups.push(Group { pc, name })
         chunk.body.push_line("    let start = cpu.cycles")
         chunk.body.push_line("    loop (_hops: u32 = 0u32) {")
+        if counted {
+            // Include local hops, exclude dispatch misses and guard refusals.
+            chunk.body.push_line("        let before = cpu.cycles")
+            chunk.body.push_line("        defer if cpu.cycles != before { entries = entries.wrapping_add(1u64) }")
+        }
         chunk.body.push_line("        match cpu.pc {")
         for at in leaders[i..end] {
             let block: view bc_core.BasicBlock = prog.functions[at.func].blocks[at.block]
@@ -235,9 +256,9 @@ pub fn emit_compact(prog: bc_core.ProgramGraph, module_name: str, disc: bool = f
         out.push_line("    }")
         out.push_line("}\n")
     }
-    if disc { emit_routes(mut out, groups, "dispatch") }
+    if mode is .Disc | .CountedDisc { emit_routes(mut out, groups, "dispatch", counted) }
     else {
-        emit_routes(mut out, groups, "dispatch_slice")
+        emit_routes(mut out, groups, "dispatch_slice", counted)
         signature(mut out, "dispatch")
         out.push_line("    let result = dispatch_slice(mut cpu, mut ram, 4096u64, 4096u64)")
         out.push_line("    if result is .FallbackInterp { .. } { $STEP } else { result }")

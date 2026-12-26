@@ -6,6 +6,7 @@ struct CallRecorder {
     targets: Set<u32>
     limit: u64
     frames: u64 = 0u64
+    trap: Option<u8> = .None
 }
 
 // run_fast_slice returns only the last exit. Bound it by the first possible
@@ -40,6 +41,8 @@ fn CallRecorder.step(mut calls: CallRecorder, mut cpu: bc_core.CpuState, mut ram
         .IndirectJump { target } if jump => target
         _ => return result
     }
+    // Match the runtime's virtual BIOS range exactly. P0/P2 code can
+    // share its physical pages without being an HLE call.
     if calls.targets.len() < calls.limit && (dest & 1u32) == 0u32 &&
         bc_core.classify_addr(dest) is .MainRam { .. } && dest.wrapping_sub(BIOS_STUB) >= 48u32 {
         let _ = calls.targets.insert(dest)
@@ -65,7 +68,8 @@ fn record_calls(mut m: bc_runtime.DreamcastMachine, options: RunOptions, mut cal
         })?
         calls.frames = i + 1u64
         let _ = m.mix_audio_frames(48000u64 / m.frame_hz())
-        if result is .Trap { .. } | .Halt { break }
+        if result is .Trap { code } { calls.trap = .Some(code); break }
+        if result is .Halt { break }
     }
 }
 
