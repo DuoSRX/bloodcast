@@ -17,8 +17,17 @@ priv fn display(mut v: ui.View<Msg>, s: StudioState, height: f32) {
     }
     v.on_input({ move event =>
         match event.kind {
-            .Key { key, .. } => if pad_bit(key) is .Some(bit) { ui.Reply.Send(Msg.PadDown(bit)) } else { ui.Reply.Pass }
-            .KeyUp { key } => if pad_bit(key) is .Some(bit) { ui.Reply.Send(Msg.PadUp(bit)) } else { ui.Reply.Pass }
+            .Key { key, .. } => {
+                if event.mods.cmd || event.mods.ctrl { ui.Reply.Pass }
+                else if pad_bit(key) is .Some(bit) { ui.Reply.Send(Msg.PadDown(bit)) }
+                else if trigger_of(key) is .Some(side) { ui.Reply.Send(Msg.TriggerDown(side)) }
+                else { ui.Reply.Pass }
+            }
+            .KeyUp { key } => {
+                if pad_bit(key) is .Some(bit) { ui.Reply.Send(Msg.PadUp(bit)) }
+                else if trigger_of(key) is .Some(side) { ui.Reply.Send(Msg.TriggerUp(side)) }
+                else { ui.Reply.Pass }
+            }
             .Blur => ui.Reply.Send(Msg.PadRelease)
             _ => ui.Reply.Pass
         }
@@ -38,6 +47,22 @@ pub fn pad_bit(key: ui.KeyIn) -> Option<u8> {
             120u32 | 88u32 => .Some(1u8)
             97u32 | 65u32 => .Some(10u8)
             115u32 | 83u32 => .Some(9u8)
+            105u32 | 73u32 => .Some(4u8)
+            107u32 | 75u32 => .Some(5u8)
+            106u32 | 74u32 => .Some(6u8)
+            108u32 | 76u32 => .Some(7u8)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// Analog trigger side for a host key (`Q` = 0 / L, `E` = 1 / R).
+pub fn trigger_of(key: ui.KeyIn) -> Option<u8> {
+    match key {
+        .Char { ch } => match ch {
+            113u32 | 81u32 => .Some(0u8)
+            101u32 | 69u32 => .Some(1u8)
             _ => .None
         }
         _ => .None
@@ -115,7 +140,7 @@ priv fn console_card(mut v: ui.View<Msg>, s: StudioState, height: f32) {
         let room = (std.f32.max(height - 52.0f32, CONSOLE_LINE) / CONSOLE_LINE).to_u64()
         v.col("log", ui.Box { style: well, h: .Fill, pad: ui.Insets.xy(12.0f32, 8.0f32) }) { mut v =>
             if s.console.len() == 0u64 {
-                let hint = if s.program.image.format is .GdiDisc { "Click the viewport. Return = Start, Z = A" }
+                let hint = if s.program.image.format is .GdiDisc { "Arrows = Stick/D-Pad · Z/X/A/S · Q/E = L/R · Return = Start" }
                     else { "No serial output yet" }
                 write(mut v, "empty", hint, FAINT, mono(PT_CODE))
             }

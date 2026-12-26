@@ -43,6 +43,8 @@ pub enum Msg {
     Hover(Option<u32>)
     PadDown(u8)
     PadUp(u8)
+    TriggerDown(u8)
+    TriggerUp(u8)
     PadRelease
     DismissNotice
     ScrollFunctions(f32)
@@ -108,6 +110,13 @@ pub struct StudioState {
     pub sound_cuts: u64 = 0u64
     /// Active-low controller buttons for port A.
     pub buttons: u16 = 0xFFFFu16
+    /// Keyboard L/R analog triggers for port A (0 or 255).
+    pub l_trigger: u8 = 0u8
+    pub r_trigger: u8 = 0u8
+    /// Latest polled physical controller state for port A, when connected.
+    pub hw_pad: Option<bc_core.PadState> = .None
+    /// Number of connected physical gamepads exposing extendedGamepad.
+    pub gamepad_count: u32 = 0u32
     pub export_root: str = "exports"
     pub functions: FunctionList = FunctionList {}
     pub code_tops: RowTops = RowTops {}
@@ -249,12 +258,28 @@ fn studio_pad(buttons: u16) -> bc_core.PadState {
     }
 }
 
+fn studio_pad_with_triggers(buttons: u16, l_trigger: u8, r_trigger: u8) -> bc_core.PadState {
+    let base = studio_pad(buttons)
+    bc_core.PadState {
+        buttons: base.buttons,
+        l_trigger,
+        r_trigger,
+        joy_x: base.joy_x,
+        joy_y: base.joy_y,
+    }
+}
+
 // Every completed frame advances the mixer by its own period, heard or not,
 // so voices end on time and a note that lives for one frame is not lost.
 fn StudioState.run_frames(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, count: u64, audible: bool,
     yield_at: u64 = 0xFFFF_FFFF_FFFF_FFFFu64) -> bool needs { std.sys.Fs }
 {
-    m.set_pad(0u8, studio_pad(s.buttons))
+    let kb = studio_pad_with_triggers(s.buttons, s.l_trigger, s.r_trigger)
+    let pad = match s.hw_pad {
+        .Some(hw) => merge_pad(kb, hw)
+        .None => kb
+    }
+    m.set_pad(0u8, pad)
     let budget = 199999999u64 / m.frame_hz() + 1u64
     let disc = s.program.image.format is .GdiDisc
     let presented = false
@@ -411,7 +436,13 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
         .Hover(addr) => s.hover = addr
         .PadDown(bit) => s.buttons = s.buttons & (0xFFFFu16 ^ (1u16 << bit.to_u16()))
         .PadUp(bit) => s.buttons = s.buttons | (1u16 << bit.to_u16())
-        .PadRelease => s.buttons = 0xFFFFu16
+        .TriggerDown(side) => if side == 0u8 { s.l_trigger = 255u8 } else if side == 1u8 { s.r_trigger = 255u8 }
+        .TriggerUp(side) => if side == 0u8 { s.l_trigger = 0u8 } else if side == 1u8 { s.r_trigger = 0u8 }
+        .PadRelease => {
+            s.buttons = 0xFFFFu16
+            s.l_trigger = 0u8
+            s.r_trigger = 0u8
+        }
         .DismissNotice => s.notice = .None
         .ScrollFunctions(offset) => s.functions.scroll = offset
         .ScrollCode(offset) => s.code_scroll = offset

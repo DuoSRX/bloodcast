@@ -154,12 +154,16 @@ priv fn tick(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, mut pace: P
 }
 
 priv fn run_window(o: Options, mut s: StudioState, mut m: bc_runtime.DreamcastMachine)
-    needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, AudioHost, MenuHost }
+    needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, AudioHost, MenuHost, GamepadHost }
 {
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
     let player = AudioPlayer.open()
     defer player.close()
+    let pad = GamepadPoller.open()
+    defer pad.close()
+    s.gamepad_count = pad.count()
+    s.hw_pad = pad.poll(0u8)
     // Loading the guest already counted as a cut. Without this the first tick
     // would be cleared and a boot chime would lose its attack.
     player.follow(s)
@@ -178,7 +182,11 @@ priv fn run_window(o: Options, mut s: StudioState, mut m: bc_runtime.DreamcastMa
         { _id, state, mut v => studio_view(mut v, state) },
         { mut state, move msg, mut _cmds =>
             match msg {
-                .Tick => tick(mut state, mut m, mut pace, player)
+                .Tick => {
+                    state.gamepad_count = pad.count()
+                    state.hw_pad = pad.poll(0u8)
+                    tick(mut state, mut m, mut pace, player)
+                }
                 .Browse => {
                     browse(mut state, mut m)
                     pace = Pace {}
@@ -195,6 +203,8 @@ priv fn run_window(o: Options, mut s: StudioState, mut m: bc_runtime.DreamcastMa
         })
     {
         if !menu_ready { menu_ready = MenuHost.free_command_m() != 0u32 }
+        s.gamepad_count = pad.count()
+        s.hw_pad = pad.poll(0u8)
         if s.viewport.rev != s.viewport.uploaded {
             runner.with_window(ui.app.MAIN, { mut w => s.sync_viewport(mut w) })
         }
@@ -202,7 +212,7 @@ priv fn run_window(o: Options, mut s: StudioState, mut m: bc_runtime.DreamcastMa
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Live, std.tasks.PoolTasks, AudioHost, MenuHost } {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Live, std.tasks.PoolTasks, AudioHost, MenuHost, GamepadHost } {
         let options = parse_options(arguments()) catch { err => {
             complain(err.text())
             std.sys.Stdio.eprintln(USAGE)

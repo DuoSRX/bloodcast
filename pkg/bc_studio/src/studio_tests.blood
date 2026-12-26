@@ -810,3 +810,124 @@ test "mute follows the button and Command-M and outlives a reset" {
         assert edge - 8.0f32 <= row.x + row.w
     }
 }
+
+test "gamepad stick deadzone, axis inversion, and merge precedence" {
+    // Center and small drift stay neutral (128, 128).
+    assert stick_axes_to_bytes(0.0f32, 0.0f32) == (128u8, 128u8)
+    assert stick_axes_to_bytes(0.08f32, -0.07f32) == (128u8, 128u8)
+    assert stick_axes_to_bytes(0.12f32, 0.0f32) == (128u8, 128u8)
+    let nan = std.f32.from_bits(0x7FC0_0000u32)
+    assert stick_axes_to_bytes(nan, 0.0f32) == (128u8, 128u8)
+    let (nan_x, nan_y) = stick_axes_to_bytes(nan, 0.5f32)
+    assert nan_x == 128u8 && nan_y < 128u8
+    // GameController +Y is UP; Dreamcast joy_y 0..1 is UP, 255 is DOWN.
+    assert stick_axes_to_bytes(1.0f32, 0.0f32) == (255u8, 128u8)
+    assert stick_axes_to_bytes(-1.0f32, 0.0f32) == (1u8, 128u8)
+    assert stick_axes_to_bytes(0.0f32, 1.0f32) == (128u8, 1u8)
+    assert stick_axes_to_bytes(0.0f32, -1.0f32) == (128u8, 255u8)
+    // Halfway past deadzone smoothly maps to roughly half deflection.
+    let (mid_x, mid_y) = stick_axes_to_bytes(0.56f32, 0.0f32)
+    assert mid_x > 180u8 && mid_x < 205u8 && mid_y == 128u8
+
+    assert !stick_deflected(128u8, 128u8)
+    assert !stick_deflected(140u8, 118u8)
+    assert stick_deflected(144u8, 128u8)
+    assert stick_deflected(128u8, 112u8)
+
+    // Active-low buttons AND together, triggers take max, physical stick wins only when deflected.
+    let kb = bc_core.PadState { buttons: 0xFFFBu16, l_trigger: 255u8, r_trigger: 0u8, joy_x: 0u8, joy_y: 255u8 }
+    let hw_idle = bc_core.PadState { buttons: 0xFFF7u16, l_trigger: 40u8, r_trigger: 190u8, joy_x: 132u8, joy_y: 124u8 }
+    let merged_kb_stick = merge_pad(kb, hw_idle)
+    assert merged_kb_stick == bc_core.PadState { buttons: 0xFFF3u16, l_trigger: 255u8, r_trigger: 190u8, joy_x: 0u8, joy_y: 255u8 }
+
+    let hw_moved = bc_core.PadState { buttons: 0xFFFDu16, l_trigger: 20u8, r_trigger: 220u8, joy_x: 210u8, joy_y: 50u8 }
+    let merged_hw_stick = merge_pad(kb, hw_moved)
+    assert merged_hw_stick == bc_core.PadState { buttons: 0xFFF9u16, l_trigger: 255u8, r_trigger: 220u8, joy_x: 210u8, joy_y: 50u8 }
+}
+
+test "disabled gamepad poller never touches hardware" {
+    provide { GamepadHost } {
+        let poller = GamepadPoller.disabled()
+        defer poller.close()
+        assert !poller.is_live()
+        assert poller.count() == 0u32
+        assert poller.poll(0u8) is .None
+    }
+}
+
+test "keyboard triggers, IJKL, arrows, and blur reach the guest pad cleanly" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        assert trigger_of(.Char { ch: 113u32 }) == .Some(0u8)
+        assert trigger_of(.Char { ch: 81u32 }) == .Some(0u8)
+        assert trigger_of(.Char { ch: 101u32 }) == .Some(1u8)
+        assert trigger_of(.Char { ch: 69u32 }) == .Some(1u8)
+        assert trigger_of(.Char { ch: 122u32 }) is .None
+        assert pad_bit(.Char { ch: 105u32 }) == .Some(4u8)
+        assert pad_bit(.Char { ch: 107u32 }) == .Some(5u8)
+        assert pad_bit(.Char { ch: 106u32 }) == .Some(6u8)
+        assert pad_bit(.Char { ch: 108u32 }) == .Some(7u8)
+
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let rig = Rig { state: session(mut m)? }
+        let w = ui.Window.open(1440.0f32, 900.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+        defer w.close()
+        let scene = ui.Scene.open<Msg>(4096u64, 1440.0f32, 900.0f32)
+        defer scene.close()
+        scene.prefer(.Instant)
+        for _ in 0u64..2u64 { let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) }) }
+
+        let bezel = node(["root", "page", "body", "columns", "runtime", "viewport", "bezel"])
+        click(mut scene, mut w, mut rig, mut m, bezel)
+
+        // Arrow Left + Q + E drive both stick/D-pad and triggers.
+        send(mut scene, mut w, mut rig, mut m, .Key { key: .Left })
+        send(mut scene, mut w, mut rig, mut m, .Key { key: .Char { ch: 113u32 } })
+        send(mut scene, mut w, mut rig, mut m, .Key { key: .Char { ch: 101u32 } })
+        assert rig.state.buttons == 0xFFBFu16 && rig.state.l_trigger == 255u8 && rig.state.r_trigger == 255u8
+        rig.state.advance(mut m, 1u64)
+        provide { bc_runtime.Input.Live(m.rt) } {
+            let p = bc_core.Input.poll_pad(0u8)
+            assert p.buttons == 0xFFBFu16 && p.joy_x == 0u8 && p.joy_y == 128u8
+            assert p.l_trigger == 255u8 && p.r_trigger == 255u8
+        }
+
+        // Key-up returns stick and trigger to neutral.
+        update(mut rig.state, mut m, Msg.PadUp(6u8))
+        update(mut rig.state, mut m, Msg.TriggerUp(0u8))
+        assert rig.state.buttons == 0xFFFFu16 && rig.state.l_trigger == 0u8 && rig.state.r_trigger == 255u8
+        rig.state.advance(mut m, 1u64)
+        provide { bc_runtime.Input.Live(m.rt) } {
+            let p = bc_core.Input.poll_pad(0u8)
+            assert p.buttons == 0xFFFFu16 && p.joy_x == 128u8 && p.joy_y == 128u8
+            assert p.l_trigger == 0u8 && p.r_trigger == 255u8
+        }
+
+        // Blur releases remaining buttons and triggers.
+        update(mut rig.state, mut m, Msg.PadDown(7u8))
+        update(mut rig.state, mut m, Msg.PadRelease)
+        assert rig.state.buttons == 0xFFFFu16 && rig.state.l_trigger == 0u8 && rig.state.r_trigger == 0u8
+
+        // Physical controller state merges cleanly in run_frames.
+        rig.state.hw_pad = .Some(bc_core.PadState { buttons: 0xFFFBu16, l_trigger: 120u8, r_trigger: 200u8, joy_x: 240u8, joy_y: 20u8 })
+        update(mut rig.state, mut m, Msg.PadDown(6u8))
+        rig.state.advance(mut m, 1u64)
+        provide { bc_runtime.Input.Live(m.rt) } {
+            let p = bc_core.Input.poll_pad(0u8)
+            assert p.buttons == 0xFFBBu16 && p.joy_x == 240u8 && p.joy_y == 20u8
+            assert p.l_trigger == 120u8 && p.r_trigger == 200u8
+        }
+
+        // Modifier chords like Cmd+E are never hijacked as trigger input.
+        rig.state.hw_pad = .None
+        update(mut rig.state, mut m, Msg.PadRelease)
+        send(mut scene, mut w, mut rig, mut m, .Key { key: .Char { ch: 101u32 }, mods: ui.Mods { cmd: true } })
+        assert rig.state.r_trigger == 0u8
+
+        // Status bar shows the subtle pad indicator when a physical controller is connected.
+        rig.state.gamepad_count = 1u32
+        scene.invalidate()
+        let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) })
+        assert scene.rect_of(node(["root", "page", "status", "pad"])) is .Some(_)
+    }
+}

@@ -14,11 +14,11 @@ Package {
         Dep { name: "audio", source: .Blood, caps: [.Fs] }
     ]
     ffi: Ffi {
-        symbols: ["bc_audio_*", "bc_menu_*"]
+        symbols: ["bc_audio_*", "bc_menu_*", "bc_gamepad_*"]
         macos: Link {
-            c_sources: ["c/audio_macos.c", "c/menu_macos.m"]
+            c_sources: ["c/audio_macos.c", "c/menu_macos.m", "c/gamepad_macos.m"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
-            frameworks: ["AudioToolbox", "AppKit"]
+            frameworks: ["AudioToolbox", "AppKit", "GameController"]
         }
     }
 }
