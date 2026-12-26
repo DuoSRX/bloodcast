@@ -31,6 +31,9 @@ pub struct RuntimeState {
     flash: Vec<u8>
     pub pvr: PvrState
     pub aica: Aica
+    vmu: Vmu
+    // Host-only decoded texture cache, rebuilt after reset or state load.
+    textures: std.Map<u64, GpuTexture> = std.Map.new()
     pads: [bc_core.PadState; 4] = [bc_core.PadState {}; 4]
     // Dense register windows share storage between MMIO and the scheduler.
     // Only the remaining sparse, cold registers need a map.
@@ -56,7 +59,7 @@ pub struct RuntimeState {
 }
 
 fn RuntimeState.new() -> RuntimeState {
-    let s = RuntimeState { flash: new_flash(), pvr: PvrState.new(), aica: Aica.new(), registers: std.Map.new() }
+    let s = RuntimeState { vmu: Vmu.new(), flash: new_flash(), pvr: PvrState.new(), aica: Aica.new(), registers: std.Map.new() }
     for i in 0u32..3u32 {
         s.store(TCOR0 + i * 12u32, 0xFFFF_FFFFu32)
         s.store(TCOR0 + i * 12u32 + 4u32, 0xFFFF_FFFFu32)
@@ -356,14 +359,14 @@ fn RuntimeState.sound_irq(mut s: RuntimeState) {
     }
 }
 
-priv fn RuntimeState.advance(mut s: RuntimeState, cycles: u64) {
+priv fn RuntimeState.advance(mut s: RuntimeState, cycles: u64, read_audio: |u32, u32| -> Option<Vec<u8>>) {
     s.rtc_cycles = s.rtc_cycles + cycles
     if s.rtc_cycles >= CPU_HZ {
         s.rtc = s.rtc.wrapping_add((s.rtc_cycles / CPU_HZ).to_u32())
         s.rtc_cycles = s.rtc_cycles % CPU_HZ
     }
     s.timers(cycles)
-    s.aica.advance(cycles)
+    s.aica.clock_audio(cycles, read_audio)
     s.sound_irq()
     let lines = ((s.pvr.reg(PVR_SPG_LOAD) >> 16u32) & 1023u32) + 1u32
     let interrupt = s.pvr.reg(PVR_SPG_VBLANK_INT)
@@ -415,13 +418,15 @@ priv fn RuntimeState.channel2(mut s: RuntimeState, ram: bc_core.GuestRam) {
     s.raise_irq(1u32 << 19u32)
 }
 
-fn Runtime.skip_cycles(rt: Runtime, cycles: u64) { rt.access({ mut s => s.advance(cycles) }) }
+fn Runtime.skip_cycles(rt: Runtime, cycles: u64, disc: Option<GdromDisc>, read_audio: |Option<GdromDisc>, u32, u32| -> Option<Vec<u8>>) {
+    rt.access({ mut s => s.advance(cycles, { fad, count => read_audio(disc, fad, count) }) })
+}
 
 pub fn Runtime.tick(rt: Runtime, ram: bc_core.GuestRam, cycles: u32) -> bool {
     rt.invalidate()
     rt.access({ mut s =>
         s.channel2(ram)
-        s.advance(cycles.to_u64())
+        s.advance(cycles.to_u64(), { _fad, _count => .None })
         std.mem.replace(mut s.presented, false)
     })
 }
@@ -437,7 +442,8 @@ struct Schedule {
 
 // An interrupt resumes a sleeping CPU, so its SLEEP is not a halt to report.
 fn Runtime.retire(rt: Runtime, mut ram: bc_core.GuestRam, cycles: u32, mut cpu: bc_core.CpuState,
-    mut outcome: bc_core.StepExit, deadline: u64, queued: Option<u32>) -> Schedule
+    mut outcome: bc_core.StepExit, deadline: u64, queued: Option<u32>,
+    disc: Option<GdromDisc>, read_audio: |Option<GdromDisc>, u32, u32| -> Option<Vec<u8>>) -> Schedule
 {
     // MMIO can reprogram the scan generator and TMU. Only reuse the
     // remainder of the previous deadline across clean early exits.
@@ -449,7 +455,7 @@ fn Runtime.retire(rt: Runtime, mut ram: bc_core.GuestRam, cycles: u32, mut cpu: 
         if queued is .Some(addr) { s.submit(ram.sq_words(addr)) }
         s.channel2(ram)
         if s.g2_pending { s.aica_dma(mut ram) }
-        s.advance(cycles.to_u64())
+        s.advance(cycles.to_u64(), { fad, count => read_audio(disc, fad, count) })
         let halted = outcome is .Halt
         if s.interrupt(mut cpu) {
             s.asleep = false

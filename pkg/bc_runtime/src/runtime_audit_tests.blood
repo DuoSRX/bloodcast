@@ -555,7 +555,7 @@ test "audit_maple_ignores_low_address_bits_and_wraps_at_the_ram_mirror" {
     descriptor(mut m.ram, 0x00FF_FFE0u32, [0x700u32, 0x700u32, 0x700u32, 0x700u32, 0x700u32, 0x700u32,
         0x8000_0000u32, 0x0CFF_FFDFu32, 0x2001u32])?
     assert run_maple(mut m, 0x0CFF_FFFFu32) is .Done
-    assert m.ram.read_ram_u32(0x00FF_FFC0u32)? == 0x1C20_0005u32
+    assert m.ram.read_ram_u32(0x00FF_FFC0u32)? == 0x1C21_0005u32
     assert m.ram.read_ram_u32(48u32)? == 0xF401_AE01u32
 }
 
@@ -578,7 +578,7 @@ test "audit_maple_endless_and_self_overwriting_chains_terminate" {
     // Each reply lands on the chain. The scan still advances monotonically.
     descriptor(mut m.ram, 0x1000u32, [0u32, 0x0C00_1000u32, 0x2001u32])?
     let _ = run_maple(mut m, 0x0C00_1000u32)
-    assert m.ram.read_ram_u32(0x1000u32)? == 0x1C20_0005u32
+    assert m.ram.read_ram_u32(0x1000u32)? == 0x1C21_0005u32
 }
 
 test "audit_maple_hostile_chain_property" {

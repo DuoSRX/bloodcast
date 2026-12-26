@@ -65,7 +65,7 @@ fn rgba(c: Color) -> u32 {
         (shader.q8(c.b).to_u32() << 16u32) | (shader.q8(c.a).to_u32() << 24u32)
 }
 
-priv fn background(p: PvrState) -> u32 {
+fn background(p: PvrState) -> u32 {
     let tag = p.reg(0x8Cu32)
     let rgb = p.reg(PVR_BKG_COLOR)
     if p.rendered && tag != 0u32 {

@@ -21,6 +21,8 @@ priv struct Voice {
 
 pub struct Aica {
     pub ram: Vec<u8>
+    cdda: Cdda = Cdda {}
+    dsp: AicaDsp = AicaDsp {}
     arm: Arm7 = Arm7 {}
     sample_phase: u64 = 0u64
     dividers: [u32; 3] = [0u32; 3]
@@ -48,6 +50,8 @@ pub fn Aica.new() -> Aica {
         voices: std.Vec.filled(64u64, Voice {})
     }
     a.regs[0xB00] = 1u32
+    a.regs[0x810] = 0x0F1Fu32
+    a.regs[0x811] = 0x0F0Fu32
     a.regs[0xA00] = 15u32
     a
 }
@@ -60,6 +64,7 @@ fn Aica.read_register(mut a: Aica, offset: u32, mask: u32, arm: bool) -> u32 {
     let reg = offset & 0xFFFCu32
     let shift = (offset & 3u32) * 8u32
     let val = a.regs[(reg >> 2u32).to_u64()]
+    if reg >= 0x4000u32 && reg < 0x4580u32 { val = a.dsp.read(reg) }
     if reg == 0x2810u32 || reg == 0x2814u32 {
         let i = ((a.regs[0xA03] >> 8u32) & 63u32).to_u64()
         let v = a.voices[i]
@@ -79,9 +84,14 @@ fn Aica.write_register(mut a: Aica, offset: u32, val: u32, mask: u32, arm: bool)
     let reg = offset & 0xFFFCu32
     let word = (reg >> 2u32).to_u64()
     let shift = (offset & 3u32) * 8u32
-    let old = a.regs[word]
+    let internal = reg >= 0x4000u32 && reg < 0x4580u32
+    let old = if internal { a.dsp.read(reg) } else { a.regs[word] }
     let bits = (val & mask) << shift
     let data = (old & ((mask << shift) ^ 0xFFFF_FFFFu32)) | bits
+    if internal {
+        a.dsp.write(reg, data)
+        return
+    }
     if reg == 0x2C00u32 && ((old ^ data) & 1u32) != 0u32 {
         a.driver = SoundDriver {}
         if (data & 1u32) == 0u32 { a.arm = Arm7 {} }
@@ -100,6 +110,7 @@ fn Aica.write_register(mut a: Aica, offset: u32, val: u32, mask: u32, arm: bool)
     } else if reg == 0x28A0u32 || reg == 0x28B8u32 {
         a.regs[word] = old | (bits & 32u32)
     } else { a.regs[word] = data }
+    if reg >= 0x3400u32 && reg < 0x3C00u32 && old != data { a.dsp.program(a.regs) }
     if reg >= 0x289Cu32 && reg <= 0x28B0u32 { a.update_level() }
     // KYONEX latches KYONB on *all* 64 slots in one write.
     if word >= 2048u64 || word % 32u64 != 0u64 || (a.regs[word] & 0x8000u32) == 0u32 { return }
@@ -276,9 +287,20 @@ priv fn send_gain(level: u32) -> f32 {
     if level == 0u32 { 0.0f32 } else { std.f32.exp2((level.to_f32() - 15.0f32) * 0.4982892f32) }
 }
 
+priv fn mix_return(raw: u32, pan: u32, mut left: f32, mut right: f32) {
+    let level = (pan >> 8u32) & 15u32
+    if level == 0u32 || raw == 0u32 { return }
+    let value = raw.to_i16().to_f32() * (send_gain(level) / 32768.0f32)
+    let atten = send_gain(15u32 - (pan & 15u32))
+    left = left + if (pan & 16u32) == 0u32 { value * atten } else { value }
+    right = right + if (pan & 16u32) != 0u32 { value * atten } else { value }
+}
+
 priv fn Aica.render_tick(mut a: Aica) -> (f32, f32) {
     let left = 0.0f32
     let right = 0.0f32
+    let effects = a.dsp.steps != 0u64
+    if effects { a.dsp.mixs = [0i32; 16] }
     let slots = a.active
     while slots != 0u64 {
         let i = slots.trailing_zeros()
@@ -289,13 +311,28 @@ priv fn Aica.render_tick(mut a: Aica) -> (f32, f32) {
         let sample = a.voices[i].tick(a.regs[base..base + 32u64], a.ram)
         let gain = send_gain((pan >> 8u32) & 15u32)
         let atten = send_gain(15u32 - (pan & 15u32))
-        let value = sample * gain * std.f32.exp2(-tl.to_f32() * 0.06228615f32)
+        let volume = std.f32.exp2(-tl.to_f32() * 0.06228615f32)
+        if effects {
+            let route = a.regs[base + 8u64]
+            let bus = (route & 15u32).to_u64()
+            let send = send_gain((route >> 4u32) & 15u32)
+            a.dsp.mixs[bus] = a.dsp.mixs[bus] + (sample * volume * send * 524288.0f32).to_i32()
+        }
+        let value = sample * gain * volume
         left = left + if (pan & 16u32) == 0u32 { value * atten } else { value }
         right = right + if (pan & 16u32) != 0u32 { value * atten } else { value }
         if !a.voices[i].playing {
             a.active = a.active ^ (1u64 << i)
             a.regs[base] = a.regs[base] & 0xFFFF_BFFFu32
         }
+    }
+    if effects {
+        a.dsp.run(mut a.regs, mut a.ram)
+        for i in 0u64..16u64 { mix_return(a.regs[EFREG + i], a.regs[0x800u64 + i], mut left, mut right) }
+    }
+    if a.regs[EXTS] != 0u32 || a.regs[EXTS + 1u64] != 0u32 {
+        mix_return(a.regs[EXTS], a.regs[0x810], mut left, mut right)
+        mix_return(a.regs[EXTS + 1u64], a.regs[0x811], mut left, mut right)
     }
     let master = send_gain(a.regs[0xA00] & 15u32)
     (left * master, right * master)
@@ -347,7 +384,7 @@ pub fn Aica.mix_audio_frames(mut a: Aica, frames: u64) -> audio.Buffer {
             // Never advance an uploaded program or its voices on host time.
             if (a.regs[0xB00] & 1u32) == 0u32 { break }
             if a.direct_phase >= 160u32 {
-                if a.active == 0u64 { break }
+                if a.active == 0u64 && a.dsp.steps == 0u64 { break }
                 a.direct = a.render_tick()
                 a.direct_phase = a.direct_phase - 160u32
             }
@@ -427,10 +464,19 @@ fn Aica.main_interrupt(a: Aica) -> bool { (a.regs[MCIPD] & a.regs[MCIEB]) != 0u3
 fn Aica.can_interrupt(a: Aica) -> bool { (a.regs[MCIEB] & 0x5E0u32) != 0u32 }
 
 fn Aica.advance(mut a: Aica, cycles: u64) {
+    a.clock_audio(cycles, { _fad, _count => .None })
+}
+
+fn Aica.clock_audio(mut a: Aica, cycles: u64, read: |u32, u32| -> Option<Vec<u8>>) {
     if a.driver.active { a.driver.advance(mut a.ram, cycles) }
     a.sample_phase = a.sample_phase + cycles * 44100u64
     while a.sample_phase >= CPU_HZ {
         a.sample_phase = a.sample_phase - CPU_HZ
+        if a.cdda.status == CD_PLAY { a.cdda.sample(mut a.regs, read) }
+        else if a.cdda.status != CD_IDLE {
+            a.regs[EXTS] = 0u32
+            a.regs[EXTS + 1u64] = 0u32
+        }
         a.publish()
         a.clock_timers()
         if (a.regs[0xB00] & 1u32) == 0u32 {
