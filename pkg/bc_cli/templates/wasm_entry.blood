@@ -95,12 +95,19 @@ pub fn bc_advance(id: u64, mut output: [u8]) -> u32 {
     if status is .Trap { .. } | .Halt { 2u32 } else { 1u32 }
 }
 
+// Scanout ignores framebuffer alpha. A guest often leaves the X byte of XRGB
+// at zero, which a browser canvas would otherwise composite as transparent.
+fn make_opaque(mut pixels: [u8]) {
+    for i in 0u64..(pixels.len() / 4u64) { pixels[i * 4u64 + 3u64] = 255u8 }
+}
+
 @export("bc_render_frame")
 pub fn bc_render_frame(id: u64, mut output: [u8]) {
     if output.len() < CAPACITY.to_u64() { return }
     let p = std.hot.box_take<Player>(id)
     p.scene.direct.clear()
     p.machine.render_into(mut p.pixels)
+    make_opaque(mut p.pixels)
     let _ = std.slice.copy_bytes(mut output[FB.to_u64()..], p.pixels)
     std.hot.box_put(id, move p)
 }
@@ -134,12 +141,16 @@ pub fn bc_set_pad(id: u64, buttons: u32) {
     bc_set_pad_full(id, buttons, 0u32, 0u32, 128u32, 128u32)
 }
 
+// Hosts pass plain integers. Saturate them so that an
+// axis pushed past its range cannot wrap around to the opposite edge.
+fn analog(value: u32) -> u8 { std.num.clamp(value.to_i32(), 0i32, 255i32).to_u8() }
+
 @export("bc_set_pad_full")
 pub fn bc_set_pad_full(id: u64, buttons: u32, l_trigger: u32, r_trigger: u32, joy_x: u32, joy_y: u32) {
     std.hot.with_box<Player, ()>(id, { p =>
         p.machine.set_pad(0u8, bc_core.PadState {
-            buttons: buttons.to_u16(), l_trigger: l_trigger.to_u8(), r_trigger: r_trigger.to_u8(),
-            joy_x: joy_x.to_u8(), joy_y: joy_y.to_u8()
+            buttons: buttons.to_u16(), l_trigger: analog(l_trigger), r_trigger: analog(r_trigger),
+            joy_x: analog(joy_x), joy_y: analog(joy_y)
         })
     })
 }
@@ -151,6 +162,9 @@ pub fn bc_set_enhancements(id: u64, wide: u32, scale: u32, fps: u32, wire: u32) 
             widescreen_16_9: wide != 0u32, res_scale: scale.to_u8(),
             fps_cap: fps.to_u16(), wireframe: wire != 0u32
         }
+        // bc_fb_len now describes the new size. Never pair it with the
+        // smaller scanout buffer extracted at the old one.
+        p.scene.direct.clear()
     })
 }
 
@@ -231,6 +245,7 @@ fn Scene.pack(mut s: Scene, move frame: bc_runtime.GpuScene) -> u32 {
     s.textures = move textures
     if direct_fb is .Some(fb) {
         s.direct = move fb
+        make_opaque(mut s.direct)
         return 0u32
     }
     1u32

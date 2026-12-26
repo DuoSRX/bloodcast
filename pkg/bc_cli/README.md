@@ -151,11 +151,12 @@ The cdylib has zero imports. See [boot.js](web/boot.js) for a host example.
    nonzero opaque i64 handle (JavaScript BigInt).
 2. Set active-low Maple buttons with `bc_set_pad(id, buttons)` or use
    `bc_set_pad_full(id, buttons, l, r, x, y)`. Trigger and stick values are
-   bytes, with released triggers at 0 and centered axes at 128. Set display
-   options with `bc_set_enhancements(id, wide, scale, fps, wire)`.
+   clamped to 0..255, with released triggers at 0 and centered axes at 128. Set
+   display options with `bc_set_enhancements(id, wide, scale, fps, wire)`, then
+   render or extract again before reading a frame at the new size.
 3. Pass that same allocation to `bc_step_frame(id, base, size)`. It returns
    1 on success, 2 on guest halt or trap, 0 on failure. Refresh typed views
-   after Wasm memory growth. Read tightly packed RGBA from `bc_fb_ptr(id)`,
+   after Wasm memory growth. Read tightly packed, opaque RGBA from `bc_fb_ptr(id)`,
    using `bc_fb_len(id)`, `bc_fb_width(id)` and `bc_fb_height(id)`. The SCIF and audio
    pointer/length pairs expose UTF-8 bytes and interleaved 48 kHz stereo
    float32 samples. `bc_wgsl(ptr, len)` copies up to `bc_wgsl_len()` bytes
@@ -202,6 +203,8 @@ checks both standalone projects and compares their emitted source with
 `lift`. It compares native renders with the interpreter, evaluator and
 [committed first frame](../../fixtures/kos_demo_frame.png), verifies Maple
 input and runs the Wasm checks in Node. It removes the temporary exports.
+Set `CHROME` to a Chrome binary to also compare WebGPU scenes with expected
+pixels and exercise input, device loss and restart in the headless player.
 
 The [fixture](../../fixtures/kos_demo.elf) is original, freestanding SH-4
 homebrew using KOS-style entry, stack and calling conventions. Its assembler,

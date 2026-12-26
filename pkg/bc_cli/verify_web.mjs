@@ -1,0 +1,304 @@
+// Drive an exported player in headless Chrome with real WebGPU:
+//   CHROME=<binary> node verify_web.mjs <export>/web
+// Scenes go through the same ABI the guest exposes, then through the page.
+import {spawn} from 'node:child_process';
+import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
+import {createServer} from 'node:http';
+import {tmpdir} from 'node:os';
+import {extname, join} from 'node:path';
+
+const root = process.argv[2];
+const binary = process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const types = {'.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm'};
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// Runs in the page. Every accessor call detaches the previous memory views,
+// exactly like an allocation inside the guest that grows its memory.
+function harness(D) {
+  const memory = new WebAssembly.Memory({initial: 2});
+  const bits = value => new Uint32Array(new Float32Array([value]).buffer)[0];
+  function abi({w = 640, h = 480, inset = 0, bg = 0xff000000, wire = 0, shadow = 0, threshold = 0, calls, textures = []}) {
+    const vertices = [], words = [];
+    for (const c of calls) {
+      words.push(vertices.length / 12, c.v.length, c.list ?? 0, c.isp ?? 0xc0000000, c.tsp ?? 0, c.pcw ?? 0,
+        c.tex ?? 0xffffffff, c.ref ?? 128, ...(c.clip ?? [0, 0, 640, 480]));
+      vertices.push(...c.v.flat());
+    }
+    const header = [w, h, bits(640 + 2 * inset), bits(480), bits(inset), bg, wire, shadow,
+      vertices.length / 12, calls.length, textures.length];
+    const callsAt = 44 + vertices.length * 4;
+    let at = callsAt + words.length * 4;
+    new Uint32Array(memory.buffer, 0, 11).set(header);
+    new Float32Array(memory.buffer, 44, vertices.length).set(vertices);
+    new Uint32Array(memory.buffer, callsAt, words.length).set(words);
+    const pointers = textures.map(t => {
+      new Uint8Array(memory.buffer, at, t.rgba.length).set(t.rgba);
+      at += t.rgba.length;
+      return at - t.rgba.length;
+    });
+    const get = {
+      meta_ptr: () => 0, meta_len: () => 44, cull_threshold: () => threshold,
+      vertices_ptr: () => 44, vertices_len: () => vertices.length * 4,
+      calls_ptr: () => callsAt, calls_len: () => words.length * 4,
+      tex_id_hi: i => textures[i].id, tex_id_lo: () => 0, tex_ptr: i => pointers[i],
+      tex_len: i => textures[i].rgba.length, tex_width: i => textures[i].w, tex_height: i => textures[i].h,
+    };
+    const e = {memory};
+    for (const [name, read] of Object.entries(get)) e['bc_scene_' + name] = (_, i) => { memory.grow(0); return read(i); };
+    return e;
+  }
+  const canvas = document.body.appendChild(document.createElement('canvas'));
+  const errors = [];
+  let renderer;
+  async function read(e, id, w, h) {
+    if (!renderer) {
+      const device = await (await navigator.gpu.requestAdapter()).requestDevice();
+      device.addEventListener('uncapturederror', event => errors.push(event.error.message));
+      renderer = await D.webgpu(canvas, device, navigator.gpu.getPreferredCanvasFormat());
+    }
+    canvas.width = w;
+    canvas.height = h;
+    if (!renderer(e, id)) return null;
+    const context = new OffscreenCanvas(w, h).getContext('2d', {willReadFrequently: true});
+    context.drawImage(canvas, 0, 0);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    if (errors.length) throw new Error(errors[0]);
+    return context.getImageData(0, 0, w, h).data;
+  }
+  window.quad = (x0, y0, x1, y1, z, color, [u0, v0, u1, v1] = [0, 0, 1, 1]) => {
+    const p = (x, y, u, v) => [x, y, z, u, v, ...color, 0, 0, 0];
+    const a = p(x0, y0, u0, v0), b = p(x1, y0, u1, v0), c = p(x0, y1, u0, v1), d = p(x1, y1, u1, v1);
+    return [a, b, c, b, d, c];
+  };
+  window.tsp = (src, dst, extra = 0) => ((src << 29) | (dst << 26) | extra | 0x100000) >>> 0;
+  window.scene = async (s, points) => {
+    const w = s.w ?? 640, data = await read(abi(s), 0, w, s.h ?? 480);
+    return data && points.map(([x, y]) => [...data.slice((y * w + x) * 4, (y * w + x) * 4 + 3)]);
+  };
+  // Share of pixels where WebGPU and the software renderer visibly disagree.
+  window.parity = async () => {
+    const {instance: {exports: e}} = await WebAssembly.instantiate(await (await fetch('/game.wasm')).arrayBuffer(), {});
+    e.__wasm_call_ctors?.();
+    const size = e.bc_output_size(), base = e.blood_alloc(size, 16) >>> 0, id = e.bc_init(base);
+    e.bc_step_frame(id, base, size);
+    const software = new Uint8Array(e.memory.buffer, e.bc_fb_ptr(id) >>> 0, e.bc_fb_len(id)).slice();
+    e.bc_extract_scene(id);
+    const data = await read(e, id, 640, 480);
+    let wrong = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      if ([0, 1, 2].some(k => Math.abs(data[i + k] - software[i + k]) > 3)) wrong++;
+    }
+    return wrong * 4 / data.length;
+  };
+}
+
+// Also in the page, before boot.js: observe the guest ABI and the GPU device.
+function spy(loseDevice) {
+  const {instantiate} = WebAssembly;
+  window.resets = window.traps = 0;
+  WebAssembly.instantiate = async (...args) => {
+    const e = {...(await instantiate(...args)).instance.exports};
+    const {bc_reset, bc_set_pad_full, bc_advance} = e;
+    e.bc_reset = id => { resets++; return bc_reset(id); };
+    e.bc_set_pad_full = (id, ...values) => { window.pad = values; bc_set_pad_full(id, ...values); };
+    e.bc_advance = (...values) => {
+      if (window.trap) { traps++; throw new WebAssembly.RuntimeError('unreachable'); }
+      return bc_advance(...values);
+    };
+    return {instance: {exports: e}};
+  };
+  const {requestDevice} = GPUAdapter.prototype;
+  GPUAdapter.prototype.requestDevice = async function (...args) {
+    window.device = await requestDevice.apply(this, args);
+    if (loseDevice) device.destroy();
+    return device;
+  };
+}
+
+const server = createServer((request, response) => {
+  const path = request.url === '/' ? '/index.html' : request.url;
+  if (path === '/harness.html') {
+    response.setHeader('content-type', 'text/html');
+    return response.end(`<body><script type="module">import * as D from './display.js'; (${harness})(D); window.ready = true;</script>`);
+  }
+  try {
+    const body = readFileSync(join(root, path));
+    response.setHeader('content-type', types[extname(path)] ?? 'application/octet-stream');
+    response.end(body);
+  } catch { response.writeHead(404).end(); }
+});
+await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+const origin = 'http://127.0.0.1:' + server.address().port;
+const profile = mkdtempSync(join(tmpdir(), 'bloodcast-web-'));
+const chrome = spawn(binary, ['--headless=new', '--remote-debugging-port=0', '--user-data-dir=' + profile,
+  '--no-first-run', '--enable-unsafe-webgpu', '--mute-audio', 'about:blank'], {stdio: ['ignore', 'ignore', 'pipe']});
+let failures = 0;
+try {
+  const port = await new Promise((resolve, reject) => {
+    let log = '';
+    chrome.stderr.on('data', data => {
+      log += data;
+      const match = log.match(/DevTools listening on ws:\/\/[^:]+:(\d+)/);
+      if (match) resolve(match[1]);
+    });
+    chrome.on('error', reject);
+    chrome.on('exit', () => reject(new Error('Chrome exited\n' + log)));
+  });
+  const target = (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find(t => t.type === 'page');
+  const socket = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise(resolve => { socket.onopen = resolve; });
+  const waiting = new Map();
+  let serial = 0;
+  socket.onmessage = ({data}) => {
+    const {id, error, result} = JSON.parse(data);
+    if (!id) return;
+    const [resolve, reject] = waiting.get(id);
+    waiting.delete(id);
+    if (error) reject(new Error(error.message)); else resolve(result);
+  };
+  const send = (method, params = {}) => new Promise((resolve, reject) => {
+    waiting.set(++serial, [resolve, reject]);
+    socket.send(JSON.stringify({id: serial, method, params}));
+  });
+  async function run(expression) {
+    const {result, exceptionDetails: bad} = await send('Runtime.evaluate', {expression, awaitPromise: true, returnByValue: true});
+    if (bad) throw new Error(bad.exception?.description ?? bad.text);
+    return result.value;
+  }
+  async function until(expression) {
+    for (let i = 0; i < 100; i++) {
+      if (await run(expression).catch(() => false)) return true;
+      await sleep(50);
+    }
+    return false;
+  }
+  function check(name, ok, detail) {
+    if (ok) return;
+    failures++;
+    console.error('FAIL', name, JSON.stringify(detail));
+  }
+
+  await send('Page.enable');
+  await send('Page.navigate', {url: origin + '/harness.html'});
+  if (!await until('window.ready')) throw new Error('The harness did not load');
+  async function scene(name, source, points, want) {
+    const got = await run(`scene(${source}, ${JSON.stringify(points)})`);
+    check(name, want ? got?.every((p, i) => p.every((v, k) => Math.abs(v - want[i][k]) <= 1)) : got === null, got);
+  }
+  const black = [0, 0, 0], red = [255, 0, 0], green = [0, 255, 0], blue = [0, 0, 255], crimson = [220, 20, 60];
+  const [R, G, B] = ['[1,0,0,1]', '[0,1,0,1]', '[0,0,1,1]'];
+  await scene('empty scene', '{calls: [], bg: 0xff102030}', [[5, 5]], [[48, 32, 16]]);
+  await scene('greater reciprocal W is nearer', `{calls: [{v: quad(0,0,640,480,1,${R})},
+    {v: quad(0,0,320,480,.5,${G})}, {v: quad(320,0,640,480,2,${B})}]}`, [[100, 100], [500, 100]], [red, blue]);
+  await scene('user clip', `{calls: [{v: quad(0,0,640,480,1,${R}), pcw: 0x20000, clip: [32,32,64,64]},
+    {v: quad(0,0,640,480,1,${G}), pcw: 0x30000, clip: [32,32,640,480]}]}`,
+    [[31, 31], [32, 32], [63, 63], [64, 64]], [green, red, red, black]);
+  await scene('culling', `{threshold: 100, calls: [{v: quad(0,0,320,480,1,${R}), isp: 0xd0000000},
+    {v: quad(320,0,640,480,1,${G}), isp: 0xd8000000}, {v: quad(320,0,328,8,1,${G}), isp: 0xc8000000}]}`,
+    [[100, 100], [500, 100], [321, 1]], [red, black, black]);
+  await scene('broken triangles', `{calls: [{v: quad(NaN,0,640,480,1,${R})}, {v: quad(0,0,640,480,Infinity,${R})},
+    {v: quad(0,0,640,480,-1,${R})}, {v: quad(-1e30,-1e30,1e30,1e30,1,${R})}, {v: quad(0,0,9,9,1,${G})}]}`,
+    [[100, 100], [4, 4]], [black, green]);
+  await scene('alpha blend', '{bg: 0xffff0000, calls: [{list: 2, tsp: tsp(4,5), v: quad(0,0,640,480,1,[1,0,0,.5])}]}',
+    [[5, 5]], [[128, 0, 127]]);
+  await scene('punch-through', `{calls: [{list: 4, ref: 128, tsp: 0x100000, v: quad(0,0,320,480,1,[1,0,0,.5])},
+    {list: 4, ref: 127, tsp: 0x100000, v: quad(320,0,640,480,1,[1,0,0,.5])}]}`, [[5, 5], [500, 5]], [black, red]);
+  await scene('modifier volumes', `{shadow: 0x180, calls: [{v: quad(0,0,640,480,1,[1,1,1,1]), pcw: 128},
+    {v: quad(320,240,640,480,2,[1,1,1,1])}, {list: 1, isp: 0, v: quad(0,0,640,240,1.5,${R})},
+    {list: 1, isp: 0, v: quad(320,240,640,480,3,${R})}]}`,
+    [[5, 5], [5, 300], [500, 300]], [[128, 128, 128], [255, 255, 255], [255, 255, 255]]);
+  await scene('secondary accumulation', `{bg: 0xff0000ff, calls: [
+    {list: 2, tsp: tsp(1,0,0x1000000), v: quad(0,0,640,480,1,[0,1,0,.5])},
+    {list: 2, tsp: tsp(4,5,0x2000000), v: quad(0,0,320,480,1,[0,0,0,1])}]}`, [[5, 5], [500, 5]], [[127, 128, 0], red]);
+  await scene('accumulation feedback uses software', `{calls: [
+    {list: 2, tsp: tsp(1,0,0x3000000), v: quad(0,0,640,480,1,${R})}]}`, [[5, 5]], null);
+  await scene('wireframe', `{wire: 1, calls: [{v: quad(0,0,320,480,1,[0,0,0,1])}, {v: quad(640,0,320,480,1,[0,0,0,1])}]}`,
+    [[100, 0], [500, 0], [100, 100]], [crimson, [0, 255, 255], black]);
+  await scene('wireframe over additive blending', `{wire: 1, bg: 0xff808080, calls: [
+    {list: 2, tsp: tsp(1,1), v: quad(0,0,640,480,1,[0,0,.2,.5])}]}`, [[100, 0], [100, 100]], [crimson, [128, 128, 179]]);
+  const texture = 'textures: [{id: 1, w: 2, h: 1, rgba: [255,0,0,255,0,0,255,255]}]';
+  await scene('repeat, mirror and clamp', `{${texture}, calls: [0, 0x40000, 0x50000].map((tsp, i) => (
+    {tex: 0, tsp, v: quad(0, i * 100, 400, i * 100 + 100, 1, [1,1,1,1], [0,0,2,1])}))}`,
+    [[250, 50], [350, 50], [250, 150], [350, 150], [250, 250], [350, 250]], [red, blue, blue, red, blue, blue]);
+  await scene('widescreen inset at 2x', `{w: 1708, h: 960, inset: 107, calls: [{v: quad(0,0,640,480,1,${R})}]}`,
+    [[213, 5], [214, 5], [1493, 5], [1494, 5]], [black, red, red, black]);
+  const wrong = await run('parity()');
+  check('demo matches the software renderer', wrong < 0.005, wrong);
+
+  let hook;
+  async function load(loseDevice = false) {
+    if (hook) await send('Page.removeScriptToEvaluateOnNewDocument', {identifier: hook});
+    hook = (await send('Page.addScriptToEvaluateOnNewDocument', {source: `(${spy})(${loseDevice})`})).identifier;
+    await send('Page.navigate', {url: origin});
+    check('player starts', await until('document.querySelector("#status").textContent === "Running" && window.pad'));
+    await sleep(100);
+  }
+  async function click(selector) {
+    const point = await run(`(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+      return {x: r.x + r.width / 2, y: r.y + r.height / 2}; })()`);
+    for (const type of ['mousePressed', 'mouseReleased']) {
+      await send('Input.dispatchMouseEvent', {type, ...point, button: 'left', clickCount: 1});
+    }
+    await sleep(80);
+  }
+  async function key(type, code, name = code, modifiers = 0) {
+    const windowsVirtualKeyCode = {Enter: 13, ArrowRight: 39}[code] ?? 0;
+    const text = type === 'keyDown' && code === 'Enter' ? '\r' : undefined;
+    await send('Input.dispatchKeyEvent', {type, code, key: name, modifiers, windowsVirtualKeyCode, text});
+    await sleep(80);
+  }
+  const text = selector => run(`document.querySelector('${selector}').textContent`);
+  await send('Emulation.setDeviceMetricsOverride', {width: 1280, height: 1300, deviceScaleFactor: 1, mobile: false});
+  await load();
+  await click('#reset');
+  check('the first click unlocks audio', await until('document.querySelector("#sound-label").textContent === "Mute"'));
+  await key('keyDown', 'Enter');
+  let state = await run('[resets, pad[0]]');
+  check('Enter is Start after clicking Reset', state[0] === 1 && state[1] === 0xfff7, state);
+  await key('keyUp', 'Enter');
+  await click('label:has([value="2"])');
+  await key('keyDown', 'ArrowRight');
+  state = await run('[document.querySelector("[name=scale]:checked").value, pad[0]]');
+  check('arrows reach the guest after changing resolution', state[0] === '2' && state[1] === 0xff7f, state);
+  await key('keyUp', 'ArrowRight');
+  await key('keyDown', 'KeyZ', 'z');
+  await key('keyDown', 'MetaLeft', 'Meta', 4);
+  await key('keyUp', 'MetaLeft', 'Meta');
+  check('Command does not strand a held key', await run('pad[0]') === 0xffff);
+  await run('document.querySelector("#pause").focus()');
+  await key('keyDown', 'Enter');
+  await key('keyUp', 'Enter');
+  check('keyboard users can still press a focused button', await text('#status') === 'Paused');
+  await run('device.destroy()');
+  check('a device lost while paused repaints with Canvas', await until('document.querySelector("#gpu").hidden'));
+  check('the badge follows the renderer', await text('#backend') === 'Canvas');
+
+  await load(true);
+  check('a device lost during startup uses Canvas', await text('#backend') === 'Canvas');
+  await load();
+  check('WebGPU is active', await text('#backend') === 'WebGPU');
+  await run('void device.createBuffer({size: 4, usage: 0xffffff})');
+  check('a GPU error releases the device', await until('Promise.race([device.lost, new Promise(resolve => setTimeout(resolve, 50))])'));
+  check('a GPU error falls back to Canvas', await until('document.querySelector("#gpu").hidden'));
+
+  await load();
+  await run('window.trap = true');
+  check('a Wasm trap stops the player', await until('document.querySelector("#status").textContent === "Stopped"'));
+  await sleep(200);
+  check('a trapped instance is never called again', await run('traps') === 1);
+  await click('#pause');
+  check('Restart recovers from a trap', await until('document.querySelector("#status").textContent === "Running"'));
+  await send('Emulation.setDeviceMetricsOverride', {width: 844, height: 390, deviceScaleFactor: 1, mobile: false});
+  state = await run('[document.querySelector("#gpu").getBoundingClientRect().height, document.documentElement.scrollWidth]');
+  check('a landscape phone fits the whole picture', state[0] <= 390 && state[1] <= 844, state);
+  socket.close();
+} finally {
+  chrome.removeAllListeners('exit');
+  const exited = new Promise(resolve => chrome.on('exit', resolve));
+  if (chrome.kill()) await exited;
+  server.closeAllConnections();
+  server.close();
+  rmSync(profile, {recursive: true, force: true, maxRetries: 5});
+}
+if (failures) process.exit(1);
+console.log('WebGPU scenes, software parity, input focus, device loss and trap recovery passed');

@@ -34,7 +34,7 @@
   .speed { margin-left: auto; }
   #rate { color: var(--text); font-weight: 600; font-size: 14px; }
   .video { display: grid; place-items: center; background: #030305; border-block: 1px solid var(--edge); }
-  canvas { width: 100%; height: auto; }
+  canvas { width: 100%; height: auto; max-height: 100vh; max-height: 100svh; object-fit: contain; }
   nav { padding: 12px 14px; gap: 8px; }
   button, select, summary, .segments span { cursor: pointer; color: inherit; font: 600 13px system-ui, sans-serif; }
   button, select { background: var(--raised); border: 1px solid var(--line); min-height: 36px; border-radius: 7px; padding: 6px 13px; }
@@ -123,8 +123,8 @@
         <span class="speed" title="Guest frames per second"><span id="rate">—</span> FPS</span>
       </div>
       <div class="video">
-        <canvas id="gpu" hidden width="640" height="480" aria-label="Dreamcast video"></canvas>
-        <canvas id="software" width="640" height="480" aria-label="Dreamcast video"></canvas>
+        <canvas id="gpu" hidden width="640" height="480" role="img" aria-label="Dreamcast video"></canvas>
+        <canvas id="software" width="640" height="480" role="img" aria-label="Dreamcast video"></canvas>
       </div>
       <nav aria-label="Playback">
         <button id="pause" disabled>

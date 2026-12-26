@@ -23,7 +23,11 @@ function controller() {
     e.preventDefault();
     held.set(e.code, keys[e.code]);
   });
-  window.addEventListener('keyup', e => held.delete(e.code));
+  window.addEventListener('keyup', e => {
+    // macOS sends no keyup for keys released while Command is down.
+    if (e.key === 'Meta') held.clear();
+    else held.delete(e.code);
+  });
   window.addEventListener('blur', () => held.clear());
   for (const button of buttons) {
     button.onpointerdown = e => {
@@ -78,6 +82,22 @@ function controller() {
     for (const b of buttons) b.classList.toggle('held', Boolean(active & b.dataset.bit));
     e.bc_set_pad_full(id, (~bits) & 0xffff, left, right, x, y);
   };
+}
+
+// Enter is Start and the arrows are the D-pad. After a mouse or touch, take
+// focus off the control so those keys reach the guest instead of pressing
+// Reset again. Keyboard navigation keeps its focus.
+function returnFocus() {
+  let pointer = false;
+  window.addEventListener('pointerdown', () => { pointer = true; }, true);
+  window.addEventListener('keydown', () => { pointer = false; }, true);
+  function release({type}) {
+    // The click that opens a select must not close it again.
+    const el = document.activeElement;
+    if (pointer && el?.matches(type === 'click' ? 'button,summary,input' : 'select,input')) el.blur();
+  }
+  window.addEventListener('click', release);
+  window.addEventListener('change', release);
 }
 
 // A single consumer owns the ring. Transfer PCM blocks over the worklet port
@@ -148,6 +168,7 @@ async function audioSink(context) {
       const node = context.createScriptProcessor(1024, 0, 2);
       node.onaudioprocess = ({outputBuffer}) => ring.pull(outputBuffer.getChannelData(0), outputBuffer.getChannelData(1));
       node.connect(context.destination);
+      ring.node = node; // Older browsers collect an unreferenced processor.
       return ring;
     } catch (error) {
       console.warn('ScriptProcessor unavailable', error);
@@ -270,8 +291,10 @@ async function boot() {
   if (!id) throw new Error('The guest could not start');
   const present = await display($('#gpu'), $('#software'), $('#backend'), e, id, base, size);
   const pad = controller();
-  let paused = false, stopped = false, hz, deadline = 0, last = 0, frames = 0;
+  returnFocus();
+  let paused = false, stopped = false, dead = false, hz, deadline = 0, last = 0, frames = 0;
   function configure() {
+    if (dead) return;
     hz = Number($('#fps').value);
     e.bc_set_enhancements(id, Number($('#wide').checked), Number($('[name=scale]:checked').value),
                           hz, Number($('#wire').checked));
@@ -287,8 +310,19 @@ async function boot() {
     deadline = last = frames = 0;
     audio.clear();
   }
+  function fail(error) {
+    // A Wasm trap abandons the player mid-call, so its handle is unusable.
+    dead = error instanceof WebAssembly.RuntimeError;
+    stopped = true;
+    pause(true);
+    $('#pause-label').textContent = 'Restart';
+    report(error);
+  }
   function reset() {
-    if (!e.bc_reset(id)) return report(new Error('The guest could not restart'));
+    if (dead) return location.reload();
+    try {
+      if (!e.bc_reset(id)) throw new Error('The guest could not restart');
+    } catch (error) { return fail(error); }
     stopped = false;
     pause(false);
   }
@@ -309,6 +343,7 @@ async function boot() {
   $('#pause').disabled = $('#reset').disabled = false;
 
   function tick(now) {
+    if (dead) return;
     requestAnimationFrame(tick);
     if (document.hidden) return;
     try {
@@ -343,12 +378,7 @@ async function boot() {
         status.textContent = 'Guest halted';
         $('#pause-label').textContent = 'Restart';
       }
-    } catch (error) {
-      stopped = true;
-      pause(true);
-      $('#pause-label').textContent = 'Restart';
-      report(error);
-    }
+    } catch (error) { fail(error); }
   }
   requestAnimationFrame(tick);
 }

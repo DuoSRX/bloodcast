@@ -43,3 +43,5 @@ fi
 node --check "$tmp/wasm/web/boot.js"
 node --check "$tmp/wasm/web/display.js"
 node pkg/bc_cli/verify.mjs "$tmp/wasm/web/game.wasm"
+# Optional: WebGPU scenes and page behavior in a real browser.
+if [ -n "${CHROME:-}" ]; then node pkg/bc_cli/verify_web.mjs "$tmp/wasm/web"; fi
