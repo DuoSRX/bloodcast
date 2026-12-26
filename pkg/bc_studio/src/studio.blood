@@ -21,6 +21,8 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: StudioState) {
     }
     v.key(.Enter, COMMAND, Msg.TogglePlay)
     v.key(.Char { ch: 46u32 }, COMMAND, Msg.StepFrame)
+    v.key(.Char { ch: 100u32 }, COMMAND, Msg.ToggleDebug)
+    v.key(.Char { ch: 103u32 }, COMMAND, Msg.Relift)
     v.key(.Char { ch: 101u32 }, COMMAND, Msg.Export(.Native))
     v.key(.Char { ch: 111u32 }, COMMAND, Msg.Browse)
     v.key(.Up, COMMAND, Msg.SelectBy(-1i64))
@@ -77,6 +79,7 @@ priv fn status_bar(mut v: ui.View<Msg>, s: StudioState) {
         hint(mut v, "mute", "⌘ M", if s.muted { "unmute" } else { "mute" })
         hint(mut v, "save", "⌘ S", "save state")
         hint(mut v, "load", "⌘ L", "load state")
+        if s.fault is .None { hint(mut v, "debug", "⌘ D", if s.debug.active { "code" } else { "PVR2" }) }
         hint(mut v, "walk", "⌘ ↑ ↓", "change function")
         hint(mut v, "open", "⌘ O", "open")
     }

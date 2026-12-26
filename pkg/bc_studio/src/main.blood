@@ -37,7 +37,7 @@ fn start(o: Options, mut m: bc_runtime.DreamcastMachine) -> Option<StudioState>
         state.open(mut m, path)
         if state.notice is .Some(notice) && notice.tone == NoticeTone.Failure {
             complain(notice.text)
-            if o.out is .Some(_) || o.export is .Some(_) { return .None }
+            if o.out is .Some(_) || o.bench != 0u64 || o.export is .Some(_) { return .None }
         }
     }
     state.crt = o.crt
@@ -53,9 +53,7 @@ fn start(o: Options, mut m: bc_runtime.DreamcastMachine) -> Option<StudioState>
     .Some(move state)
 }
 
-priv fn render_still(gpu: MetalRenderer, o: Options, out: str, mut s: StudioState, mut m: bc_runtime.DreamcastMachine) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, ui.MacUnsafeHost, MetalHost }
-{
+priv fn warm_up(o: Options, mut s: StudioState, mut m: bc_runtime.DreamcastMachine) needs { std.sys.Fs } {
     s.playing = true
     s.notice = .None
     for at in o.press_start {
@@ -67,6 +65,44 @@ priv fn render_still(gpu: MetalRenderer, o: Options, out: str, mut s: StudioStat
         update(mut s, mut m, Msg.PadUp(3u8))
     }
     if s.fault is .None && o.frames > s.frame { s.advance(mut m, o.frames - s.frame) }
+}
+
+// Include the guest CPU, GD-ROM, mixer, extraction, uploads and GPU wait.
+// Use the same no-readback target as live scanout, without window pacing.
+priv fn benchmark(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc_runtime.DreamcastMachine) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, MetalHost }
+{
+    if !s.metal { complain("Metal is unavailable"); return 1u8 }
+    warm_up(o, mut s, mut m)
+    let empty: Vec<u8> = []
+    if !gpu.present(m, mut empty, Raster {}, 1u32) { complain("Metal warm-up failed"); return 1u8 }
+    let oit = 0u64
+    let start = std.perf.now_ns()
+    for _ in 0u64..o.bench {
+        if s.fault.is_none() { s.advance(mut m, 1u64) }
+        if s.fault is .Some(reason) { complain(reason); return 1u8 }
+        if !gpu.present(m, mut empty, Raster {}, 1u32) { complain("Metal render failed"); return 1u8 }
+        if gpu.sorted() { oit = oit + 1u64 }
+    }
+    let elapsed = std.perf.now_ns() - start
+    let fps = o.bench * 10000000000u64 / std.num.max(elapsed, 1u64)
+    say("Metal ${s.viewport.w}×${s.viewport.h} · ${o.bench} frames after ${o.frames} warm-up · $oit with OIT · ${fps / 10u64}.${fps % 10u64} FPS\n")
+    0u8
+}
+
+priv fn render_still(gpu: MetalRenderer, o: Options, out: str, mut s: StudioState, mut m: bc_runtime.DreamcastMachine) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, ui.MacUnsafeHost, MetalHost }
+{
+    warm_up(o, mut s, mut m)
+    if o.relift {
+        let before = s.program.graph.functions.len()
+        update(mut s, mut m, Msg.Relift)
+        if s.notice is .Some(note) {
+            say("${plural(before, "function", "functions")} at boot. ${note.text}\n")
+            if note.tone == NoticeTone.Failure { return 1u8 }
+        }
+    }
+    if o.pvr { update(mut s, mut m, Msg.SetDebug(true)) }
     if o.controls { s.toggle_controls() }
     s.follow_window(if o.retina { 2.0f32 } else { 1.0f32 })
     let frame = render_with(mut s, o.width, o.height, o.retina, { mut state, mut w => state.sync_window(mut w, m, gpu) }) catch { err => {
@@ -130,10 +166,13 @@ fn StudioState.finish_metal(mut s: StudioState, m: bc_runtime.DreamcastMachine, 
     if !s.metal || !s.viewport.pending { return }
     s.viewport.pending = false
     s.viewport.drawn = s.crt_raster()
-    if gpu.present(m, mut s.viewport.rgba, s.viewport.drawn) { return }
+    if gpu.present(m, mut s.viewport.rgba, s.viewport.drawn, 0u32, s.debug.max_calls) {
+        s.debug.sorted = gpu.sorted()
+        return
+    }
     s.viewport.drawn = Raster {}
     s.metal = false
-    m.render_into(mut s.viewport.rgba)
+    s.software_frame(m)
     s.notify(.Info, "Metal unavailable · using CPU rendering")
 }
 
@@ -184,6 +223,10 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
     let initial_focus = true
     let pace = Pace {}
     s.playing = true
+    if o.pvr {
+        warm_up(o, mut s, mut m)
+        update(mut s, mut m, Msg.SetDebug(true))
+    }
     if o.controls { s.toggle_controls() }
     while runner.next(mut s,
         { state, mut shell =>
@@ -215,7 +258,7 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
                     pace = Pace {}
                 }
                 other => {
-                    if other is .ToggleControls | .EscapeControls | .TogglePlay | .Reset | .QuickSave | .QuickLoad | .SetFps(_) | .SetSpeed(_) | .OpenPath | .Export(_) {
+                    if other is .ToggleControls | .EscapeControls | .TogglePlay | .Reset | .QuickSave | .QuickLoad | .SetFps(_) | .SetSpeed(_) | .OpenPath | .ToggleDebug | .SetDebug(_) | .Relift | .Export(_) {
                         pace = Pace {}
                         state.measured_fps = 0u64
                     }
@@ -234,7 +277,7 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
             }
             s.follow_window(info.scale)
         }
-        if s.viewport.rev != s.viewport.uploaded || s.previews_changed() {
+        if s.viewport.rev != s.viewport.uploaded || s.debug.changed || s.previews_changed() {
             runner.with_window(ui.app.MAIN, { mut w => s.sync_window(mut w, m, gpu) })
             runner.invalidate(ui.app.MAIN)
         }
@@ -261,7 +304,8 @@ pub fn main() -> u8 {
         defer gpu.close()
         state.metal = !options.cpu_render && gpu.is_live()
         state.viewport.pending = state.metal
-        let status = if options.out is .Some(out) { render_still(gpu, options, out, mut state, mut m) }
+        let status = if options.bench > 0u64 { benchmark(gpu, options, mut state, mut m) }
+            else if options.out is .Some(out) { render_still(gpu, options, out, mut state, mut m) }
             else {
                 run_window(gpu, options, mut state, mut m)
                 0u8

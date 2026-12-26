@@ -7,12 +7,14 @@ extern service MetalHost {
     fn open() -> u64 = "bc_metal_open"
     fn close(handle: u64) = "bc_metal_close"
     fn begin(handle: u64) = "bc_metal_begin"
-    fn texture(handle: u64, id: u64, w: u32, h: u32, pixels: [u8]) -> u32 = "bc_metal_texture"
+    fn texture(handle: u64, id: u64, w: u32, h: u32, levels: u32, pixels: [u8]) -> u32 = "bc_metal_texture"
+    fn mip(handle: u64, level: u32, pixels: [u8]) -> u32 = "bc_metal_mip"
     fn render(handle: u64, w: u32, h: u32, logical_w: f32, logical_h: f32, inset: f32,
-        background: u32, shadow: u32, wire: u32, crt_w: u32, crt_h: u32, slot: u32, direct: [u8], vertices: [f32],
+        background: u32, shadow: u32, wire: u32, autosort: u32, crt_w: u32, crt_h: u32, slot: u32, direct: [u8], vertices: [f32],
         calls: [MetalDraw], fog_ram: u32, fog_vert: u32, clamp_min: u32, clamp_max: u32,
         density: f32, fog_table: [u32], mut pixels: [u8]) -> u32 = "bc_metal_render"
     fn view_texture(handle: u64, slot: u32) -> u64 = "bc_metal_view"
+    fn sorted(handle: u64) -> u32 = "bc_metal_sorted"
     fn uploads(handle: u64) -> u32 = "bc_metal_uploads"
 }
 
@@ -32,6 +34,8 @@ struct MetalDraw {
     y0: u32
     x1: u32
     y1: u32
+    bump: u32
+    mip_adjust: u32
 }
 
 linear struct MetalRenderer {
@@ -47,6 +51,10 @@ fn MetalRenderer.is_live(g: MetalRenderer) -> bool { g.handle != 0u64 }
 fn MetalRenderer.close(move g: MetalRenderer) needs { MetalHost } {
     let MetalRenderer { handle } = move g
     if handle != 0u64 { MetalHost.close(handle) }
+}
+
+fn MetalRenderer.sorted(g: MetalRenderer) -> bool needs { MetalHost } {
+    g.is_live() && MetalHost.sorted(g.handle) != 0u32
 }
 
 fn MetalRenderer.uploads(g: MetalRenderer) -> u32 needs { MetalHost } {
@@ -66,9 +74,9 @@ fn Raster.is_empty(r: Raster) -> bool { r.w == 0u32 || r.h == 0u32 }
 // The small-polygon threshold is a live PVR register outside GpuScene.
 // Resolve it only for mode 1. Metal handles the two winding modes directly.
 fn MetalRenderer.present(g: MetalRenderer, m: bc_runtime.DreamcastMachine, mut pixels: Vec<u8>,
-    crt: Raster = Raster {}, slot: u32 = 0u32) -> bool needs { MetalHost } {
+    crt: Raster = Raster {}, slot: u32 = 0u32, max_calls: Option<u32> = .None) -> bool needs { MetalHost } {
     if !g.is_live() { return false }
-    let scene = m.extract_gpu_scene()
+    let scene = if max_calls is .Some(n) { m.extract_gpu_scene_limited(n) } else { m.extract_gpu_scene() }
     let threshold = 0.0f32
     for c in scene.calls {
         if ((c.isp >> 27u32) & 3u32) == 1u32 {
@@ -93,7 +101,20 @@ fn MetalRenderer.render(g: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels
         return true
     }
     for t in scene.textures {
-        if MetalHost.texture(g.handle, t.id, t.width, t.height, t.rgba) == 0u32 { return false }
+        let levels = t.mip_levels.len()
+        if levels > 10u64 { return false }
+        for i in 0u64..levels {
+            let w = std.num.max(t.width >> (i.to_u32() + 1u32), 1u32)
+            let h = std.num.max(t.height >> (i.to_u32() + 1u32), 1u32)
+            if t.mip_levels[i].len() != w.to_u64() * h.to_u64() * 4u64 { return false }
+        }
+        let status = MetalHost.texture(g.handle, t.id, t.width, t.height, 1u32 + levels.to_u32(), t.rgba)
+        if status == 0u32 { return false }
+        if status == 2u32 {
+            for i in 0u64..levels {
+                if MetalHost.mip(g.handle, i.to_u32() + 1u32, t.mip_levels[i]) == 0u32 { return false }
+            }
+        }
     }
     let vertices: Vec<f32> = []
     let stride = 13u64
@@ -119,7 +140,10 @@ fn MetalRenderer.render(g: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels
                 }
             }
         }
+        if c.tex_index >= 0i32 && c.tex_index.to_u64() >= scene.textures.len() { return false }
+        let bump = c.tex_index >= 0i32 && scene.textures[c.tex_index.to_u64()].is_bump
         calls.push(MetalDraw {
+            bump: if bump { 1u32 } else { 0u32 }, mip_adjust: c.mip_d_adjust.to_u32(),
             first: c.first_vertex, count: c.vertex_count, list: c.list_type.to_u32(),
             isp: c.isp, tsp: c.tsp, pcw: if c.has_clip { c.pcw } else { c.pcw & 0xFFFC_FFFFu32 },
             texture: c.tex_index, cutoff: c.pt_alpha_ref.to_u32(),
@@ -132,7 +156,7 @@ fn MetalRenderer.render(g: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels
     }
     MetalHost.render(g.handle, scene.width, scene.height, scene.logical_w, scene.logical_h, scene.x_offset,
         scene.bg_rgba, scene.shadow_scale, if scene.wireframe { 1u32 } else { 0u32 },
-        crt.w, crt.h, slot, scene.direct_fb ?? [], vertices, calls, scene.fog_col_ram, scene.fog_col_vert,
+        if scene.translucent_autosort { 1u32 } else { 0u32 }, crt.w, crt.h, slot, scene.direct_fb ?? [], vertices, calls, scene.fog_col_ram, scene.fog_col_vert,
         scene.fog_clamp_min, scene.fog_clamp_max, scene.fog_density, scene.fog_table, mut pixels) != 0u32
 }
 
@@ -146,7 +170,7 @@ struct Scanout {
 }
 
 fn Scanout.bind(mut out: Scanout, mut w: ui.Window, mut image: ui.ImageId, gpu: MetalRenderer,
-    m: bc_runtime.DreamcastMachine, crt: Raster) -> bool needs { ui.WindowHost, ui.MacUnsafeHost, MetalHost }
+    m: bc_runtime.DreamcastMachine, crt: Raster, max_calls: Option<u32> = .None) -> bool needs { ui.WindowHost, ui.MacUnsafeHost, MetalHost }
 {
     if !gpu.is_live() || !w.has_cap(ui.CAP_EXTERNAL_TEX) { return false }
     let .Some(slot) = ui.ExternalSlot.new(1u32) else { return false }
@@ -157,7 +181,7 @@ fn Scanout.bind(mut out: Scanout, mut w: ui.Window, mut image: ui.ImageId, gpu: 
         if token != 0u64 && ui.WindowHost.gpu_fence(host, token) != 0u64 { continue }
         let index = i.to_u32() + 1u32
         let empty: Vec<u8> = []
-        if !gpu.present(m, mut empty, crt, index) { return false }
+        if !gpu.present(m, mut empty, crt, index, max_calls) { return false }
         let texture = MetalHost.view_texture(gpu.handle, index)
         if texture == 0u64 || !w.bind_external(slot, .MetalTexture, texture, false) { return false }
         if !image.is_none() && !image.is_external() { w.release_image(image) }

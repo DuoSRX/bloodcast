@@ -89,13 +89,16 @@ priv fn fill_region(mut strip: Strip, spans: Vec<bc_core.CoverageSpan>, area: St
 pub fn layout_strip(spans: Vec<bc_core.CoverageSpan>, width: f32) -> Strip {
     let strip = Strip { regions: regions(spans) }
     let count = strip.regions.len()
-    if count == 0u64 || width <= SEAM * count.to_f32() { return strip }
+    if count == 0u64 || width <= 0.0f32 { return strip }
     let bss = 0.0f32
     let rest = 0.0f32
     for area in strip.regions {
         if area.bss { bss = bss + bytes_of(area.start, area.end) } else { rest = rest + bytes_of(area.start, area.end) }
     }
-    let usable = width - SEAM * (count - 1u64).to_f32()
+    // A live graph can span thousands of disjoint code islands. Keep
+    // address gaps below one tenth of the strip, even for sparse overlays.
+    let seam = std.f32.min(SEAM, width * 0.1f32 / count.to_f32())
+    let usable = width - seam * (count - 1u64).to_f32()
     let bss_share = bss / (bss + rest)
     if rest > 0.0f32 && bss_share > BSS_SHARE {
         bss_share = BSS_SHARE
@@ -108,7 +111,7 @@ pub fn layout_strip(spans: Vec<bc_core.CoverageSpan>, width: f32) -> Strip {
         area.x = x
         area.w = if area.bss { usable * bss_share * size / bss } else { usable * (1.0f32 - bss_share) * size / rest }
         strip.regions[i] = area
-        x = x + area.w + SEAM
+        x = x + area.w + seam
         fill_region(mut strip, spans, area)
     }
     strip

@@ -1,0 +1,202 @@
+namespace bc_studio
+
+const DRAW_H: f32 = 29.0f32
+const TEX_H: f32 = 37.0f32
+priv const STATS_H: f32 = 60.0f32
+priv const SCRUB_H: f32 = 44.0f32
+priv const TEXTURES_HEAD_H: f32 = 34.0f32
+priv const LIST_NAMES: [str; 4] = ["Opaque", "Punch", "Trans", "ModVol"]
+priv const LIST_COLORS: [u32; 4] = [0xA9_BBD6u32, 0xF8_B65Du32, 0xFC_7F96u32, 0xC4_A9FCu32]
+
+@derive(Copy)
+struct DebugSizes { draw: f32, textures: f32 }
+
+fn Layout.debug_sizes(at: Layout) -> DebugSizes {
+    let available = at.main_h - CODE_HEAD_H - STATS_H - SCRUB_H - TEXTURES_HEAD_H - 6.0f32
+    let textures = std.f32.floor(available * 0.45f32)
+    DebugSizes { draw: available - textures, textures }
+}
+
+fn mode_switch(mut v: ui.View<Msg>, active: bool) {
+    v.row("switcher", ui.Box { w: fixed(126.0f32), h: .Hug }) { mut v =>
+        segmented(mut v, "view", { mut v =>
+            segment(mut v, "Code", !active, Msg.SetDebug(false))
+            segment(mut v, "PVR2", active, Msg.SetDebug(true))
+        })
+    }
+}
+
+priv fn sort_mode(s: StudioState) -> str {
+    let d: view PvrDebug = s.debug
+    if d.direct { "Direct scanout" }
+    else if !d.autosort { "Presorted" }
+    else if s.enhancements.wireframe { "Wireframe" }
+    else if !s.metal { "CPU autosort" }
+    else if d.sorted { "Per-pixel OIT" }
+    // The ISP submits opaque, punch and opaque modifiers before trans.
+    else if d.counts[2] == 0u32 || (d.max_calls is .Some(n) && d.calls[n.to_u64() - 1u64].list_type is 0u8 | 4u8 | 1u8) { "Autosort" }
+    else { "Autosort · direct blend" }
+}
+
+priv fn frame_stats(mut v: ui.View<Msg>, s: StudioState) {
+    let d: view PvrDebug = s.debug
+    let inset = ui.Insets.xy(12.0f32, 0.0f32)
+    v.row("head", ui.Box { h: fixed(CODE_HEAD_H), pad: inset, align: .Center, gap: 10.0f32 }) { mut v =>
+        mode_switch(mut v, true)
+        write(mut v, "frame", "Frame ${grouped(s.frame)}", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
+        write(mut v, "tris", plural(d.triangles, "triangle", "triangles"), MUTED, sans(PT_BODY))
+        gap(mut v, "space")
+        chip(mut v, "sort", sort_mode(s), if d.sorted { RUBY } else { STEEL_LIGHT })
+    }
+    horizontal_rule(mut v, "stats-rule")
+    let well = v.style(ui.Style { bg: .Some(ink(WELL)) })
+    v.col("stats", ui.Box { style: well, h: fixed(STATS_H), pad: inset, justify: .Center, gap: 9.0f32 }) { mut v =>
+        v.row("counts", ui.Box { h: fixed(16.0f32), gap: 16.0f32, align: .Center }) { mut v =>
+            for i in 0u64..4u64 {
+                v.row_ix(i, ui.Box { w: .Hug, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                    write(mut v, "list", LIST_NAMES[i], LIST_COLORS[i], sans(PT_BODY, ui.FACE_MEDIUM))
+                    write(mut v, "total", grouped(d.counts[i].to_u64()), TEXT, mono(PT_BODY))
+                }
+            }
+        }
+        let density = if d.density >= 1000.0f32 || (d.density > 0.0f32 && d.density < 0.001f32) {
+            std.text.fmt_f32_sci(d.density, 2u64)
+        } else { std.text.fmt_f32_fixed(d.density, 3u64) }
+        let fog = "Fog  #${hex(d.fog & 0xFFFFFFu32, 6u64)}   Vertex  #${hex(d.vertex_fog & 0xFFFFFFu32, 6u64)}"
+        write(mut v, "fog", "$fog   Density  $density   Clamp  ${hex(d.clamp_min)}–${hex(d.clamp_max)}", MUTED, mono(10.5f32))
+    }
+}
+
+priv fn scrubber(mut v: ui.View<Msg>, d: PvrDebug) {
+    v.row("scrub", ui.Box { h: fixed(SCRUB_H), pad: ui.Insets.xy(12.0f32, 0.0f32), gap: 10.0f32, align: .Center }) { mut v =>
+        write(mut v, "title", "Draw calls", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
+        let count = grouped(d.calls.len())
+        let limit = if d.max_calls is .Some(n) { "${grouped(n.to_u64())} / $count" } else { count }
+        write(mut v, "count", limit, MUTED, mono(PT_CODE))
+        gap(mut v, "space")
+        v.row("buttons", ui.Box { w: fixed(238.0f32), h: .Hug }) { mut v =>
+            segmented(mut v, "track", { mut v =>
+                segment(mut v, "All", d.max_calls.is_none(), Msg.Scrub(.None))
+                for by in [-10i32, -1i32, 1i32, 10i32] {
+                    segment(mut v, if by > 0i32 { "+$by" } else { "$by" }, false, Msg.StepDraw(by))
+                }
+            })
+        }
+    }
+}
+
+priv fn inspector_style(selected: bool) -> ui.Style {
+    if selected { ui.Style { bg: .Some(ink(ARTERIAL)) } }
+    else { ui.Style { hover_bg: .Some(ink(RAISED)) } }
+}
+
+priv fn draw_row(mut v: ui.View<Msg>, d: PvrDebug, i: u64, width: f32, height: f32) {
+    let c = d.calls[i]
+    let selected = d.max_calls == .Some(i.to_u32() + 1u32)
+    let kind = list_index(c.list_type)
+    v.stack_ix(i, ui.Box { style: v.style(inspector_style(selected)), w: fixed(width - 10.0f32), h: fixed(DRAW_H) }) { mut v =>
+        if selected { paint_fill(mut v, 0.0f32, 0.0f32, 3.0f32, DRAW_H, ink(RUBY)) }
+        let font = mono(PT_CODE)
+        paint(mut v, "#$i", 12.0f32, 7.0f32, 54.0f32, 15.0f32, if selected { TEXT } else { MUTED }, font)
+        let color = LIST_COLORS[kind]
+        paint_fill(mut v, 69.0f32, 5.0f32, 59.0f32, 19.0f32, tint(color, 0.12f32), 5.0f32)
+        paint(mut v, LIST_NAMES[kind], 76.0f32, 7.0f32, 52.0f32, 15.0f32, color, sans(PT_SMALL, ui.FACE_SEMIBOLD))
+        paint(mut v, "${grouped(c.vertex_count.to_u64() / 3u64)} tri", 144.0f32, 7.0f32, 89.0f32, 15.0f32, TEXT, font)
+        let texture = if c.tex_index >= 0i32 { "Tex #${c.tex_index}" } else { "Untextured" }
+        paint(mut v, texture, 238.0f32, 7.0f32, 96.0f32, 15.0f32, STEEL_LIGHT, font)
+        let flags = std.text.Builder.new()
+        if (c.list_type & 1u8) == 0u8 {
+            let fog = (c.tsp >> 22u32) & 3u32
+            let vertex_fog = (c.pcw & 12u32) == 12u32 && c.tex_index >= 0i32 && !d.textures[c.tex_index.to_u64()].is_bump
+            if fog is 0u32 | 3u32 || (fog == 1u32 && vertex_fog) { flags.push_str("Fog   ") }
+            if (c.tsp & 0x200000u32) != 0u32 { flags.push_str("Clamp   ") }
+        }
+        if c.has_clip { flags.push_str("Clip   ") }
+        if c.tex_index >= 0i32 {
+            let t: view bc_runtime.GpuTexture = d.textures[c.tex_index.to_u64()]
+            if t.is_bump { flags.push_str("Bump   ") }
+            if !t.mip_levels.is_empty() { flags.push_str("Mip") }
+        }
+        paint(mut v, flags.finish(), 344.0f32, 7.0f32, width - 358.0f32, 15.0f32, MUTED, sans(PT_SMALL, ui.FACE_MEDIUM))
+    }
+    v.on_click(Msg.Scrub(.Some(i.to_u32() + 1u32)))
+    scroll_control(mut v, d.draw_rows, d.draw_scroll, height, { to => Msg.ScrollDraws(to) })
+}
+
+priv fn texture_row(mut v: ui.View<Msg>, d: PvrDebug, i: u64, width: f32, height: f32) {
+    let t: view bc_runtime.GpuTexture = d.textures[i]
+    let selected = d.texture == .Some(i)
+    v.stack_ix(i, ui.Box { style: v.style(inspector_style(selected)), w: fixed(width - 10.0f32), h: fixed(TEX_H) }) { mut v =>
+        if selected { paint_fill(mut v, 0.0f32, 0.0f32, 3.0f32, TEX_H, ink(RUBY)) }
+        paint(mut v, "#$i", 12.0f32, 11.0f32, 54.0f32, 15.0f32, if selected { TEXT } else { MUTED }, mono(PT_CODE))
+        let format = if t.is_bump { "Bump" } else { "RGBA8" }
+        let mips = if t.mip_levels.is_empty() { "" } else { "   ${t.mip_levels.len()} mips" }
+        paint(mut v, "${t.width} × ${t.height}    $format$mips", 69.0f32, 3.0f32, width - 84.0f32, 15.0f32, TEXT, sans(PT_BODY, ui.FACE_MEDIUM))
+        paint(mut v, std.text.fmt_hex_u64_upper(t.id, 16u64), 69.0f32, 19.0f32, width - 84.0f32, 14.0f32, STEEL_LIGHT, mono(10.5f32))
+    }
+    v.on_click(Msg.SelectTexture(i))
+    scroll_control(mut v, d.texture_rows, d.texture_scroll, height, { to => Msg.ScrollTextures(to) })
+}
+
+priv fn texture_browser(mut v: ui.View<Msg>, d: PvrDebug, width: f32, height: f32) {
+    let preview_w = std.f32.floor(width * 0.42f32)
+    let list_w = width - preview_w - 1.0f32
+    v.row("textures-head", ui.Box { h: fixed(TEXTURES_HEAD_H), pad: ui.Insets.xy(12.0f32, 0.0f32), gap: 10.0f32, align: .Center }) { mut v =>
+        write(mut v, "title", "VRAM textures", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
+        write(mut v, "count", grouped(d.textures.len()), MUTED, mono(PT_CODE))
+        gap(mut v, "space")
+        if d.texture is .Some(i) {
+            let t: view bc_runtime.GpuTexture = d.textures[i]
+            write(mut v, "selected", "#$i   ${t.width} × ${t.height}", STEEL_LIGHT, mono(PT_CODE))
+        }
+    }
+    horizontal_rule(mut v, "images-rule")
+    let well = v.style(ui.Style { bg: .Some(ink(WELL)) })
+    v.row("textures", ui.Box { style: well, h: fixed(height) }) { mut v =>
+        if d.textures.is_empty() {
+            v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                write(mut v, "label", "No textures in this frame", MUTED, sans(PT_BODY))
+            }
+            return
+        }
+        v.col("items", ui.Box { w: fixed(list_w), h: .Fill }) { mut v =>
+            scroll_list(mut v, "list", d.texture_rows, d.texture_scroll, height, list_w, { mut v, row =>
+                texture_row(mut v, d, row, list_w, height)
+            }, { to => Msg.ScrollTextures(to) }, TEX_H)
+        }
+        vertical_rule(mut v, "divider", height)
+        v.col("preview", ui.Box { w: fixed(preview_w), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            if d.texture is .Some(i) && !d.changed && !d.preview.is_none() {
+                let t: view bc_runtime.GpuTexture = d.textures[i]
+                let size = fit_picture(preview_w - 16.0f32, height - 16.0f32, bc_runtime.FrameSize {
+                    width: t.width, height: t.height, scale: 1u32, inset: 0u32
+                })
+                v.image("texture", size, d.preview)
+            }
+        }
+    }
+}
+
+fn pvr_inspector(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
+    let d: view PvrDebug = s.debug
+    let size = at.debug_sizes()
+    let width = at.code_w - 2.0f32
+    frame_stats(mut v, s)
+    horizontal_rule(mut v, "draw-rule")
+    scrubber(mut v, d)
+    let well = v.style(ui.Style { bg: .Some(ink(WELL)) })
+    v.col("draws", ui.Box { style: well, h: fixed(size.draw) }) { mut v =>
+        if d.calls.is_empty() {
+            v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                let hint = if d.direct { "Direct framebuffer · no draw calls" } else { "No draw calls in this frame" }
+                write(mut v, "message", hint, MUTED, sans(PT_BODY))
+            }
+        } else {
+            scroll_list(mut v, "list", d.draw_rows, d.draw_scroll, size.draw, width, { mut v, row =>
+                draw_row(mut v, d, row, width, size.draw)
+            }, { to => Msg.ScrollDraws(to) }, DRAW_H)
+        }
+    }
+    horizontal_rule(mut v, "textures-rule")
+    texture_browser(mut v, d, width, size.textures)
+}

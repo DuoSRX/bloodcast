@@ -8,9 +8,9 @@
 typedef struct {
     uint32_t first, count, list, isp, tsp, pcw;
     int32_t texture;
-    uint32_t cutoff, x0, y0, x1, y1;
+    uint32_t cutoff, x0, y0, x1, y1, bump, mipAdjust;
 } Draw;
-_Static_assert(sizeof(Draw) == 48, "MetalDraw ABI");
+_Static_assert(sizeof(Draw) == 56, "MetalDraw ABI");
 
 typedef struct {
     float logicalW, logicalH, inset, maxInvW;
@@ -19,6 +19,7 @@ typedef struct {
     uint32_t fogRam, fogVert, clampMin, clampMax;
     float fogDensity;
     uint32_t fogTable[128];
+    uint32_t poolSize;
 } Screen;
 
 // Embed MSL so the installed binary works independently of its working directory.
@@ -32,11 +33,12 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
         uint fogRam, fogVert, clampMin, clampMax;
         float fogDensity;
         uint fogTable[128];
+        uint poolSize;
     };
     struct Draw {
         uint first, count, list, isp, tsp, pcw;
         int texture;
-        uint cutoff, x0, y0, x1, y1;
+        uint cutoff, x0, y0, x1, y1, bump, mipAdjust;
     };
     struct Vertex {
         float x,y,invW,u,v,r,g,b,a,ro,go,bo,ao;
@@ -83,8 +85,18 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
         uint fog = (d.tsp >> 22) & 3;
         if (fog == 3) c = float4(argb(s.fogRam).rgb, fogFactor(v.invW, s));
         if (d.texture >= 0) {
-            float4 t = tex.sample(smp, clamp(v.uv, -65536.f, 65536.f));
-            if (d.tsp & 0x80000) t.a = 1;
+            float lodBias = log2(float(max(d.mipAdjust, 1u)) * 0.25f);
+            float4 t = tex.sample(smp, clamp(v.uv, -65536.f, 65536.f), bias(lodBias));
+            if (d.bump) {
+                // The high byte spans a quadrant, the low byte is one of
+                // 256 azimuth bins. The offset word holds K1/K2/K3/Q.
+                float elevation = t.r * M_PI_2_F;
+                float delta = (t.g * (255.f / 256.f) - v.offset.b) * (2.f * M_PI_F);
+                float intensity = v.offset.a + v.offset.r * sin(elevation)
+                                + v.offset.g * cos(elevation) * cos(delta);
+                t = float4(1, 1, 1, saturate(intensity));
+                v.offset = 0;
+            } else if (d.tsp & 0x80000) t.a = 1;
             switch ((d.tsp >> 6) & 3) {
                 case 0: c = t; break;
                 case 1: c = float4(c.rgb * t.rgb, t.a); break;
@@ -133,6 +145,92 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
             case 6: return dst;
             default: return 1 - dst;
         }
+    }
+    // Keep the first two fragments in tile memory. Framebuffer fetch in
+    // raster order gives every overlapping primitive a stable local ordinal,
+    // including triangles merged into a single draw. z holds TSP[31:24] and
+    // this ordinal. The spare w lanes hold the count and spill chain head.
+    struct Layers {
+        uint4 a [[color(2), raster_order_group(0)]];
+        uint4 b [[color(3), raster_order_group(0)]];
+    };
+    [[early_fragment_tests]]
+    fragment Layers gather(Interpolants v [[stage_in]], constant Screen &s [[buffer(0)]],
+                           constant Draw &d [[buffer(1)]], texture2d<float> tex [[texture(0)]],
+                           sampler smp [[sampler(0)]], Layers layers,
+                           device uint4 *nodes [[buffer(2), raster_order_group(0)]],
+                           device atomic_uint *counters [[buffer(3)]]) {
+        float4 c = shade(v, s, d, tex, smp);
+        uint count = layers.a.w;
+        uint4 node = uint4(as_type<uint>(v.invW), pack_float_to_unorm4x8(c),
+                           (d.tsp & 0xff000000u) | count, 0);
+        if (!count) layers.a = node;
+        else if (count == 1) layers.b = node;
+        else {
+            if (count > 16) return layers;
+            // Stripe the allocator across pixels rather than serializing
+            // every fragment in the frame on a single atomic.
+            uint stripe = (uint(v.pos.x) & 15) | ((uint(v.pos.y) & 15) << 4);
+            uint id = atomic_fetch_add_explicit(counters + stripe, 1u, memory_order_relaxed) * 256 + stripe;
+            if (count == 16 || id >= s.poolSize) {
+                atomic_store_explicit(counters + 256, 1u, memory_order_relaxed);
+                layers.a.w = 17;
+                return layers;
+            }
+            node.w = layers.b.w;
+            nodes[id] = node;
+            layers.b.w = id + 1;
+        }
+        layers.a.w = count + 1;
+        return layers;
+    }
+    inline bool behind(uint3 a, uint3 b) {
+        return as_type<float>(a.x) < as_type<float>(b.x) ||
+               (a.x == b.x && (a.z & 255) < (b.z & 255));
+    }
+    inline void composite(uint3 node, thread float4 &color, thread float4 &accum) {
+        uint tsp = node.z;
+        bool secondary = tsp & 0x01000000;
+        float4 src = (tsp & 0x02000000) ? accum : unpack_unorm4x8_to_float(node.y);
+        float4 dst = secondary ? accum : color;
+        float4 sum = src * factor(tsp >> 29, dst, src.a, dst.a)
+                   + dst * factor((tsp >> 26) & 7, src, src.a, dst.a);
+        float4 result = round(saturate(sum) * 255.f) / 255.f;
+        if (secondary) accum = result;
+        else color = result;
+    }
+    fragment float4 sortedColor(float4 color [[color(0)]], Layers layers,
+                                device const uint4 *nodes [[buffer(2), raster_order_group(0)]]) {
+        uint count = layers.a.w;
+        if (!count || count > 16) return color;
+        float4 accum = 0;
+        uint3 a = layers.a.xyz, b = layers.b.xyz;
+        if (count == 1) {
+            composite(a, color, accum);
+            return color;
+        }
+        if (behind(b,a)) { uint3 tmp = a; a = b; b = tmp; }
+        if (count == 2) {
+            composite(a, color, accum);
+            composite(b, color, accum);
+            return color;
+        }
+        uint3 sorted[16];
+        sorted[0] = a;
+        sorted[1] = b;
+        uint link = layers.b.w;
+        for (uint i = 2; i < count; ++i) {
+            uint4 next = nodes[link - 1];
+            link = next.w;
+            uint j = i;
+            while (j && behind(next.xyz, sorted[j-1])) {
+                sorted[j] = sorted[j-1];
+                --j;
+            }
+            sorted[j] = next.xyz;
+        }
+        for (uint i = 0; i < count; ++i) composite(sorted[i], color, accum);
+        return color;
     }
     // Wireframe marks one guest pixel inside every edge on top of the shaded
     // picture. Edges replace whatever the material would have blended, so this
@@ -207,7 +305,9 @@ typedef struct {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLLibrary> library;
-    id<MTLBuffer> vertices;
+    id<MTLBuffer> vertices, nodes, counters;
+    id<MTLTexture> layers[2];
+    bool sorting;
     // Zero is reserved for snapshots. Up to three UI submissions can
     // overlap the next render. Each view shares its target's storage.
     id<MTLTexture> output[5], view[5], beam, depth, accum, white;
@@ -248,6 +348,9 @@ void bc_metal_close(uint64_t handle) {
         [r->accum release];
         [r->depth release];
         [r->vertices release];
+        [r->nodes release];
+        [r->counters release];
+        for (int i = 0; i < 2; ++i) [r->layers[i] release];
         [r->library release];
         [r->queue release];
         [r->device release];
@@ -296,27 +399,51 @@ void bc_metal_begin(uint64_t handle) {
     r->previous = r->current;
     r->current = empty;
     r->uploads = 0;
+    r->sorting = false;
+}
+
+uint32_t bc_metal_sorted(uint64_t handle) {
+    return ((Renderer *)(uintptr_t)handle)->sorting;
 }
 
 uint32_t bc_metal_uploads(uint64_t handle) {
     return ((Renderer *)(uintptr_t)handle)->uploads;
 }
 
-uint32_t bc_metal_texture(uint64_t handle, uint64_t hash, uint32_t w, uint32_t h,
+uint32_t bc_metal_texture(uint64_t handle, uint64_t hash, uint32_t w, uint32_t h, uint32_t levels,
                           const uint8_t *pixels, size_t length) {
     @autoreleasepool {
         Renderer *r = (Renderer *)(uintptr_t)handle;
         if (!w || !h || w > 1024 || h > 1024 || length != w * h * 4) return 0;
+        if (!levels || levels > 11 || (1u << (levels - 1)) > MAX(w,h)) return 0;
         NSNumber *key = @(hash);
         id<MTLTexture> t = r->previous[key] ?: r->current[key];
-        if (!t || t.width != w || t.height != h) {
-            t = [texture(r, w, h, MTLPixelFormatRGBA8Unorm, MTLStorageModeShared, MTLTextureUsageShaderRead) autorelease];
+        bool upload = !t || t.width != w || t.height != h || t.mipmapLevelCount != levels;
+        if (upload) {
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                width:w height:h mipmapped:NO];
+            d.mipmapLevelCount = levels;
+            d.storageMode = MTLStorageModeShared;
+            d.usage = MTLTextureUsageShaderRead;
+            t = [[r->device newTextureWithDescriptor:d] autorelease];
             if (!t) return 0;
             [t replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:pixels bytesPerRow:w*4];
             r->uploads++;
         }
         r->current[key] = t;
         [r->textures addObject:t];
+        return upload ? 2 : 1;
+    }
+}
+
+uint32_t bc_metal_mip(uint64_t handle, uint32_t level, const uint8_t *pixels, size_t length) {
+    @autoreleasepool {
+        Renderer *r = (Renderer *)(uintptr_t)handle;
+        id<MTLTexture> t = r->textures.lastObject;
+        if (!level || level >= t.mipmapLevelCount) return 0;
+        NSUInteger w = MAX(1u, t.width >> level), h = MAX(1u, t.height >> level);
+        if (length != w * h * 4) return 0;
+        [t replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:level withBytes:pixels bytesPerRow:w*4];
         return 1;
     }
 }
@@ -333,6 +460,7 @@ static id<MTLSamplerState> sampler(Renderer *r, uint32_t tsp) {
         d.sAddressMode = addressMode(tsp, 0x10000, 0x40000);
         d.tAddressMode = addressMode(tsp, 0x8000, 0x20000);
         d.minFilter = d.magFilter = (key & 16) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+        d.mipFilter = (key & 16) ? MTLSamplerMipFilterLinear : MTLSamplerMipFilterNearest;
         r->samplers[key] = [r->device newSamplerStateWithDescriptor:d];
         [d release];
     }
@@ -341,7 +469,7 @@ static id<MTLSamplerState> sampler(Renderer *r, uint32_t tsp) {
 
 // Bit 0 identifies shadow receivers, bit 1 holds current volume parity or
 // open coverage, and bit 2 accumulates the shadow union across volumes.
-enum Pass { Surface = 0, Volume = 1, Shadow = 2, Fold = 3 };
+enum Pass { Surface = 0, Volume = 1, Shadow = 2, Fold = 3, Gather = 4, Sort = 5 };
 enum DepthKind {
     DepthSurface = 0, DepthVolume = 32, DepthVolumeOpen = 33,
     DepthFoldInclude = 34, DepthFoldExclude = 35, DepthClearParity = 36, DepthShadow = 37
@@ -419,20 +547,28 @@ static id<MTLRenderPipelineState> pipeline(Renderer *r, enum Pass pass, bool tra
                                            uint32_t tsp, bool accum, bool stencil, bool wire) {
     wire = wire && pass == Surface;
     if (wire) translucent = false;
-    unsigned key = (wire << 13) | (translucent ? (tsp >> 24) | 256 : 0) | (accum << 9) | (stencil << 10) | (pass << 11);
+    unsigned key = (r->sorting << 15) | (wire << 14) | (translucent ? (tsp >> 24) | 256 : 0) | (accum << 9) | (stencil << 10) | (pass << 11);
     id<MTLRenderPipelineState> state = r->pipelines[@(key)];
     if (state) return state;
     bool dst = translucent && (tsp & 0x01000000);
     bool src = translucent && (tsp & 0x02000000);
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    d.vertexFunction = [[r->library newFunctionWithName:(pass == Shadow || pass == Fold) ? @"fullscreen" : @"project"] autorelease];
-    NSString *name = (pass == Shadow || pass == Fold) ? @"attenuate" : wire ? @"outline" : dst ? @"accumulate" : src ? @"resolve" : @"primary";
+    bool fullscreen = pass == Shadow || pass == Fold || pass == Sort;
+    d.vertexFunction = [[r->library newFunctionWithName:fullscreen ? @"fullscreen" : @"project"] autorelease];
+    NSString *name = pass == Gather ? @"gather" : pass == Sort ? @"sortedColor" :
+        fullscreen ? @"attenuate" : wire ? @"outline" : dst ? @"accumulate" : src ? @"resolve" : @"primary";
     d.fragmentFunction = [[r->library newFunctionWithName:name] autorelease];
     d.depthAttachmentPixelFormat = r->depth.pixelFormat;
     if (stencil) d.stencilAttachmentPixelFormat = r->depth.pixelFormat;
     d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
     if (accum) d.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA8Unorm;
-    if (dst || pass == Volume || pass == Fold) d.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+    if (r->sorting) {
+        for (unsigned i = 2; i < 4; ++i) {
+            d.colorAttachments[i].pixelFormat = MTLPixelFormatRGBA32Uint;
+            if (pass != Gather) d.colorAttachments[i].writeMask = MTLColorWriteMaskNone;
+        }
+    }
+    if (dst || pass == Gather || pass == Volume || pass == Fold) d.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
     if (accum && !dst && !wire) d.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
     if (translucent) {
         MTLRenderPipelineColorAttachmentDescriptor *target = d.colorAttachments[dst ? 1 : 0];
@@ -556,6 +692,10 @@ static bool encode(Renderer *r, id<MTLRenderCommandEncoder> enc, const Screen *s
     [enc setFragmentBytes:s length:sizeof(*s) atIndex:0];
     // Guest Y points down. Positive signed area is clockwise in the viewport.
     [enc setFrontFacingWinding:MTLWindingClockwise];
+    if (r->sorting) {
+        [enc setFragmentBuffer:r->nodes offset:0 atIndex:2];
+        [enc setFragmentBuffer:r->counters offset:0 atIndex:3];
+    }
     bool translucentLists = false;
     bool pendingVolume = false;
     for (size_t i = 0; i < n; i++) {
@@ -573,8 +713,11 @@ static bool encode(Renderer *r, id<MTLRenderCommandEncoder> enc, const Screen *s
         unsigned volMode = d->isp >> 29;
         bool openVol = pass == Volume && !(d->pcw & 64) && volMode != 0;
         enum DepthKind dk = pass == Surface ? DepthSurface : (openVol ? DepthVolumeOpen : DepthVolume);
-        id<MTLRenderPipelineState> p = pipeline(r, pass, d->list == 2, d->tsp, accum, stencil, s->wire);
-        id<MTLDepthStencilState> depth = depthState(r, dk, d->isp, stencil);
+        bool gather = r->sorting && d->list == 2;
+        if (gather) pass = Gather;
+        id<MTLRenderPipelineState> p = pipeline(r, pass, d->list == 2 && !gather, d->tsp, accum, stencil, s->wire);
+        // Compare all translucent surfaces to opaque/punch depth only.
+        id<MTLDepthStencilState> depth = depthState(r, dk, gather ? d->isp | 0x04000000 : d->isp, stencil && !gather);
         id<MTLSamplerState> smp = sampler(r, d->tsp);
         if (!p || !depth || !smp) return false;
         [enc setRenderPipelineState:p];
@@ -596,7 +739,15 @@ static bool encode(Renderer *r, id<MTLRenderCommandEncoder> enc, const Screen *s
         }
     }
     if (stencil && pendingVolume && !foldVolume(r, nil, enc, accum, false)) return false;
-    return !stencil || shadowPass(r, enc, accum);
+    if (!r->sorting) return !stencil || shadowPass(r, enc, accum);
+    id<MTLRenderPipelineState> sort = pipeline(r, Sort, false, 0, accum, stencil, false);
+    id<MTLDepthStencilState> always = depthState(r, DepthSurface, 0xe4000000, false);
+    if (!sort || !always) return false;
+    [enc setRenderPipelineState:sort];
+    [enc setDepthStencilState:always];
+    [enc setCullMode:MTLCullModeNone];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    return true;
 }
 
 enum { VertexFloats = 13, TriangleFloats = 3 * VertexFloats };
@@ -621,6 +772,28 @@ static float sanitize(float *v, size_t floats) {
     return top;
 }
 
+// The two tile attachments have no backing store. Spill storage grows
+// only with the display, never with guest overdraw, and tops out at 128 MiB.
+static bool prepareSort(Renderer *r, uint32_t w, uint32_t h) {
+    for (int i = 0; i < 2; ++i) {
+        if (r->layers[i].width != w || r->layers[i].height != h) {
+            [r->layers[i] release];
+            r->layers[i] = texture(r, w, h, MTLPixelFormatRGBA32Uint, MTLStorageModeMemoryless, MTLTextureUsageRenderTarget);
+            if (!r->layers[i]) return false;
+        }
+    }
+    size_t bytes = MIN((size_t)w * h * 32, 128u << 20);
+    if (r->nodes.length != bytes) {
+        [r->nodes release];
+        r->nodes = [r->device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+    }
+    if (!r->counters)
+        r->counters = [r->device newBufferWithLength:257 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    if (!r->nodes || !r->counters) return false;
+    memset(r->counters.contents, 0, r->counters.length);
+    return true;
+}
+
 static bool drawScene(Renderer *r, id<MTLCommandBuffer> cmd, id<MTLTexture> color, uint32_t bg,
                       const Screen *s, const Draw *draws, size_t count, bool accum, bool stencil) {
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -634,6 +807,14 @@ static bool drawScene(Renderer *r, id<MTLCommandBuffer> cmd, id<MTLTexture> colo
         pass.colorAttachments[1].loadAction = MTLLoadActionClear;
         pass.colorAttachments[1].clearColor = MTLClearColorMake(0,0,0,0);
         pass.colorAttachments[1].storeAction = MTLStoreActionDontCare;
+    }
+    if (r->sorting) {
+        for (int i = 0; i < 2; ++i) {
+            pass.colorAttachments[2+i].texture = r->layers[i];
+            pass.colorAttachments[2+i].loadAction = MTLLoadActionClear;
+            pass.colorAttachments[2+i].storeAction = MTLStoreActionDontCare;
+            pass.colorAttachments[2+i].clearColor = MTLClearColorMake(0,0,0,0);
+        }
     }
     pass.depthAttachment.texture = r->depth;
     pass.depthAttachment.loadAction = MTLLoadActionClear;
@@ -660,7 +841,7 @@ uint64_t bc_metal_view(uint64_t handle, uint32_t slot) {
 
 // The CRT pass runs when crtW and crtH are set, and draws at that size.
 uint32_t bc_metal_render(uint64_t handle, uint32_t w, uint32_t h, float logicalW, float logicalH,
-                         float inset, uint32_t bg, uint32_t shadow, uint32_t wire, uint32_t crtW, uint32_t crtH, uint32_t slot,
+                         float inset, uint32_t bg, uint32_t shadow, uint32_t wire, uint32_t autosort, uint32_t crtW, uint32_t crtH, uint32_t slot,
                          const uint8_t *direct, size_t directLength,
                          const float *vertices, size_t floats, const Draw *draws, size_t count,
                          uint32_t fogRam, uint32_t fogVert, uint32_t clampMin, uint32_t clampMax,
@@ -674,17 +855,20 @@ uint32_t bc_metal_render(uint64_t handle, uint32_t w, uint32_t h, float logicalW
             (!slot && length != outW * outH * 4) || (directLength && directLength != w * h * 4) ||
             fogCount != 128 || floats % TriangleFloats || floats > 262144 * TriangleFloats || count > 262144) return 0;
         // The wireframe shader is bound to both color targets.
-        bool accum = wire, stencil = false;
+        bool accum = wire, stencil = false, trans = false, transVolume = false;
         for (size_t i = 0; i < count; i++) {
             const Draw *d = draws + i;
             if (d->first % 3 || d->count % 3 || (size_t)d->first + d->count > floats / VertexFloats ||
                 (d->texture >= 0 && (size_t)d->texture >= r->textures.count)) return 0;
+            if (d->list == 2) trans = true;
+            if (d->list == 3 && (shadow & 256)) transVolume = true;
             if (d->list == 2 && (d->tsp & 0x03000000)) accum = true;
             if ((d->list & 1) && (shadow & 256)) stencil = true;
         }
-        if (!targets(r, w, h, outW, outH, accum, stencil, crt, slot)) return 0;
+        r->sorting = autosort && trans && !wire && !transVolume && !directLength && prepareSort(r, w, h);
+        if (!targets(r, w, h, outW, outH, accum && !r->sorting, stencil, crt, slot)) return 0;
         Screen s = {logicalW, logicalH, inset, 1.f, logicalW / w, logicalH / h, shadow, wire,
-                    fogRam, fogVert, clampMin, clampMax, fogDensity, {0}};
+                    fogRam, fogVert, clampMin, clampMax, fogDensity, {0}, (uint32_t)(r->nodes.length / 16)};
         memcpy(s.fogTable, fogTable, sizeof(s.fogTable));
         size_t bytes = floats * sizeof(float);
         if (bytes > r->vertices.length) {
@@ -698,14 +882,21 @@ uint32_t bc_metal_render(uint64_t handle, uint32_t w, uint32_t h, float logicalW
             s.maxInvW = sanitize(r->vertices.contents, floats);
         }
         id<MTLTexture> color = crt ? r->beam : r->output[slot];
-        id<MTLCommandBuffer> cmd = [r->queue commandBuffer];
-        if (directLength) {
-            [color replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:direct bytesPerRow:w*4];
-        } else if (!drawScene(r, cmd, color, bg, &s, draws, count, accum, stencil)) return 0;
-        if (crt && !phosphorPass(r, cmd, r->output[slot])) return 0;
-        [cmd commit];
-        [cmd waitUntilCompleted];
-        if (cmd.status != MTLCommandBufferStatusCompleted) return 0;
+        for (;;) {
+            id<MTLCommandBuffer> cmd = [r->queue commandBuffer];
+            if (directLength) {
+                [color replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:direct bytesPerRow:w*4];
+            } else if (!drawScene(r, cmd, color, bg, &s, draws, count, accum && !r->sorting, stencil)) return 0;
+            if (crt && !phosphorPass(r, cmd, r->output[slot])) return 0;
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            if (cmd.status != MTLCommandBufferStatusCompleted) return 0;
+            if (!r->sorting || !((uint32_t *)r->counters.contents)[256]) break;
+            // Overflow invalidates this frame only. Replay the entire original
+            // stream with hardware blending before exposing any pixels to UI.
+            r->sorting = false;
+            if (!targets(r, w, h, outW, outH, accum, stencil, crt, slot)) return 0;
+        }
         if (!slot) {
             [r->output[0] getBytes:out bytesPerRow:outW*4 fromRegion:MTLRegionMake2D(0,0,outW,outH) mipmapLevel:0];
             for (size_t i = 3; i < length; i += 4) out[i] = 255;

@@ -31,8 +31,11 @@ priv fn legend(mut v: ui.View<Msg>, s: StudioState) {
     }
 }
 
-priv fn telemetry(s: StudioState) -> str {
+priv fn telemetry(s: StudioState, compact: bool) -> str {
     let c: view bc_core.LiftCoverage = s.program.graph.coverage
+    if compact {
+        return "${grouped(c.lifted_code_bytes)} / ${grouped(c.total_code_bytes)} B   ·   ${plural(c.function_count, "function", "functions")}   ·   ${grouped(c.block_count)} blocks   ·   ${grouped(c.unresolved_count)} unresolved"
+    }
     "${grouped(c.lifted_code_bytes)} of ${plural(c.total_code_bytes, "code byte", "code bytes")} lifted  ·  ${plural(c.function_count, "function", "functions")}  ·  ${plural(c.block_count, "block", "blocks")}  ·  ${grouped(c.unresolved_count)} unresolved"
 }
 
@@ -89,14 +92,16 @@ pub fn coverage_card(mut v: ui.View<Msg>, s: StudioState, width: f32) {
     let card = v.style(panel_style())
     let inner = width - 28.0f32
     let scale = inner / STRIP_UNITS
-    v.col("coverage", ui.Box { style: card, h: fixed(COVERAGE_H), gap: 9.0f32, pad: ui.Insets { left: 14.0f32, top: 12.0f32, right: 14.0f32, bottom: 9.0f32 } }) { mut v =>
-        v.row("head", ui.Box { h: fixed(18.0f32), gap: 12.0f32, align: .Center }) { mut v =>
+    v.col("coverage", ui.Box { style: card, h: fixed(COVERAGE_H), gap: 5.0f32, pad: ui.Insets { left: 14.0f32, top: 7.0f32, right: 14.0f32, bottom: 9.0f32 } }) { mut v =>
+        v.row("head", ui.Box { h: fixed(CONTROL_H), gap: 12.0f32, align: .Center }) { mut v =>
             write(mut v, "title", "Lift coverage", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
             if s.hover is .Some(addr) {
                 write(mut v, "detail", readout(s, addr), TEXT, sans(PT_BODY))
             } else {
-                write(mut v, "detail", telemetry(s), MUTED, sans(PT_BODY))
+                write(mut v, "detail", telemetry(s, width < 910.0f32), MUTED, sans(PT_BODY))
             }
+            gap(mut v, "space")
+            action_button(mut v, "relift", "waveform.path.ecg", "Trace & Re-lift  ⌘G", 156.0f32, .Tinted, Msg.Relift)
         }
         legend(mut v, s)
         v.col("map", ui.Box { gap: 0.0f32 }) { mut v =>
