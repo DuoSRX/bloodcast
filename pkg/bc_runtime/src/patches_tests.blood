@@ -89,3 +89,41 @@ test "verified retail projection signatures match full revisions and restore all
         [0x269A20u32, 0x3F80_0000u32, 0x3F40_0000u32], [0x269FC4u32, 0x3F80_0000u32, 0x3F40_0000u32]
     ])
 }
+
+test "60 FPS requires executable mode and both timing signatures and saves clean RAM" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    assert m.fps60_patch_name().is_empty() && !m.fps60_patch_active()
+    let crc = 4138261225u32
+    assert fps60_profile("MK-51000", "V1.005", crc ^ 1u32).words.is_empty()
+    assert fps60_profile("MK-51000", "V1.004", crc).words.is_empty()
+    assert fps60_profile("MK-51059", "V1.005", crc).words.is_empty()
+    m.boot_crc = crc
+    m.fps60 = fps60_profile("MK-51000", "V1.005", crc)
+    assert !m.fps60_patch_name().is_empty()
+    let a = 0x754EBCu32
+    let b = 0x754EC4u32
+    put(mut m.ram, a, 2u32)
+    put(mut m.ram, b, 2u32)
+    for (addr, value) in m.fps60.guards {
+        m.set_fps60_patch(true)
+        assert !m.fps60_patch_active() && get(m.ram, a) == 2u32
+        put(mut m.ram, addr, value)
+    }
+    put(mut m.ram, b, 1u32)
+    m.set_fps60_patch(true)
+    assert !m.fps60_patch_active() && get(m.ram, a) == 2u32
+    put(mut m.ram, b, 2u32)
+    let clean = m.save_state()
+    let _ = m.step_frame(0u64)?
+    assert m.fps60_patch_active() && get(m.ram, a) == 1u32 && get(m.ram, b) == 1u32
+    assert m.save_state() == clean && get(m.ram, a) == 1u32
+    m.set_fps60_patch(false)
+    assert !m.fps60_patch_active() && get(m.ram, a) == 2u32 && get(m.ram, b) == 2u32
+    m.load_state(clean)?
+    assert m.fps60_patch_active() && get(m.ram, b) == 1u32
+    // The guest reset both values for a cutscene. Do not turn it into 2/2.
+    put(mut m.ram, a, 2u32)
+    let _ = m.step_frame(0u64)?
+    assert !m.fps60_patch_active() && get(m.ram, b) == 1u32
+}

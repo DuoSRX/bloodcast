@@ -783,3 +783,87 @@ test "mapped RAM waits preserve the exact TMU boundary in disc, lifted and custo
         }
     }
 }
+
+test "tray notifications stop streams and CDDA, replace the TOC and preserve the running machine" {
+    provide { std.sys.MemFs } {
+        synthetic_gdi()?
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.load_bytes("boot.bin", [9u8, 0u8])?
+        m.attach_disc_path("/test.gdi")?
+        let dst = 0x8C04_0000u32
+        let stream = submit_cmd(mut m, 28u32, [45169u32, 2u32])?
+        assert syscall(mut m, 0xBCu32, 1u32, stream, BUF)? == STREAMING
+        m.rt.access({ mut s =>
+            s.aica.cdda = Cdda { status: CD_PLAY, first: 250u32, fad: 250u32, end: 300u32 }
+            s.aica.ram[90] = 44u8
+            s.pvr.vram[90] = 17u8
+            s.vmu.data[90] = 37u8
+        })
+        let card = m.vmu_bytes()
+        put(mut m.ram, dst, 0xABCD_0000u32)
+        let cpu = m.cpu.clone()
+        m.open_disc_tray()
+        assert m.disc_tray_open() && m.cpu == cpu && m.disc_title().is_empty()
+        assert m.rt.access({ mut s => s.aica.cdda.status == CD_IDLE })
+        assert syscall(mut m, 0xBCu32, 6u32, stream, BUF)? == BIOS_ERROR
+        assert syscall(mut m, 0xBCu32, 3u32)? == 0u32
+        for op in [3u32, 4u32] {
+            assert syscall(mut m, 0xBCu32, op, BUF, 0u32, if op == 3u32 { BIOS_ERROR } else { 0u32 })? == 0u32
+            assert get(m.ram, BUF) == 6u32 && get(m.ram, BUF + 4u32) == 0u32
+        }
+        let open = submit_cmd(mut m, 16u32, [150u32, 1u32, dst])?
+        assert syscall(mut m, 0xBCu32, 1u32, open, BUF)? == BIOS_ERROR && get(m.ram, BUF) == 2u32
+        let lid = m.save_state()
+        let data = std.Vec.filled(4096u64, 0u8)
+        data.copy_from_str(0u64, "SEGA SEGAKATANA ", 0u64, 16u64)
+        data.copy_from_str(64u64, "DISC-TWO  V1.001", 0u64, 16u64)
+        data.copy_from_str(96u64, "MAIN.BIN", 0u64, 8u64)
+        data.copy_from_str(128u64, "New Disc", 0u64, 8u64)
+        data.put_u32_le(2048u64, 0x1234_ACEDu32)
+        std.sys.Fs.write("/two.iso", data)?
+        std.sys.write_text("/two.gdi", "1\n1 0 4 2048 two.iso 0\n")?
+        m.attach_disc(.None)
+        m.load_state(lid)?
+        assert m.disc_tray_open()
+        let before = m.cpu.clone()
+        m.swap_disc_path("/two.gdi")?
+        assert m.cpu == before && !m.disc_tray_open() && m.game_id() == "DISC-TWO" && m.disc_title() == "New Disc"
+        let pending = m.save_state()
+        assert syscall(mut m, 0xBCu32, 3u32)? == 0u32
+        m.load_state(pending)?
+        let changed = submit_cmd(mut m, 17u32, [151u32, 1u32, dst])?
+        assert syscall(mut m, 0xBCu32, 1u32, changed, BUF)? == BIOS_ERROR && get(m.ram, BUF) == 6u32
+        assert get(m.ram, dst) == 0xABCD_0000u32 && m.sectors_read == 0u64
+        let init = submit_cmd(mut m, 24u32, [0u32])?
+        assert syscall(mut m, 0xBCu32, 1u32, init, BUF)? == COMPLETE
+        assert syscall(mut m, 0xBCu32, 4u32, BUF)? == 0u32 && get(m.ram, BUF) == 2u32
+        let toc = submit_cmd(mut m, 19u32, [0u32, dst])?
+        assert syscall(mut m, 0xBCu32, 1u32, toc, BUF)? == COMPLETE
+        assert get(m.ram, dst + 400u32) == 0x4101_0000u32 && get(m.ram, dst + 404u32) == 0x4100_0098u32
+        let read = submit_cmd(mut m, 16u32, [151u32, 1u32, dst])?
+        assert syscall(mut m, 0xBCu32, 1u32, read, BUF)? == COMPLETE
+        assert get(m.ram, dst) == 0x1234_ACEDu32 && m.sectors_read == 1u64 && m.vmu_bytes() == card
+        assert m.rt.access({ mut s => s.aica.ram[90] == 44u8 && s.pvr.vram[90] == 17u8 })
+    }
+}
+
+test "failed disc replacement preserves the mounted stream and ID and INIT acknowledges a direct swap" {
+    provide { std.sys.MemFs } {
+        synthetic_gdi()?
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.load_bytes("boot.bin", [9u8, 0u8])?
+        m.attach_disc_path("/test.gdi")?
+        let stream = submit_cmd(mut m, 28u32, [45169u32, 1u32])?
+        let failed: Option<()> = try m.swap_disc_path("/missing.gdi")
+        assert failed.is_none() && !m.disc_tray_open()
+        assert syscall(mut m, 0xBCu32, 1u32, stream, BUF)? == STREAMING
+        m.swap_disc(GdromDisc.open("/test.gdi")?)
+        assert m.gdc.changed && !m.disc_tray_open()
+        assert syscall(mut m, 0xBCu32, 3u32)? == 0u32 && !m.gdc.changed
+        let read = submit_cmd(mut m, 16u32, [45169u32, 1u32, BUF + 2048u32])?
+        assert syscall(mut m, 0xBCu32, 1u32, read, BUF)? == COMPLETE
+        assert m.ram.read_ram_u8(BUF + 2048u32) == 9u8
+    }
+}

@@ -12,6 +12,8 @@ pub linear struct DreamcastMachine {
     gdc: Gdc = Gdc {}
     boot_crc: u32 = 0u32
     patch: WidePatch = WidePatch {}
+    fps60: WidePatch = WidePatch {}
+    fps60_enabled: bool = false
     bios: bool = false
     pub cpu: bc_core.CpuState
     pub ram: bc_core.GuestRam
@@ -84,6 +86,7 @@ pub fn DreamcastMachine.load_binary(mut m: DreamcastMachine, binary: bc_core.Bin
         if bios { install_bios(mut ram, s.flash) }
     })
     m.patch = WidePatch {}
+    m.fps60 = WidePatch {}
     m.ram = move ram
     m.boot_crc = if binary.format is .GdiDisc && binary.segments.len() == 1u64 {
         std.hash.crc32(binary.segments[0].data)
@@ -171,22 +174,39 @@ pub fn DreamcastMachine.step_disc_frame_lifted(mut m: DreamcastMachine, budget: 
     dispatch: |mut bc_core.CpuState, mut bc_core.GuestRam, u64, u64| -> bc_core.StepExit,
     full_period: bool = false) -> bc_core.StepExit needs { std.sys.Fs } fails { bc_core.GuestTrap }
 {
+    m.run_lifted(budget, dispatch, full_period, false)?
+}
+
+/// Opt in only for dispatchers that honor guest translation. A miss must
+/// yield the untouched faulting PC for the interpreter to retry.
+pub fn DreamcastMachine.step_disc_frame_lifted_mmu(mut m: DreamcastMachine, budget: u64,
+    dispatch: |mut bc_core.CpuState, mut bc_core.GuestRam, u64, u64| -> bc_core.StepExit,
+    full_period: bool = false) -> bc_core.StepExit needs { std.sys.Fs } fails { bc_core.GuestTrap }
+{
+    m.run_lifted(budget, dispatch, full_period, true)?
+}
+
+priv fn DreamcastMachine.run_lifted(mut m: DreamcastMachine, budget: u64,
+    dispatch: |mut bc_core.CpuState, mut bc_core.GuestRam, u64, u64| -> bc_core.StepExit,
+    full_period: bool, allow_mmu: bool) -> bc_core.StepExit needs { std.sys.Fs } fails { bc_core.GuestTrap }
+{
     m.step_using(budget, { mut cpu, mut ram, _rt, limit, probe => dispatch(mut cpu, mut ram, limit, probe) },
         .Lifted, { mut d, fad, count =>
             let data: Option<Vec<u8>> = try d.read(fad, count)
             data
-        }, read_audio_track, full_period)?
+        }, read_audio_track, full_period, allow_mmu)?
 }
 
 @overflow(wrap)
 priv fn DreamcastMachine.step_using(mut m: DreamcastMachine, budget: u64,
     dispatch: |mut bc_core.CpuState, mut bc_core.GuestRam, Runtime, u64, u64| -> bc_core.StepExit fails E,
     mode: Execution, read: |mut GdromDisc, u32, u32| -> Option<Vec<u8>>,
-    audio_read: |mut Option<GdromDisc>, u32, u32| -> Option<Vec<u8>>, full_period: bool = false)
+    audio_read: |mut Option<GdromDisc>, u32, u32| -> Option<Vec<u8>>, full_period: bool = false, allow_mmu: bool = false)
     -> bc_core.StepExit fails { bc_core.GuestTrap, E }
 {
     m.sync_widescreen()
-    defer m.sync_widescreen()
+    m.sync_fps60()
+    defer { m.sync_widescreen(); m.sync_fps60() }
     let hz = m.frame_hz()
     let schedule = m.rt.access({ mut s =>
         s.fps = hz
@@ -220,12 +240,10 @@ priv fn DreamcastMachine.step_using(mut m: DreamcastMachine, budget: u64,
                     outcome = bc_sh4.step(mut m.cpu, mut m.ram)?
                 }
             } else {
-                // All engines use deadline-bounded interpreter slices while
-                // AT is set. Lifted and custom dispatch assume flat addresses.
                 let limit = std.num.min(schedule.deadline, budget - (before - start))
                 let probe = next_probe.saturating_sub(before - start)
-                let fallback = !(mode is .Lifted) || m.ram.mmu.enabled() || m.cpu.in_delay_slot || m.cpu.delay_target != 0u32 ||
-                    m.cpu.pc - BIOS_STUB < 48u32
+                let fallback = !(mode is .Lifted) || (!allow_mmu && m.ram.mmu.enabled()) ||
+                    m.cpu.in_delay_slot || m.cpu.delay_target != 0u32 || m.cpu.pc - BIOS_STUB < 48u32
                 if !fallback {
                     while m.cpu.cycles - before < limit && m.cpu.pc - BIOS_STUB >= 48u32 {
                         let used = m.cpu.cycles - before
@@ -236,7 +254,8 @@ priv fn DreamcastMachine.step_using(mut m: DreamcastMachine, budget: u64,
                             break
                         }
                         if outcome is .Halt | .Trap { .. } { break }
-                        if m.cpu.cycles - before == used { fallback = true; break }
+                        if m.cpu.cycles - before == used || m.cpu.in_delay_slot || m.cpu.delay_target != 0u32 ||
+                            (!allow_mmu && m.ram.mmu.enabled()) { fallback = true; break }
                         if outcome is .Branch { .. } && m.cpu.cycles - before >= probe { break }
                     }
                 }

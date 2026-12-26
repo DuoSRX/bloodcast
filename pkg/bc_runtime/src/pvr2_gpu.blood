@@ -66,6 +66,11 @@ fn rgba(c: Color) -> u32 {
 }
 
 fn background(p: PvrState) -> u32 {
+    if p.rendered && p.display_clear is .Some(color) { return color }
+    live_background(p)
+}
+
+fn live_background(p: PvrState) -> u32 {
     let tag = p.reg(0x8Cu32)
     let rgb = p.reg(PVR_BKG_COLOR)
     if p.rendered && tag != 0u32 {
@@ -414,9 +419,59 @@ priv fn unit_sprite(t: Triangle, tex: Sampler, scale: u32, grid: bool) -> bool {
     true
 }
 
+// Dual-volume receivers need the modifier test *before* shading and
+// blending, at their own Z (even for translucent layers with Z writes
+// disabled). Bin crossings by pixel only for scenes using this feature.
+@derive(Copy)
+priv struct Crossing {
+    z: f32
+    group: u32
+    previous: u32
+    open: bool
+}
+
+priv struct DualStencil {
+    heads: Vec<u32> = []
+    hits: Vec<Crossing> = []
+    modes: Vec<u32> = []
+    limit: u64 = 0u64
+}
+
+priv fn DualStencil.record(mut d: DualStencil, index: u64, z: f32, open: bool) {
+    if d.hits.len() >= d.limit { return }
+    d.hits.push(Crossing { z, group: d.modes.len().to_u32() - 1u32, previous: d.heads[index], open })
+    d.heads[index] = d.hits.len().to_u32()
+}
+
+priv fn DualStencil.contains(d: DualStencil, index: u64, z: f32) -> bool {
+    if d.heads.is_empty() { return false }
+    // Newest first. The last covering inclusion/exclusion wins. Within
+    // a group a set operation makes all earlier parity changes irrelevant.
+    let at = d.heads[index]
+    let group = 0u32
+    let parity = false
+    let fixed = false
+    let budget = 256u32
+    while at != 0u32 && budget != 0u32 {
+        budget -= 1u32
+        let hit = d.hits[at.to_u64() - 1u64]
+        at = hit.previous
+        if hit.group != group {
+            if parity { return d.modes[group.to_u64()] != 2u32 }
+            group = hit.group
+            fixed = false
+        }
+        if !fixed && hit.z >= z {
+            parity = !parity
+            fixed = hit.open
+        }
+    }
+    parity && d.modes[group.to_u64()] != 2u32
+}
+
 priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
     mut depth: [f32], mut pixels: [u8], mut shadows: [u8], mut touched: Vec<u32>,
-    mut accum: [u32], mut fill: u64, first: u32, end: u32)
+    mut accum: [u32], mut fill: u64, first: u32, end: u32, mut dual: DualStencil, stencil: u8)
 {
     let a = t.a
     let b = t.b
@@ -507,15 +562,17 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
             if (t.mat.list & 1u32) != 0u32 {
                 // Closed volumes toggle parity on every crossing. Open
                 // volumes set coverage, even where their triangles overlap.
+                let open = (t.mat.pcw & 64u32) == 0u32 && (t.mat.isp >> 29u32) != 0u32
+                if stencil == 3u8 { dual.record(index, z, open); continue }
                 let mask = shadows[index]
                 if z >= depth[index] && (mask & 1u8) != 0u8 {
                     if (mask & 8u8) == 0u8 { touched.push(index.to_u32()) }
-                    let open = (t.mat.pcw & 64u32) == 0u32 && (t.mat.isp >> 29u32) != 0u32
                     shadows[index] = (if open { mask | 2u8 } else { mask ^ 2u8 }) | 8u8
                 }
                 continue
             }
             if !depth_pass(depth_mode, z, depth[index]) { continue }
+            if stencil != 0u8 && dual.contains(index, z) != (stencil == 2u8) { continue }
             let at = index * 4u64
             let pixel = solid
             if sprite {
@@ -539,7 +596,7 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
                 }
                 pixel = rgba(color)
             }
-            if shadows.len() > 0u64 { shadows[index] = ((t.mat.pcw >> 7u32) & 1u32).to_u8() }
+            if shadows.len() > 0u64 { shadows[index] = if stencil == 0u8 { ((t.mat.pcw >> 7u32) & 1u32).to_u8() } else { 0u8 } }
             if (t.mat.isp & 0x0400_0000u32) == 0u32 { depth[index] = z }
             if wireframe && (da <= ea.thickness || db <= eb.thickness || dc <= ec.thickness) {
                 pixel = if area > 0.0f32 { 0xFF3C_14DCu32 } else { 0xFFFF_FF00u32 }
@@ -598,12 +655,49 @@ priv fn finish_volume(mut shadows: [u8], mut touched: Vec<u32>, mode: u32) {
     touched.clear()
 }
 
+// Collect the corresponding modifier list within the same debugger
+// prefix. Never allocate the extra depth lists on a single-volume frame.
+priv fn collect_modifiers(p: PvrState, size: FrameSize, list: u32, first: u32, end: u32, calls: u32,
+    mut depth: [f32], mut pixels: [u8], mut shadows: [u8], mut touched: Vec<u32>, mut accum: [u32]) -> DualStencil {
+    let d = DualStencil {}
+    let remaining = calls
+    let fill = SCENE_FILL
+    let mode = 0u32
+    let volume = 0u32
+    for current in ISP_ORDER {
+        if remaining == 0u32 { break }
+        if current != list && calls == ALL_CALLS { continue }
+        let draws = DrawList { list: current }
+        loop {
+            let .Some((i, _)) = draws.next(p, mut remaining) else { break }
+            if current != list { continue }
+            let t: view Triangle = p.scene[i]
+            let next = t.mat.isp >> 29u32
+            if d.heads.is_empty() {
+                d.heads = std.Vec.filled(depth.len(), 0u32)
+                d.limit = std.num.min(depth.len() * 16u64, 8388608u64)
+            }
+            if d.modes.is_empty() || (mode != 0u32 && (mode != next || volume != t.mat.tcw)) {
+                d.modes.push(next)
+            }
+            mode = next
+            volume = t.mat.tcw
+            d.modes[d.modes.len() - 1u64] = mode
+            let face = if size.inset == 0u32 { p.scene[i].clone() } else { t.widescreen(p.anamorphic) }
+            rasterize(face, p, size, false, mut depth, mut pixels, mut shadows, mut touched, mut accum,
+                mut fill, first, end, mut d, 3u8)
+        }
+        if current == list { break }
+    }
+    d
+}
+
 priv fn draw_rows(pvr: PvrState, size: FrameSize, wireframe: bool, mut pixels: [u8], limit: u64, first: u32,
-    max_calls: u32 = ALL_CALLS) {
+    max_calls: u32 = ALL_CALLS, texture_target: bool = false) {
     let fill = if size.inset != 0u32 && limit == SCENE_FILL { 512u64 * 854u64 * 480u64 } else { limit }
     let count = pixels.len() / 4u64
     let end = first + count.to_u32() / size.width
-    let clear = background(pvr)
+    let clear = if texture_target { live_background(pvr) } else { background(pvr) }
     for i in 0u64..count { std.bytes.store_u32_le_slice(mut pixels, i * 4u64, clear) }
     if !pvr.rendered || max_calls == 0u32 { return }
     let depth = std.Vec.filled(count, 0.0f32)
@@ -613,11 +707,16 @@ priv fn draw_rows(pvr: PvrState, size: FrameSize, wireframe: bool, mut pixels: [
     let touched: Vec<u32> = []
     // In single-volume mode FPU_SHAD_SCALE controls the attenuation.
     if (pvr.reg(0x74u32) & 256u32) != 0u32 { shadows.resize_u8(count, 0u8) }
+    let dual = DualStencil {}
     let remaining = max_calls
     let translucent = false
     for list in ISP_ORDER {
         if remaining == 0u32 { break }
         let modifier = (list & 1u32) != 0u32
+        if !pvr.inside.is_empty() && (list == 0u32 || list == 2u32) {
+            dual = collect_modifiers(pvr, size, list + 1u32, first, end, max_calls, mut depth, mut pixels,
+                mut shadows, mut touched, mut accum)
+        }
         if modifier && shadows.len() == 0u64 && max_calls == ALL_CALLS { continue }
         let draws = DrawList { list }
         let mode = 0u32
@@ -635,11 +734,14 @@ priv fn draw_rows(pvr: PvrState, size: FrameSize, wireframe: bool, mut pixels: [
                 mode = next
                 volume = t.mat.tcw
             }
-            if size.inset != 0u32 {
-                rasterize(t.widescreen(pvr.anamorphic), pvr, size, wireframe, mut depth, mut pixels,
-                    mut shadows, mut touched, mut accum, mut fill, first, end)
+            if draws.stencil == 2u8 || size.inset != 0u32 {
+                let face = if draws.stencil == 2u8 { t.secondary(pvr) } else { pvr.scene[i].clone() }
+                if size.inset != 0u32 { face = face.widescreen(pvr.anamorphic) }
+                rasterize(face, pvr, size, wireframe, mut depth, mut pixels, mut shadows, mut touched, mut accum,
+                    mut fill, first, end, mut dual, draws.stencil)
             } else {
-                rasterize(t, pvr, size, wireframe, mut depth, mut pixels, mut shadows, mut touched, mut accum, mut fill, first, end)
+                rasterize(t, pvr, size, wireframe, mut depth, mut pixels, mut shadows, mut touched, mut accum,
+                    mut fill, first, end, mut dual, draws.stencil)
             }
         }
         if modifier && shadows.len() != 0u64 {
@@ -657,7 +759,69 @@ priv fn draw_rows(pvr: PvrState, size: FrameSize, wireframe: bool, mut pixels: [
         }
     }
     // Accumulation alpha participates in later blends, but scanout is opaque.
-    if translucent {
+    if translucent && !texture_target {
         for i in 0u64..count { pixels[i * 4u64 + 3u64] = 255u8 }
     }
+}
+
+// A texture pass borrows the normal ISP pipeline synchronously. Keep the
+// previous display list and its prepared order intact, including direct
+// scanout. Finish all texture reads before committing any feedback writes.
+fn PvrState.render_texture(mut p: PvrState) {
+    let ctrl = p.reg(PVR_FB_W_CTRL)
+    let format = ctrl & 7u32
+    let x = p.reg(PVR_FB_X_CLIP)
+    let y = p.reg(PVR_FB_Y_CLIP)
+    let x0 = x & 2047u32
+    let y0 = y & 1023u32
+    let width = ((x >> 16u32) & 2047u32) + 1u32
+    let height = ((y >> 16u32) & 1023u32) + 1u32
+    let bpp = match format { 4u32 => 3u32, 5u32 | 6u32 => 4u32, _ => 2u32 }
+    let pitch = (p.reg(PVR_FB_W_LINESTRIDE) & 511u32) * 8u32
+    if pitch == 0u32 { pitch = width * bpp }
+    let end = std.num.min(width, pitch / bpp)
+    let base = p.reg(PVR_FB_W_SOF1) & bc_core.VRAM_MASK
+    p.rtt_count = p.rtt_count.wrapping_add(1u64)
+    defer { p.ta.triangles.clear(); p.ta.inside.clear() }
+    if format == 7u32 || x0 >= end || y0 >= height { return }
+
+    let rendered = p.rendered
+    let sort = p.translucent_autosort
+    let accumulation = p.accumulation
+    let order: Vec<u64> = []
+    std.mem.swap(mut order, mut p.translucent)
+    std.mem.swap(mut p.scene, mut p.ta.triangles)
+    std.mem.swap(mut p.inside, mut p.ta.inside)
+    p.prepare_translucent()
+    p.rendered = true
+    let size = FrameSize { width: end, height, scale: 1u32, inset: 0u32 }
+    let pixels = std.Vec.filled(((height - y0) * end * 4u32).to_u64(), 0u8)
+    draw_rows(p, size, false, mut pixels, SCENE_FILL, y0, ALL_CALLS, true)
+    p.rendered = rendered
+    p.translucent_autosort = sort
+    p.accumulation = accumulation
+    std.mem.swap(mut p.scene, mut p.ta.triangles)
+    std.mem.swap(mut p.inside, mut p.ta.inside)
+    std.mem.swap(mut order, mut p.translucent)
+
+    for row in y0..height {
+        let start = base + row * pitch
+        for col in x0..end {
+            let at = (start + col * bpp).to_u64()
+            if at + bpp.to_u64() > p.vram.len() { break }
+            let src = ((row - y0) * end + col).to_u64() * 4u64
+            let value = pack_target(std.bytes.load_u32_le(pixels, src), ctrl)
+            match bpp {
+                2u32 => p.vram.put_u16_le(at, value.to_u16())
+                3u32 => {
+                    p.vram.put_u16_le(at, value.to_u16())
+                    p.vram[at + 2u64] = (value >> 16u32).to_u8()
+                }
+                _ => p.vram.put_u32_le(at, value)
+            }
+        }
+    }
+    // CPU samplers read VRAM directly. GPU content IDs hash those bytes
+    // again on the next extraction, retaining unrelated cached textures.
+    p.changed()
 }

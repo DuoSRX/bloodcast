@@ -8,8 +8,13 @@ priv const PVR_REGION_BASE: u32 = 0x2Cu32
 pub const PVR_BKG_COLOR: u32 = 0x40u32
 pub const PVR_FB_R_CTRL: u32 = 0x44u32
 pub const PVR_FB_W_CTRL: u32 = 0x48u32
+pub const PVR_FB_W_LINESTRIDE: u32 = 0x4Cu32
 pub const PVR_FB_R_SOF1: u32 = 0x50u32
 pub const PVR_FB_R_SIZE: u32 = 0x5Cu32
+pub const PVR_FB_W_SOF1: u32 = 0x60u32
+pub const PVR_FB_W_SOF2: u32 = 0x64u32
+pub const PVR_FB_X_CLIP: u32 = 0x68u32
+pub const PVR_FB_Y_CLIP: u32 = 0x6Cu32
 priv const PVR_FPU_PARAM_CFG: u32 = 0x7Cu32
 priv const PVR_ISP_FEED_CFG: u32 = 0x98u32
 pub const PVR_FOG_COL_RAM: u32 = 0xB0u32
@@ -22,6 +27,7 @@ pub const PVR_SPG_HBLANK_INT: u32 = 0xC8u32
 pub const PVR_SPG_VBLANK_INT: u32 = 0xCCu32
 pub const PVR_SPG_LOAD: u32 = 0xD8u32
 pub const PVR_SPG_VBLANK: u32 = 0xDCu32
+pub const PVR_SCALER_CTL: u32 = 0xF4u32
 pub const PVR_SPG_STATUS: u32 = 0x10Cu32
 pub const PVR_PT_ALPHA_REF: u32 = 0x11Cu32
 pub const PVR_TA_LIST_INIT: u32 = 0x144u32
@@ -51,18 +57,46 @@ struct Material {
     isp: u32 = 0u32
     tsp: u32 = 0u32
     tcw: u32 = 0u32
+    tsp1: u32 = 0u32
+    tcw1: u32 = 0u32
     list: u32 = 0u32
     clip: [u32; 4] = [0u32; 4]
 }
 
+// Types 9..14 are packed or intensity records. Floating ARGB (types
+// 1, 5, 6) has no second volume. Modifier headers reuse bit 6 for parity.
+fn Material.two_volume(m: Material) -> bool {
+    (m.pcw >> 29u32) == 4u32 && (m.list & 1u32) == 0u32 && (m.pcw & 192u32) == 192u32 &&
+        (m.pcw & 48u32) != 16u32
+}
+
 struct Triangle {
+    // One-based index into the sparse second vertex stream.
+    inside: u32 = 0u32
     a: Vertex
     b: Vertex
     c: Vertex
     mat: Material
 }
 
-// Both renderers count consecutive equal materials as one draw call.
+fn Triangle.secondary(t: Triangle, p: PvrState) -> Triangle {
+    let vertices: view [Vertex; 3] = p.inside[t.inside.to_u64() - 1u64]
+    let mat = t.mat
+    mat.tsp = mat.tsp1
+    mat.tcw = mat.tcw1
+    Triangle { a: vertices[0], b: vertices[1], c: vertices[2], mat, inside: t.inside }
+}
+
+// At different depths a modifier can cover just one of two overlapping
+// receivers. Keep each pair in submission order in that case. Coplanar
+// flat strips may batch because every shared sample uses the same half.
+priv fn Triangle.mergeable(t: Triangle, next: Triangle) -> bool {
+    if t.mat != next.mat { return false }
+    if t.inside == 0u32 || next.inside == 0u32 { return t.inside == next.inside }
+    t.a.z == t.b.z && t.a.z == t.c.z && t.a.z == next.a.z && t.a.z == next.b.z && t.a.z == next.c.z
+}
+
+// Both renderers count consecutive compatible materials as one draw call.
 // Count even culled triangles and disabled modifier lists so a debugger
 // prefix has exactly the same boundaries as the exported vertex ranges.
 const ISP_ORDER: [u32; 5] = [0u32, 4u32, 1u32, 2u32, 3u32]
@@ -73,22 +107,40 @@ struct DrawList {
     list: u32
     pos: u64 = 0u64
     previous: Option<u64> = .None
+    start: u64 = 0u64
+    stencil: u8 = 0u8
 }
 
 fn DrawList.next(mut draws: DrawList, p: PvrState, mut remaining: u32) -> Option<(u64, bool)> {
     let translucent = draws.list == 2u32
     let end = if translucent { p.translucent.len() } else { p.scene.len() }
-    while draws.pos < end {
+    // Replay each merged range exactly once with the second parameters.
+    // Both walks use the same sorted triangle indices, including Z ties.
+    loop {
         let pos = draws.pos
-        draws.pos = pos + 1u64
-        if !translucent && p.scene[pos].mat.list != draws.list { continue }
-        let i = if translucent { p.translucent[pos] & 0xFFFF_FFFFu64 } else { pos }
-        if draws.previous is .Some(prev) {
-            if p.scene[prev].mat == p.scene[i].mat { return .Some((i, false)) }
+        let i = pos
+        if pos < end {
+            draws.pos = pos + 1u64
+            if !translucent && p.scene[pos].mat.list != draws.list { continue }
+            if translucent { i = p.translucent[pos] & 0xFFFF_FFFFu64 }
+            if draws.previous is .Some(prev) {
+                if p.scene[prev].mergeable(p.scene[i]) {
+                    return .Some((i, false))
+                }
+            }
         }
         if remaining == 0u32 { break }
+        if draws.stencil == 1u8 {
+            draws.stencil = 2u8
+            draws.pos = draws.start + 1u64
+            i = draws.previous ?? 0u64
+        } else {
+            if pos >= end { break }
+            draws.start = pos
+            draws.previous = .Some(i)
+            draws.stencil = if p.scene[i].inside != 0u32 { 1u8 } else { 0u8 }
+        }
         remaining = remaining - 1u32
-        draws.previous = .Some(i)
         return .Some((i, true))
     }
     .None
@@ -97,6 +149,10 @@ fn DrawList.next(mut draws: DrawList, p: PvrState, mut remaining: u32) -> Option
 struct TileAccelerator {
     mat: Material = Material {}
     face: Color = Color {}
+    face1: Color = Color {}
+    has_secondary: bool = false
+    prev1: [Vertex; 2] = [Vertex {}; 2]
+    inside: Vec<[Vertex; 3]> = []
     offset: Color = Color {}
     clip: [u32; 4] = [0u32; 4]
     open: Option<u32> = .None
@@ -118,10 +174,14 @@ pub struct PvrState {
     line: u32 = 0u32
     ta: TileAccelerator = TileAccelerator {}
     scene: Vec<Triangle> = []
+    inside: Vec<[Vertex; 3]> = []
     translucent: Vec<u64> = []
     translucent_autosort: bool = true
     accumulation: bool = false
     rendered: bool = false
+    display_clear: Option<u32> = .None
+    rtt_count: u64 = 0u64
+    display_count: u64 = 0u64
 }
 
 pub fn PvrState.new() -> PvrState {
@@ -152,9 +212,9 @@ fn PvrState.autosort_enabled(p: PvrState) -> bool {
     if (p.reg(PVR_FPU_PARAM_CFG) & 0x0020_0000u32) != 0u32 {
         let base = p.reg(PVR_REGION_BASE)
         for i in 0u32..4096u32 {
-            let at = base + i * 24u32
+            let at = base.wrapping_add(i * 24u32)
             let tile = p.vram_word(at)
-            if (p.vram_word(at + 12u32) & 0x8000_0000u32) == 0u32 { return (tile & 0x2000_0000u32) == 0u32 }
+            if (p.vram_word(at.wrapping_add(12u32)) & 0x8000_0000u32) == 0u32 { return (tile & 0x2000_0000u32) == 0u32 }
             if (tile & 0x8000_0000u32) != 0u32 { break }
         }
         return (p.vram_word(base) & 0x2000_0000u32) == 0u32
@@ -172,14 +232,14 @@ fn PvrState.depth_mode(p: PvrState, m: Material) -> u32 {
 // The software renderer uses the first region's mode and the farthest
 // vertex as a depth key. This is exact for flat layers, approximate for
 // intersecting surfaces. The low word preserves submission order at ties.
-priv fn PvrState.prepare_translucent(mut p: PvrState) {
+fn PvrState.prepare_translucent(mut p: PvrState) {
     p.translucent_autosort = p.autosort_enabled()
     p.translucent.clear()
     p.accumulation = false
     for i in 0u64..p.scene.len() {
         let t: view Triangle = p.scene[i]
         if t.mat.list != 2u32 { continue }
-        if (t.mat.tsp & 0x0300_0000u32) != 0u32 { p.accumulation = true }
+        if ((t.mat.tsp | t.mat.tsp1) & 0x0300_0000u32) != 0u32 { p.accumulation = true }
         let z = std.f32.max(0.0f32, std.f32.min(t.a.z, std.f32.min(t.b.z, t.c.z)))
         p.translucent.push((std.f32.to_bits(z).to_u64() << 32u64) | i)
     }
@@ -200,11 +260,31 @@ fn RuntimeState.pvr_write(mut s: RuntimeState, offset: u32, val: u32) {
         return
     }
     if key == PVR_STARTRENDER {
+        // FB_W_SOF1 bit 24 selects texture memory. Neither a different
+        // FB_R_SOF1 nor a small display/scaler viewport implies RTT.
+        if (s.pvr.reg(PVR_FB_W_SOF1) & 0x0100_0000u32) != 0u32 {
+            // Record scanout, second field and scaler alongside the write
+            // target for diagnosing field flips without changing detection.
+            if s.log_state.enabled {
+                for reg in [PVR_FB_W_CTRL, PVR_FB_W_LINESTRIDE, PVR_FB_W_SOF1, PVR_FB_W_SOF2,
+                    PVR_FB_X_CLIP, PVR_FB_Y_CLIP, PVR_FB_R_CTRL, PVR_FB_R_SOF1, PVR_FB_R_SIZE, PVR_SCALER_CTL] {
+                    let value = s.pvr.reg(reg)
+                    s.log("rtt", reg, value)
+                }
+            }
+            s.pvr.render_texture()
+            s.raise_irq(7u32)
+            return
+        }
         std.mem.swap(mut s.pvr.scene, mut s.pvr.ta.triangles)
+        std.mem.swap(mut s.pvr.inside, mut s.pvr.ta.inside)
         s.pvr.ta.triangles.clear()
+        s.pvr.ta.inside.clear()
         s.pvr.prepare_translucent()
         s.pvr.anamorphic = s.pvr.patched
         s.pvr.rendered = true
+        s.pvr.display_clear = .Some(live_background(s.pvr))
+        s.pvr.display_count = s.pvr.display_count.wrapping_add(1u64)
         s.pvr.changed()
         s.presented = true
         s.raise_irq(7u32)
@@ -221,6 +301,10 @@ fn RuntimeState.pvr_write(mut s: RuntimeState, offset: u32, val: u32) {
         s.pvr.set(key, value)
         if key >= 0x1000u32 || key <= 0x11Cu32 || (key >= PVR_FOG_TABLE && key < 0x400u32) { s.pvr.changed() }
     }
+}
+
+pub fn DreamcastMachine.pvr_rtt_count(m: DreamcastMachine) -> u64 {
+    m.rt.access({ mut s => s.pvr.rtt_count })
 }
 
 fn RuntimeState.spg_status(s: RuntimeState) -> u32 {
@@ -320,12 +404,27 @@ priv fn TileAccelerator.strip(mut ta: TileAccelerator, w: [u32; 8], more: [u32; 
             if offset { v.offset = intensity(ta.offset, unit(w[7])) }
         }
     }
-    // Alternating slots keep the winding consistent across a strip.
-    if ta.count >= 2u64 {
-        let a = ta.prev[0]
-        let b = ta.prev[1]
-        ta.emit(a, b, v)
+    if ta.mat.two_volume() {
+        ta.has_secondary = true
+        let second = Vertex { x: v.x, y: v.y, z: v.z }
+        if textured {
+            if (ta.mat.pcw & 1u32) != 0u32 { second.uv16(more[0]) }
+            else { second.u = real(more[0]); second.v = real(more[1]) }
+        }
+        let color = if textured { more[2] } else { w[5] }
+        second.color = if mode == 0u32 { argb(color) } else { intensity(ta.face1, unit(color)) }
+        if offset {
+            second.offset = if mode == 0u32 { argb(more[3]) } else { intensity(ta.face1, unit(more[3])) }
+        }
+        if ta.count >= 2u64 && ta.mat.list <= 4u32 && ta.triangles.len() < 262144u64 {
+            ta.inside.push([ta.prev1[0], ta.prev1[1], second])
+            ta.triangles.push(Triangle { a: ta.prev[0], b: ta.prev[1], c: v, mat: ta.mat, inside: ta.inside.len().to_u32() })
+        }
+        ta.prev1[ta.count % 2u64] = second
+    } else if ta.count >= 2u64 {
+        ta.emit(ta.prev[0], ta.prev[1], v)
     }
+    // Alternating slots keep the winding consistent across a strip.
     ta.prev[ta.count % 2u64] = v
     ta.count = if (w[0] & 0x1000_0000u32) != 0u32 { 0u64 } else { ta.count + 1u64 }
 }
@@ -393,6 +492,7 @@ priv fn TileAccelerator.packet(mut ta: TileAccelerator, w: [u32; 8]) -> u32 {
             ta.face = floats(w, 0u64)
             // Type 4 has a face per volume. Both intensities for the
             // unshadowed surface multiply face zero.
+            if (first[0] & 64u32) != 0u32 { ta.face1 = floats(w, 4u64) }
             ta.offset = if (first[0] & 64u32) != 0u32 { ta.face } else { floats(w, 4u64) }
         } else if (ta.mat.pcw >> 29u32) == 5u32 || (ta.mat.list & 1u32) != 0u32 {
             ta.quad(first, w)
@@ -427,6 +527,11 @@ priv fn TileAccelerator.packet(mut ta: TileAccelerator, w: [u32; 8]) -> u32 {
             ta.count = 0u64
             let list = ta.enter(list)
             ta.mat = Material { pcw, list, isp: w[1], tsp: w[2], tcw: w[3], clip: ta.clip }
+            if ta.mat.two_volume() {
+                ta.has_secondary = true
+                ta.mat.tsp1 = w[4]
+                ta.mat.tcw1 = w[5]
+            }
             // Volumes have no texture. A header with an inclusion or
             // exclusion instruction ends one, so number it instead: two
             // identical headers in a row still bound separate volumes.

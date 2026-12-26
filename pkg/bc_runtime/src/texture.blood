@@ -257,3 +257,25 @@ fn Sampler.sample(s: Sampler, p: PvrState, u: f32, v: f32) -> Color {
     let lower = lerp_color(s.tap(p, x0, y1), s.tap(p, x1, y1), fx)
     lerp_color(upper, lower, fy)
 }
+
+// FB_W_CTRL packs the rasterizer's little-endian RGBA into the guest's
+// BGR(A) layout. KRGB uses K's high bit (0555) or the full byte (0888).
+fn pack_target(pixel: u32, ctrl: u32) -> u32 {
+    let r = pixel & 255u32
+    let g = (pixel >> 8u32) & 255u32
+    let b = (pixel >> 16u32) & 255u32
+    let a = pixel >> 24u32
+    let k = (ctrl >> 8u32) & 255u32
+    let rgb = (r << 16u32) | (g << 8u32) | b
+    match ctrl & 7u32 {
+        0u32 | 3u32 => {
+            let alpha = if (ctrl & 7u32) == 0u32 { k >= 128u32 } else { a >= ((ctrl >> 16u32) & 255u32) }
+            (if alpha { 32768u32 } else { 0u32 }) | ((r >> 3u32) << 10u32) | ((g >> 3u32) << 5u32) | (b >> 3u32)
+        }
+        1u32 => ((r >> 3u32) << 11u32) | ((g >> 2u32) << 5u32) | (b >> 3u32)
+        2u32 => ((a >> 4u32) << 12u32) | ((r >> 4u32) << 8u32) | ((g >> 4u32) << 4u32) | (b >> 4u32)
+        4u32 => rgb
+        5u32 => (k << 24u32) | rgb
+        _ => (a << 24u32) | rgb
+    }
+}

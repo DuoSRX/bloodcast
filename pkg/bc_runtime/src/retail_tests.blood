@@ -54,6 +54,7 @@ test "retail VMU artwork save and widescreen profile" {
                     art = count > 0u64 && count < 1536u64
                 }
             }
+            std.sys.Stdio.eprintln("$id, $frames periods, ${m.pvr_rtt_count()} texture renders")
             assert sound && art && m.vmu_lcd_active()
             assert m.widescreen_patch_active() == !wince
             if wince { assert m.ram.mmu.enabled() && m.rt.access({ mut s => s.pvr.scene.len() > 100u64 }) }
@@ -89,4 +90,49 @@ priv fn sonic_save_valid(card: [u8]) -> bool {
         block = std.bytes.load_u16_le(card, 254u64 * 512u64 + block.to_u64() * 2u64)
     }
     block == 0xFFFAu16 && crc == expected
+}
+
+// Compare identical guest time, controls and audio drains from one live
+// gameplay checkpoint. Counting VBlanks would give 600 on both runs.
+test "retail Sonic 60 FPS gameplay cadence from a shared Chaos 0 checkpoint" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    assert !m.fps60_patch_active()
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BC_RETAIL_FPS60") is .Some(path) {
+            let disc = GdromDisc.open(path)?
+            let image = disc.boot_image()?
+            m.load_binary(image)?
+            m.attach_disc(.Some(move disc))
+            assert !m.fps60_patch_name().is_empty()
+            for i in 1u64..8041u64 {
+                let buttons = if i % 211u64 < 9u64 { 0xFFF7u16 }
+                    else if i % 43u64 < 11u64 { 0xFFFBu16 } else { 0xFFFFu16 }
+                m.set_pad(0u8, bc_core.PadState { buttons })
+                let exit = m.step_disc_frame(3333334u64, true)?
+                assert !(exit is .Halt | .Trap { .. })
+                let _ = m.mix_audio_frames(800u64)
+            }
+            let checkpoint = m.save_state()
+            for enabled in [false, true] {
+                m.load_state(checkpoint)?
+                m.set_fps60_patch(enabled)
+                assert m.fps60_patch_active() == enabled
+                let before = m.rt.access({ mut s => s.pvr.display_count })
+                let audible = 0u64
+                for i in 8041u64..8641u64 {
+                    m.set_pad(0u8, bc_core.PadState { buttons: if i % 120u64 < 8u64 { 0xFFFBu16 } else { 0xFFFFu16 } })
+                    let exit = m.step_disc_frame(3333334u64, true)?
+                    assert !(exit is .Halt | .Trap { .. })
+                    let pcm = m.mix_audio_frames(800u64)
+                    assert pcm.all_finite()
+                    for x in pcm.samples { if x != 0.0f32 { audible += 1u64; break } }
+                }
+                let renders = m.rt.access({ mut s => s.pvr.display_count }) - before
+                std.sys.Stdio.eprintln("Sonic gameplay, patch $enabled, $renders display renders and $audible audible periods")
+                assert audible == 600u64
+                assert if enabled { renders >= 599u64 && renders <= 600u64 } else { renders == 300u64 }
+            }
+        }
+    }
 }

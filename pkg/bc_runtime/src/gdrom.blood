@@ -105,6 +105,34 @@ pub fn DreamcastMachine.attach_disc(mut m: DreamcastMachine, move disc: Option<G
     m.gdc = Gdc {}
 }
 
+/// Eject the medium and invalidate outstanding DMA, PIO and CD-DA work.
+/// Keep the request sequence so a stale handle cannot read the next disc.
+pub fn DreamcastMachine.open_disc_tray(mut m: DreamcastMachine) {
+    if m.gdc.tray_open { return }
+    let id = m.gdc.id
+    m.attach_disc(.None)
+    m.gdc.id = id
+    m.gdc.tray_open = true
+    m.gdc.changed = true
+}
+
+pub fn DreamcastMachine.swap_disc(mut m: DreamcastMachine, move disc: GdromDisc) {
+    let id = m.gdc.id
+    m.attach_disc(.Some(move disc))
+    m.gdc.id = id
+    m.gdc.changed = true
+}
+
+pub fn DreamcastMachine.swap_disc_path(mut m: DreamcastMachine, path: str)
+    needs { std.sys.Fs } fails { bc_loader.LoadError, std.sys.IoError }
+{
+    // Finish opening the replacement before touching the live drive.
+    m.swap_disc(GdromDisc.open(path)?)
+}
+
+pub fn DreamcastMachine.disc_tray_open(m: DreamcastMachine) -> bool { m.gdc.tray_open }
+pub fn DreamcastMachine.disc_title(m: DreamcastMachine) -> str { m.game_title() }
+
 // GD-ROM LBA/FAD conversion is confined to the disc. The BIOS presents
 // 99 entries indexed by track number, then first, last and lead-out.
 priv fn toc_word(t: bc_loader.GdiTrack, address: u32) -> u32 {
@@ -177,7 +205,14 @@ priv const COMPLETE: u32 = 2u32
 priv const STREAMING: u32 = 3u32
 priv const VERSION: str = "GDC Version 1.10 1999-03-31 \x02"
 
+const GDC_STATUS_OPEN: u32 = 6u32
+priv const GD_INIT: u32 = 24u32
+priv const NOT_READY: u32 = 2u32
+priv const UNIT_ATTENTION: u32 = 6u32
+
 struct Gdc {
+    tray_open: bool = false
+    changed: bool = false
     id: u32 = 0u32
     status: u32 = 0u32
     cmd: u32 = 0u32
@@ -242,7 +277,8 @@ fn DreamcastMachine.command_args(mut m: DreamcastMachine, op: u32, cmd: u32, ptr
         }
         return args
     }
-    if op != 0u32 || m.gdc.status != 0u32 { return args }
+    // Reject stale media requests before following guest buffer pointers.
+    if op != 0u32 || m.gdc.status != 0u32 || (m.gdc.changed && cmd != 40u32) { return args }
     let size = match cmd {
         16u32 | 17u32 | 20u32 | 21u32 | 34u32 | 35u32 => 12u32
         18u32 | 19u32 | 28u32 | 37u32 | 38u32 | 39u32 => 8u32
@@ -298,7 +334,7 @@ priv fn Gdc.check(mut g: Gdc, mut ram: bc_core.GuestRam, id: u32, ptr: u32) -> u
 priv fn DreamcastMachine.transfer(mut m: DreamcastMachine, dst: u32, size: u32, dma: bool,
     read: |mut GdromDisc, u32, u32| -> Option<Vec<u8>>) -> bool
 {
-    if size == 0u32 || size > m.gdc.remaining || !guest_range(dst, size) { return false }
+    if m.gdc.changed || size == 0u32 || size > m.gdc.remaining || !guest_range(dst, size) { return false }
     let skip = m.gdc.bytes % 2048u32
     let count = (skip + size + 2047u32) / 2048u32
     let fad = (m.gdc.args[0] & 0xFFFFFFu32) + m.gdc.bytes / 2048u32
@@ -345,6 +381,10 @@ priv fn DreamcastMachine.execute_command(mut m: DreamcastMachine,
     let p = m.gdc.args
     let cmd = m.gdc.cmd
     m.gdc.status = COMPLETE
+    if m.gdc.changed && cmd != 40u32 {
+        if m.gdc.tray_open || cmd != GD_INIT { return false }
+        m.gdc.changed = false
+    }
     if cmd == 40u32 || (cmd == 36u32 && p[1] == 0u32) {
         if !guest_range(p[0], VERSION.len().to_u32()) { return false }
         m.ram.data.copy_from_str((p[0] & bc_core.RAM_MASK).to_u64(), VERSION, 0u64, VERSION.len())
@@ -457,11 +497,11 @@ fn DreamcastMachine.gdrom(mut m: DreamcastMachine, a: u32, b: u32, args: [u32; 4
     // Disc type 0x80 is a GD-ROM, 0x20 a CD-ROM XA. Guests choose the TOC by it.
     let drive = [7u32, 0u32]
     if m.disc is .Some(d) { drive = [m.gdc.drive, if d.disc.is_cd() { 32u32 } else { 128u32 }] }
+    if m.gdc.tray_open { drive = [GDC_STATUS_OPEN, 0u32] }
     if m.cpu.r[6] == BIOS_ERROR {
         return match op {
             0u32 => {
-                m.reset_audio_disc()
-                m.gdc = Gdc {}
+                m.init_drive()
                 0u32
             }
             1u32 if guest_range(a, 16u32) => {
@@ -484,12 +524,11 @@ fn DreamcastMachine.gdrom(mut m: DreamcastMachine, a: u32, b: u32, args: [u32; 4
         2u32 => {
             if m.gdc.status == BUSY && !m.execute_command(read) {
                 m.gdc.status = BIOS_ERROR
-                m.gdc.error = if m.disc.is_none() { 2u32 } else { 5u32 }
+                m.gdc.error = if m.disc.is_none() { NOT_READY } else if m.gdc.changed { UNIT_ATTENTION } else { 5u32 }
             }
         }
         3u32 | 9u32 => {
-            m.reset_audio_disc()
-            m.gdc = Gdc {}
+            m.init_drive()
         }
         4u32 => return write_words(mut m.ram, a, drive)
         5u32 => {
@@ -617,6 +656,13 @@ fn Cdda.sample(mut c: Cdda, mut regs: [u32], read: |u32, u32| -> Option<Vec<u8>>
         if c.repeats < 15u32 { c.repeats = c.repeats - 1u32 }
         c.fad = c.first
     }
+}
+
+priv fn DreamcastMachine.init_drive(mut m: DreamcastMachine) {
+    m.reset_audio_disc()
+    // Resetting the BIOS cannot close the physical lid.
+    let open = m.gdc.tray_open
+    m.gdc = Gdc { tray_open: open, changed: open }
 }
 
 priv fn DreamcastMachine.reset_audio_disc(mut m: DreamcastMachine) {

@@ -163,3 +163,69 @@ The four new profiles were checked against live RAM and paired 640×480 and
 words in the Marvel vs. Capcom 2 match overlay. The wider view exposes extra
 scenery. Some 2D overlays and HUD elements also widen, and game-side culling
 can still omit objects at the edges.
+
+## Gameplay timing and render targets
+
+Blood 0.0.23 release runs used the nine US revisions in the first table,
+with a fresh in-memory VMU and the standard retail test inputs. The test
+now reports the number of STARTRENDER writes with bit 24 of FB_W_SOF1 set.
+Crazy Taxi issued three such passes in 2,100 periods, starting at period
+1,479. The other eight standard runs issued none. Longer checks also
+reported zero for the following scenes.
+
+| Disc | Coverage |
+| --- | --- |
+| Metropolis Street Racer Rev A | Profile creation, Fiat Barchetta, night challenge at Fisherman's Wharf with the lap timer running |
+| Sega Rally 2 | 2,200 periods through Desert SS1 at 125 mph |
+| Shenmue Disc 1 | 33,500 periods through the notebook |
+
+These runs cover the normal display path in those scenes. They do not
+establish whether mirrors or other effects use RTT elsewhere. Synthetic
+TA tests check the destination bytes for all seven formats, immediate
+texture sampling, GPU upload invalidation and display preservation.
+
+### Sonic Adventure USA V1.005
+
+The [timing pair reported for another revision](https://assemblergames-archive.com/thread-50471-page-30.html#pid784387)
+suggested looking for two values eight bytes apart. In this US revision,
+the menu used 1/1 and the opening movie used 2/1. The Chaos 0 fight used
+2/2 at RAM offsets `0x754EBC` and `0x754EC4`. Boot initialization also
+used 2/2 briefly. The profile requires game mode 4, checks the SH-4
+instructions and address literals in the setter at `0x8C051760`, and
+matches the boot segment CRC32 of 4138261225 before changing either word.
+
+From a checkpoint at period 8,040, the unmodified game issued 300 display
+renders in 600 periods. Changing both words to 1 produced 599, including
+the first interval already underway. In both runs the HUD timer reached
+seven seconds at the same endpoint, and the game continued responding
+to jump input with nonzero stereo PCM. With the guarded patch enabled
+from boot, the same window contained 600 renders. The comparison counts
+display renders separately from VBlank and RTT. It tests this encounter,
+without claiming frame-identical physics or audio across a playthrough.
+
+```sh
+BC_RETAIL_FPS60="/path/to/Sonic Adventure v1.005.gdi" BLOOD_NO_VERDICT_CACHE=1 \
+  blood test --release --timeout 650 --show-output pkg/bc_runtime -k "retail Sonic 60 FPS"
+```
+
+Jet Grind Radio USA, MSR Rev A and Shenmue Disc 1 have no verified
+timing profile. Their observed gameplay or in-engine sequences ran near
+30 display renders per guest second. The published MSR demo timing
+addresses did not match the retail RAM values. No single-word speed
+override is enabled for any title.
+
+### Headless regression check
+
+Three interleaved pairs of native release CLI runs compared the current
+runtime with `723ede3`, using `--interp --press-start 80`, default timing
+and no screenshot or enhancement. The rates are median host loop iterations
+per wall-clock second. The CLI may end an iteration at a present or VBlank,
+so these figures measure emulator throughput separately from game cadence.
+
+| Disc | Iterations | Base | Updated |
+| --- | ---: | ---: | ---: |
+| Sonic Adventure | 1,200 | 158.95 | 160.18 |
+| Sega Rally 2 | 600 | 32.62 | 33.16 |
+
+Both changes were within the variation on a shared host. Neither boot
+sequence showed a consistent slowdown.
