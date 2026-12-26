@@ -185,9 +185,12 @@ test "export-native and export-wasm include the emitted program, host, runtime a
             } else {
                 let wasm = std.sys.Fs.read_text("$dir/src/wasm_entry.blood")?
                 assert wasm.contains("@export(\"bc_step_frame\")") && wasm.contains("PVR2_WGSL_SOURCE")
-                assert std.sys.Fs.read_text("$dir/web/display.js")?.contains("createRenderPipelineAsync")
-                assert std.sys.Fs.read_text("$dir/web/boot.js")?.contains("getGamepads")
-                assert std.sys.Fs.exists("$dir/web/index.html")?
+                assert wasm.contains("@export(\"bc_extract_scene\")") && wasm.contains("@export(\"bc_set_pad_full\")")
+                let display = std.sys.Fs.read_text("$dir/web/display.js")?
+                assert display.contains("createRenderPipelineAsync") && display.contains("bc_scene_vertices_ptr")
+                let boot = std.sys.Fs.read_text("$dir/web/boot.js")?
+                assert boot.contains("getGamepads") && boot.contains("AudioWorkletNode")
+                assert std.sys.Fs.read_text("$dir/web/index.html")?.contains("SCIF console")
             }
             let repeat: Option<str> = try execute([cmd.clone(), path.clone(), "-o", dir.clone()])
             assert repeat.is_none()

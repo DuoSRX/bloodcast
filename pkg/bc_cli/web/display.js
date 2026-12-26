@@ -1,74 +1,405 @@
-// Guest triangles are shaded by bc_runtime. Present its RGBA texture using
-// the runtime's own vertex layout and shader, with logical 640x480 corners.
-export async function webgpu(canvas, gpu, code, onLost) {
+// GpuScene's draw table is also a WGSL storage buffer. firstInstance selects
+// the material, so a frame needs just one vertex and one draw-table upload.
+const shader = `
+struct Screen {
+  logical: vec2f, inset: f32, maxInvW: f32,
+  pixel: vec2f, wire: f32, shadow: f32,
+}
+struct Draw {
+  first: u32, count: u32, list: u32, isp: u32,
+  tsp: u32, pcw: u32, texIndex: i32, cutoff: u32,
+  clip: vec4u,
+}
+@group(0) @binding(0) var<uniform> screen: Screen;
+@group(0) @binding(1) var<storage, read> calls: array<Draw>;
+@group(1) @binding(0) var tex: texture_2d<f32>;
+@group(1) @binding(1) var smp: sampler;
+
+struct Varyings {
+  @builtin(position) pos: vec4f,
+  @location(0) uv: vec2f,
+  @location(1) color: vec4f,
+  @location(2) offset: vec3f,
+  @location(3) @interpolate(linear) bary: vec3f,
+  @location(4) @interpolate(flat) draw: u32,
+}
+@vertex fn vs_main(@location(0) xyz: vec3f, @location(1) uv: vec2f,
+                    @location(2) color: vec4f, @location(3) offset: vec3f,
+                    @builtin(vertex_index) i: u32, @builtin(instance_index) draw: u32) -> Varyings {
+  let xy = (xyz.xy + vec2f(screen.inset, 0)) / screen.logical;
+  let ndc = xy * vec2f(2, -2) + vec2f(-1, 1);
+  let z = clamp(xyz.z, 1e-20, screen.maxInvW);
+  let w = 1.0 / z;
+  // z/w interpolates linearly in screen space. The other attributes retain
+  // perspective interpolation, except for barycentric edge distances.
+  let pos = vec4f(ndc * w, min(w, (z / screen.maxInvW) * w), w);
+  var bary = vec3f(0);
+  bary[i % 3u] = 1.0;
+  return Varyings(pos, uv, color, offset, bary, draw);
+}
+
+@fragment fn fs_main(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+  let dx = dpdx(v.bary);
+  let dy = dpdy(v.bary);
+  let d = calls[v.draw];
+  let mode = (d.pcw >> 16u) & 3u;
+  if (mode >= 2u) {
+    let p = v.pos.xy * screen.pixel - vec2f(screen.inset, 0);
+    let inside = all(p >= vec2f(d.clip.xy)) && all(p < vec2f(d.clip.zw));
+    if (inside != (mode == 2u)) { discard; }
+  }
+  if ((d.list & 1u) != 0u) { return vec4f(0); }
+  var c = v.color;
+  if ((d.tsp & 0x100000u) == 0u) { c.a = 1.0; }
+  if (d.list == 2u && (d.tsp & 0x02000000u) != 0u) {
+    c = textureLoad(tex, vec2i(v.pos.xy), 0);
+  } else {
+    if (d.texIndex >= 0) {
+      var t = textureSampleLevel(tex, smp, clamp(v.uv, vec2f(-65536), vec2f(65536)), 0.0);
+      if ((d.tsp & 0x80000u) != 0u) { t.a = 1.0; }
+      switch ((d.tsp >> 6u) & 3u) {
+        case 0u: { c = t; }
+        case 2u: { c = vec4f(mix(c.rgb, t.rgb, t.a), c.a); }
+        default: { c *= t; }
+      }
+    }
+    c = vec4f(c.rgb + v.offset, c.a);
+  }
+  if (d.list == 4u && c.a < f32(d.cutoff) / 255.0) { discard; }
+  if (screen.wire != 0.0 && any(v.bary * screen.pixel.x <= sqrt(dx * dx + dy * dy))) {
+    return select(vec4f(0, 1, 1, 1), vec4f(220, 20, 60, 255) / 255.0, front);
+  }
+  return c;
+}
+
+// A modifier volume toggles stencil bit 1 over shadow receivers (bit 0).
+// The fullscreen pass attenuates only value 3 and resets both bits.
+@vertex fn fullscreen(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  return vec4f(select(-1.0, 3.0, i == 1u), select(-1.0, 3.0, i == 2u), 0, 1);
+}
+@fragment fn attenuate() -> @location(0) vec4f {
+  return vec4f(screen.shadow, screen.shadow, screen.shadow, 1);
+}`;
+
+const comparisons = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
+const culling = ['none', 'none', 'back', 'front'];
+const factors = other => ['zero', 'one', other, 'one-minus-' + other,
+  'src-alpha', 'one-minus-src-alpha', 'dst-alpha', 'one-minus-dst-alpha'];
+const srcRGB = factors('dst'), dstRGB = factors('src');
+const srcAlpha = factors('dst-alpha'), dstAlpha = factors('src-alpha');
+
+function blend(tsp) {
+  const src = tsp >>> 29, dst = (tsp >>> 26) & 7;
+  return {
+    color: {srcFactor: srcRGB[src], dstFactor: dstRGB[dst]},
+    alpha: {srcFactor: srcAlpha[src], dstFactor: dstAlpha[dst]},
+  };
+}
+
+function pipelines(device, format, layout) {
+  const module = device.createShaderModule({code: shader, label: 'PVR2'});
+  const buffers = [{arrayStride: 48, attributes: [
+    {shaderLocation: 0, offset: 0, format: 'float32x3'},
+    {shaderLocation: 1, offset: 12, format: 'float32x2'},
+    {shaderLocation: 2, offset: 20, format: 'float32x4'},
+    {shaderLocation: 3, offset: 36, format: 'float32x3'},
+  ]}];
+  const cache = new Map();
+  function get(list, isp, tsp, stencil, warmup = false) {
+    // Only the ISP compare, culling, Z write and translucent blend modes
+    // change the pipeline. All other material state lives in the draw table.
+    const volume = Boolean(list & 1), shadow = list === -2;
+    const key = (isp >>> 26) | (list === 2 ? 0x1000 | ((tsp >>> 26) << 6) : 0)
+      | (stencil ? 0x2000 : 0) | (volume ? 0x4000 : 0) | (shadow ? 0x8000 : 0);
+    if (cache.has(key)) return cache.get(key);
+    const depthStencil = {
+      format: stencil ? 'depth24plus-stencil8' : 'depth32float',
+      depthCompare: shadow ? 'always' : volume ? 'greater-equal' : comparisons[isp >>> 29],
+      depthWriteEnabled: !shadow && !volume && !(isp & 0x04000000),
+    };
+    if (stencil) {
+      const face = shadow ? {compare: 'equal', passOp: 'zero', failOp: 'zero'}
+        : {passOp: volume ? 'invert' : 'replace'};
+      Object.assign(depthStencil, {stencilFront: face, stencilBack: face,
+        stencilReadMask: 3, stencilWriteMask: volume ? 2 : 3});
+    }
+    const target = {format};
+    if (volume) target.writeMask = 0;
+    if (list === 2) target.blend = blend(tsp);
+    if (shadow) target.blend = {
+      color: {srcFactor: 'zero', dstFactor: 'src'},
+      alpha: {srcFactor: 'zero', dstFactor: 'one'},
+    };
+    const desc = {
+      layout, depthStencil,
+      vertex: {module, entryPoint: shadow ? 'fullscreen' : 'vs_main', buffers: shadow ? [] : buffers},
+      fragment: {module, entryPoint: shadow ? 'attenuate' : 'fs_main', targets: [target]},
+      primitive: {topology: 'triangle-list', frontFace: 'cw', cullMode: culling[(isp >>> 27) & 3]},
+    };
+    if (warmup) return device.createRenderPipelineAsync(desc).then(p => cache.set(key, p));
+    const pipeline = device.createRenderPipeline(desc);
+    cache.set(key, pipeline);
+    return pipeline;
+  }
+  return get;
+}
+
+function materials(device, layout) {
+  const textures = new Map(), samplers = new Map();
+  let total = 0;
+  function upload(width, height, rgba) {
+    const texture = device.createTexture({
+      size: [width, height], format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    device.queue.writeTexture({texture}, rgba, {bytesPerRow: width * 4}, [width, height]);
+    return {texture, view: texture.createView(), groups: new Map(), size: rgba.byteLength};
+  }
+  const white = upload(1, 1, new Uint8Array([255, 255, 255, 255]));
+  function lookup(e, id, i) {
+    const key = (BigInt(e.bc_scene_tex_id_hi(id, i) >>> 0) << 32n) | BigInt(e.bc_scene_tex_id_lo(id, i) >>> 0);
+    let entry = textures.get(key);
+    if (entry) textures.delete(key);
+    else {
+      const w = e.bc_scene_tex_width(id, i), h = e.bc_scene_tex_height(id, i);
+      const ptr = e.bc_scene_tex_ptr(id, i) >>> 0, size = e.bc_scene_tex_len(id, i);
+      entry = upload(w, h, new Uint8Array(e.memory.buffer, ptr, size));
+      total += size;
+    }
+    textures.set(key, entry);
+    return entry;
+  }
+  function trim() {
+    // Touches move entries to the back. Never evict a texture before submit.
+    for (const [key, entry] of textures) {
+      if (total <= 128 * 1024 * 1024 && textures.size <= 4096) break;
+      textures.delete(key);
+      entry.texture.destroy();
+      total -= entry.size;
+    }
+  }
+  function bind(entry = white, tsp = 0) {
+    const key = (tsp >>> 13) & 63;
+    if (entry.groups.has(key)) return entry.groups.get(key);
+    if (!samplers.has(key)) {
+      const wrap = (clamp, mirror) => tsp & clamp ? 'clamp-to-edge' : tsp & mirror ? 'mirror-repeat' : 'repeat';
+      const filter = tsp & 0x6000 ? 'linear' : 'nearest';
+      samplers.set(key, device.createSampler({
+        addressModeU: wrap(0x10000, 0x40000), addressModeV: wrap(0x8000, 0x20000),
+        minFilter: filter, magFilter: filter,
+      }));
+    }
+    const group = device.createBindGroup({layout, entries: [
+      {binding: 0, resource: entry.view}, {binding: 1, resource: samplers.get(key)},
+    ]});
+    entry.groups.set(key, group);
+    return group;
+  }
+  return {lookup, bind, trim};
+}
+
+// The runtime emits triangle lists. Collapse invalid and small-cull triangles
+// without shifting subsequent first_vertex offsets or modifying Wasm memory.
+function prepare(vertices, calls, threshold) {
+  let data = vertices, maxInvW = 1e-20;
+  for (let j = 0; j < calls.length; j += 12) {
+    const small = ((calls[j + 3] >>> 27) & 3) === 1;
+    const end = (calls[j] + calls[j + 1]) * 12;
+    for (let i = calls[j] * 12; i < end; i += 36) {
+      const a = data[i + 2], b = data[i + 14], c = data[i + 26];
+      const area = (data[i + 12] - data[i]) * (data[i + 25] - data[i + 1])
+                 - (data[i + 13] - data[i + 1]) * (data[i + 24] - data[i]);
+      if (!Number.isFinite(area) || !Number.isFinite(a + b + c) || Math.max(a, b, c) <= 0
+          || (small && Math.abs(area) < threshold)) {
+        if (data === vertices) data = vertices.slice();
+        data.fill(0, i, i + 36);
+        continue;
+      }
+      maxInvW = Math.max(maxInvW, a, b, c);
+      for (let k = i + 3; k <= i + 4; k++) {
+        if (!Number.isFinite(data[k] + data[k + 12] + data[k + 24])) {
+          if (data === vertices) data = vertices.slice();
+          data[k] = data[k + 12] = data[k + 24] = 0;
+        }
+      }
+    }
+  }
+  return {data, maxInvW};
+}
+
+export async function webgpu(canvas, gpu, onLost) {
   const adapter = await gpu.requestAdapter();
   if (!adapter) throw new Error('WebGPU adapter unavailable');
   const device = await adapter.requestDevice();
   const format = gpu.getPreferredCanvasFormat();
-  const module = device.createShaderModule({code});
-  const pipeline = await device.createRenderPipelineAsync({
-    layout: 'auto',
-    vertex: {
-      module, entryPoint: 'vs_main',
-      buffers: [{arrayStride: 36, attributes: [
-        {shaderLocation: 0, offset: 0, format: 'float32x3'},
-        {shaderLocation: 1, offset: 12, format: 'float32x2'},
-        {shaderLocation: 2, offset: 20, format: 'float32x4'},
-      ]}],
-    },
-    fragment: {module, entryPoint: 'fs_main', targets: [{format}]},
-    primitive: {topology: 'triangle-strip'},
-  });
-  function buffer(usage, values) {
-    const data = new Float32Array(values);
-    const result = device.createBuffer({size: data.byteLength, usage: usage | GPUBufferUsage.COPY_DST});
-    device.queue.writeBuffer(result, 0, data);
-    return result;
-  }
-  const screen = buffer(GPUBufferUsage.UNIFORM, [640, 1, 0, 0]);
-  const vertices = buffer(GPUBufferUsage.VERTEX, [
-      0,   0, 1, 0, 0, 1, 1, 1, 1,
-    640,   0, 1, 1, 0, 1, 1, 1, 1,
-      0, 480, 1, 0, 1, 1, 1, 1, 1,
-    640, 480, 1, 1, 1, 1, 1, 1, 1,
-  ]);
-  const sampler = device.createSampler();
   const context = canvas.getContext('webgpu');
+  if (!context) throw new Error('WebGPU canvas unavailable');
   context.configure({device, format, alphaMode: 'opaque'});
   device.lost.then(onLost);
-  let texture, bindGroup;
-  return (pixels, width, height) => {
-    if (!texture || texture.width !== width || texture.height !== height) {
-      texture?.destroy();
-      texture = device.createTexture({
-        size: [width, height], format: 'rgba8unorm',
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-      });
-      bindGroup = device.createBindGroup({
-        layout: pipeline.getBindGroupLayout(0),
-        entries: [
-          {binding: 0, resource: {buffer: screen}},
-          {binding: 1, resource: texture.createView()},
-          {binding: 2, resource: sampler},
-        ],
-      });
+  device.addEventListener('uncapturederror', event => onLost(event.error));
+
+  const frameLayout = device.createBindGroupLayout({entries: [
+    {binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: {type: 'uniform'}},
+    {binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: {type: 'read-only-storage'}},
+  ]});
+  const textureLayout = device.createBindGroupLayout({entries: [
+    {binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: {}},
+    {binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: {}},
+  ]});
+  const layout = device.createPipelineLayout({bindGroupLayouts: [frameLayout, textureLayout]});
+  const pipeline = pipelines(device, format, layout);
+  await pipeline(0, 0xc0000000, 0, false, true);
+  const material = materials(device, textureLayout);
+  const screen = device.createBuffer({size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
+  let vertexBuffer, callBuffer, frameGroup, depth, accum;
+  function upload(buffer, usage, data) {
+    if (!buffer || buffer.size < data.byteLength) {
+      buffer?.destroy();
+      const size = 2 ** Math.ceil(Math.log2(Math.max(data.byteLength, 256)));
+      buffer = device.createBuffer({size, usage: usage | GPUBufferUsage.COPY_DST});
     }
-    device.queue.writeTexture({texture}, pixels, {bytesPerRow: width * 4}, [width, height]);
+    if (data.byteLength) device.queue.writeBuffer(buffer, 0, data);
+    return buffer;
+  }
+
+  return (e, id) => {
+    // All allocations happen during extraction. Rebuild the views every frame.
+    const ptr = e.bc_scene_meta_ptr(id) >>> 0;
+    const meta = new Uint32Array(e.memory.buffer, ptr, 11);
+    const [w, h, , , , bg, wire, shadow, , , textureCount] = meta;
+    const [logicalW, logicalH, inset] = new Float32Array(e.memory.buffer, ptr + 8, 3);
+    const calls = new Uint32Array(e.memory.buffer, e.bc_scene_calls_ptr(id) >>> 0, e.bc_scene_calls_len(id) / 4);
+    const vertices = new Float32Array(e.memory.buffer, e.bc_scene_vertices_ptr(id) >>> 0, e.bc_scene_vertices_len(id) / 4);
+    let stencil = false, secondary = false;
+    for (let j = 0; j < calls.length; j += 12) {
+      const list = calls[j + 2], tsp = calls[j + 4];
+      if ((list & 1) && (shadow & 256)) stencil = true;
+      if (list === 2 && (tsp & 0x03000000)) {
+        // WebGPU cannot read and write the same attachment in raster order.
+        // Resolve this feedback case with the runtime's exact software path.
+        if ((tsp & 0x03000000) === 0x03000000) return false;
+        secondary = true;
+      }
+    }
+    const {data, maxInvW} = prepare(vertices, calls, e.bc_scene_cull_threshold(id));
+    device.queue.writeBuffer(screen, 0, new Float32Array([
+      logicalW, logicalH, inset, maxInvW, logicalW / w, logicalH / h, wire, (shadow & 255) / 256,
+    ]));
+    vertexBuffer = upload(vertexBuffer, GPUBufferUsage.VERTEX, data);
+    const next = upload(callBuffer, GPUBufferUsage.STORAGE, calls);
+    if (callBuffer !== next) {
+      callBuffer = next;
+      frameGroup = device.createBindGroup({layout: frameLayout, entries: [
+        {binding: 0, resource: {buffer: screen}}, {binding: 1, resource: {buffer: callBuffer}},
+      ]});
+    }
+    const textures = Array.from({length: textureCount}, (_, i) => material.lookup(e, id, i));
+    const depthFormat = stencil ? 'depth24plus-stencil8' : 'depth32float';
+    if (!depth || depth.width !== w || depth.height !== h || depth.format !== depthFormat) {
+      depth?.destroy();
+      accum?.texture.destroy();
+      accum = null;
+      depth = device.createTexture({size: [w, h], format: depthFormat, usage: GPUTextureUsage.RENDER_ATTACHMENT});
+    }
+    if (secondary && !accum) {
+      const texture = device.createTexture({size: [w, h], format,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING});
+      accum = {texture, view: texture.createView(), groups: new Map()};
+    }
     const encoder = device.createCommandEncoder();
-    const pass = encoder.beginRenderPass({colorAttachments: [{
-      view: context.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store',
-      clearValue: [0, 0, 0, 1],
-    }]});
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, bindGroup);
-    pass.setVertexBuffer(0, vertices);
-    pass.draw(4);
+    const target = context.getCurrentTexture().createView();
+    const clear = [bg & 255, (bg >>> 8) & 255, (bg >>> 16) & 255, bg >>> 24].map(n => n / 255);
+    const depthView = depth.createView();
+    let pass, toAccum = false, cleared = false;
+    function begin(useAccum, initial = false) {
+      pass?.end();
+      const loadOp = initial ? 'clear' : 'load';
+      const depthStencilAttachment = {
+        view: depthView, depthLoadOp: loadOp, depthStoreOp: 'store', depthClearValue: 0,
+      };
+      if (stencil) Object.assign(depthStencilAttachment, {
+        stencilLoadOp: loadOp, stencilStoreOp: 'store', stencilClearValue: 0,
+      });
+      pass = encoder.beginRenderPass({depthStencilAttachment, colorAttachments: [{
+        view: useAccum ? accum.view : target, loadOp: useAccum && !cleared ? 'clear' : loadOp,
+        storeOp: 'store', clearValue: useAccum ? [0, 0, 0, 0] : clear,
+      }]});
+      toAccum = useAccum;
+      if (useAccum) cleared = true;
+      pass.setBindGroup(0, frameGroup);
+      pass.setVertexBuffer(0, vertexBuffer);
+    }
+    function applyShadow() {
+      if (toAccum) begin(false);
+      pass.setPipeline(pipeline(-2, 0, 0, true));
+      pass.setBindGroup(1, material.bind());
+      pass.setStencilReference(3);
+      pass.draw(3);
+    }
+    begin(false, true);
+    let translucent = false;
+    for (let j = 0; j < calls.length; j += 12) {
+      const list = calls[j + 2], isp = calls[j + 3], tsp = calls[j + 4];
+      if ((list & 1) && !stencil) continue;
+      if (stencil && !translucent && (list === 2 || list === 3)) {
+        applyShadow();
+        translucent = true;
+      }
+      const src = list === 2 && Boolean(tsp & 0x02000000);
+      const dst = list === 2 && Boolean(tsp & 0x01000000);
+      if (src && !cleared) begin(true);
+      if (dst !== toAccum) begin(dst);
+      pass.setPipeline(pipeline(list, isp, tsp, stencil));
+      if (stencil) pass.setStencilReference((calls[j + 5] >>> 7) & 1);
+      pass.setBindGroup(1, material.bind(src ? accum : textures[calls[j + 6]], tsp));
+      pass.draw(calls[j + 1], 1, calls[j], j / 12);
+    }
+    if (stencil) applyShadow();
     pass.end();
     device.queue.submit([encoder.finish()]);
+    material.trim();
+    return true;
   };
 }
 
-export function canvas2d(canvas) {
-  const context = canvas.getContext('2d', {alpha: false});
-  return (pixels, width, height) => context.putImageData(new ImageData(pixels, width, height), 0, 0);
+// Keep both contexts alive. A guest can switch from scanout to TA at any time.
+export async function display(gpuCanvas, cpuCanvas, badge, e, id, base, size) {
+  const context = cpuCanvas.getContext('2d', {alpha: false});
+  let draw;
+  function fallback(reason) {
+    console.warn('WebGPU unavailable, using Canvas', reason);
+    draw = null;
+  }
+  if (navigator.gpu) {
+    try { draw = await webgpu(gpuCanvas, navigator.gpu, fallback); }
+    catch (error) { fallback(error); }
+  }
+  return () => {
+    const w = e.bc_fb_width(id), h = e.bc_fb_height(id);
+    function resize(canvas) {
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+    }
+    const direct = draw && !e.bc_extract_scene(id);
+    let gpuFrame = false;
+    if (draw && !direct) {
+      resize(gpuCanvas);
+      try { gpuFrame = draw(e, id); }
+      catch (error) { fallback(error); }
+    }
+    if (!gpuFrame) {
+      if (!direct) e.bc_render_frame(id, base, size);
+      resize(cpuCanvas);
+      const ptr = e.bc_fb_ptr(id) >>> 0;
+      const pixels = new Uint8ClampedArray(e.memory.buffer, ptr, w * h * 4);
+      context.putImageData(new ImageData(pixels, w, h), 0, 0);
+    }
+    gpuCanvas.hidden = !gpuFrame;
+    cpuCanvas.hidden = gpuFrame;
+    const label = gpuFrame ? 'WebGPU' : 'Canvas';
+    if (badge.textContent !== label) badge.textContent = label;
+    return [w, h];
+  };
 }

@@ -40,4 +40,6 @@ if cmp -s "$tmp/frame.png" "$tmp/pad.png"; then
     exit 1
 fi
 (cd "$tmp/wasm" && blood check && blood build game --target wasm32-unknown-unknown --emit cdylib -o web/game.wasm)
+node --check "$tmp/wasm/web/boot.js"
+node --check "$tmp/wasm/web/display.js"
 node pkg/bc_cli/verify.mjs "$tmp/wasm/web/game.wasm"

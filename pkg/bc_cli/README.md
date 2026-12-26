@@ -117,16 +117,30 @@ host=$(rustc -vV | sed -n 's/^host: //p')
 export BLOOD_WASM_LD="$(rustc --print sysroot)/lib/rustlib/$host/bin/gcc-ld/wasm-ld"
 ```
 
-Visit [localhost](http://127.0.0.1:8080/). The D-pad or arrows move the
-crystal. Hold Z and X (A and B), separately or together, for three alternate
-palettes. A new press retriggers the chime. Enable sound, then reset to hear
-the startup chime. The on-screen buttons support touch and mouse input.
-A standard gamepad works with either its left stick or D-pad.
+Visit [localhost](http://127.0.0.1:8080/). Use HTTPS for remote hosting so
+secure-context browser APIs are available. The player needs no build step
+after compiling Wasm and no cross-origin isolation headers.
 
-The guest submits triangles through SH-4 store queues. The runtime rasterizes
-them in Wasm. WebGPU uploads the final RGBA texture and presents a full-screen
-strip with the runtime's WGSL. Canvas2D handles unavailable or lost devices.
-The frame cap is an upper bound. CPU rendering at 4× can be slower.
+| Dreamcast | Keyboard | Standard gamepad |
+| --- | --- | --- |
+| Move | Arrows or I/J/K/L | D-pad or left stick (12% radial deadzone) |
+| A, B, X, Y | Z, X, A, S | Four face buttons |
+| L, R | Q, E | Analog triggers |
+| Start | Enter | Start |
+
+The on-screen buttons also accept touch and mouse input. In the demo, hold
+Z and X separately or together for three alternate palettes. Each new press
+retriggers the chime. Press Unmute or interact with the player to enable
+48 kHz stereo audio. Reset replays the startup chime. The AudioWorklet
+uses a bounded PCM ring with ScriptProcessor or scheduled buffer playback
+available on older browsers.
+
+WebGPU draws the guest's triangles directly and caches decoded textures by
+64-bit content ID. The badge shows the active renderer. Direct framebuffer
+scanout uses Canvas for that frame. The player also uses software rendering
+on unavailable or lost devices and for materials that read and write the
+same secondary accumulation buffer in one draw. The frame cap controls guest
+timing. A slower display may present several guest steps together.
 
 ### Wasm interface
 
@@ -135,15 +149,46 @@ The cdylib has zero imports. See [boot.js](web/boot.js) for a host example.
 1. Call `__wasm_call_ctors` if present. Allocate `size = bc_output_size()`
    bytes once with `base = blood_alloc(size, 16)`. `bc_init(base)` returns a
    nonzero opaque i64 handle (JavaScript BigInt).
-2. Set active-low Maple buttons with `bc_set_pad(id, buttons)` and display
+2. Set active-low Maple buttons with `bc_set_pad(id, buttons)` or use
+   `bc_set_pad_full(id, buttons, l, r, x, y)`. Trigger and stick values are
+   bytes, with released triggers at 0 and centered axes at 128. Set display
    options with `bc_set_enhancements(id, wide, scale, fps, wire)`.
 3. Pass that same allocation to `bc_step_frame(id, base, size)`. It returns
    1 on success, 2 on guest halt or trap, 0 on failure. Refresh typed views
    after Wasm memory growth. Read tightly packed RGBA from `bc_fb_ptr(id)`,
-   using `bc_fb_width(id)` and `bc_fb_height(id)`. The SCIF and audio
+   using `bc_fb_len(id)`, `bc_fb_width(id)` and `bc_fb_height(id)`. The SCIF and audio
    pointer/length pairs expose UTF-8 bytes and interleaved 48 kHz stereo
-   float32 samples. `bc_wgsl(ptr, len)` copies up to `bc_wgsl_len()` bytes.
-4. Call `bc_release(id)` once per machine and `blood_free(base, size)` when done.
+   float32 samples. `bc_wgsl(ptr, len)` copies up to `bc_wgsl_len()` bytes
+   of the original runtime shader, also available via `bc_wgsl_ptr()`.
+4. `bc_reset(id)` reboots in place and keeps the display settings. Call
+   `bc_release(id)` once per machine and `blood_free(base, size)` when done.
+
+### GPU host interface
+
+Replace step 3 with `bc_advance(id, base, size)` and one call to
+`bc_audio_mix(id, base, size)` per guest step. The first returns the same
+status as `bc_step_frame`. The second returns the number of interleaved
+float32 samples written. For each displayed frame, `bc_extract_scene(id)`
+returns 0 for direct scanout via `bc_fb_ptr(id)` or 1 for a GPU scene.
+`bc_render_frame(id, base, size)` can rasterize the same frame in software
+without advancing the guest again.
+
+Read the `bc_scene_meta`, `bc_scene_vertices` and `bc_scene_calls`
+`_ptr(id)` / `_len(id)` pairs as little-endian spans. Lengths are bytes.
+The player owns these read-only spans. Refresh them after each extraction,
+reset or memory growth.
+
+| Span | Packed words in order |
+| --- | --- |
+| Header (44 bytes) | width, height, logical_w, logical_h, x_offset, bg_rgba, wireframe, shadow_scale, vertex_count, call_count, texture_count. Logical dimensions and offset are f32, the rest u32. |
+| Vertex (48 bytes) | 12 f32 values for x, y, inv_w, u, v, r, g, b, a, or, og, ob |
+| Draw (48 bytes) | 12 u32 values for first_vertex, vertex_count, list_type, isp, tsp, pcw, tex_index (0xffffffff for none), pt_alpha_ref, clip_x0, clip_y0, clip_x1, clip_y1 |
+
+For each index below `bc_scene_tex_count(id)`, combine the unsigned halves
+from `bc_scene_tex_id_hi(id, i)` and `bc_scene_tex_id_lo(id, i)` into a BigInt.
+On a cache miss, use the corresponding width, height, pointer and byte length
+to upload tightly packed RGBA8. See [display.js](web/display.js) for the
+draw-list WGSL and texture cache.
 
 ## Reproduce the proof
 
