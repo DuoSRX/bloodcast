@@ -183,13 +183,9 @@ struct DotResult {
     cause: u32
 }
 
-// FIPR recodes FVn, FTRV recodes the matrix row. Products are aligned
-// before addition. Cancellation cannot recover bits discarded here.
-@overflow(wrap)
-fn dot(cpu: bc_core.CpuState, m: u64, n: u64, matrix: bool) -> DotResult {
-    let products = [0i64; 4]
-    let powers = [0i64; 4]
-    let largest = 0i64
+// Exceptional lanes need the signs of *all* infinities, even when a
+// different lane is NaN. Keep that bookkeeping out of finite dot products.
+priv fn exceptional_dot(cpu: bc_core.CpuState, m: u64, n: u64, matrix: bool) -> DotResult {
     let nan = false
     let invalid = false
     let infinities = 0u32
@@ -213,20 +209,35 @@ fn dot(cpu: bc_core.CpuState, m: u64, n: u64, matrix: bool) -> DotResult {
             if a == 0u32 || b == 0u32 || (infinities != 0u32 && sign != inf_sign) { invalid = true }
             infinities = infinities + 1u32
             inf_sign = sign
-        } else if a != 0u32 && b != 0u32 {
-            let power = std.num.max(1i64, (a >> 23u32).to_i64()) + std.num.max(1i64, (b >> 23u32).to_i64())
-            let value = product(significand(b), significand(a)) >> 20i64
-            if power > 75i64 && value != 0i64 {
-                powers[k] = power
-                products[k] = if sign == 0u32 { value } else { -value }
-                largest = std.num.max(power, largest)
-            }
         }
     }
     if nan || invalid { return DotResult { bits: QNAN, cause: if invalid { INVALID } else { 0u32 } } }
-    if infinities > 0u32 {
-        let sign = if infinities > 1u32 { first_sign } else { inf_sign }
-        return DotResult { bits: INF | sign, cause: 0u32 }
+    let sign = if infinities > 1u32 { first_sign } else { inf_sign }
+    DotResult { bits: INF | sign, cause: 0u32 }
+}
+
+// FIPR recodes FVn, FTRV recodes the matrix row. Products are aligned
+// before addition. Cancellation cannot recover bits discarded here.
+@overflow(wrap)
+fn dot(cpu: bc_core.CpuState, m: u64, n: u64, matrix: bool) -> DotResult {
+    let products = [0i64; 4]
+    let powers = [0i64; 4]
+    let largest = 0i64
+    let minimum = if cpu.fpscr_dn() { 0x80_0000u32 } else { 1u32 }
+    for k in 0u64..4u64 {
+        let lhs = cpu.fr[m + k]
+        let rhs = if matrix { cpu.xf[n + k * 4u64] } else { cpu.fr[n + k] }
+        let a = lhs & 0x7FFF_FFFFu32
+        let b = rhs & 0x7FFF_FFFFu32
+        if a >= INF || b >= INF { return exceptional_dot(cpu, m, n, matrix) }
+        if a < minimum || b < minimum { continue }
+        let power = std.num.max(1i64, (a >> 23u32).to_i64()) + std.num.max(1i64, (b >> 23u32).to_i64())
+        if power <= 75i64 { continue }
+        let value = product(significand(b), significand(a)) >> 20i64
+        if value == 0i64 { continue }
+        powers[k] = power
+        products[k] = if ((lhs ^ rhs) & SIGN) == 0u32 { value } else { -value }
+        largest = std.num.max(power, largest)
     }
     let sum = 0i64
     for k in 0u64..4u64 {

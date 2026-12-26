@@ -664,3 +664,43 @@ test "lifted slices retire before STARTRENDER and BIOS entry" {
         assert calls == 1u64 && m.bios_calls == 1u64
     }
 }
+
+test "linear YUV export matches both sampled texels for every chroma pair" {
+    let p = PvrState.new()
+    let tex = sampler(p, Material { tcw: 0x1C00_0000u32 })
+    for u in 0u32..256u32 {
+        for v in 0u32..256u32 {
+            for y in [0u32, 64u32, 127u32, 224u32] {
+                let pair = u | (y << 8u32) | (v << 16u32) | ((255u32 - y) << 24u32)
+                std.bytes.store_u32_le_slice(mut p.vram, 0u64, pair)
+                let first = rgba(tex.tap(p, 0u32, 0u32))
+                let second = rgba(tex.tap(p, 1u32, 0u32))
+                assert video_pair(pair) == (first.to_u64() | (second.to_u64() << 32u64))
+            }
+        }
+    }
+}
+
+test "linear YUV export wraps across VRAM and skips stride padding" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    let mat = Material { pcw: 8u32, tcw: 0x1E0F_FFFFu32 } // 8x8 at the last eight bytes
+    let expected: Vec<u8> = []
+    m.rt.access({ mut s =>
+        s.pvr.set(0xE4u32, 1u32) // 32 texels per row
+        s.pvr.rendered = true
+        let v = Vertex {}
+        s.pvr.scene.push(Triangle { a: v, b: v, c: v, mat })
+        let rng = std.rand.seeded(557u64)
+        for at in 0u32..128u32 {
+            let offset = (0x7F_FFF8u32 + at * 4u32) & bc_core.VRAM_MASK
+            s.pvr.vram.put_u32_le(offset.to_u64(), rng.next().to_u32())
+        }
+        let tex = sampler(s.pvr, mat)
+        for i in 0u32..64u32 {
+            expected.push_u32_le(rgba(tex.tap(s.pvr, i % 8u32, i / 8u32 * 32u32)))
+        }
+    })
+    let frame = m.extract_gpu_scene()
+    assert std.bytes.eq(frame.textures[0].rgba, expected)
+}

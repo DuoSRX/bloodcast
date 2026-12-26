@@ -464,3 +464,30 @@ test "AICA split guest clocks preserve pitch, D2R termination and sample history
     for i in 0u64..1600u64 { assert x.samples[i] == y.samples[i] }
     assert x.samples[4] > 0.1f32 && x.samples[1599] == 0.0f32
 }
+
+test "ARM7 immediate LDR handles rotated mirrors, negative offsets, PC and failed conditions" {
+    let a = Aica.new()
+    a.arm.r[1] = 0x200104u32
+    a.ram.put_u32_le(256u64, 0x1122_3347u32)
+    execute_arm(mut a, 0xE5112003u32) // LDR r2,[r1,#-3]
+    assert a.arm.r[2] == 0x4711_2233u32 && a.arm.r[1] == 0x200104u32
+    execute_arm(mut a, 0x059F30F4u32) // LDREQ r3,[pc,#244], Z clear
+    assert a.arm.r[3] == 0u32
+    execute_arm(mut a, 0xE59FF0F0u32) // LDR pc,[pc,#240]
+    assert a.arm.r[15] == 0x1122_3344u32
+}
+
+test "ARM7 MOV immediate rotations and register returns preserve status" {
+    let a = Aica.new()
+    a.arm.cpsr = 0xA000_00D3u32
+    for rotate in 0u32..16u32 {
+        execute_arm(mut a, 0xE3A0_E081u32 | (rotate << 8u32))
+        assert a.arm.r[14] == 0x81u32.rotate_right(rotate * 2u32)
+        assert a.arm.cpsr == 0xA000_00D3u32
+    }
+    execute_arm(mut a, 0xE1A0_F00Eu32) // MOV pc,lr
+    assert a.arm.r[15] == 0x204u32 && a.arm.cpsr == 0xA000_00D3u32
+    a.arm.spsr = 0x6000_00D3u32
+    execute_arm(mut a, 0xE1B0_F00Eu32) // MOVS pc,lr
+    assert a.arm.r[15] == 0x204u32 && a.arm.cpsr == 0x6000_00D3u32
+}

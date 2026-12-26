@@ -4,7 +4,7 @@ namespace bc_sh4
 // the actual pointer on every load, including in a taken branch's delay slot.
 priv fn poll_safe(cpu: bc_core.CpuState, inst: Inst) -> bool {
     match inst {
-        .Load { addr, width, .. } => bc_core.classify_addr(address(cpu, addr, width.bytes())) is .MainRam { .. }
+        .Load { addr, width, .. } => bc_core.is_main_ram(address(cpu, addr, width.bytes()))
         .Alu { .. } | .Unary { .. } | .AddImm { .. } | .MovImm { .. } | .CmpEqImm { .. } |
         .LogicImm { memory: false, .. } | .Nop => true
         _ => false
@@ -22,7 +22,7 @@ pub fn poll_period(cpu: bc_core.CpuState, mut ram: bc_core.GuestRam,
     let probe = cpu.clone()
     provide { bc_core.StubHw } {
         for _ in 0u64..32u64 {
-            if !(bc_core.classify_addr(probe.pc) is .MainRam { .. }) { return 0u64 }
+            if !bc_core.is_main_ram(probe.pc) { return 0u64 }
             let raw = ram.read_ram_u16(probe.pc) ?? { return 0u64 }
             let inst = decode(raw, probe.fpscr)
             let cached = false
@@ -41,14 +41,14 @@ pub fn poll_period(cpu: bc_core.CpuState, mut ram: bc_core.GuestRam,
                     .Bt { .. } | .Bf { .. } => {}
                     .Jsr { .. } | .Rts | .Bra { .. } | .BtS { .. } | .BfS { .. } => {
                         probe.pc = probe.pc + 2u32
-                        if !(bc_core.classify_addr(probe.pc) is .MainRam { .. }) { return 0u64 }
+                        if !bc_core.is_main_ram(probe.pc) { return 0u64 }
                         let slot = ram.read_ram_u16(probe.pc) ?? { return 0u64 }
                         if !poll_safe(probe, decode(slot, probe.fpscr)) { return 0u64 }
                         probe.pc = probe.pc - 2u32
                     }
                     _ => if !poll_safe(probe, inst) { return 0u64 }
                 }
-                let _ = step(mut probe, mut ram) ?? { return 0u64 }
+                let _ = step_decoded(mut probe, mut ram, inst, raw) ?? { return 0u64 }
             }
             if probe.pc == cpu.pc {
                 let period = probe.cycles - cpu.cycles

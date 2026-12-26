@@ -921,3 +921,24 @@ test "audit: slots cannot redirect their own transfer, and see the new PR" {
         assert cpu.r[12] == 0xFFFF_FFE0u32
     }
 }
+
+test "compact guards reject a changed suffix and refetch after a store into the next group" {
+    let ram = arena()
+    bc_core.load_image_into_ram(audit_image(), mut ram)?
+    let pc = BASE + 0x100u32
+    let cpu = bc_core.CpuState.new(pc)
+    cpu.r[1] = 0x1234u32
+    // STS.L PR,@-R4 will rewrite two words after the following SWAP.B.
+    cpu.r[4] = pc + 16u32
+    cpu.pr = 0x0009_0009u32
+    let before = cpu.clone()
+    let last = ram.read_ram_u16(pc + 6u32)?
+    ram.write_ram_u16(pc + 6u32, NOP)?
+    let patched = bc_lift.compact_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64)
+    assert patched == bc_core.StepExit.FallbackInterp { pc } && cpu == before
+    ram.write_ram_u16(pc + 6u32, last)?
+    let changed = bc_lift.compact_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64)
+    assert changed == bc_core.StepExit.FallbackInterp { pc: pc + 10u32 }
+    assert ram.read_ram_u32(pc + 12u32)? == cpu.pr
+    assert cpu.pc == pc + 10u32 && cpu.cycles == 5u64
+}

@@ -145,6 +145,7 @@ priv fn Arm7.shifted(c: Arm7, op: u32) -> (u32, u32) {
         return (y, if n == 0u32 { carry } else { (y & N_FLAG) >> 2u32 })
     }
     let rm = (op & 15u32).to_u64()
+    if (op & 0xFF0u32) == 0u32 { return (c.operand(rm), carry) }
     let kind = (op >> 5u32) & 3u32
     if (op & 16u32) != 0u32 {
         let n = c.operand(((op >> 8u32) & 15u32).to_u64()) & 255u32
@@ -353,7 +354,14 @@ fn Aica.arm_step(mut a: Aica) {
     let rm = (op & 15u32).to_u64()
     match (op >> 25u32) & 7u32 {
         0u32 | 1u32 => {
-            if (op & 0x0FFF_FFF0u32) == 0x012F_FF10u32 {
+            // MOV without S, including the common MOV pc,lr return.
+            // MOVS pc must still restore the SPSR in the general path.
+            if (op & 0x0FF0_0FF0u32) == 0x01A0_0000u32 {
+                let value = a.arm.operand(rm)
+                a.arm.destination(rd, value)
+            } else if (op & 0x0FF0_0000u32) == 0x03A0_0000u32 {
+                a.arm.destination(rd, (op & 255u32).rotate_right((op >> 7u32) & 30u32))
+            } else if (op & 0x0FFF_FFF0u32) == 0x012F_FF10u32 {
                 a.arm.r[15] = a.arm.operand(rm) & WORD_MASK
             } else if (op & 0x0FBF_0FFFu32) == 0x010F_0000u32 {
                 let psr = if (op & 0x400000u32) != 0u32 { a.arm.spsr } else { a.arm.cpsr }
@@ -372,6 +380,15 @@ fn Aica.arm_step(mut a: Aica) {
                 } else if (op & 96u32) != 0u32 { a.transfer(op, rn, rd, true) }
                 else { a.arm.invalid() }
             } else { a.arm.data(op, rn, rd) }
+        }
+        // Pre-indexed LDR with immediate offset and no writeback.
+        // Retain arm_load's rotation, register reads and RAM mirrors.
+        2u32 if (op & 0x0170_0000u32) == 0x0110_0000u32 => {
+            let base = a.arm.operand(rn)
+            let off = op & 4095u32
+            let addr = if (op & 0x800000u32) != 0u32 { base + off } else { base - off }
+            let value = a.arm_load(addr, 4u32)
+            a.arm.destination(rd, value)
         }
         2u32 | 3u32 => a.transfer(op, rn, rd, false)
         4u32 => a.block_transfer(op, rn)

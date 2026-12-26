@@ -81,6 +81,38 @@ fn guard(mut out: FunctionSource, slot: bc_core.InsnSlot) {
     line(mut out, "if std.bytes.load_u16_le(ram.data, ${at}u64) != ${opcode(slot.raw)} { $REFUSE }")
 }
 
+// A store may rewrite the very next instruction. Guard up to four
+// contiguous halfwords at once, stopping at the first possible writer.
+// On any mismatch the interpreter resumes at the start of this group.
+priv fn guard_run(mut out: FunctionSource, block: bc_core.BasicBlock, first: u64, end: u64) -> u64 {
+    let slot = block.insns[first]
+    let at = (slot.pc & bc_core.RAM_MASK).to_u64()
+    let count = 1u64
+    while count < 4u64 && first + count < end {
+        let prev = block.insns[first + count - 1u64]
+        match decode_static(prev.raw) {
+            .MovImm { .. } | .AddImm { .. } | .CmpEqImm { .. } | .Load { .. } | .Mova { .. } |
+            .Alu { .. } | .Unary { .. } | .LogicImm { memory: false, .. } | .Nop | .Clrt | .Sett |
+            .Sts { memory: false, .. } | .Lds { memory: false, .. } | .Fmov { .. } | .Fload { .. } |
+            .FloatBinary { .. } | .FloatUnary { .. } | .Fmac { .. } | .Ftrv { .. } | .Fipr { .. } | .Fschg => {}
+            _ => break
+        }
+        let next = block.insns[first + count]
+        if (next.pc & bc_core.RAM_MASK).to_u64() != at + count * 2u64 { break }
+        count = count + 1u64
+    }
+    if count == 1u64 { guard(mut out, slot); return first + 1u64 }
+    if count == 3u64 { count = 2u64 }
+    let bits = slot.raw.to_u64()
+    for i in 1u64..count {
+        bits = bits | (block.insns[first + i].raw.to_u64() << (i * 16u64))
+    }
+    let size = count * 16u64
+    let expected = std.text.fmt_hex_u64(bits, count * 4u64)
+    line(mut out, "if ram.data.len() < ${at + count * 2u64}u64 || std.bytes.load_u${size}_le(ram.data, ${at}u64) != 0x${expected}u$size { $REFUSE }")
+    first + count
+}
+
 priv fn follow(mut out: FunctionSource, target: u32, taken: bool, back: bool = false, indent: str = "") {
     let pc = literal(target)
     line(mut out, "${indent}cpu.pc = $pc")
@@ -96,6 +128,7 @@ fn emit_slice(mut out: FunctionSource, block: bc_core.BasicBlock, at: Leader) {
     // Near a deadline the fast interpreter handles partial blocks and the
     // one-cycle overrun allowed for a taken transfer and its slot.
     line(mut out, "if budget.saturating_sub(cpu.cycles.wrapping_sub(start)) < ${at.end - at.first}u64 { $REFUSE }")
+    let guarded = at.first
     for i in at.first..at.end {
         let slot = block.insns[i]
         let inst = decode_static(slot.raw)
@@ -105,7 +138,7 @@ fn emit_slice(mut out: FunctionSource, block: bc_core.BasicBlock, at: Leader) {
             line(mut out, REFUSE)
             return
         }
-        guard(mut out, slot)
+        if i == guarded { guarded = guard_run(mut out, block, i, at.end) }
         if !inst.is_branch_or_jump() {
             emit_linear(mut out, slot)
             continue

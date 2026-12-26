@@ -44,6 +44,13 @@ priv fn store_long(mut ram: bc_core.GuestRam, addr: u32, value: u32) -> bool {
     true
 }
 
+// All fast float operations share the same refusal boundary. Leave
+// disabled FPUs, double precision and enabled traps to the full step.
+@inline
+priv fn fast_float_mode(cpu: bc_core.CpuState) -> bool {
+    !cpu.fd_flag() && (cpu.fpscr & (bc_core.FPSCR_PR | 0xF80u32)) == 0u32
+}
+
 // The caller has excluded enabled exceptions. Restrict arithmetic to finite
 // normal or zero operands. Keep the interpreter's residual, DN, RM and sticky
 // flag logic, including the single rounding of FMAC.
@@ -73,6 +80,101 @@ priv fn fast_arithmetic(mut cpu: bc_core.CpuState, n: u64, m: u64, op: u16) -> b
     set_fp_flags(mut cpu, flags)
     cpu.fr[n] = std.f32.to_bits(value.to_f32())
     true
+}
+
+// Pack pairs in memory order. The first (high) SH-4 word occupies the
+// low half of a little-endian host load. Odd encodings select the XD bank.
+@inline
+priv fn read_pair(cpu: bc_core.CpuState, reg: u64) -> u64 {
+    let i = reg & 14u64
+    if reg == i { cpu.fr[i].to_u64() | (cpu.fr[i + 1u64].to_u64() << 32u64) }
+    else { cpu.xf[i].to_u64() | (cpu.xf[i + 1u64].to_u64() << 32u64) }
+}
+
+@inline
+priv fn write_pair(mut cpu: bc_core.CpuState, reg: u64, pair: u64) {
+    let i = reg & 14u64
+    if reg == i {
+        cpu.fr[i] = pair.to_u32()
+        cpu.fr[i + 1u64] = (pair >> 32u64).to_u32()
+    } else {
+        cpu.xf[i] = pair.to_u32()
+        cpu.xf[i + 1u64] = (pair >> 32u64).to_u32()
+    }
+}
+
+@overflow(wrap)
+priv fn float_move(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, n: u64, m: u64, op: u16) -> bool {
+    let wide = (cpu.fpscr & bc_core.FPSCR_SZ) != 0u32
+    let size = if wide { 8u32 } else { 4u32 }
+    match op {
+        6u16 | 8u16 | 9u16 => {
+            let addr = if op == 6u16 { cpu.r[m] + cpu.r[0] } else { cpu.r[m] }
+            if !direct(addr, size) { return false }
+            let at = (addr & bc_core.RAM_MASK).to_u64()
+            if wide { write_pair(mut cpu, n, std.bytes.load_u64_le(ram.data, at)) }
+            else { cpu.fr[n] = std.bytes.load_u32_le(ram.data, at) }
+            if op == 9u16 { cpu.r[m] = addr + size }
+        }
+        7u16 | 10u16 | 11u16 => {
+            let base = cpu.r[n]
+            let addr = if op == 7u16 { base + cpu.r[0] } else if op == 11u16 { base - size } else { base }
+            if wide {
+                // An aligned pair cannot straddle a RAM mirror or queue.
+                let pair = read_pair(cpu, m)
+                if direct(addr, 8u32) {
+                    std.bytes.store_u64_le_slice(mut ram.data, (addr & bc_core.RAM_MASK).to_u64(), pair)
+                } else if (addr & 0xFC00_0007u32) == 0xE000_0000u32 {
+                    let at = (addr & 31u32).to_u64()
+                    if (addr & 32u32) == 0u32 { std.bytes.store_u64_le_slice(mut ram.sq0, at, pair) }
+                    else { std.bytes.store_u64_le_slice(mut ram.sq1, at, pair) }
+                } else { return false }
+            } else if !store_long(mut ram, addr, cpu.fr[m]) { return false }
+            if op == 11u16 { cpu.r[n] = addr }
+        }
+        12u16 => {
+            if wide {
+                let bits = read_pair(cpu, m)
+                write_pair(mut cpu, n, bits)
+            } else { cpu.fr[n] = cpu.fr[m] }
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn float_misc(mut cpu: bc_core.CpuState, raw: u16, n: u64, m: u64) -> bool {
+    match m {
+        0u64 => cpu.fr[n] = cpu.fpul
+        1u64 => cpu.fpul = cpu.fr[n]
+        2u64 => float_unary(mut cpu, .Float, n.to_u8(), false) ?? { return false }
+        3u64 => float_unary(mut cpu, .Ftrc, n.to_u8(), false) ?? { return false }
+        4u64 => cpu.fr[n] = cpu.fr[n] ^ SIGN
+        5u64 => cpu.fr[n] = cpu.fr[n] & 0x7FFF_FFFFu32
+        6u64 if ordinary(cpu.fr[n]) => float_unary(mut cpu, .Fsqrt, n.to_u8(), false) ?? { return false }
+        7u64 if ordinary(cpu.fr[n]) => fsrra(mut cpu, n.to_u8()) ?? { return false }
+        8u64 => cpu.fr[n] = 0u32
+        9u64 => cpu.fr[n] = 0x3F80_0000u32
+        14u64 => fipr(mut cpu, (n.to_u8() & 3u8) * 4u8, n.to_u8() & 12u8) ?? { return false }
+        15u64 if (raw & 0x03FFu16) == 0x01FDu16 => transform(mut cpu, n.to_u8() & 12u8) ?? { return false }
+        15u64 if (raw & 0x01FFu16) == 0x00FDu16 => fsca(mut cpu, n.to_u8()) ?? { return false }
+        15u64 if raw == 0xF3FDu16 => cpu.fschg()
+        15u64 if raw == 0xFBFDu16 => cpu.frchg()
+        _ => return false
+    }
+    true
+}
+
+// The compact emitter has already guarded the instruction word. Skip
+// fetching and decoding it again, retaining the live FPSCR and SR checks.
+pub fn try_float_move(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, raw: u16) -> bool {
+    if !fast_float_mode(cpu) { return false }
+    float_move(mut cpu, mut ram, ((raw >> 8u16) & 15u16).to_u64(), ((raw >> 4u16) & 15u16).to_u64(), raw & 15u16)
+}
+
+pub fn try_float_misc(mut cpu: bc_core.CpuState, raw: u16) -> bool {
+    if !fast_float_mode(cpu) { return false }
+    float_misc(mut cpu, raw, ((raw >> 8u16) & 15u16).to_u64(), ((raw >> 4u16) & 15u16).to_u64())
 }
 
 // Run only instructions legal in a delay slot, stopping before the first
@@ -265,9 +367,7 @@ priv fn straight(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, pc: u32, 
                 _ => return i
             }
             15u16 => {
-                if cpu.fd_flag() || (cpu.fpscr & (bc_core.FPSCR_PR | 0xF80u32)) != 0u32 { return i }
-                let wide = (cpu.fpscr & bc_core.FPSCR_SZ) != 0u32
-                let size = if wide { 8u32 } else { 4u32 }
+                if !fast_float_mode(cpu) { return i }
                 match lo {
                     0u16 | 1u16 | 2u16 | 14u16 => if !fast_arithmetic(mut cpu, n, m, lo) { return i }
                     3u16 | 4u16 | 5u16 => {
@@ -275,52 +375,10 @@ priv fn straight(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, pc: u32, 
                         let op: FloatOp = if lo == 3u16 { .Fdiv } else if lo == 4u16 { .FcmpEq } else { .FcmpGt }
                         float_binary(mut cpu, op, m.to_u8(), n.to_u8(), false) ?? { return i }
                     }
-                    6u16 | 8u16 | 9u16 => {
-                        let addr = if lo == 6u16 { b + cpu.r[0] } else { b }
-                        if !direct(addr, size) { return i }
-                        let first = load_direct(ram, addr, 4u32)
-                        if wide {
-                            let bits = (first.to_u64() << 32u64) | load_direct(ram, addr + 4u32, 4u32).to_u64()
-                            put_bits(mut cpu, float_reg(n.to_u8(), true), bits)
-                        } else { cpu.fr[n] = first }
-                        if lo == 9u16 { cpu.r[m] = b + size }
+                    6u16 | 7u16 | 8u16 | 9u16 | 10u16 | 11u16 | 12u16 => {
+                        if !float_move(mut cpu, mut ram, n, m, lo) { return i }
                     }
-                    7u16 | 10u16 | 11u16 => {
-                        let addr = if lo == 7u16 { a + cpu.r[0] } else if lo == 11u16 { a - size } else { a }
-                        if wide {
-                            // An aligned pair cannot straddle a 32-byte queue.
-                            // Validate both halves before touching either one.
-                            let bits = fp_bits(cpu, float_reg(m.to_u8(), true))
-                            let hi = (bits >> 32u64).to_u32()
-                            if direct(addr, size) {
-                                store_direct(mut ram, addr, 4u32, hi)
-                                store_direct(mut ram, addr + 4u32, 4u32, bits.to_u32())
-                            } else if (addr & 0xFC00_0007u32) == 0xE000_0000u32 {
-                                ram.sq_write_u32(addr, hi) ?? { return i }
-                                ram.sq_write_u32(addr + 4u32, bits.to_u32()) ?? { return i }
-                            } else { return i }
-                        } else if !store_long(mut ram, addr, cpu.fr[m]) { return i }
-                        if lo == 11u16 { cpu.r[n] = addr }
-                    }
-                    12u16 => {
-                        let bits = fp_bits(cpu, float_reg(m.to_u8(), wide))
-                        put_bits(mut cpu, float_reg(n.to_u8(), wide), bits)
-                    }
-                    13u16 if m == 0u64 => cpu.fr[n] = cpu.fpul
-                    13u16 if m == 1u64 => cpu.fpul = cpu.fr[n]
-                    13u16 if m == 2u64 => float_unary(mut cpu, .Float, n.to_u8(), false) ?? { return i }
-                    13u16 if m == 3u64 => float_unary(mut cpu, .Ftrc, n.to_u8(), false) ?? { return i }
-                    13u16 if m == 4u64 => cpu.fr[n] = cpu.fr[n] ^ SIGN
-                    13u16 if m == 5u64 => cpu.fr[n] = cpu.fr[n] & 0x7FFF_FFFFu32
-                    13u16 if m == 6u64 && ordinary(cpu.fr[n]) => float_unary(mut cpu, .Fsqrt, n.to_u8(), false) ?? { return i }
-                    13u16 if m == 7u64 && ordinary(cpu.fr[n]) => fsrra(mut cpu, n.to_u8()) ?? { return i }
-                    13u16 if m == 8u64 => cpu.fr[n] = 0u32
-                    13u16 if m == 9u64 => cpu.fr[n] = 0x3F80_0000u32
-                    13u16 if m == 14u64 => fipr(mut cpu, (n.to_u8() & 3u8) * 4u8, n.to_u8() & 12u8) ?? { return i }
-                    13u16 if (raw & 0x03FFu16) == 0x01FDu16 => transform(mut cpu, n.to_u8() & 12u8) ?? { return i }
-                    13u16 if (raw & 0x01FFu16) == 0x00FDu16 => fsca(mut cpu, n.to_u8()) ?? { return i }
-                    13u16 if raw == 0xF3FDu16 => cpu.fschg()
-                    13u16 if raw == 0xFBFDu16 => cpu.frchg()
+                    13u16 => if !float_misc(mut cpu, raw, n, m) { return i }
                     _ => return i
                 }
             }
@@ -491,7 +549,7 @@ pub fn try_store(mut ram: bc_core.GuestRam, addr: u32, size: u32, value: u32) ->
 // Lifted FADD, FSUB, FMUL and FMAC share the exact rounding path above.
 @inline
 pub fn try_float_alu(mut cpu: bc_core.CpuState, raw: u16) -> bool {
-    if cpu.fd_flag() || (cpu.fpscr & (bc_core.FPSCR_PR | 0xF80u32)) != 0u32 { return false }
+    if !fast_float_mode(cpu) { return false }
     fast_arithmetic(mut cpu, ((raw >> 8u16) & 15u16).to_u64(), ((raw >> 4u16) & 15u16).to_u64(), raw & 15u16)
 }
 

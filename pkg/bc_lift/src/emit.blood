@@ -159,6 +159,16 @@ fn emit_linear(mut out: FunctionSource, slot: bc_core.InsnSlot) {
         .Clrt => "cpu.set_t(false)"
         .Sets => "cpu.set_s(true)"
         .Clrs => "cpu.set_s(false)"
+        .Sts { reg: .Macl, n, memory: false } if out.sliced => "cpu.r[$n] = cpu.macl"
+        .Sts { reg: .Mach, n, memory: false } if out.sliced => "cpu.r[$n] = cpu.mach"
+        .Sts { reg: .Fpul, n, memory: false } if out.sliced => {
+            line(mut out, "if cpu.fd_flag() { $REFUSE }")
+            "cpu.r[$n] = cpu.fpul"
+        }
+        .Lds { reg: .Fpul, m, memory: false } if out.sliced => {
+            line(mut out, "if cpu.fd_flag() { $REFUSE }")
+            "cpu.fpul = cpu.r[$m]"
+        }
         .Sts { reg: .Pr, n, memory: false } => "cpu.r[$n] = cpu.pr"
         .Lds { reg: .Pr, m, memory: false } => "cpu.pr = cpu.r[$m]"
         .Clrmac => {
@@ -172,6 +182,10 @@ fn emit_linear(mut out: FunctionSource, slot: bc_core.InsnSlot) {
         let op = slot.raw & 15u16
         if slot.raw >= 0xF000u16 && op is 0u16 | 1u16 | 2u16 | 14u16 {
             line(mut out, "if !bc_sh4.try_float_alu(mut cpu, ${opcode(slot.raw)}) { $REFUSE }")
+        } else if inst is .Fload { .. } | .Fstore { .. } | .Fmov { .. } {
+            line(mut out, "if !bc_sh4.try_float_move(mut cpu, mut ram, ${opcode(slot.raw)}) { $REFUSE }")
+        } else if slot.raw >= 0xF000u16 && op == 13u16 {
+            line(mut out, "if !bc_sh4.try_float_misc(mut cpu, ${opcode(slot.raw)}) { $REFUSE }")
         } else if !(inst is .Nop) {
             line(mut out, "if !bc_sh4.try_linear(mut cpu, mut ram, ${literal(slot.pc)}) { $REFUSE }")
         }

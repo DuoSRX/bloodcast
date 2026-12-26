@@ -170,7 +170,6 @@ fn run_slot(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, target: u32) -
 /// instructions, including the slot, without pipeline or cache timing. After a
 /// trap, PC names the instruction to restart, which is the branch for a slot
 /// fault, and only the FPSCR exception fields have changed.
-@overflow(wrap)
 pub fn step(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_core.StepExit
     needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
     fails { bc_core.GuestTrap }
@@ -184,6 +183,16 @@ pub fn step(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_core.Ste
     }
     let raw = bc_core.mem_read_u16(ram, pc)?
     let inst = decode(raw, cpu.fpscr)
+    step_decoded(mut cpu, mut ram, inst, raw)?
+}
+
+// Poll probes have already fetched and decoded this exact instruction.
+// Their CPU is disposable on fault. The public step owns restart rollback.
+@overflow(wrap)
+fn step_decoded(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, inst: Inst, raw: u16) -> bc_core.StepExit
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
+    fails { bc_core.GuestTrap }
+{
     let outcome = execute(mut cpu, mut ram, inst, raw)?
     cpu.cycles = cpu.cycles + 1u64
     match outcome {

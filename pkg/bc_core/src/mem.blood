@@ -51,10 +51,23 @@ pub fn GuestRam.new() -> GuestRam {
     }
 }
 
+// P0 through P3 share four 16 MiB RAM mirrors. The same physical
+// bits in P4 (EC00_0000..EFFF_FFFF) name control space instead.
+@inline
+pub fn is_main_ram(addr: u32) -> bool {
+    addr < 0xE000_0000u32 && (addr & 0x1C00_0000u32) == 0x0C00_0000u32
+}
+
 /// Classifies a 32-bit Dreamcast SH-4 virtual address into its hardware space.
 /// Masks P0/P1/P2/P3 top 3 bits for standard physical addresses while preserving
 /// P4 control space (`0xE000_0000..0xFFFF_FFFF`).
+@inline
 pub fn classify_addr(addr: u32) -> AddrSpace {
+    if is_main_ram(addr) { return .MainRam { offset: addr & RAM_MASK } }
+    classify_device(addr)
+}
+
+priv fn classify_device(addr: u32) -> AddrSpace {
     // P4 Store Queues: 0xE000_0000 .. 0xE3FF_FFFF
     if addr >= 0xE000_0000u32 && addr <= 0xE3FF_FFFFu32 {
         return AddrSpace.StoreQueue { offset: addr & 0x03FF_FFFFu32 }
@@ -71,10 +84,6 @@ pub fn classify_addr(addr: u32) -> AddrSpace {
     // Mask P0/P1/P2/P3 upper 3 bits -> 29-bit physical address
     let phys = addr & 0x1FFF_FFFFu32
 
-    // Main RAM: 0x0C00_0000 .. 0x0FFF_FFFF (16 MB mirrored across 64 MB)
-    if phys >= 0x0C00_0000u32 && phys <= 0x0FFF_FFFFu32 {
-        return AddrSpace.MainRam { offset: phys & RAM_MASK }
-    }
     // PowerVR2 Tile Accelerator / YUV / Texture DMA FIFO: 0x1000_0000 .. 0x13FF_FFFF
     if phys >= 0x1000_0000u32 && phys <= 0x13FF_FFFFu32 {
         return AddrSpace.TaFifo { offset: phys & 0x03FF_FFFFu32 }
@@ -135,28 +144,18 @@ pub fn GuestRam.read_ram_u8(ram: GuestRam, offset: u32) -> u8 {
     ram.data[idx]
 }
 
-@overflow(wrap)
 pub fn GuestRam.read_ram_u16(ram: GuestRam, offset: u32) -> u16 fails { GuestTrap } {
     if (offset & 1u32) != 0u32 {
         fail GuestTrap.AlignmentFault { addr: offset, size: 2u8 }
     }
-    let idx = (offset & RAM_MASK).to_u64()
-    let b0 = ram.data[idx].to_u16()
-    let b1 = ram.data[idx + 1u64].to_u16()
-    b0 | (b1 << 8u16)
+    std.bytes.load_u16_le(ram.data, (offset & RAM_MASK).to_u64())
 }
 
-@overflow(wrap)
 pub fn GuestRam.read_ram_u32(ram: GuestRam, offset: u32) -> u32 fails { GuestTrap } {
     if (offset & 3u32) != 0u32 {
         fail GuestTrap.AlignmentFault { addr: offset, size: 4u8 }
     }
-    let idx = (offset & RAM_MASK).to_u64()
-    let b0 = ram.data[idx].to_u32()
-    let b1 = ram.data[idx + 1u64].to_u32()
-    let b2 = ram.data[idx + 2u64].to_u32()
-    let b3 = ram.data[idx + 3u64].to_u32()
-    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+    std.bytes.load_u32_le(ram.data, (offset & RAM_MASK).to_u64())
 }
 
 pub fn GuestRam.write_ram_u8(mut ram: GuestRam, offset: u32, val: u8) {
@@ -164,26 +163,18 @@ pub fn GuestRam.write_ram_u8(mut ram: GuestRam, offset: u32, val: u8) {
     ram.data[idx] = val
 }
 
-@overflow(wrap)
 pub fn GuestRam.write_ram_u16(mut ram: GuestRam, offset: u32, val: u16) fails { GuestTrap } {
     if (offset & 1u32) != 0u32 {
         fail GuestTrap.AlignmentFault { addr: offset, size: 2u8 }
     }
-    let idx = (offset & RAM_MASK).to_u64()
-    ram.data[idx] = (val & 0x00FFu16).to_u8()
-    ram.data[idx + 1u64] = (val >> 8u16).to_u8()
+    std.bytes.store_u16_le_slice(mut ram.data, (offset & RAM_MASK).to_u64(), val)
 }
 
-@overflow(wrap)
 pub fn GuestRam.write_ram_u32(mut ram: GuestRam, offset: u32, val: u32) fails { GuestTrap } {
     if (offset & 3u32) != 0u32 {
         fail GuestTrap.AlignmentFault { addr: offset, size: 4u8 }
     }
-    let idx = (offset & RAM_MASK).to_u64()
-    ram.data[idx] = (val & 0xFFu32).to_u8()
-    ram.data[idx + 1u64] = ((val >> 8u32) & 0xFFu32).to_u8()
-    ram.data[idx + 2u64] = ((val >> 16u32) & 0xFFu32).to_u8()
-    ram.data[idx + 3u64] = ((val >> 24u32) & 0xFFu32).to_u8()
+    std.bytes.store_u32_le_slice(mut ram.data, (offset & RAM_MASK).to_u64(), val)
 }
 
 /// Computes the 32-byte-aligned external destination address for a Store Queue PREF flush.
@@ -195,59 +186,27 @@ pub fn GuestRam.sq_target_addr(ram: GuestRam, sq_addr: u32) -> u32 {
 }
 
 /// Reads 8 little-endian u32 words from the selected Store Queue (SQ0 or SQ1).
-@overflow(wrap)
 pub fn GuestRam.sq_words(ram: GuestRam, sq_addr: u32) -> [u32; 8] {
-    let use_sq1 = (sq_addr & 0x20u32) != 0u32
-    let out: [u32; 8] = [0u32; 8]
-    for i in 0u64..8u64 {
-        let base = i * 4u64
-        let b0 = if use_sq1 { ram.sq1[base] } else { ram.sq0[base] }
-        let b1 = if use_sq1 { ram.sq1[base + 1u64] } else { ram.sq0[base + 1u64] }
-        let b2 = if use_sq1 { ram.sq1[base + 2u64] } else { ram.sq0[base + 2u64] }
-        let b3 = if use_sq1 { ram.sq1[base + 3u64] } else { ram.sq0[base + 3u64] }
-        out[i] = b0.to_u32() | (b1.to_u32() << 8u32) | (b2.to_u32() << 16u32) | (b3.to_u32() << 24u32)
-    }
+    let out = [0u32; 8]
+    let queue = if (sq_addr & 32u32) == 0u32 { ram.sq0[..] } else { ram.sq1[..] }
+    for i in 0u64..8u64 { out[i] = std.bytes.load_u32_le(queue, i * 4u64) }
     out
 }
 
-@overflow(wrap)
 pub fn GuestRam.sq_write_u32(mut ram: GuestRam, sq_offset: u32, val: u32) fails { GuestTrap } {
     if (sq_offset & 3u32) != 0u32 {
         fail GuestTrap.AlignmentFault { addr: 0xE000_0000u32 | sq_offset, size: 4u8 }
     }
     let idx = (sq_offset & 0x1Fu32).to_u64()
-    let b0 = (val & 0xFFu32).to_u8()
-    let b1 = ((val >> 8u32) & 0xFFu32).to_u8()
-    let b2 = ((val >> 16u32) & 0xFFu32).to_u8()
-    let b3 = ((val >> 24u32) & 0xFFu32).to_u8()
-    if (sq_offset & 0x20u32) == 0u32 {
-        ram.sq0[idx] = b0
-        ram.sq0[idx + 1u64] = b1
-        ram.sq0[idx + 2u64] = b2
-        ram.sq0[idx + 3u64] = b3
-    } else {
-        ram.sq1[idx] = b0
-        ram.sq1[idx + 1u64] = b1
-        ram.sq1[idx + 2u64] = b2
-        ram.sq1[idx + 3u64] = b3
-    }
+    if (sq_offset & 32u32) == 0u32 { std.bytes.store_u32_le_slice(mut ram.sq0, idx, val) }
+    else { std.bytes.store_u32_le_slice(mut ram.sq1, idx, val) }
 }
 
-@overflow(wrap)
 pub fn GuestRam.sq_read_u32(ram: GuestRam, sq_offset: u32) -> u32 fails { GuestTrap } {
     if (sq_offset & 3u32) != 0u32 {
         fail GuestTrap.AlignmentFault { addr: 0xE000_0000u32 | sq_offset, size: 4u8 }
     }
     let idx = (sq_offset & 0x1Fu32).to_u64()
-    if (sq_offset & 0x20u32) == 0u32 {
-        ram.sq0[idx].to_u32()
-            | (ram.sq0[idx + 1u64].to_u32() << 8u32)
-            | (ram.sq0[idx + 2u64].to_u32() << 16u32)
-            | (ram.sq0[idx + 3u64].to_u32() << 24u32)
-    } else {
-        ram.sq1[idx].to_u32()
-            | (ram.sq1[idx + 1u64].to_u32() << 8u32)
-            | (ram.sq1[idx + 2u64].to_u32() << 16u32)
-            | (ram.sq1[idx + 3u64].to_u32() << 24u32)
-    }
+    if (sq_offset & 32u32) == 0u32 { std.bytes.load_u32_le(ram.sq0, idx) }
+    else { std.bytes.load_u32_le(ram.sq1, idx) }
 }

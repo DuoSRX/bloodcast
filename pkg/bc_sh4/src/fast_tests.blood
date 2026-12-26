@@ -216,3 +216,53 @@ test "sequential runs observe code stores and retire at SR changes and BIOS entr
         assert cpu.r[3] == 8u32 && cpu.pc == base + 8u32
     }
 }
+
+test "compact FMOV preserves pair order at mirror and queue ends and refuses before mutation" {
+    let ram = bc_core.GuestRam.new()
+    let cpu = bc_core.CpuState.new(0x8C00_2000u32)
+    cpu.fpscr = bc_core.FPSCR_SZ
+    cpu.r[2] = 0xAFFF_FFF8u32
+    ram.write_ram_u32(cpu.r[2], 0xFF80_0021u32)?
+    ram.write_ram_u32(0xAFFF_FFFCu32, 0x8000_0001u32)?
+    assert try_float_move(mut cpu, mut ram, 0xFF29u16) // @R2+ -> XD14
+    assert cpu.r[2] == 0xB000_0000u32
+    assert cpu.xf[14] == 0xFF80_0021u32 && cpu.xf[15] == 0x8000_0001u32
+    assert try_float_move(mut cpu, mut ram, 0xF2FCu16) // XD14 -> DR2
+    for end in [0xE000_0020u32, 0xE400_0000u32] {
+        cpu.r[3] = end
+        assert try_float_move(mut cpu, mut ram, 0xF32Bu16) // DR2 -> @-R3
+        assert cpu.r[3] == end - 8u32
+        let queue = ram.sq_words(cpu.r[3])
+        assert queue[6] == 0xFF80_0021u32 && queue[7] == 0x8000_0001u32
+    }
+    for addr in [0x8C00_0004u32, 0xE000_001Cu32, 0xEC00_0010u32, 0xA05F_8000u32] {
+        cpu.r[3] = addr + 8u32
+        let before = cpu.clone()
+        assert !try_float_move(mut cpu, mut ram, 0xF32Bu16)
+        assert cpu == before
+    }
+    for mode in [bc_core.FPSCR_PR, 0x80u32, 0u32] {
+        cpu.fpscr = mode
+        if mode == 0u32 { cpu.sr = cpu.sr | bc_core.SR_FD }
+        let before = cpu.clone()
+        assert !try_float_move(mut cpu, mut ram, 0xF2FCu16)
+        assert !try_float_misc(mut cpu, 0xF1FDu16)
+        assert cpu == before
+    }
+}
+
+test "poll probes respect P4, changed delay slots and wraparound cycle counts" {
+    let ram = bc_core.GuestRam.new()
+    let cpu = bc_core.CpuState.new(0xCF00_2000u32)
+    cpu.cycles = std.u64.MAX
+    ram.write_ram_u16(cpu.pc, 0xAFFEu16)? // BRA to self
+    ram.write_ram_u16(cpu.pc + 2u32, 0x0009u16)?
+    assert poll_period(cpu, mut ram) == 2u64
+    ram.write_ram_u16(cpu.pc + 2u32, 0x2102u16)?
+    cpu.r[1] = 0x8C00_2000u32
+    assert poll_period(cpu, mut ram) == 0u64
+    assert ram.read_ram_u16(cpu.pc)? == 0xAFFEu16
+    ram.write_ram_u16(cpu.pc + 2u32, 0x0009u16)?
+    cpu.pc = 0xEF00_2000u32
+    assert poll_period(cpu, mut ram) == 0u64
+}

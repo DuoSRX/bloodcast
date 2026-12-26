@@ -181,3 +181,25 @@ test "load_image_rejects_bss_wrapping_past_16mb" {
         assert mem_read_u32(ram, 0x8C00_0000u32)? == 0xCAFE_BABEu32
     }
 }
+
+test "all 16 MiB RAM mirrors stop at P4 and preserve the faulting virtual address" {
+    provide { StubHw } {
+        let ram = GuestRam.new()
+        for area in 0u32..7u32 {
+            for mirror in 0u32..4u32 {
+                let addr = (area << 29u32) | (mirror << 24u32) | 0x0CFF_FFFCu32
+                assert is_main_ram(addr)
+                mem_write_u32(mut ram, addr, 0xAABB_CCDDu32)?
+                mem_write_u16(mut ram, addr + 2u32, 0x1234u16)?
+                mem_write_u8(mut ram, addr + 1u32, 0x55u8)?
+                assert mem_read_u32(ram, 0x0CFF_FFFCu32)? == 0x1234_55DDu32
+                let fault = try mem_read_u16(ram, addr + 3u32)
+                assert fault == .Err(GuestTrap.AlignmentFault { addr: addr + 3u32, size: 2u8 })
+            }
+        }
+        assert !is_main_ram(0xECFF_FFFCu32) && !is_main_ram(0xEFFF_FFFFu32)
+        mem_write_u32(mut ram, 0xEFFF_FFFCu32, 0u32)?
+        assert mem_read_u32(ram, 0xECFF_FFFCu32)? == 0u32
+        assert mem_read_u32(ram, 0x8CFF_FFFCu32)? == 0x1234_55DDu32
+    }
+}

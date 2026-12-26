@@ -63,6 +63,22 @@ fn dsp_unpack(word: u16) -> i32 {
     (leading | ((word.to_i32() & 2047i32) << 11i32)) >> std.num.min(11i32, exponent)
 }
 
+@inline
+@overflow(wrap)
+priv fn AicaDsp.input(d: AicaDsp, regs: [u32], source: u32) -> i32 {
+    let input = ((source >> 7u32) & 63u32).to_u64()
+    if input < 32u64 { d.mems[input] }
+    else if input < 48u64 { (d.mixs[input - 32u64] << 12i32) >> 8i32 }
+    else if input < 50u64 { regs[EXTS + input - 48u64].to_i16().to_i32() << 8i32 }
+    else { 0i32 }
+}
+
+@inline
+@overflow(wrap)
+priv fn dsp_mac(x: i32, y: i32, b: i32) -> i32 {
+    (((x.to_i64() * y.to_i64() >> 12i64).to_i32() + b) << 6i32) >> 6i32
+}
+
 // Each microstep routes the previous accumulator through the shifter
 // while the multiplier and adder produce the next 26-bit result.
 @overflow(wrap)
@@ -81,13 +97,17 @@ fn AicaDsp.run(mut d: AicaDsp, mut regs: [u32], mut ram: [u8]) {
         let t = regs[pc] & 65535u32
         let source = regs[pc + 1u64] & 65535u32
         let op = regs[pc + 2u64] & 65535u32
-        let input = ((source >> 7u32) & 63u32).to_u64()
-        let bus = if input < 32u64 { d.mems[input] }
-            else if input < 48u64 { (d.mixs[input - 32u64] << 12i32) >> 8i32 }
-            else if input < 50u64 { regs[EXTS + input - 48u64].to_i16().to_i32() << 8i32 }
-            else { 0i32 }
-        if (source & 64u32) != 0u32 { d.mems[((source >> 1u32) & 31u32).to_u64()] = pipeline[step & 3u64] }
         let temp = d.temp[(((t >> 9u32) + dec) & 127u32).to_u64()]
+        // Plain coefficient MACs have no observable shifter output, IWT,
+        // memory transaction or latch update. Only the accumulator changes.
+        if (t & 256u32) == 0u32 && (source & 0x6040u32) == 0x2000u32 && op <= 3u32 {
+            let x = if (source & 0x8000u32) == 0u32 { temp } else { d.input(regs, source) }
+            let b = if op >= 2u32 { 0i32 } else if op == 1u32 { acc } else { temp }
+            acc = dsp_mac(x, regs[COEF + step].to_i16().to_i32() >> 3i32, b)
+            continue
+        }
+        let bus = d.input(regs, source)
+        if (source & 64u32) != 0u32 { d.mems[((source >> 1u32) & 31u32).to_u64()] = pipeline[step & 3u64] }
         let x = if (source & 0x8000u32) != 0u32 { bus } else { temp }
         let y = match (source >> 13u32) & 3u32 {
             0u32 => frac
@@ -101,7 +121,7 @@ fn AicaDsp.run(mut d: AicaDsp, mut regs: [u32], mut ram: [u8]) {
         let mode = (op >> 4u32) & 3u32
         let out = if mode == 1u32 || mode == 2u32 { acc * 2i32 } else { acc }
         out = if mode < 2u32 { std.num.clamp(out, -8388608i32, 8388607i32) } else { (out << 8i32) >> 8i32 }
-        acc = (((x.to_i64() * y.to_i64() >> 12i64).to_i32() + b) << 6i32) >> 6i32
+        acc = dsp_mac(x, y, b)
         if (t & 256u32) != 0u32 { d.temp[(((t >> 1u32) + dec) & 127u32).to_u64()] = out }
         if (op & 64u32) != 0u32 { frac = if mode == 3u32 { out & 4095i32 } else { out >> 11i32 } }
         // Odd steps own the wave bus. MRD is visible to IWT two steps later.

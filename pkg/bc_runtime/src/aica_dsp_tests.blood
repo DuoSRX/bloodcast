@@ -44,3 +44,33 @@ test "AICA DSP ring wrap reads before write and commits MEMS two steps later" {
         assert dsp_unpack(dsp_pack(x)) == x
     }
 }
+
+test "plain coefficient MACs agree with the full DSP path across input buses and accumulator modes" {
+    let a = Aica.new()
+    let rng = std.rand.seeded(0xACCAu64)
+    for i in 0u64..128u64 { a.dsp.temp[i] = rng.next().to_i32() >> 8i32 }
+    for i in 0u64..32u64 { a.dsp.mems[i] = rng.next().to_i32() >> 8i32 }
+    for i in 0u64..16u64 { a.dsp.mixs[i] = rng.next().to_i32() >> 12i32 }
+    a.regs[EXTS] = 0x7FFFu32
+    a.regs[EXTS + 1u64] = 0x8000u32
+    a.dsp.steps = 3u64
+    for input in 0u32..64u32 {
+        for op in 0u32..4u32 {
+            for source in [0x2000u32, 0xA000u32] {
+                a.regs[0xC00] = rng.next().to_u32()
+                a.regs[0xC01] = rng.next().to_u32()
+                a.regs[0xD01] = 0x2000u32
+                a.regs[0xD04] = rng.next().to_u32() & 0xFE00u32
+                a.regs[0xD05] = source | (input << 7u32)
+                a.regs[0xD06] = op
+                a.regs[0xD08] = 0x0100u32 // latch the previous accumulator into TEMP
+                let fast = a.dsp.clone()
+                fast.run(mut a.regs, mut a.ram)
+                // Change only the unused shifter output on the middle step.
+                a.regs[0xD06] = op | 16u32
+                a.dsp.run(mut a.regs, mut a.ram)
+                assert a.dsp.temp == fast.temp && a.dsp.dec == fast.dec
+            }
+        }
+    }
+}
