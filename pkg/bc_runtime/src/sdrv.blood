@@ -28,9 +28,9 @@ struct SoundDriver {
 // Only take ownership of this workspace when the uploaded driver advertises
 // the corresponding ABI. Arbitrary ARM programs and raw sample data must not
 // have writes to these addresses interpreted as commands.
-fn Aica.arm_reset(mut a: Aica, asserted: bool) {
+fn Aica.start_fallback(mut a: Aica) {
     a.driver = SoundDriver {}
-    if asserted || std.bytes.load_u32_le(a.ram, 0x24u64) != 0x204D_4720u32 ||
+    if (a.regs[0xB00] & 1u32) == 0u32 || std.bytes.load_u32_le(a.ram, 0x24u64) != 0x204D_4720u32 ||
         std.bytes.load_u32_le(a.ram, 0xC4u64) != 0x13600u32 ||
         std.bytes.load_u32_le(a.ram, 0xC8u64) != MAILBOX.to_u32() ||
         std.bytes.load_u32_le(a.ram, 0xCCu64) != 0x14000u32 ||

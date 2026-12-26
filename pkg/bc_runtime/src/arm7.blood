@@ -1,0 +1,385 @@
+namespace bc_runtime
+
+// ARM-state core. Between instructions r15 holds the next fetch address.
+// Execution advances it by four before reading operands, so the visible PC
+// is one more word ahead (two more for stores and register-shifted Rm).
+priv const N_FLAG: u32 = 0x8000_0000u32
+priv const Z_FLAG: u32 = 0x4000_0000u32
+priv const C_FLAG: u32 = 0x2000_0000u32
+priv const V_FLAG: u32 = 0x1000_0000u32
+priv const WORD_MASK: u32 = 0xFFFF_FFFCu32
+
+struct Arm7 {
+    r: [u32; 16] = [0u32; 16]
+    cpsr: u32 = 0xD3u32
+    spsr: u32 = 0u32
+    // USR and SYS share bank zero. FIQ also swaps the five high registers.
+    banks: [[u32; 3]; 6] = [[0u32; 3]; 6]
+    other: [u32; 5] = [0u32; 5]
+    instructions: u64 = 0u64
+    undefined: u64 = 0u64
+}
+
+priv fn bank(psr: u32) -> u64 {
+    match psr & 31u32 {
+        0x11u32 => 1u64
+        0x12u32 => 2u64
+        0x13u32 => 3u64
+        0x17u32 => 4u64
+        0x1Bu32 => 5u64
+        _ => 0u64
+    }
+}
+
+fn Arm7.status(mut c: Arm7, psr: u32) {
+    let old = bank(c.cpsr)
+    let new = bank(psr)
+    if old != new {
+        if old == 1u64 || new == 1u64 {
+            for i in 0u64..5u64 {
+                let saved = c.other[i]
+                c.other[i] = c.r[8u64 + i]
+                c.r[8u64 + i] = saved
+            }
+        }
+        c.banks[old] = [c.r[13], c.r[14], c.spsr]
+        c.r[13] = c.banks[new][0]
+        c.r[14] = c.banks[new][1]
+        c.spsr = c.banks[new][2]
+    }
+    // ARM7DI has no Thumb state.
+    c.cpsr = psr & 0xFFFF_FFDFu32
+}
+
+priv fn Arm7.exception(mut c: Arm7, vector: u32, control: u32, link: u32) {
+    let saved = c.cpsr
+    c.status((saved & 0xFFFF_FF40u32) | control)
+    c.spsr = saved
+    c.r[14] = link
+    c.r[15] = vector
+}
+
+@derive(Copy)
+enum ArmInterrupt { Fiq, Irq }
+
+fn Arm7.interrupt(mut c: Arm7, line: ArmInterrupt) {
+    let link = c.r[15].wrapping_add(4u32)
+    if line is .Fiq && (c.cpsr & 64u32) == 0u32 { c.exception(28u32, 0xD1u32, link) }
+    else if line is .Irq && (c.cpsr & 128u32) == 0u32 { c.exception(24u32, 0x92u32, link) }
+}
+
+priv fn Arm7.invalid(mut c: Arm7) {
+    c.undefined = c.undefined.wrapping_add(1u64)
+    c.exception(4u32, 0x9Bu32, c.r[15])
+}
+
+fn arm_condition(cond: u32, psr: u32) -> bool {
+    let z = (psr & Z_FLAG) != 0u32
+    let carry = (psr & C_FLAG) != 0u32
+    let neg = (psr & N_FLAG) != 0u32
+    let overflow = (psr & V_FLAG) != 0u32
+    let positive = match cond >> 1u32 {
+        0u32 => z
+        1u32 => carry
+        2u32 => neg
+        3u32 => overflow
+        4u32 => carry && !z
+        5u32 => neg == overflow
+        6u32 => neg == overflow && !z
+        _ => true
+    }
+    positive == ((cond & 1u32) == 0u32)
+}
+
+priv fn Arm7.operand(c: Arm7, reg: u64) -> u32 {
+    if reg == 15u64 { c.r[15].wrapping_add(4u32) } else { c.r[reg] }
+}
+
+priv fn Arm7.source(c: Arm7, reg: u64, user: bool) -> u32 {
+    if reg == 15u64 { return c.r[15].wrapping_add(8u32) }
+    if user && reg >= 8u64 {
+        if reg >= 13u64 && bank(c.cpsr) != 0u64 { return c.banks[0][reg - 13u64] }
+        if reg < 13u64 && bank(c.cpsr) == 1u64 { return c.other[reg - 8u64] }
+    }
+    c.r[reg]
+}
+
+priv fn Arm7.destination(mut c: Arm7, reg: u64, value: u32, user: bool = false) {
+    if reg == 15u64 { c.r[15] = value & WORD_MASK }
+    else if user && reg >= 13u64 && bank(c.cpsr) != 0u64 { c.banks[0][reg - 13u64] = value }
+    else if user && reg >= 8u64 && reg < 13u64 && bank(c.cpsr) == 1u64 { c.other[reg - 8u64] = value }
+    else { c.r[reg] = value }
+}
+
+// Carry is returned in CPSR bit position. Immediate zero has a different
+// meaning from a register containing zero for every shift except LSL.
+fn arm_shift(x: u32, kind: u32, amount: u32, immediate: bool, carry: u32) -> (u32, u32) {
+    let n = amount
+    if n == 0u32 {
+        if !immediate || kind == 0u32 { return (x, carry) }
+        if kind == 3u32 { return ((x >> 1u32) | (carry << 2u32), (x & 1u32) << 29u32) }
+        n = 32u32
+    }
+    if kind == 3u32 {
+        let y = x.rotate_right(n & 31u32)
+        return (y, (y & N_FLAG) >> 2u32)
+    }
+    if kind == 2u32 {
+        let sign = (x.to_i32() >> std.num.min(n, 31u32).to_i32()).to_u32()
+        return (sign, ((x >> std.num.min(n - 1u32, 31u32)) & 1u32) << 29u32)
+    }
+    if n > 32u32 { return (0u32, 0u32) }
+    if kind == 0u32 {
+        let y = if n == 32u32 { 0u32 } else { x << n }
+        return (y, ((x >> (32u32 - n)) & 1u32) << 29u32)
+    }
+    let y = if n == 32u32 { 0u32 } else { x >> n }
+    (y, ((x >> (n - 1u32)) & 1u32) << 29u32)
+}
+
+priv fn Arm7.shifted(c: Arm7, op: u32) -> (u32, u32) {
+    let carry = c.cpsr & C_FLAG
+    if (op & 0x0200_0000u32) != 0u32 {
+        let n = (op >> 7u32) & 30u32
+        let y = (op & 255u32).rotate_right(n)
+        return (y, if n == 0u32 { carry } else { (y & N_FLAG) >> 2u32 })
+    }
+    let rm = (op & 15u32).to_u64()
+    let kind = (op >> 5u32) & 3u32
+    if (op & 16u32) != 0u32 {
+        let n = c.operand(((op >> 8u32) & 15u32).to_u64()) & 255u32
+        return arm_shift(c.source(rm, false), kind, n, false, carry)
+    }
+    arm_shift(c.operand(rm), kind, (op >> 7u32) & 31u32, true, carry)
+}
+
+priv fn nz(x: u32) -> u32 { if x == 0u32 { Z_FLAG } else { x & N_FLAG } }
+
+priv fn Arm7.data(mut c: Arm7, op: u32, rn: u64, rd: u64) {
+    let code = (op >> 21u32) & 15u32
+    let set = (op & 0x100000u32) != 0u32
+    let test_only = code >= 8u32 && code <= 11u32
+    if test_only && !set {
+        c.invalid()
+        return
+    }
+    let x = c.operand(rn)
+    let shift = c.shifted(op)
+    let y = shift.0
+    let cv = (c.cpsr & V_FLAG) | shift.1
+    let result = 0u32
+    // SUB and SBC are additions of the complement with carry-in. The
+    // unsigned 33rd bit and signed overflow rules then cover all eight ops.
+    if (code >= 2u32 && code <= 7u32) || code == 10u32 || code == 11u32 {
+        let reverse = code == 3u32 || code == 7u32
+        let a = if reverse { y } else { x }
+        let b = if reverse { x } else { y }
+        let subtract = code != 4u32 && code != 5u32 && code != 11u32
+        if subtract { b = b ^ 0xFFFF_FFFFu32 }
+        let cin = if code >= 5u32 && code <= 7u32 { (c.cpsr >> 29u32) & 1u32 }
+            else if subtract { 1u32 } else { 0u32 }
+        let wide = a.to_u64() + b.to_u64() + cin.to_u64()
+        result = wide.to_u32()
+        cv = ((wide >> 32u64).to_u32() << 29u32) | (((a ^ result) & (b ^ result) & N_FLAG) >> 3u32)
+    } else {
+        result = match code {
+            0u32 | 8u32 => x & y
+            1u32 | 9u32 => x ^ y
+            12u32 => x | y
+            13u32 => y
+            14u32 => x & (y ^ 0xFFFF_FFFFu32)
+            _ => y ^ 0xFFFF_FFFFu32
+        }
+    }
+    if set {
+        if rd == 15u64 && !test_only { c.status(c.spsr) }
+        else { c.cpsr = (c.cpsr & 0x0FFF_FFFFu32) | nz(result) | cv }
+    }
+    if !test_only { c.destination(rd, result) }
+}
+
+priv fn Arm7.psr_write(mut c: Arm7, op: u32) {
+    let saved = (op & 0x400000u32) != 0u32
+    let mask = 0u32
+    for i in 0u32..4u32 {
+        if (op & (0x10000u32 << i)) != 0u32 { mask = mask | (255u32 << (i * 8u32)) }
+    }
+    if (c.cpsr & 31u32) == 16u32 { mask = mask & 0xF000_0000u32 }
+    let bits = c.shifted(op).0 & mask
+    if saved {
+        if bank(c.cpsr) != 0u64 { c.spsr = (c.spsr & (mask ^ 0xFFFF_FFFFu32)) | bits }
+    } else { c.status((c.cpsr & (mask ^ 0xFFFF_FFFFu32)) | bits) }
+}
+
+@overflow(wrap)
+priv fn Arm7.multiply(mut c: Arm7, op: u32, high: u64, low: u64) {
+    let a = c.r[(op & 15u32).to_u64()]
+    let b = c.r[((op >> 8u32) & 15u32).to_u64()]
+    let accumulate = (op & 0x200000u32) != 0u32
+    let flags = 0u32
+    if (op & 0x800000u32) != 0u32 {
+        let product = if (op & 0x400000u32) == 0u32 { a.to_u64() * b.to_u64() }
+            else { (a.to_i32().to_i64() * b.to_i32().to_i64()).to_u64() }
+        if accumulate { product = product + ((c.r[high].to_u64() << 32u64) | c.r[low].to_u64()) }
+        c.destination(low, product.to_u32())
+        c.destination(high, (product >> 32u64).to_u32())
+        flags = if product == 0u64 { Z_FLAG } else { (product >> 32u64).to_u32() & N_FLAG }
+    } else {
+        let product = a * b
+        if accumulate { product = product + c.r[low] }
+        c.destination(high, product)
+        flags = nz(product)
+    }
+    if (op & 0x100000u32) != 0u32 { c.cpsr = (c.cpsr & 0x3FFF_FFFFu32) | flags }
+}
+
+// The first 8 MiB mirror wave RAM four times. Register reads may consume
+// the selected slot's loop latch, so the byte lanes matter even on reads.
+fn Aica.arm_load(mut a: Aica, addr: u32, size: u32) -> u32 {
+    let aligned = addr & (0u32.wrapping_sub(size))
+    let data = 0u32
+    if addr < 0x800000u32 {
+        let at = (aligned & bc_core.AICA_RAM_MASK).to_u64()
+        data = match size {
+            1u32 => a.ram[at].to_u32()
+            2u32 => std.bytes.load_u16_le(a.ram, at).to_u32()
+            _ => std.bytes.load_u32_le(a.ram, at)
+        }
+    } else if addr < 0x808000u32 {
+        let lanes = match size { 1u32 => 255u32, 2u32 => 65535u32, _ => 0xFFFF_FFFFu32 }
+        data = a.read_register(aligned & 0x7FFFu32, lanes, true) & lanes
+    }
+    data.rotate_right((addr & (size - 1u32)) * 8u32)
+}
+
+fn Aica.arm_store(mut a: Aica, addr: u32, size: u32, value: u32) {
+    let aligned = addr & (0u32.wrapping_sub(size))
+    if addr < 0x800000u32 {
+        let at = (aligned & bc_core.AICA_RAM_MASK).to_u64()
+        match size {
+            1u32 => a.ram[at] = value.to_u8()
+            2u32 => std.bytes.store_u16_le_slice(mut a.ram, at, value.to_u16())
+            _ => std.bytes.store_u32_le_slice(mut a.ram, at, value)
+        }
+    } else if addr < 0x808000u32 {
+        let lanes = match size { 1u32 => 255u32, 2u32 => 65535u32, _ => 0xFFFF_FFFFu32 }
+        a.write_register(aligned & 0x7FFFu32, value, lanes, true)
+    }
+}
+
+@overflow(wrap)
+priv fn Aica.transfer(mut a: Aica, op: u32, rn: u64, rd: u64, half: bool) {
+    let base = a.arm.operand(rn)
+    let load = (op & 0x100000u32) != 0u32
+    let pre = (op & 0x1000000u32) != 0u32
+    let bit22 = (op & 0x400000u32) != 0u32
+    let offset = op & 4095u32
+    let size = if bit22 { 1u32 } else { 4u32 }
+    let signed = false
+    if half {
+        signed = (op & 64u32) != 0u32
+        if signed && !load {
+            a.arm.invalid()
+            return
+        }
+        size = if (op & 32u32) == 0u32 { 1u32 } else { 2u32 }
+        offset = if bit22 { ((op >> 4u32) & 240u32) | (op & 15u32) }
+            else { a.arm.operand((op & 15u32).to_u64()) }
+    } else if (op & 0x2000000u32) != 0u32 {
+        if (op & 16u32) != 0u32 {
+            a.arm.invalid()
+            return
+        }
+        offset = a.arm.shifted(op & 0xFDFF_FFFFu32).0
+    }
+    let next = if (op & 0x800000u32) != 0u32 { base + offset } else { base - offset }
+    let addr = if pre { next } else { base }
+    if load {
+        if signed && (addr & 1u32) != 0u32 { size = 1u32 }
+        let value = a.arm_load(addr, size)
+        if signed {
+            value = if size == 1u32 { value.to_i8().to_i32().to_u32() } else { value.to_i16().to_i32().to_u32() }
+        }
+        a.arm.destination(rd, value)
+    } else { a.arm_store(addr, size, a.arm.source(rd, false)) }
+    if (!pre || (op & 0x200000u32) != 0u32) && (!load || rn != rd) { a.arm.destination(rn, next) }
+}
+
+@overflow(wrap)
+priv fn Aica.block_transfer(mut a: Aica, op: u32, rn: u64) {
+    let list = op & 65535u32
+    let span = if list == 0u32 { 64u32 } else { list.popcount() * 4u32 }
+    if list == 0u32 { list = 0x8000u32 }
+    let load = (op & 0x100000u32) != 0u32
+    let writeback = (op & 0x200000u32) != 0u32
+    let special = (op & 0x400000u32) != 0u32
+    let up = (op & 0x800000u32) != 0u32
+    let pre = (op & 0x1000000u32) != 0u32
+    let restore = special && load && (list & 0x8000u32) != 0u32
+    let user = special && !restore
+    let base = a.arm.operand(rn)
+    let next = if up { base + span } else { base - span }
+    let addr = if up { base } else { next }
+    if up == pre { addr = addr + 4u32 }
+    let first = list.trailing_zeros().to_u64()
+    let loaded_base = load && (list & (1u32 << rn.to_u32())) != 0u32
+    while list != 0u32 {
+        let reg = list.trailing_zeros().to_u64()
+        list = list & (list - 1u32)
+        if load {
+            let data = a.arm_load(addr & WORD_MASK, 4u32)
+            a.arm.destination(reg, data, user)
+        } else {
+            let data = if writeback && reg == rn && reg != first { next } else { a.arm.source(reg, user) }
+            a.arm_store(addr, 4u32, data)
+        }
+        addr = addr + 4u32
+    }
+    if writeback && !loaded_base { a.arm.destination(rn, next) }
+    if restore { a.arm.status(a.arm.spsr) }
+}
+
+@overflow(wrap)
+fn Aica.arm_step(mut a: Aica) {
+    let pc = a.arm.r[15]
+    let op = if pc < 0x800000u32 { std.bytes.load_u32_le(a.ram, (pc & 0x1FFFFCu32).to_u64()) }
+        else { a.arm_load(pc, 4u32) }
+    a.arm.r[15] = pc + 4u32
+    a.arm.instructions = a.arm.instructions + 1u64
+    let condition = op >> 28u32
+    if condition != 14u32 && !arm_condition(condition, a.arm.cpsr) { return }
+    let rn = ((op >> 16u32) & 15u32).to_u64()
+    let rd = ((op >> 12u32) & 15u32).to_u64()
+    let rm = (op & 15u32).to_u64()
+    match (op >> 25u32) & 7u32 {
+        0u32 | 1u32 => {
+            if (op & 0x0FFF_FFF0u32) == 0x012F_FF10u32 {
+                a.arm.r[15] = a.arm.operand(rm) & WORD_MASK
+            } else if (op & 0x0FBF_0FFFu32) == 0x010F_0000u32 {
+                let psr = if (op & 0x400000u32) != 0u32 { a.arm.spsr } else { a.arm.cpsr }
+                a.arm.destination(rd, psr)
+            } else if (op & 0x0FB0_FFF0u32) == 0x0120_F000u32 || (op & 0x0FB0_F000u32) == 0x0320_F000u32 {
+                a.arm.psr_write(op)
+            } else if (op & 0x0200_0090u32) == 0x90u32 {
+                if (op & 0x0FC0_00F0u32) == 0x90u32 || (op & 0x0F80_00F0u32) == 0x0080_0090u32 {
+                    a.arm.multiply(op, rn, rd)
+                } else if (op & 0x0FB0_0FF0u32) == 0x0100_0090u32 {
+                    let addr = a.arm.operand(rn)
+                    let size = if (op & 0x400000u32) != 0u32 { 1u32 } else { 4u32 }
+                    let value = a.arm_load(addr, size)
+                    a.arm_store(addr, size, a.arm.operand(rm))
+                    a.arm.destination(rd, value)
+                } else if (op & 96u32) != 0u32 { a.transfer(op, rn, rd, true) }
+                else { a.arm.invalid() }
+            } else { a.arm.data(op, rn, rd) }
+        }
+        2u32 | 3u32 => a.transfer(op, rn, rd, false)
+        4u32 => a.block_transfer(op, rn)
+        5u32 => {
+            if (op & 0x1000000u32) != 0u32 { a.arm.r[14] = pc + 4u32 }
+            a.arm.r[15] = pc + 8u32 + ((op << 8u32).to_i32() >> 6i32).to_u32()
+        }
+        7u32 if (op & 0x1000000u32) != 0u32 => a.arm.exception(8u32, 0x93u32, pc + 4u32)
+        _ => a.arm.invalid()
+    }
+}

@@ -170,7 +170,10 @@ priv fn RuntimeState.can_wake(s: RuntimeState, cpu: bc_core.CpuState) -> bool {
     if cpu.bl_flag() { return false }
     let mask = (cpu.sr & bc_core.SR_IMASK) >> 4u32
     for level in [2u32, 4u32, 6u32] {
-        if level > mask && (s.irq[level.to_u64() * 2u64] & 0x18u32) != 0u32 { return true }
+        if level <= mask { continue }
+        let base = level.to_u64() * 2u64
+        if (s.irq[base] & 0x18u32) != 0u32 { return true }
+        if (s.irq[base + 1u64] & 2u32) != 0u32 && s.aica.can_interrupt() { return true }
     }
     for i in 0u32..3u32 {
         let tcr = s.tmu[i.to_u64() * 3u64 + 2u64]
@@ -345,6 +348,14 @@ priv fn RuntimeState.timers(mut s: RuntimeState, cycles: u64) {
     }
 }
 
+// The AICA owns Holly external interrupt bit 1. Acknowledge at MCIRE.
+fn RuntimeState.sound_irq(mut s: RuntimeState) {
+    if s.aica.main_interrupt() != ((s.irq[1] & 2u32) != 0u32) {
+        s.irq[1] = s.irq[1] ^ 2u32
+        s.update_irq()
+    }
+}
+
 priv fn RuntimeState.advance(mut s: RuntimeState, cycles: u64) {
     s.rtc_cycles = s.rtc_cycles + cycles
     if s.rtc_cycles >= CPU_HZ {
@@ -352,7 +363,8 @@ priv fn RuntimeState.advance(mut s: RuntimeState, cycles: u64) {
         s.rtc_cycles = s.rtc_cycles % CPU_HZ
     }
     s.timers(cycles)
-    s.aica.driver.advance(mut s.aica.ram, cycles)
+    s.aica.advance(cycles)
+    s.sound_irq()
     let lines = ((s.pvr.reg(PVR_SPG_LOAD) >> 16u32) & 1023u32) + 1u32
     let interrupt = s.pvr.reg(PVR_SPG_VBLANK_INT)
     let blank = s.pvr.reg(PVR_SPG_VBLANK)
@@ -489,6 +501,9 @@ priv fn RuntimeState.aica_dma(mut s: RuntimeState, mut ram: bc_core.GuestRam) {
 fn RuntimeState.next_event(s: RuntimeState) -> u64 {
     let lines = ((s.pvr.reg(PVR_SPG_LOAD) >> 16u32) & 1023u32) + 1u32
     let limit = 1u64 + (CPU_HZ - s.line_phase - 1u64) / (s.fps * lines.to_u64())
+    if s.aica.can_interrupt() {
+        limit = std.num.min(limit, 1u64 + (CPU_HZ - s.aica.sample_phase - 1u64) / 44100u64)
+    }
     if s.tstr == 0u32 { return limit }
     for i in 0u64..3u64 {
         if (s.tstr & (1u32 << i.to_u32())) == 0u32 { continue }
