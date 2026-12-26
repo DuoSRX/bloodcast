@@ -70,7 +70,10 @@ fn Aica.read_register(mut a: Aica, offset: u32, mask: u32, arm: bool) -> u32 {
         let v = a.voices[i]
         if reg == 0x2814u32 { val = v.index & 65535u32 }
         else {
-            val = (v.stage << 13u32) | (v.eg.to_u32() << 3u32)
+            // The amplitude envelope is a 10-bit attenuation in the low
+            // bits of EG. Levels past the audible range report all ones.
+            let eg = v.eg.to_u32()
+            val = (v.stage << 13u32) | if eg > 0x3BFu32 { 0x1FFFu32 } else { eg }
             if v.looped { val = val | 0x8000u32 }
             if ((mask << shift) & 0x8000u32) != 0u32 { a.voices[i].looped = false }
         }
@@ -123,7 +126,7 @@ fn Aica.write_register(mut a: Aica, offset: u32, val: u32, mask: u32, arm: bool)
             a.regs[i * 32u64 + 4u64] == 0u32 && a.regs[i * 32u64 + 5u64] == 0u32
         if on && a.voices[i].stage == 3u32 {
             a.voices[i] = if direct { Voice { playing: true, stage: 2u32, eg: 0.0f32 } }
-                else { Voice { playing: true, stage: 0u32 } }
+                else { Voice { playing: true, stage: 0u32, eg: 640.0f32 } }
             a.active = a.active | (1u64 << i)
         } else if !on && a.voices[i].playing {
             a.voices[i].stage = 3u32
@@ -139,7 +142,8 @@ priv const ADPCM_SCALE: [i32; 8] = [230i32, 230i32, 230i32, 230i32, 307i32, 409i
 
 priv fn Decoder.decode(mut d: Decoder, nibble: u32) {
     let magnitude = nibble & 7u32
-    let delta = ((2i32 * magnitude.to_i32() + 1i32) * d.step) / 8i32
+    // The magnitude saturates before applying the sign and predictor.
+    let delta = std.num.min(32767i32, ((2i32 * magnitude.to_i32() + 1i32) * d.step) / 8i32)
     d.sample = d.sample + if (nibble & 8u32) != 0u32 { -delta } else { delta }
     if d.sample > 32767i32 { d.sample = 32767i32 }
     if d.sample < -32768i32 { d.sample = -32768i32 }
@@ -150,10 +154,8 @@ priv fn Decoder.decode(mut d: Decoder, nibble: u32) {
 
 priv fn Voice.sample(mut v: Voice, ram: [u8], base: u32, format: u32) -> f32 {
     if format == 0u32 {
-        let pos = base + v.index * 2u32
-        let lo = ram[(pos & bc_core.AICA_RAM_MASK).to_u64()].to_i32()
-        let hi = ram[((pos + 1u32) & bc_core.AICA_RAM_MASK).to_u64()].to_i32()
-        return (lo + (hi ^ 128i32) * 256i32 - 32768i32).to_f32() / 32768.0f32
+        let pos = (base + v.index * 2u32) & 0x1F_FFFEu32
+        return std.bytes.load_u16_le(ram, pos.to_u64()).to_i16().to_f32() / 32768.0f32
     }
     if format == 1u32 {
         let b = ram[((base + v.index) & bc_core.AICA_RAM_MASK).to_u64()]
@@ -194,7 +196,7 @@ priv fn effective_rate(rate: u32, krs: u32, pitch: u32) -> u64 {
     let r = (rate & 31u32).to_i32() * 2i32
     if krs != 15u32 {
         let oct = (((pitch >> 11u32) & 15u32) ^ 8u32).to_i32() - 8i32
-        r = r + (krs.to_i32() + oct) * 2i32 + ((pitch >> 9u32) & 1u32).to_i32()
+        r = r + std.num.max(0i32, krs.to_i32() + oct) * 2i32 + ((pitch >> 9u32) & 1u32).to_i32()
     }
     std.num.clamp(r, 0i32, 63i32).to_u64()
 }
@@ -210,7 +212,7 @@ priv fn Voice.envelope(mut v: Voice, regs: [u32]) {
             // A curved attack in attenuation space, reaching full scale at
             // the tabulated time. Decay and release have constant dB slopes.
             let t = 1.0f32 / (44.1f32 * ATTACK_MS[ar])
-            v.eg = std.f32.max(0.0f32, v.eg - (v.eg + 1.0f32) * 6.931472f32 * t)
+            v.eg = std.f32.max(0.0f32, v.eg - (v.eg + 1.0f32) * 6.46303f32 * t)
         }
         let linked = (control & 0x4000u32) != 0u32
         if (!linked && v.eg == 0.0f32) || (linked && v.index >= (regs[2] & 65535u32)) { v.stage = 1u32 }
@@ -237,8 +239,12 @@ priv fn Voice.tick(mut v: Voice, regs: [u32], ram: [u8]) -> f32 {
     let base = ((regs[0] & 31u32) << 16u32) | (regs[1] & 65535u32)
     let format = (regs[0] >> 7u32) & 3u32
     let start = regs[2] & 65535u32
-    let end = regs[3] & 65535u32
-    let looping = (regs[0] & 512u32) != 0u32 && start < end
+    let lea = regs[3] & 65535u32
+    // PCMS 3 consumes whole 16-bit words. Its address wraps through a
+    // refilled stream, so the next nibble continues the current predictor.
+    // Only PCMS 2 repeats a waveform from a saved decoder state.
+    let end = if format == 3u32 { (lea + 3u32) & 0x1_FFFCu32 } else { lea }
+    let looping = (regs[0] & 512u32) != 0u32 && start < lea
     if v.index >= end {
         v.stop()
         return 0.0f32
@@ -254,7 +260,7 @@ priv fn Voice.tick(mut v: Voice, regs: [u32], ram: [u8]) -> f32 {
         peek.decoded = false
         if peek.index == end {
             peek.index = start
-            peek.decoder = peek.restart
+            if format == 2u32 { peek.decoder = peek.restart }
         }
         let next = peek.sample(ram, base, format)
         sample = sample + (next - sample) * (v.phase.to_f32() / 262144.0f32)
@@ -266,15 +272,16 @@ priv fn Voice.tick(mut v: Voice, regs: [u32], ram: [u8]) -> f32 {
         v.phase = v.phase - 262144u32
         v.index = v.index + 1u32
         v.decoded = false
-        if v.index == start { v.restart = v.decoder }
+        if format == 2u32 && v.index == start { v.restart = v.decoder }
         if v.index >= end {
             v.looped = true
             if !looping {
+                v.index = v.index & 65535u32
                 v.stop()
                 break
             }
             v.index = start
-            v.decoder = v.restart
+            if format == 2u32 { v.decoder = v.restart }
         }
         if format >= 2u32 && v.phase >= 262144u32 { let _ = v.sample(ram, base, format) }
     }
@@ -396,22 +403,28 @@ pub fn Aica.mix_audio_frames(mut a: Aica, frames: u64) -> audio.Buffer {
     buf
 }
 
+priv fn Runtime.audio_read(rt: Runtime, offset: u32, mask: u32) -> u32 {
+    rt.access({ mut s =>
+        let val = s.aica.read_register(offset, mask, false)
+        s.log("ar", offset, val)
+        val
+    })
+}
+
+priv fn Runtime.audio_write(rt: Runtime, offset: u32, val: u32, mask: u32) {
+    rt.invalidate()
+    rt.access({ mut s =>
+        s.log("aw", offset, val)
+        s.aica.write_register(offset, val, mask, false)
+        s.sound_irq()
+    })
+}
+
 pub layer Audio.Live(rt: view Runtime): bc_core.Audio {
-    fn reg_read(offset: u32) -> u32 {
-        rt.access({ mut s =>
-            let val = s.aica.read_register(offset, 0xFFFF_FFFFu32, false)
-            s.log("ar", offset, val)
-            val
-        })
-    }
-    fn reg_write(offset: u32, val: u32) {
-        rt.invalidate()
-        rt.access({ mut s =>
-            s.log("aw", offset, val)
-            s.aica.write(offset, val)
-            s.sound_irq()
-        })
-    }
+    fn reg_read(offset: u32) -> u32 { rt.audio_read(offset, 0xFFFF_FFFFu32) }
+    fn reg_write(offset: u32, val: u32) { rt.audio_write(offset, val, 0xFFFF_FFFFu32) }
+    fn reg_read_masked(offset: u32, mask: u32) -> u32 { rt.audio_read(offset, mask) }
+    fn reg_write_masked(offset: u32, val: u32, mask: u32) { rt.audio_write(offset, val, mask) }
     fn ram_read32(offset: u32) -> u32 {
         rt.access({ mut s => std.bytes.load_u32_le(s.aica.ram, (offset & 0x1F_FFFCu32).to_u64()) })
     }

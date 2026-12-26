@@ -284,8 +284,7 @@ test "GPU texture cache never serves stale texels after a memory or palette writ
             s.pvr.set(0xE4u32, rng.below(32u64).to_u32())
             s.pvr.set(0x108u32, rng.below(4u64).to_u32())
             s.pvr.scene.clear()
-            let v = Vertex {}
-            s.pvr.scene.push(Triangle { a: v, b: v, c: v, mat: Material { pcw: 8u32, tsp, tcw } })
+            s.pvr.scene.push(gpu_test_triangle(Material { pcw: 8u32, tsp, tcw }))
         })
         let old = m.extract_gpu_scene()
         m.rt.access({ mut s =>
@@ -326,8 +325,7 @@ test "GPU draw calls merge only triangles which share every material setting" {
                     clip: [rare_bit(mut rng), rare_bit(mut rng), 19u32 - rare_bit(mut rng), 14u32 - rare_bit(mut rng)]
                 }
                 wanted.push(mat)
-                let v = Vertex { x: i.to_f32() }
-                s.pvr.scene.push(Triangle { a: v, b: v, c: v, mat })
+                s.pvr.scene.push(gpu_test_triangle(mat, i.to_f32()))
             }
         })
         let frame = m.extract_gpu_scene()

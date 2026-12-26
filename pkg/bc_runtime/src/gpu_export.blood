@@ -15,6 +15,7 @@ pub struct GpuVertex {
     pub or: f32
     pub og: f32
     pub ob: f32
+    pub oa: f32 = 0.0f32
 }
 
 /// Immutable, tightly packed top-to-bottom RGBA8. Cache uploads by id.
@@ -65,12 +66,20 @@ pub struct GpuScene {
     pub calls: Vec<GpuDrawCall> = []
     pub textures: Vec<GpuTexture> = []
     pub shadow_scale: u32 = 0u32
+    // Raw ARGB colors, decoded density multiplier and 128 pairs of
+    // coefficients in bits 15:8 (start) and 7:0 (end).
+    pub fog_col_ram: u32 = 0u32
+    pub fog_col_vert: u32 = 0u32
+    pub fog_clamp_min: u32 = 0u32
+    pub fog_clamp_max: u32 = 0u32
+    pub fog_density: f32 = 0.0f32
+    pub fog_table: [u32; 128] = [0u32; 128]
 }
 
 priv fn gpu_vertex(v: Vertex, color: Vertex) -> GpuVertex {
     GpuVertex { x: v.x, y: v.y, inv_w: v.z, u: v.u, v: v.v,
         r: color.color.r, g: color.color.g, b: color.color.b, a: color.color.a,
-        or: color.offset.r, og: color.offset.g, ob: color.offset.b }
+        or: color.offset.r, og: color.offset.g, ob: color.offset.b, oa: color.offset.a }
 }
 
 // Hash only the memory backing this sampler, including wrapping, pitch,
@@ -182,9 +191,16 @@ priv fn DrawBuilder.add(mut b: DrawBuilder, mut frame: GpuScene, s: RuntimeState
     let index = b.texture(mut frame, s, m)
     let first = frame.vertices.len().to_u32()
     let smooth = (m.pcw & 2u32) != 0u32
-    frame.vertices.push(gpu_vertex(t.a, if smooth { t.a } else { t.c }))
-    frame.vertices.push(gpu_vertex(t.b, if smooth { t.b } else { t.c }))
-    frame.vertices.push(gpu_vertex(t.c, t.c))
+    if t.projected_area(s.pvr) == 0.0f32 {
+        // Preserve the host's vertex indices and modifier volume boundaries
+        // without letting an invisible triangle set the scene's depth range.
+        let empty = gpu_vertex(Vertex {}, Vertex {})
+        for _ in 0u32..3u32 { frame.vertices.push(empty) }
+    } else {
+        frame.vertices.push(gpu_vertex(t.a, if smooth { t.a } else { t.c }))
+        frame.vertices.push(gpu_vertex(t.b, if smooth { t.b } else { t.c }))
+        frame.vertices.push(gpu_vertex(t.c, t.c))
+    }
     let call = GpuDrawCall {
         first_vertex: first, vertex_count: 3u32, list_type: m.list.to_u8(),
         pcw: m.pcw, isp: m.isp, tsp: m.tsp, tcw: m.tcw, tex_index: index,
@@ -213,6 +229,12 @@ pub fn DreamcastMachine.extract_gpu_scene(m: DreamcastMachine) -> GpuScene {
     m.rt.access({ mut s =>
         frame.bg_rgba = background(s.pvr)
         frame.shadow_scale = s.pvr.reg(0x74u32)
+        frame.fog_col_ram = s.pvr.reg(PVR_FOG_COL_RAM)
+        frame.fog_col_vert = s.pvr.reg(PVR_FOG_COL_VERT)
+        frame.fog_clamp_min = s.pvr.reg(PVR_FOG_CLAMP_MIN)
+        frame.fog_clamp_max = s.pvr.reg(PVR_FOG_CLAMP_MAX)
+        frame.fog_density = s.pvr.fog_density()
+        for i in 0u32..128u32 { frame.fog_table[i.to_u64()] = s.pvr.reg(PVR_FOG_TABLE + i * 4u32) & 65535u32 }
         let direct = !s.pvr.rendered
         if !direct {
             let builder = DrawBuilder {}
