@@ -21,7 +21,8 @@ pub fn RenderError.text(err: RenderError) -> str {
 /// Uploads the guest frame when it changed since the last upload.
 pub fn StudioState.sync_viewport(mut s: StudioState, mut w: ui.Window) needs { ui.WindowHost } {
     if s.viewport.rev == s.viewport.uploaded || s.viewport.w == 0u32 { return }
-    s.viewport.scanout.upload(mut w, mut s.viewport.image, s.viewport.rgba, s.viewport.w, s.viewport.h)
+    let out = if s.viewport.drawn.is_empty() { Raster { w: s.viewport.w, h: s.viewport.h } } else { s.viewport.drawn }
+    s.viewport.scanout.upload(mut w, mut s.viewport.image, s.viewport.rgba, out.w, out.h)
     s.viewport.uploaded = s.viewport.rev
 }
 
@@ -30,7 +31,7 @@ pub fn StudioState.sync_viewport(mut s: StudioState, mut w: ui.Window) needs { u
 fn StudioState.sync_window(mut s: StudioState, mut w: ui.Window, m: bc_runtime.DreamcastMachine, gpu: MetalRenderer)
     needs { ui.WindowHost, ui.MacUnsafeHost, MetalHost }
 {
-    if s.viewport.pending && s.viewport.scanout.bind(mut w, mut s.viewport.image, gpu, m, s.crt) {
+    if s.viewport.pending && s.viewport.scanout.bind(mut w, mut s.viewport.image, gpu, m, s.crt_raster()) {
         // Release any previous software frame when switching to Metal.
         if !s.viewport.rgba.is_empty() { s.viewport.rgba = [] }
         s.viewport.pending = false

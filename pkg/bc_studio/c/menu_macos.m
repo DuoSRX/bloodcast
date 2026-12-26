@@ -19,14 +19,16 @@ uint32_t bc_menu_free_command_m(void) {
     return 0;
 }
 
+// Auto-repeat must not bounce the window in and out while the keys are held.
+static void toggle_fullscreen(void) {
+    NSEvent *event = NSApp.currentEvent;
+    if (event.type == NSEventTypeKeyDown && event.isARepeat) return;
+    [NSApp.mainWindow toggleFullScreen:nil];
+}
+
 // Only the main queue may inspect the active window. Looking it up on
 // dispatch also makes a request during teardown harmless.
 void bc_menu_toggle_fullscreen(void) {
-    if ([NSThread isMainThread]) {
-        [[NSApp mainWindow] toggleFullScreen:nil];
-    } else {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [[NSApp mainWindow] toggleFullScreen:nil];
-        });
-    }
+    if ([NSThread isMainThread]) toggle_fullscreen();
+    else dispatch_async(dispatch_get_main_queue(), ^{ toggle_fullscreen(); });
 }

@@ -144,26 +144,33 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
         c.rgb = floor(round(c.rgb * 255.f) * float(s.shadow & 255) / 256.f) / 255.f;
         return c;
     }
-    // Modulate the unfiltered beam, adding only a little spill from bright
-    // neighbours. A guest row spans 1, 2 or 4 texels regardless of aspect.
-    fragment float4 phosphor(float4 pos [[position]], texture2d<float, access::read> src [[texture(0)]]) {
-        uint2 p = uint2(pos.xy);
-        uint2 size = uint2(src.get_width(), src.get_height());
-        uint scale = max(1u, size.y / 480u);
-        float3 rgb = src.read(p).rgb;
-        uint2 step = uint2(max(1u, scale / 2u), 0u);
-        uint2 low = max(p, step.xx) - step.xx;
-        uint2 high = min(p + step.xx, size - 1u);
-        float3 halo = (src.read(uint2(low.x, p.y)).rgb + src.read(uint2(high.x, p.y)).rgb
-                     + src.read(uint2(p.x, low.y)).rgb + src.read(uint2(p.x, high.y)).rgb) * 0.25f;
+    // One fragment is one display pixel. The window shows the result unscaled,
+    // because resampling a scanline or grille pattern turns it into bands.
+    fragment float4 phosphor(float4 pos [[position]], texture2d<float> src [[texture(0)]],
+                             constant float2 &size [[buffer(0)]]) {
+        constexpr sampler smp(filter::linear, address::clamp_to_edge);
+        // Average every guest texel under this pixel when the picture shrinks.
+        uint2 taps = uint2(clamp(ceil(float2(src.get_width(), src.get_height()) / size), 1.f, 8.f));
+        float3 rgb = 0;
+        for (uint y = 0; y < taps.y; y++)
+            for (uint x = 0; x < taps.x; x++)
+                rgb += src.sample(smp, (pos.xy - 0.5f + (float2(x, y) + 0.5f) / float2(taps)) / size).rgb;
+        rgb /= float(taps.x * taps.y);
+        // Add only a little spill from bright neighbours.
+        float rows = size.y / 480.f;
+        float2 step = float2(max(1.f, floor(rows / 2.f)), 0.f);
+        float3 halo = (src.sample(smp, (pos.xy - step.xy) / size).rgb + src.sample(smp, (pos.xy + step.xy) / size).rgb
+                     + src.sample(smp, (pos.xy - step.yx) / size).rgb + src.sample(smp, (pos.xy + step.yx) / size).rgb) * 0.25f;
         rgb += halo * halo * float3(0.065f, 0.045f, 0.026f);
-        // At native resolution there are no subrows. Keep the alternating
-        // line accent faint so one-pixel lettering stays legible.
-        float beam = scale == 1u ? (p.y & 1u ? 0.94f : 1.02f)
-                   : 0.95f + 0.105f * cos(6.2831853f * (float(p.y % scale) / float(scale) - (scale == 4u ? 0.25f : 0.f)));
+        // A whole number of pixels per scanline keeps them all alike. Below
+        // two per guest row the accent stays faint so lettering is legible.
+        uint2 p = uint2(pos.xy);
+        uint period = max(2u, uint(round(rows)));
+        float beam = rows < 2.f ? (p.y & 1u ? 0.94f : 1.02f)
+                   : 0.95f + 0.105f * cos(6.2831853f * (float(p.y % period) - float((period - 1u) / 2u)) / float(period));
         float3 grille = float3(0.985f);
         grille[p.x % 3u] = 1.03f;
-        float2 q = pos.xy * 2.f / float2(size) - 1.f;
+        float2 q = pos.xy * 2.f / size - 1.f;
         float radius = dot(q, q);
         return float4(rgb * grille * beam * (1.f - 0.032f * radius * radius), 1.f);
     }
@@ -390,15 +397,22 @@ static id<MTLRenderPipelineState> pipeline(Renderer *r, enum Pass pass, bool tra
     return state;
 }
 
-static bool targets(Renderer *r, uint32_t w, uint32_t h, bool accum, bool stencil, bool crt, uint32_t slot) {
+static bool targets(Renderer *r, uint32_t w, uint32_t h, uint32_t outW, uint32_t outH,
+                    bool accum, bool stencil, bool crt, uint32_t slot) {
     MTLTextureUsage usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    if (r->output[slot].width != w || r->output[slot].height != h) {
-        [r->view[slot] release];
-        r->view[slot] = nil;
-        [r->output[slot] release];
-        r->output[slot] = texture(r, w, h, MTLPixelFormatRGBA8Unorm, MTLStorageModeShared,
-                                  usage | MTLTextureUsagePixelFormatView);
+    // Drop every target of another size, not just this one. Idle 4x targets
+    // would otherwise keep 26 MB each. The UI retains whatever it still shows.
+    for (int i = 0; i < 5; i++) {
+        if (!r->output[i] || (r->output[i].width == outW && r->output[i].height == outH)) continue;
+        [r->view[i] release];
+        r->view[i] = nil;
+        [r->output[i] release];
+        r->output[i] = nil;
     }
+    if (!r->output[slot])
+        r->output[slot] = texture(r, outW, outH, MTLPixelFormatRGBA8Unorm, MTLStorageModeShared,
+                                  usage | MTLTextureUsagePixelFormatView);
+    if (!r->output[slot]) return false;
     if (slot && !r->view[slot]) {
         // Match upload_image's sRGB decoding. Alpha participates in guest
         // blending but scanout is opaque, without touching the RGB bytes.
@@ -408,9 +422,10 @@ static bool targets(Renderer *r, uint32_t w, uint32_t h, bool accum, bool stenci
             textureType:MTLTextureType2D levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1) swizzle:swizzle];
         if (!r->view[slot]) return false;
     }
-    if (crt && (r->beam.width != w || r->beam.height != h)) {
+    if (!crt || r->beam.width != w || r->beam.height != h) {
         [r->beam release];
-        r->beam = texture(r, w, h, MTLPixelFormatRGBA8Unorm, MTLStorageModeShared, usage);
+        r->beam = nil;
+        if (crt) r->beam = texture(r, w, h, MTLPixelFormatRGBA8Unorm, MTLStorageModeShared, usage);
     }
     MTLPixelFormat format = stencil ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatDepth32Float;
     if (r->depth.width != w || r->depth.height != h || r->depth.pixelFormat != format) {
@@ -421,7 +436,7 @@ static bool targets(Renderer *r, uint32_t w, uint32_t h, bool accum, bool stenci
         [r->accum release];
         r->accum = texture(r, w, h, MTLPixelFormatRGBA8Unorm, MTLStorageModePrivate, MTLTextureUsageRenderTarget);
     }
-    return r->output[slot] && (!crt || r->beam) && r->depth && (!accum || r->accum);
+    return (!crt || r->beam) && r->depth && (!accum || r->accum);
 }
 
 static bool phosphorPass(Renderer *r, id<MTLCommandBuffer> cmd, id<MTLTexture> output) {
@@ -443,6 +458,8 @@ static bool phosphorPass(Renderer *r, id<MTLCommandBuffer> cmd, id<MTLTexture> o
     if (!enc) return false;
     [enc setRenderPipelineState:r->crt];
     [enc setFragmentTexture:r->beam atIndex:0];
+    float size[2] = {output.width, output.height};
+    [enc setFragmentBytes:size length:sizeof(size) atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
     return true;
@@ -549,15 +566,18 @@ uint64_t bc_metal_view(uint64_t handle, uint32_t slot) {
     return r && slot < 5 ? (uintptr_t)r->view[slot] : 0;
 }
 
+// The CRT pass runs when crtW and crtH are set, and draws at that size.
 uint32_t bc_metal_render(uint64_t handle, uint32_t w, uint32_t h, float logicalW, float logicalH,
-                         float inset, uint32_t bg, uint32_t shadow, uint32_t wire, uint32_t crt, uint32_t slot,
+                         float inset, uint32_t bg, uint32_t shadow, uint32_t wire, uint32_t crtW, uint32_t crtH, uint32_t slot,
                          const uint8_t *direct, size_t directLength,
                          const float *vertices, size_t floats, const Draw *draws, size_t count,
                          uint8_t *out, size_t length) {
     @autoreleasepool {
         Renderer *r = (Renderer *)(uintptr_t)handle;
-        if (!w || !h || w > 3416 || h > 1920 || slot >= 5 ||
-            (!slot && length != w * h * 4) || (directLength && directLength != w * h * 4) || floats % 36 ||
+        bool crt = crtW && crtH;
+        uint32_t outW = crt ? crtW : w, outH = crt ? crtH : h;
+        if (!w || !h || w > 3416 || h > 1920 || outW > 8192 || outH > 8192 || slot >= 5 ||
+            (!slot && length != outW * outH * 4) || (directLength && directLength != w * h * 4) || floats % 36 ||
             floats > 262144 * 36 || count > 262144) return 0;
         // The wireframe shader is bound to both color targets.
         bool accum = wire, stencil = false;
@@ -568,7 +588,7 @@ uint32_t bc_metal_render(uint64_t handle, uint32_t w, uint32_t h, float logicalW
             if (d->list == 2 && (d->tsp & 0x03000000)) accum = true;
             if ((d->list & 1) && (shadow & 256)) stencil = true;
         }
-        if (!targets(r, w, h, accum, stencil, crt, slot)) return 0;
+        if (!targets(r, w, h, outW, outH, accum, stencil, crt, slot)) return 0;
         Screen s = {logicalW, logicalH, inset, 1.f, logicalW / w, logicalH / h, shadow, wire};
         size_t bytes = floats * sizeof(float);
         if (bytes > r->vertices.length) {
@@ -591,7 +611,7 @@ uint32_t bc_metal_render(uint64_t handle, uint32_t w, uint32_t h, float logicalW
         [cmd waitUntilCompleted];
         if (cmd.status != MTLCommandBufferStatusCompleted) return 0;
         if (!slot) {
-            [r->output[0] getBytes:out bytesPerRow:w*4 fromRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0];
+            [r->output[0] getBytes:out bytesPerRow:outW*4 fromRegion:MTLRegionMake2D(0,0,outW,outH) mipmapLevel:0];
             for (size_t i = 3; i < length; i += 4) out[i] = 255;
         }
         return 1;

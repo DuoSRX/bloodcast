@@ -437,6 +437,7 @@ test "export writes a complete project for each target" {
                 assert main.contains("player.push_buffer(") && main.contains("bloodcast_demo.vmu")
                 assert !main.contains("@DISC@") && !main.contains("Bus.Live(")
                 assert main.contains("playback_shortcuts(") && main.contains("MenuHost.toggle_fullscreen()")
+                assert main.contains("picture_raster(info.w, info.h, info.scale") && main.contains("center_picture(")
                 assert main.contains("p.scanout.bind(") && main.contains("m.enhancements.res_scale = scale")
                 assert main.contains("std.sys.Process.self_path()") && main.contains("../Resources")
                 assert main.contains("Library/Application Support/Bloodcast/bloodcast_demo")

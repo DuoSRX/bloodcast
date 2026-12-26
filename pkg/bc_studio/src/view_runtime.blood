@@ -6,11 +6,11 @@ priv const CONSOLE_LINE: f32 = 16.0f32
 
 priv fn display(mut v: ui.View<Msg>, s: StudioState, width: f32, height: f32) {
     let bezel = v.style(ui.Style { bg: .Some(ink(0x00_0000u32)), border: .Some(ink(EDGE_WARM)), border_w: 1.0f32, radius: 8.0f32, clip_children: true })
-    v.col("bezel", ui.Box { style: bezel, w: fixed(width), h: fixed(height), align: .Center, justify: .Center }) { mut v =>
-        // The bezel's border takes a point on every side.
-        let ratio = if s.enhancements.widescreen_16_9 { 480.0f32 / 854.0f32 } else { 0.75f32 }
-        let w = std.f32.min(width - 2.0f32, (height - 2.0f32) / ratio)
-        let size = ui.Size { w: std.f32.round(w), h: std.f32.round(w * ratio) }
+    // The bezel's border takes a point on every side.
+    let size = fit_picture(width - 2.0f32, height - 2.0f32, bc_runtime.frame_size(s.enhancements))
+    let at = if s.viewport.image.is_none() { ui.Box { align: .Center, justify: .Center } }
+        else { ui.Box { pad: center_picture(width, height, size) } }
+    v.col("bezel", ui.Box { style: bezel, w: fixed(width), h: fixed(height), ..at }) { mut v =>
         if s.viewport.image.is_none() {
             write(mut v, "blank", "No frame yet", MUTED, sans(PT_BODY))
         } else { v.image("frame", size, s.viewport.image) }

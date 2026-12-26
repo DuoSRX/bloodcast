@@ -75,6 +75,9 @@ pub struct Viewport {
     scanout: Scanout = Scanout {}
     source: u64 = 0u64
     pending: bool = false
+    /// Display pixels under the picture, and the size of the last CRT frame.
+    raster: Raster = Raster {}
+    drawn: Raster = Raster {}
     pub rev: u64 = 0u64
     pub uploaded: u64 = 0u64
 }
@@ -230,7 +233,27 @@ fn StudioState.needs_cpu_pixels(mut s: StudioState, m: bc_runtime.DreamcastMachi
     s.viewport.h = size.height
     s.viewport.rev = s.viewport.rev + 1u64
     s.viewport.pending = s.metal
+    if !s.metal { s.viewport.drawn = Raster {} }
     !s.metal
+}
+
+/// Notes how many pixels the window gives the picture. A resize or a move to
+/// another display redraws a CRT frame even while the guest is paused.
+fn StudioState.follow_window(mut s: StudioState, scale: f32) {
+    let at = Layout.of(s.width, s.height)
+    let raster = at.picture(s.enhancements, scale)
+    if raster == s.viewport.raster { return }
+    s.viewport.raster = raster
+    if s.metal && s.crt {
+        s.viewport.rev = s.viewport.rev + 1u64
+        s.viewport.pending = true
+    }
+}
+
+fn StudioState.crt_raster(s: StudioState) -> Raster {
+    if !s.crt { Raster {} }
+    else if s.viewport.raster.is_empty() { Raster { w: s.viewport.w, h: s.viewport.h } }
+    else { s.viewport.raster }
 }
 
 fn StudioState.telemetry(mut s: StudioState, m: bc_runtime.DreamcastMachine) {
