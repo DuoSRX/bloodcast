@@ -3419,6 +3419,11 @@ test "HD texture dumps preserve original RGBA and never overwrite an artist's PN
     }
 }
 
+priv fn hd_image(path: str) -> Option<image.Image> needs { std.sys.Fs } {
+    let .Some(png) = hd_read(path) else { return .None }
+    hd_decode(png.view_of())
+}
+
 test "HD texture paths reject traversal and index only bounded regular PNGs" {
     assert parse_options([])?.hd_textures
     assert !parse_options(["--no-hd-textures"])?.hd_textures
@@ -3470,7 +3475,7 @@ test "HD texture inspector dumps the selection or full frame while scrubbing" {
         let path = "$dir/${std.text.fmt_hex_u64_upper(s.debug.textures[2].id, 16u64)}.png"
         update(mut s, mut m, Msg.DumpTex)
         assert std.sys.Fs.exists(path)? && std.sys.Fs.list(dir)?.len() == 1u64
-        assert s.notice is .Some(n) && n.in_status_bar && n.text == "Dumped 1 textures to $dir/"
+        assert s.notice is .Some(n) && n.in_status_bar && n.text == "Dumped 1 texture to $dir/"
         s.debug.textures[0].is_bump = true
         s.debug.textures[1].id = 0xABCDu64
         update(mut s, mut m, Msg.DumpAll)
@@ -3505,4 +3510,60 @@ test "Studio resolves a bundled fixture without occupying the Open field and fal
         let .Some(missing) = start(Options {}, mut m, path) else { assert false; return }
         assert missing.program.image.name == DEMO_NAME
     }
+}
+
+test "texture dumps never shadow a replacement whose name differs only in case" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = StudioState.demo(mut m)?
+        inspect_frame(m)?
+        update(mut s, mut m, Msg.SetDebug(true))
+        s.debug.textures[0].id = 0xABCDEFu64
+        let dir = "textures/bloodcast_demo"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "$dir/0000000000abcdef.PNG"
+        let png = image.png_encode(image.Image { w: 1u32, h: 1u32, pixels: [1u8, 2u8, 3u8, 4u8] })?
+        std.sys.Fs.write(path, png)?
+        update(mut s, mut m, Msg.DumpAll)
+        assert !std.sys.Fs.exists("$dir/0000000000ABCDEF.png")? && std.sys.Fs.read(path)? == png
+        update(mut s, mut m, Msg.ReloadHd)
+        assert s.hd.paths.lookup(0xABCDEFu64) == .Some(path)
+    }
+}
+
+test "dumps stay inside the textures folder when it or a game folder is a link" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("bc-link", { dir =>
+            let away = "$dir/away"
+            std.sys.Fs.make_dir_all("$dir/textures")?
+            std.sys.Fs.make_dir_all("$away/game")?
+            std.sys.Fs.symlink("$away/game", "$dir/textures/game")?
+            std.sys.Fs.symlink(away, "$dir/linked")?
+            assert !pack_directory("$dir/textures/game") && !pack_directory("$dir/linked/game")
+            assert pack_directory("$away/game")
+            let png = image.png_encode(image.Image { w: 1u32, h: 1u32, pixels: [1u8, 2u8, 3u8, 4u8] })?
+            std.sys.Fs.write("$away/game/0000000000000001.png", png)?
+            let pack = HdTextures {}
+            pack.scan("$dir/textures/game")
+            assert pack.paths.is_empty()
+            // A directory and a dangling link can carry a texture's name too.
+            std.sys.Fs.make_dir_all("$away/game/0000000000000002.png")?
+            std.sys.Fs.symlink("$dir/nowhere", "$away/game/0000000000000003.png")?
+            pack.scan("$away/game")
+            assert pack.paths.len() == 1u64
+            let claimed = claimed_hashes("$away/game")?
+            assert claimed.contains(1u64) && claimed.contains(2u64) && claimed.contains(3u64)
+        })?
+    }
+}
+
+test "the app ignores a process serial number and keeps command line paths where they were typed" {
+    let o = parse_options(["-psn_0_12345", "games/a.gdi", "--headless-render", "out.png"])?
+    assert o.binary == .Some("games/a.gdi")
+    o.anchor("/")
+    assert o.binary == .Some("/games/a.gdi") && o.out == .Some("/out.png") && o.export_dir == "exports"
+    let other = parse_options(["/b.elf", "--export-dir", "here"])?
+    other.anchor("/")
+    assert other.binary == .Some("/b.elf") && other.out.is_none() && other.export_dir == "/here"
 }

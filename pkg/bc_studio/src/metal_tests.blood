@@ -1155,3 +1155,118 @@ test "HD texture GPU mip chain averages minified texels and bypasses bump maps" 
         assert MetalHost.levels(gpu.handle, 0u32) == 1u32
     }
 }
+
+// Fill a replacement with one color. Its size need not match the guest's.
+priv fn replacement(w: u32, h: u32, rgba: Vec<u8>) -> Vec<u8> fails { image.Error } {
+    let pic = image.Image { w, h, pixels: [] }
+    pic.pixels.reserve(w.to_u64() * h.to_u64() * 4u64)
+    for _ in 0u64..w.to_u64() * h.to_u64() { pic.pixels.append_copy(rgba) }
+    image.png_encode(pic)?
+}
+
+priv fn hd_pack(files: [(u64, Vec<u8>)]) -> HdTextures needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "textures/test"
+    std.sys.Fs.make_dir_all(dir)?
+    for (id, png) in files { std.sys.Fs.write("$dir/${std.text.fmt_hex_u64_upper(id, 16u64)}.png", png)? }
+    let hd = HdTextures {}
+    hd.scan(dir)
+    hd
+}
+
+test "HD replacements of any shape work with every filter, OIT and a single pixel" {
+    provide { MetalHost, std.sys.MemFs } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let scene = stripe_plane(1.0f32)
+        scene.translucent_autosort = true
+        for (w, h, levels) in [(300u32, 200u32, 9u32), (1000u32, 500u32, 10u32), (1u32, 1u32, 1u32), (1u32, 7u32, 3u32), (4096u32, 1u32, 13u32)] {
+            let hd = hd_pack([(1u64, replacement(w, h, [40u8, 90u8, 200u8, 255u8])?)])?
+            // Reuse one renderer without letting the previous pack through.
+            hd.revision = w.to_u64() * 8192u64 + h.to_u64()
+            for list in [0u8, 2u8, 4u8] {
+                for filter in [0u32, 1u32] {
+                    for aniso in [1u32, 16u32] {
+                        scene.calls[0].list_type = list
+                        scene.calls[0].tsp = (if list == 2u8 { 0x9480_0000u32 } else { 0x0080_0000u32 }) | (filter << 13u32)
+                        let pixels: Vec<u8> = []
+                        assert gpu.render(scene, mut pixels, MetalDisplay { aniso }, 0u32, 0.0f32, hd)
+                        assert MetalHost.levels(gpu.handle, 0u32) == levels
+                        assert pixels[0] == 40u8 && pixels[1] == 90u8 && pixels[2] == 200u8
+                        assert gpu.sorted() == (list == 2u8)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a one-pixel HD replacement keeps complementary trilinear passes" {
+    provide { MetalHost, std.sys.MemFs } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let scene = stripe_plane(1.0f32)
+        let hd = hd_pack([(1u64, replacement(1u32, 1u32, [100u8, 100u8, 100u8, 255u8])?)])?
+        // The guest adds pass B to pass A. Both used to draw at full strength.
+        scene.calls[0].tsp = 0x0080_4000u32
+        let second = scene.calls[0]
+        second.list_type = 2u8
+        second.tsp = 0x2480_6000u32
+        scene.calls.push(second)
+        for aniso in [1u32, 16u32] {
+            let pixels: Vec<u8> = []
+            assert gpu.render(scene, mut pixels, MetalDisplay { aniso }, 0u32, 0.0f32, hd)
+            assert pixels[0] >= 99u8 && pixels[0] <= 101u8
+        }
+    }
+}
+
+test "HD mipmaps ignore the D adjustment of a guest texture without a chain" {
+    provide { MetalHost, std.sys.MemFs } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let scene = stripe_plane(16.0f32)
+        scene.textures[0].mip_levels.clear()
+        let hd = hd_pack([(1u64, image.png_encode(image.Image { w: 64u32, h: 64u32, pixels: scene.textures[0].rgba.clone() })?)])?
+        let expected: Vec<u8> = []
+        assert gpu.render(scene, mut expected, MetalDisplay {}, 0u32, 0.0f32, hd)
+        scene.calls[0].mip_d_adjust = 0u8
+        let pixels: Vec<u8> = []
+        assert gpu.render(scene, mut pixels, MetalDisplay {}, 0u32, 0.0f32, hd)
+        assert pixels == expected
+    }
+}
+
+test "an HD replacement beyond the budget is decoded at most once and never displaces a smaller one" {
+    provide { MetalHost, std.sys.MemFs } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let scene = stripe_plane(1.0f32)
+        scene.textures[0].mip_levels.clear()
+        for id in 2u64..5u64 {
+            let t = scene.textures[0].clone()
+            t.id = id
+            scene.textures.push(move t)
+        }
+        // Three full chains need 268 MB of the 256 MB.
+        let big = replacement(4096u32, 4096u32, [9u8, 9u8, 9u8, 255u8])?
+        let small = replacement(8u32, 8u32, [7u8, 7u8, 7u8, 255u8])?
+        let hd = hd_pack([(1u64, big.clone()), (2u64, big.clone()), (3u64, move big), (4u64, small.clone())])?
+        let pixels: Vec<u8> = []
+        for frame in 0u32..3u32 {
+            assert gpu.render(scene, mut pixels, MetalDisplay {}, 0u32, 0.0f32, hd)
+            let levels = [13u32, 13u32, 1u32, 4u32]
+            for i in 0u32..4u32 { assert MetalHost.levels(gpu.handle, i) == levels[i.to_u64()] }
+            assert gpu.uploads() == (if frame == 0u32 { 4u32 } else { 0u32 })
+            // Later frames must not open the rejected file. This one would fit.
+            std.sys.Fs.write("textures/test/0000000000000003.png", small)?
+        }
+        // It loads as soon as the scene leaves room for it.
+        let _ = scene.textures.remove(0u64)?
+        assert gpu.render(scene, mut pixels, MetalDisplay {}, 0u32, 0.0f32, hd)
+        assert MetalHost.levels(gpu.handle, 1u32) == 4u32
+    }
+}

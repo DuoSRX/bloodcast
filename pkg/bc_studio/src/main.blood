@@ -242,11 +242,23 @@ priv fn tick(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, mut pace: P
     if pace.measure(std.perf.now_ns(), completed) is .Some(rate) { s.measured_fps = rate }
 }
 
+// Finder sends a double-clicked or dropped file as an Apple event, never as
+// an argument. The bridge keeps the latest path until this takes it.
+priv fn opened_document() -> Option<str> needs { MenuHost } {
+    let path = std.Vec.zeroed_u8(4096u64)
+    let n = MenuHost.next_document(mut path)
+    if n == 0u64 { return .None }
+    .Some(std.text.from_utf8_slice(path[..n]) ?? return .None)
+}
+
 priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc_runtime.DreamcastMachine)
     needs { std.sys.Fs, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host, std.tasks.Tasks, AudioHost, MenuHost, GamepadHost, MetalHost }
 {
+    MenuHost.watch_documents()
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
+    // A paused, idle window must still notice a file sent by Finder.
+    runner.set_idle_wait_ms(250u64)
     let player = AudioPlayer.open()
     defer player.close()
     let pad = GamepadPoller.open()
@@ -320,6 +332,14 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
             player.follow(state)
         })
     {
+        // Like Browse, leave the guest alone while editing its controls.
+        if !s.controls.open && opened_document() is .Some(path) {
+            s.release_pad()
+            s.open(mut m, path)
+            player.follow(s)
+            pace = Pace {}
+            runner.invalidate(ui.app.MAIN)
+        }
         if !menu_ready { menu_ready = MenuHost.free_command_m() != 0u32 }
         if runner.window(ui.app.MAIN) is .Some(info) {
             if !info.focused {
@@ -342,11 +362,14 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
 // A Finder launch starts at /. Keep the fixture relative to the executable
 // and use a writable directory for the usual saves, screenshots and packs.
 // A terminal invocation keeps the caller's directory and relative paths.
-priv fn demo_fixture() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, MenuHost } {
+priv fn demo_fixture(mut o: Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, MenuHost } {
     let dir = std.path.parent(std.sys.Process.self_path() ?? "") ?? ""
     let bundled = dir.ends_with("/Contents/MacOS")
-    if bundled && (std.sys.Fs.resolve(".") ?? "") == "/" && MenuHost.studio_data_dir() == 0u32 {
-        complain("Could not open Application Support/Bloodcast for Studio data")
+    if bundled && (std.sys.Fs.resolve(".") ?? "") == "/" {
+        o.anchor("/")
+        if MenuHost.studio_data_dir() == 0u32 {
+            complain("Could not open Application Support/Bloodcast for Studio data")
+        }
     }
     let fixture = "fixtures/kos_demo.elf"
     if bundled { std.path.join(dir, "../Resources/$fixture") } else { fixture }
@@ -363,7 +386,7 @@ pub fn main() -> u8 {
             say(USAGE)
             return 0u8
         }
-        let fixture = demo_fixture()
+        let fixture = demo_fixture(mut options)
         let m = bc_runtime.DreamcastMachine.new()
         defer m.release()
         let Option.Some(state) = start(options, mut m, fixture) else { return 1u8 }

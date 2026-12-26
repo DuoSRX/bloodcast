@@ -155,13 +155,15 @@ fn StudioState.dump_textures(mut s: StudioState, all: bool) needs { std.sys.Fs }
             s.notify(.Failure, "Invalid texture folder $dir", true)
             return
         }
+        let claimed = claimed_hashes(dir)?
         for i in 0u64..s.debug.textures.len() {
+            if claimed.contains(s.debug.textures[i].id) { continue }
             if !all && s.debug.texture != .Some(i) { continue }
             if dump_texture(dir, s.debug.textures[i])? { count = count + 1u64 }
         }
-        s.notify(.Success, "Dumped $count textures to $dir/", true)
+        s.notify(.Success, "Dumped ${plural(count, "texture", "textures")} to $dir/", true)
     } catch {
-        std.sys.IoError { .. } => s.notify(.Failure, "Dumped $count textures before a write failed in $dir/", true)
+        std.sys.IoError { .. } => s.notify(.Failure, "Dumped ${plural(count, "texture", "textures")} before a write failed in $dir/", true)
         err => s.notify(.Failure, "Could not encode a texture ($err)", true)
     }
 }

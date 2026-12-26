@@ -146,6 +146,8 @@ priv fn options() -> Option<Options> needs { std.sys.Env } {
                 at = at + 2u64
             }
             _ => {
+                // LaunchServices can pass a process serial number.
+                if arg.starts_with("-psn_") { continue }
                 if arg.starts_with("-") || o.guest.is_some() { return .None }
                 o.guest = .Some(arg.clone())
             }

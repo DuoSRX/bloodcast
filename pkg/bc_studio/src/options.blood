@@ -37,6 +37,8 @@ Opens an .elf, .bin, .gdi or .chd file, or the built-in demo guest when none is 
   --help                    show this text
 "
 
+priv const EXPORT_DIR: str = "exports"
+
 pub struct Options {
     pub demo: bool = false
     pub binary: Option<str> = .None
@@ -65,7 +67,7 @@ pub struct Options {
     pub wireframe: bool = false
     pub fps: u16 = 60u16
     pub export: Option<ExportTarget> = .None
-    pub export_dir: str = "exports"
+    pub export_dir: str = EXPORT_DIR
     pub help: bool = false
 }
 
@@ -122,6 +124,8 @@ pub fn parse_options(args: Vec<str>) -> Options fails { UsageError } {
             "--cpu-render" => o.cpu_render = true
             "--wireframe" => o.wireframe = true
             _ => {
+                // LaunchServices can pass a process serial number.
+                if flag.starts_with("-psn_") { continue }
                 if !flag.starts_with("-") {
                     o.binary = .Some(move flag)
                     continue
@@ -135,6 +139,14 @@ pub fn parse_options(args: Vec<str>) -> Options fails { UsageError } {
     }
     o.press_start.sort()
     o
+}
+
+// The app moves to its data folder when it starts at `dir`. Paths typed on
+// the command line still belong to `dir`. The default export folder moves.
+fn Options.anchor(mut o: Options, dir: str) {
+    if o.binary is .Some(path) { o.binary = .Some(std.path.join(dir, path)) }
+    if o.out is .Some(path) { o.out = .Some(std.path.join(dir, path)) }
+    if o.export_dir != EXPORT_DIR { o.export_dir = std.path.join(dir, o.export_dir) }
 }
 
 priv fn takes_value(flag: str) -> bool {

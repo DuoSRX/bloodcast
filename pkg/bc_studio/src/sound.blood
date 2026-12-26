@@ -14,6 +14,8 @@ extern service AudioHost {
 
 extern service MenuHost {
     fn studio_data_dir() -> u32 = "bc_menu_studio_data_dir"
+    fn watch_documents() = "bc_menu_watch_documents"
+    fn next_document(mut path: [u8]) -> u64 = "bc_menu_next_document"
     fn toggle_fullscreen() = "bc_menu_toggle_fullscreen"
     fn free_command_m() -> u32 = "bc_menu_free_command_m"
 }

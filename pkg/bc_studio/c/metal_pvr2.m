@@ -135,7 +135,9 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
         if (d.texture >= 0) {
             float2 uv = clamp(v.uv, -65536.f, 65536.f);
             float4 t;
-            if (tex.get_num_mip_levels() > 1) {
+            // Trilinear passes still need complementary weights when the
+            // guest's chain is replaced by a one-pixel image.
+            if (tex.get_num_mip_levels() > 1 || ((d.tsp >> 13) & 3) > 1) {
                 // Derive the footprint before clamping. The sampler handles
                 // repeat and mirror, so tile boundaries never enter the deltas.
                 Footprint f = footprint(v, d);
@@ -535,16 +537,30 @@ static NSData *hdKey(uint64_t hash) {
 
 // Return -1 for a miss, 0 for a rejected override, or the number of
 // levels bound. Remember bad PNGs so a paused or live frame can fall
-// back without repeatedly opening the same corrupt file.
+// back without repeatedly opening the same corrupt file. NSNumber holds the
+// size of an image that did not fit, to try again only when it might.
 enum { MaxHDBytes = 256 << 20 };
+
+static MTLTextureDescriptor *hdDescriptor(uint32_t w, uint32_t h) {
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+        width:w height:h mipmapped:YES];
+    d.storageMode = MTLStorageModeShared;
+    d.usage = MTLTextureUsageShaderRead;
+    return d;
+}
 
 int32_t bc_metal_hd_cached(uint64_t handle, uint64_t hash) {
     @autoreleasepool {
         Renderer *r = (Renderer *)(uintptr_t)handle;
         NSData *key = hdKey(hash);
         id value = r->current[key] ?: r->previous[key];
-        if (!value) return r->hdBytes >= MaxHDBytes ? 0 : -1;
+        if (!value) return -1;
         if (value == [NSNull null]) {
+            r->current[key] = value;
+            return 0;
+        }
+        if ([value isKindOfClass:[NSNumber class]]) {
+            if (r->hdBytes + [value unsignedIntegerValue] <= MaxHDBytes) return -1;
             r->current[key] = value;
             return 0;
         }
@@ -559,6 +575,19 @@ int32_t bc_metal_hd_cached(uint64_t handle, uint64_t hash) {
     }
 }
 
+// Decide from the PNG header alone. Decoding an image that cannot be bound
+// costs up to 64 MB and a visible stall.
+uint32_t bc_metal_hd_fits(uint64_t handle, uint64_t hash, uint32_t w, uint32_t h) {
+    @autoreleasepool {
+        Renderer *r = (Renderer *)(uintptr_t)handle;
+        if (!w || !h || w > 4096 || h > 4096) return 0;
+        NSUInteger bytes = [r->device heapTextureSizeAndAlignWithDescriptor:hdDescriptor(w, h)].size;
+        if (r->hdBytes + bytes <= MaxHDBytes) return 1;
+        r->current[hdKey(hash)] = @(bytes);
+        return 0;
+    }
+}
+
 uint32_t bc_metal_hd_texture(uint64_t handle, uint64_t hash, uint32_t w, uint32_t h,
                              const uint8_t *pixels, size_t length) {
     @autoreleasepool {
@@ -568,15 +597,10 @@ uint32_t bc_metal_hd_texture(uint64_t handle, uint64_t hash, uint32_t w, uint32_
             r->current[key] = [NSNull null];
             return 0;
         }
-        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-            width:w height:h mipmapped:YES];
-        d.storageMode = MTLStorageModeShared;
-        d.usage = MTLTextureUsageShaderRead;
-        id<MTLTexture> t = [[r->device newTextureWithDescriptor:d] autorelease];
+        id<MTLTexture> t = [[r->device newTextureWithDescriptor:hdDescriptor(w, h)] autorelease];
         if (!t || r->hdBytes + t.allocatedSize > MaxHDBytes) {
-            // Stop decoding new files for this scene. Otherwise a large
-            // pack could spend every frame decoding images that won't fit.
-            r->hdBytes = MaxHDBytes;
+            // Metal can round up past the estimate. Do not decode again.
+            r->current[key] = t ? (id)@(t.allocatedSize) : (id)[NSNull null];
             return 0;
         }
         [t replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:pixels bytesPerRow:w*4];

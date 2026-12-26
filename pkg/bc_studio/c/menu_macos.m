@@ -33,6 +33,53 @@ void bc_menu_toggle_fullscreen(void) {
     else dispatch_async(dispatch_get_main_queue(), ^{ toggle_fullscreen(); });
 }
 
+// Finder delivers documents as Apple events. The toolkit's delegate ignores
+// them, and AppKit would then tell the user that the file cannot be opened.
+static NSString *document;
+
+@interface BCDocuments : NSObject
+@end
+
+@implementation BCDocuments
++ (void)install:(NSNotification *)note {
+    (void)note;
+    // AppKit has registered its own handler by now. Replace that one.
+    [[NSAppleEventManager sharedAppleEventManager] setEventHandler:self andSelector:@selector(open:reply:)
+        forEventClass:kCoreEventClass andEventID:kAEOpenDocuments];
+}
+
++ (void)open:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
+    (void)reply;
+    NSAppleEventDescriptor *files = [event paramDescriptorForKeyword:keyDirectObject];
+    // One guest runs at a time, so a multiple selection opens its first file.
+    NSAppleEventDescriptor *first = files.descriptorType == typeAEList ? [files descriptorAtIndex:1] : files;
+    NSString *path = [first coerceToDescriptorType:typeFileURL].fileURLValue.path;
+    if (!path) return;
+    [document release];
+    document = [path copy];
+}
+@end
+
+// Call before the first window, whose creation finishes launching the app.
+void bc_menu_watch_documents(void) {
+    [[NSNotificationCenter defaultCenter] addObserver:[BCDocuments class] selector:@selector(install:)
+        name:NSApplicationWillFinishLaunchingNotification object:nil];
+}
+
+// Copies the path of the latest document without a terminator and forgets
+// it. Returns zero when there is none.
+uint64_t bc_menu_next_document(uint8_t *out, size_t length) {
+    @autoreleasepool {
+        if (!document) return 0;
+        NSData *path = [document dataUsingEncoding:NSUTF8StringEncoding];
+        [document release];
+        document = nil;
+        if (path.length > length) return 0;
+        memcpy(out, path.bytes, path.length);
+        return path.length;
+    }
+}
+
 // Only for Studio launched by Finder, before opening a guest or window.
 uint32_t bc_menu_studio_data_dir(void) {
     @autoreleasepool {
