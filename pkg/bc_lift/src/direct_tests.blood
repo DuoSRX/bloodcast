@@ -1,0 +1,270 @@
+namespace bc_lift
+
+// A saves the original PR and calls B, which saves A's link and calls C.
+// C pops A's link *in its own RTS slot*. B must still resume at +16.
+fn direct_image() -> bc_core.BinaryImage {
+    let words = std.Vec.filled<u16>(96u64, 0u16)
+    put_words(mut words, 0u64, [0x4F22u16, 0xB005u16, 0x012Au16, 0x4F26u16, RTS, 0x7004u16])
+    put_words(mut words, 0x10u64, [0x4F22u16, 0xB005u16, 0x022Au16, RTS, 0x7002u16])
+    put_words(mut words, 0x20u64, [RTS, 0x4F26u16])
+    // Change PR in a BSR slot. The callee will return somewhere unexpected.
+    put_words(mut words, 0x30u64, [0xB002u16, 0x442Au16, RTS, NOP, RTS, 0x7008u16])
+    put_words(mut words, 0x40u64, [0xBFFEu16, 0x7001u16, RTS, NOP])
+    // BSR + STS.L PR,@-R15 may fault, or overwrite the callee itself.
+    put_words(mut words, 0x50u64, [0xBFF2u16, 0x4F22u16, RTS, NOP])
+    // Both conditional edges, a backward BRA and an ordinary fallthrough
+    // cross group boundaries forced by the symbols below.
+    put_words(mut words, 0x60u64, [0x8906u16, 0x8B09u16, 0xA004u16, NOP])
+    put_words(mut words, 0x70u64, [0x7001u16, RTS, NOP, NOP, 0xAFFAu16, 0x7002u16])
+    put_words(mut words, 0x80u64, [0x7004u16, 0xAFF5u16, NOP])
+    // Indirect calls overwrite the target register in their slots. The
+    // literal used to recover JSR can be rewritten after compilation.
+    put_words(mut words, 0x90u64, [0xD802u16, 0x480Bu16, 0x082Au16, 0x452Au16, RTS, NOP, 0x0038u16, 0x8C00u16])
+    put_words(mut words, 0xA0u64, [0xE892u16, 0x0803u16, 0x082Au16, 0x452Au16, RTS, NOP])
+    put_words(mut words, 0xB0u64, [0x4018u16, 0x4028u16, 0x4011u16, 0x4015u16, 0xCAFFu16, 0xCB20u16, RTS, 0xC820u16])
+    let image = test_image(words)
+    for pc in [0x30u32, 0x40u32, 0x50u32, 0x60u32, 0x70u32, 0x78u32, 0x80u32, 0x82u32, 0x90u32, 0xA0u32, 0xB0u32] {
+        image.symbols.push(bc_core.Symbol { addr: BASE + pc, name: "entry_$pc", size: 0u32 })
+    }
+    image
+}
+
+test "direct fixture is exactly the emitted counted disc program" {
+    let image = direct_image()
+    let ram = test_ram()
+    bc_core.load_image_into_ram(image, mut ram)?
+    let graph = recover_program(image, ram)?
+    let source = emit_counted_disc(graph, "bc_lift.direct_fixture")
+    assert !source.contains("try_transfer")
+    // Omit the final separator between generated definitions at EOF.
+    provide { std.sys.Host } { assert fixture_current("direct_fixture_tests.blood", source.strip_suffix("\n") ?? source)? }
+}
+
+fn direct_ram() -> bc_core.GuestRam fails { bc_core.GuestTrap } {
+    let ram = test_ram()
+    bc_core.load_image_into_ram(direct_image(), mut ram)?
+    ram
+}
+
+fn direct_cpu(offset: u32) -> bc_core.CpuState {
+    let cpu = bc_core.CpuState.new(BASE + offset)
+    cpu.pr = BASE + 0x100u32
+    cpu.r[15] = BASE + 512u32
+    cpu
+}
+
+test "direct nested BSR and RTS resume twice in one dispatch and pop the right links" {
+    let ram = direct_ram()?
+    let cpu = direct_cpu(0u32)
+    let entries = 0xFFFF_FFFF_FFFF_FFFEu64
+    let exit = bc_lift.direct_fixture.dispatch(mut cpu, mut ram, 13u64, 13u64, mut entries)
+    assert exit == bc_core.StepExit.Return { target: BASE + 0x100u32 }
+    assert cpu.pc == cpu.pr && cpu.r[15] == BASE + 512u32 && cpu.r[0] == 6u32
+    assert cpu.r[1] == BASE + 6u32 && cpu.r[2] == BASE + 0x16u32
+    assert cpu.cycles == 13u64 && entries == 3u64
+}
+
+test "direct mismatched return escapes to the live target without running the continuation" {
+    let ram = direct_ram()?
+    let cpu = direct_cpu(0x30u32)
+    cpu.r[4] = BASE + 0x70u32
+    let entries = 0u64
+    let exit = bc_lift.direct_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+    assert exit == bc_core.StepExit.Return { target: cpu.r[4] }
+    assert cpu.pc == cpu.r[4] && cpu.pr == cpu.r[4] && cpu.r[0] == 8u32
+    assert cpu.cycles == 4u64 && entries == 2u64
+}
+
+test "direct call and return slot refusals leave the transfer unretired" {
+    for offset in [0x20u32, 0x50u32] {
+        for sp in [0xA05Fu32, 0xA05F_810Cu32] {
+            let ram = direct_ram()?
+            let cpu = direct_cpu(offset)
+            cpu.r[15] = sp
+            let before = cpu.clone()
+            let entries = 0u64
+            let exit = bc_lift.direct_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+            assert exit == bc_core.StepExit.FallbackInterp { pc: before.pc }
+            assert cpu == before && entries == 0u64
+        }
+    }
+    // STS.L in the slot sees the new link, and invalidates both callee words.
+    let ram = direct_ram()?
+    let cpu = direct_cpu(0x50u32)
+    cpu.r[15] = BASE + 0x3Cu32
+    let entries = 0u64
+    let exit = bc_lift.direct_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+    assert exit == bc_core.StepExit.FallbackInterp { pc: BASE + 0x38u32 }
+    assert cpu.pc == cpu.r[15] && ram.read_ram_u32(cpu.pc)? == BASE + 0x54u32
+    assert cpu.cycles == 2u64 && entries == 1u64
+}
+
+test "direct changed call and return slots refuse at the branch with exact prefix counts" {
+    for patch in [4u32, 0x14u32, 0x22u32, 0x18u32, 10u32] {
+        let ram = direct_ram()?
+        ram.write_ram_u16(BASE + patch, NOP)?
+        let cpu = direct_cpu(0u32)
+        let entries = 0u64
+        let exit = bc_lift.direct_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+        let (cycles, blocks) = match patch {
+            4u32 => (1u64, 1u64)
+            0x14u32 => (4u64, 2u64)
+            0x22u32 => (6u64, 2u64)
+            0x18u32 => (8u64, 3u64)
+            _ => (11u64, 5u64)
+        }
+        assert exit == bc_core.StepExit.FallbackInterp { pc: BASE + patch - 2u32 }
+        assert cpu.pc == BASE + patch - 2u32 && cpu.cycles == cycles && entries == blocks
+    }
+}
+
+test "direct depth limit returns a Call and a fresh dispatch resumes recursion" {
+    let ram = direct_ram()?
+    let cpu = direct_cpu(0x40u32)
+    let entries = 0u64
+    for i in 1u64..65u64 {
+        let exit = bc_lift.direct_fixture.dispatch(mut cpu, mut ram, 4096u64, 4096u64, mut entries)
+        assert exit == bc_core.StepExit.Call { target: BASE + 0x40u32, ret_pc: BASE + 0x44u32 }
+        assert cpu.cycles == i * 66u64 && entries == i * 33u64 && cpu.r[0] == entries.to_u32()
+    }
+}
+
+test "direct budgets and probes bound nested calls and both continuations across cycle wrap" {
+    for limit in 3u64..15u64 {
+        for clock in [false, true] {
+            let ram = direct_ram()?
+            let cpu = direct_cpu(0u32)
+            let start = 0xFFFF_FFFF_FFFF_FFFBu64
+            cpu.cycles = start
+            let entries = 0u64
+            let budget = if clock { limit } else { 100u64 }
+            let probe = if clock { 100u64 } else { limit }
+            let _ = bc_lift.direct_fixture.dispatch(mut cpu, mut ram, budget, probe, mut entries)
+            let stops = [3u64, 6u64, 8u64, 10u64, 13u64]
+            assert entries >= 1u64 && entries <= 5u64 && cpu.cycles.wrapping_sub(start) == stops[entries - 1u64]
+            assert cpu.cycles.wrapping_sub(start) <= limit && (entries == 5u64 || stops[entries] > limit)
+        }
+    }
+}
+
+test "direct cross-group taken and untaken branches and fallthrough chain to RTS" {
+    for offset in [0x60u32, 0x80u32] {
+        for taken in [false, true] {
+            let cpu = direct_cpu(offset)
+            cpu.set_t(taken)
+            let ram = direct_ram()?
+            let entries = 0u64
+            let exit = bc_lift.direct_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+            assert exit == bc_core.StepExit.Return { target: cpu.pr }
+            if offset == 0x80u32 { assert entries == 3u64 && cpu.r[0] == 5u32 }
+            else if taken { assert entries == 2u64 && cpu.r[0] == 1u32 }
+            else { assert entries == 4u64 && cpu.r[0] == 3u32 }
+        }
+    }
+    let cpu = direct_cpu(0x78u32)
+    let ram = direct_ram()?
+    let entries = 0u64
+    let exit = bc_lift.direct_fixture.dispatch(mut cpu, mut ram, 64u64, 2u64, mut entries)
+    assert exit == bc_core.StepExit.Branch { target: BASE + 0x70u32 }
+    assert entries == 1u64 && cpu.cycles == 2u64
+}
+
+test "direct JSR and BSRF guard the live target and capture it before STS" {
+    for offset in [0x90u32, 0xA0u32] {
+        let cpu = direct_cpu(offset)
+        let ram = direct_ram()?
+        let entries = 0u64
+        let exit = bc_lift.direct_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+        assert exit == bc_core.StepExit.Return { target: cpu.r[5] }
+        assert entries == 3u64 && cpu.r[8] == BASE + offset + 6u32 && cpu.r[0] == 8u32
+    }
+    let cpu = direct_cpu(0x90u32)
+    let ram = direct_ram()?
+    ram.write_ram_u32(BASE + 0x9Cu32, BASE + 0x70u32)?
+    let entries = 0u64
+    let exit = bc_lift.direct_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+    assert exit == bc_core.StepExit.IndirectCall { target: BASE + 0x70u32, ret_pc: BASE + 0x96u32 }
+    assert entries == 1u64 && cpu.pc == BASE + 0x70u32 && cpu.r[8] == cpu.pr
+}
+
+// Replay only the retired prefix. A guard or clock refusal means the next
+// instruction still belongs to the interpreter, including a faulting slot.
+@derive(Copy, Show)
+struct DirectTrial {
+    offset: u32
+    seed: u32
+    budget: u64
+    probe: u64
+    patch: u32
+}
+
+fn direct_trial(mut t: std.Tape) -> DirectTrial {
+    let starts = [0u32, 0u32, 0x10u32, 0x30u32, 0x40u32, 0x50u32, 0x60u32, 0x62u32, 0x64u32,
+        0x78u32, 0x80u32, 0x90u32, 0xA0u32, 0xB0u32]
+    DirectTrial {
+        offset: starts[t.pick(starts.len())], seed: t.pick(0x1_0000_0000u64).to_u32(),
+        budget: t.pick(90u64), probe: t.pick(90u64), patch: t.pick(96u64).to_u32() * 2u32
+    }
+}
+
+fn direct_prefix(c: DirectTrial, stop: Option<u64>, mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam)
+    -> str fails { bc_core.GuestTrap }
+{
+    bc_core.load_image_into_ram(direct_image(), mut ram)?
+    cpu.r[0] = c.seed
+    cpu.r[4] = if (c.seed & 2u32) == 0u32 { BASE + 0x34u32 } else { c.seed }
+    cpu.r[5] = c.seed
+    cpu.pr = c.seed
+    cpu.set_t((c.seed & 1u32) != 0u32)
+    let start = 0xFFFF_FFFF_FFFF_FFF8u64
+    cpu.cycles = start
+    ram.write_ram_u16(BASE + c.patch, c.seed.to_u16())?
+    let entries = 0u64
+    if stop is .Some(end) {
+        let goal = end.wrapping_sub(start)
+        provide { bc_core.StubHw } {
+            while cpu.cycles.wrapping_sub(start) < goal {
+                // Independent count of retired leaders, including shared
+                // tails, local hops and reentries after a matched return.
+                match cpu.pc.wrapping_sub(BASE) {
+                    0u32 | 6u32 | 0x10u32 | 0x16u32 | 0x20u32 | 0x30u32 | 0x34u32 | 0x38u32 |
+                    0x40u32 | 0x50u32 | 0x54u32 | 0x60u32 | 0x62u32 | 0x64u32 | 0x70u32 | 0x78u32 |
+                    0x80u32 | 0x82u32 | 0x90u32 | 0x96u32 | 0xA0u32 | 0xA6u32 | 0xB0u32 => entries = entries + 1u64
+                    _ => {}
+                }
+                let _ = bc_sh4.step(mut cpu, mut ram)?
+            }
+        }
+    } else {
+        let exit = bc_lift.direct_fixture.dispatch(mut cpu, mut ram, c.budget, c.probe, mut entries)
+        if exit is .FallbackInterp { pc } && pc != cpu.pc { return "wrong fallback $pc" }
+        if cpu.cycles.wrapping_sub(start) > c.budget { return "budget exceeded" }
+    }
+    "$entries"
+}
+
+fn direct_observation(c: DirectTrial, stop: Option<u64>) -> Observation {
+    let cpu = direct_cpu(c.offset)
+    let ram = test_ram()
+    let result = try direct_prefix(c, stop, mut cpu, mut ram)
+    let outcome = match result {
+        .Ok(count) => count
+        .Err(trap) => trap_text(trap)
+    }
+    // Compare the full CPU, stack, store queues and block count at the
+    // boundary where the host would resume execution.
+    Observation { cpu, bytes: ram.data, sq0: ram.sq0, sq1: ram.sq1,
+        qacr0: ram.qacr0, qacr1: ram.qacr1, outcome }
+}
+
+test "direct counted calls, branches, slots and overlays agree with bc_sh4.step" {
+    verify.compare(
+        verify.TrialOptions { seed: 7010u64, trials: 3000u64 },
+        { mut t => direct_trial(mut t) },
+        { c => direct_observation(c, .None) },
+        { c =>
+            let lifted = direct_observation(c, .None)
+            direct_observation(c, .Some(lifted.cpu.cycles))
+        },
+    )
+}
