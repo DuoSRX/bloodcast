@@ -1,0 +1,103 @@
+namespace bc_loader
+
+const CD_LZMA: u32 = 0x6364_6C7Au32
+const CD_ZLIB: u32 = 0x6364_7A6Cu32
+const CD_FLAC: u32 = 0x6364_666Cu32
+const CHD_LZMA: u32 = 0x6C7A_6D61u32
+const CHD_ZLIB: u32 = 0x7A6C_6962u32
+const CHD_FLAC: u32 = 0x666C_6163u32
+const CHD_NONE: u32 = 0x6E6F_6E65u32
+
+// CD-ROM P and Q parity over GF(256). Q includes the regenerated P
+// bytes. Mode 2 treats the four address/mode bytes as zero for parity.
+priv fn ecc_pass(mut sector: [u8], major: u64, minor: u64, step: u64, delta: u64,
+    forward: [u8], backward: [u8])
+{
+    let size = major * minor
+    let mode2 = sector[15] == 2u8
+    for i in 0u64..major {
+        let index = (i / 2u64) * step + i % 2u64
+        let a = 0u8
+        let b = 0u8
+        for _ in 0u64..minor {
+            let x = if mode2 && index < 4u64 { 0u8 } else { sector[index + 12u64] }
+            a = forward[(a ^ x).to_u64()]
+            b = b ^ x
+            index = index + delta
+            if index >= size { index = index - size }
+        }
+        a = backward[(forward[a.to_u64()] ^ b).to_u64()]
+        sector[12u64 + size + i] = a
+        sector[12u64 + size + i + major] = a ^ b
+    }
+}
+
+priv fn restore_ecc(mut sector: [u8]) {
+    sector[0] = 0u8
+    for i in 1u64..11u64 { sector[i] = 255u8 }
+    sector[11] = 0u8
+    let forward = [0u8; 256]
+    let backward = [0u8; 256]
+    for i in 0u64..256u64 {
+        let f = (i << 1u64) ^ if i >= 128u64 { 0x11Du64 } else { 0u64 }
+        forward[i] = f.to_u8()
+        backward[f ^ i] = i.to_u8()
+    }
+    ecc_pass(mut sector, 86u64, 24u64, 2u64, 86u64, forward, backward)
+    ecc_pass(mut sector, 52u64, 43u64, 86u64, 88u64, forward, backward)
+}
+
+priv fn chd_inflate(data: [u8], size: u64) -> Vec<u8> fails { LoadError } {
+    let out = std.compress.deflate.inflate_raw(data, size) ?? fail .MalformedHeader
+    if out.len() != size { fail .MalformedHeader }
+    out
+}
+
+fn decode_chd(codec: u32, data: [u8], size: u64) -> Vec<u8> fails { LoadError } {
+    let frames = size / CHD_UNIT
+    let base_size = frames * 2352u64
+    let base: Vec<u8> = []
+    let sub_start = 0u64
+    match codec {
+        CHD_ZLIB => return chd_inflate(data, size)?
+        CHD_LZMA => return chd_lzma(data, size)?
+        CHD_NONE => {
+            if data.len() != size { fail .MalformedHeader }
+            return std.slice.to_vec(data)
+        }
+        CHD_FLAC => {
+            if data.len() == 0u64 || (data[0] != 'B' && data[0] != 'L') { fail .MalformedHeader }
+            let (out, used) = chd_flac(data[1..], size, data[0] == 'B')?
+            if used + 1u64 != data.len() { fail .MalformedHeader }
+            return move out
+        }
+        CD_FLAC => {
+            let (pcm, used) = chd_flac(data, base_size, true)?
+            base = move pcm
+            sub_start = used
+        }
+        CD_LZMA | CD_ZLIB => {
+            let flags = (frames + 7u64) / 8u64
+            let start = flags + if size < 65536u64 { 2u64 } else { 3u64 }
+            if data.len() < start { fail .TooShort }
+            let n = if size < 65536u64 { std.bytes.load_u16_be(data, flags).to_u64() }
+                else { std.bytes.load_u24_be(data, flags).to_u64() }
+            sub_start = start + n
+            if sub_start > data.len() { fail .TooShort }
+            base = if codec == CD_LZMA { chd_lzma(data[start..sub_start], base_size)? }
+                else { chd_inflate(data[start..sub_start], base_size)? }
+        }
+        _ => fail .MalformedHeader
+    }
+    let sub = chd_inflate(data[sub_start..], frames * 96u64)?
+    let out = std.Vec.with_capacity_u8(size)
+    for i in 0u64..frames {
+        let at = i * 2352u64
+        if codec != CD_FLAC && (data[i / 8u64] & (1u8 << (i % 8u64).to_u8())) != 0u8 {
+            restore_ecc(mut base[at..at + 2352u64])
+        }
+        out.push_bytes(base[at..at + 2352u64])
+        out.push_bytes(sub[i * 96u64..(i + 1u64) * 96u64])
+    }
+    out
+}

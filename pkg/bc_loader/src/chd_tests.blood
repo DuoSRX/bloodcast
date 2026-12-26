@@ -1,0 +1,266 @@
+namespace bc_loader
+
+// A small sparse v5 image. Keep the map in the first storage hunk, with
+// enough room between it and the header for several metadata records.
+priv fn test_chd(frames: u64) -> Vec<u8> {
+    let hunks = (frames + 3u64) / 4u64
+    let bytes = std.Vec.filled((hunks + 1u64) * 4u64 * CHD_UNIT, 0u8)
+    bytes.copy_from_str(0u64, "MComprHD", 0u64, 8u64)
+    bytes.put_u32_be(8u64, 124u32)
+    bytes.put_u32_be(12u64, 5u32)
+    bytes.put_u64_be(32u64, frames * CHD_UNIT)
+    bytes.put_u64_be(40u64, 1024u64)
+    bytes.put_u64_be(48u64, 124u64)
+    bytes.put_u32_be(56u64, 9792u32)
+    bytes.put_u32_be(60u64, 2448u32)
+    for i in 0u64..hunks { bytes.put_u32_be(1024u64 + i * 4u64, i.to_u32() + 1u32) }
+    bytes
+}
+
+priv fn test_metadata(mut bytes: Vec<u8>, tag: str, rows: [str]) {
+    let at = 124u64
+    for i in 0u64..rows.len() {
+        let next = at + 17u64 + rows[i].len()
+        bytes.copy_from_str(at, tag, 0u64, 4u64)
+        bytes.put_u32_be(at + 4u64, 0x0100_0001u32 + rows[i].len().to_u32())
+        bytes.put_u64_be(at + 8u64, if i + 1u64 == rows.len() { 0u64 } else { next })
+        bytes.copy_from_str(at + 16u64, rows[i], 0u64, rows[i].len())
+        at = next
+    }
+}
+
+test "CHD v5 GD track alignment, PAD, boot ISO, mixed sector modes and CDDA" {
+    provide { std.sys.MemFs } {
+        let bytes = test_chd(32u64)
+        test_metadata(mut bytes, "CHGD", [
+            "TRACK:1 TYPE:MODE2_RAW SUBTYPE:NONE FRAMES:3 PAD:1 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0",
+            "TRACK:2 TYPE:AUDIO SUBTYPE:NONE FRAMES:3 PAD:0 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0",
+            "TRACK:3 TYPE:MODE1_RAW SUBTYPE:NONE FRAMES:23 PAD:0 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0"
+        ])
+        bytes[4u64 * CHD_UNIT + 24u64] = 19u8
+        bytes.put_u32_be(8u64 * CHD_UNIT, 0x1234_FEDCu32)
+        let raw = sample_track(2352u64, 16u64, 45000u32)
+        raw.copy_from_str(16u64, "SEGA SEGAKATANA ", 0u64, 16u64)
+        raw.copy_from_str(112u64, "1ST_READ.BIN", 0u64, 12u64)
+        raw.copy_from_str(144u64, "CHD test", 0u64, 8u64)
+        for i in 0u64..23u64 { bytes.copy_from_slice((12u64 + i) * CHD_UNIT, raw, i * 2352u64, 2352u64) }
+        std.sys.Fs.write("/disc.CHD", bytes)?
+        let (image, disc) = load_chd_file("/disc.CHD")?
+        assert image.name == "CHD test" && image.format is .GdiDisc
+        assert std.bytes.eq(image.segments[0].data[2048..], b"end")
+        assert disc.tracks()[1].lba == 3u32 && disc.tracks()[2].lba == 45000u32
+        assert disc.track_length(0u64)? == 2u64 && disc.track_length(2u64)? == 23u64
+        assert disc.read_blocks(0u64, 1u64)?[0] == 19u8
+        let pcm = disc.read_audio(3u64, 3u64)?
+        assert pcm.len() == 7056u64 && std.bytes.eq(pcm[..4], b"\x34\x12\xDC\xFE")
+        let gap: Option<Vec<u8>> = try disc.read_blocks(2u64, 1u64)
+        let wrong: Option<Vec<u8>> = try disc.read_blocks(3u64, 1u64)
+        let past: Option<Vec<u8>> = try disc.read_blocks(45023u64, 1u64)
+        let huge: Option<Vec<u8>> = try disc.read_audio(3u64, std.u64.MAX)
+        assert gap.is_none() && wrong.is_none() && past.is_none() && huge.is_none()
+    }
+}
+
+test "CHD v5 CHT2 stored and virtual pregaps, parent units and sparse hunks" {
+    provide { std.sys.MemFs } {
+        let bytes = test_chd(8u64)
+        test_metadata(mut bytes, "CHT2", [
+            "TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:3 PREGAP:1 PGTYPE:VMODE1 PGSUB:NONE POSTGAP:2",
+            "TRACK:2 TYPE:MODE1 SUBTYPE:NONE FRAMES:4 PREGAP:2 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0"
+        ])
+        bytes[84] = 123u8
+        bytes[5u64 * CHD_UNIT] = 32u8
+        bytes[8u64 * CHD_UNIT] = 64u8
+        std.sys.Fs.write("/parent.chd", bytes)?
+        bytes.put_u32_be(1024u64, 0u32)
+        std.sys.Fs.write("/sparse.chd", bytes)?
+        let sparse = open_disc("/sparse.chd")?
+        assert sparse.read_blocks(1u64, 1u64)?[0] == 0u8
+        bytes[104] = 123u8
+        std.sys.Fs.write("/child.chd", bytes)?
+        let missing: Option<DiscStream> = try open_disc("/child.chd")
+        assert missing.is_none()
+        let d = open_chd_stream("/child.chd", "/parent.chd")?
+        assert d.tracks()[0].lba == 1u32 && d.tracks()[1].lba == 7u32
+        assert d.read_blocks(1u64, 1u64)?[0] == 32u8
+        assert d.read_blocks(7u64, 1u64)?[0] == 64u8
+    }
+}
+
+test "CHD v5 bounded LRU retains a hot hunk and evicts the oldest" {
+    provide { std.sys.MemFs } {
+        let bytes = test_chd(200u64)
+        test_metadata(mut bytes, "CHTR", ["TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:200"])
+        std.sys.Fs.write("/cache.chd", bytes)?
+        let d = open_disc("/cache.chd")?
+        for i in 0u64..48u64 { let _ = d.read_blocks(4u64 * i, 1u64)? }
+        let _ = d.read_blocks(0u64, 1u64)?
+        let _ = d.read_blocks(192u64, 1u64)?
+        assert d.cache.len() == 48u64 && d.cache[1].offset == 9792u64
+        assert d.cache[47].offset == 3u64 * 9792u64
+    }
+}
+
+test "CHD v5 header limits, short maps and metadata cycle" {
+    provide { std.sys.MemFs } {
+        let bytes = test_chd(4u64)
+        test_metadata(mut bytes, "CHTR", ["TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:4"])
+        for offset in [0u64, 8u64, 12u64, 16u64, 32u64, 40u64, 48u64, 56u64, 60u64, 1024u64] {
+            let bad = bytes.clone()
+            bad.put_u32_be(offset, 0xFFFF_FFFFu32)
+            std.sys.Fs.write("/bad.chd", bad)?
+            let result: Option<DiscStream> = try open_disc("/bad.chd")
+            assert result.is_none()
+        }
+        for len in [0u64, 123u64, 139u64, 1027u64, 9792u64] {
+            std.sys.Fs.write("/bad.chd", std.slice.to_vec(bytes[..len]))?
+            let result: Option<DiscStream> = try open_chd_stream("/bad.chd")
+            assert result.is_none()
+        }
+        bytes.put_u64_be(132u64, 124u64)
+        std.sys.Fs.write("/bad.chd", bytes)?
+        let cycle: Option<DiscStream> = try open_chd_stream("/bad.chd")
+        assert cycle.is_none()
+    }
+}
+
+test "CHD map Huffman tree, both RLE sizes, self and parent pseudo-types, CRC" {
+    // Sixteen length-4 codes. Literal 4, self, 3 and 19 repetitions, then
+    // self0/self1, parent, parent-self, parent0/parent1. Zero-width indices.
+    let packed = b"\x14\xD4\x57\x08\x00\x9A\x6B\xCD\xAB\xCD"
+    let header = [0u8; 16]
+    header[9] = 124u8
+    let raw = std.Vec.filled(30u64 * 12u64, 0u8)
+    raw[0] = 4u8
+    raw.put_u24_be(1u64, 9792u32)
+    raw[9] = 124u8
+    raw.put_u16_be(10u64, 0xABCDu16)
+    for i in 1u64..26u64 { raw[i * 12u64] = 5u8 }
+    raw[25u64 * 12u64 + 9u64] = 1u8
+    for i in 26u64..30u64 { raw[i * 12u64] = 6u8 }
+    for i in 27u64..30u64 { raw[i * 12u64 + 9u64] = if i == 29u64 { 112u8 } else { 108u8 } }
+    let crc = chd_crc(raw)
+    header[10] = (crc >> 8u16).to_u8()
+    header[11] = crc.to_u8()
+    let entries = chd_map(header, packed, 30u64, 9792u64, 9916u64)?
+    assert entries[25].offset == 124u64 && entries[25].kind == 4u64 && entries[25].crc == 0xABCDu16
+    assert entries[29].offset == 112u64 && entries[29].kind == 6u64
+    for cut in 0u64..packed.len() {
+        let truncated: Option<Vec<ChdEntry>> = try chd_map(header, packed[..cut], 30u64, 9792u64, 9916u64)
+        assert truncated.is_none()
+    }
+    header[10] = header[10] ^ 1u8
+    let bad: Option<Vec<ChdEntry>> = try chd_map(header, packed, 30u64, 9792u64, 9916u64)
+    assert bad.is_none()
+}
+
+test "CHD CD codecs reconstruct interleaved sectors and bound malformed streams" {
+    let base = std.Vec.from_fn<u8>(2352u64, { i => 'A' + (i % 4u64).to_u8() })
+    let sub = std.Vec.from_fn<u8>(96u64, { i => i.to_u8() })
+    let suffix = std.compress.deflate.deflate(sub)
+    // Raw LZMA1 (lc=3, lp=0, pb=2) of 588 copies of ABCD.
+    let lz = b"\x00\x20\x90\x84\x76\xc9\x74\x0b\x9d\x09\x0e\x1f\xfd\x85\x95\x90\x13\xe3\xa6\x6f\xe8\xbe\x22\x3f\xff\xf7\x14\x00\x00"
+    for codec in [CD_ZLIB, CD_LZMA] {
+        let packed = if codec == CD_ZLIB { std.compress.deflate.deflate(base) } else { std.slice.to_vec(lz) }
+        let bytes: Vec<u8> = [0u8]
+        bytes.push_u16_be(packed.len().to_u16())
+        bytes.push_bytes(packed)
+        bytes.push_bytes(suffix)
+        let decoded = decode_chd(codec, bytes, CHD_UNIT)?
+        assert std.bytes.eq(decoded[..2352], base) && std.bytes.eq(decoded[2352..], sub)
+        bytes.put_u16_be(1u64, 65535u16)
+        let short: Option<Vec<u8>> = try decode_chd(codec, bytes, CHD_UNIT)
+        assert short.is_none()
+    }
+    // Headerless FLAC of 588 constant stereo pairs, with wasted bits.
+    let flac = b"\xff\xf8\x79\x18\x00\x02\x4b\xda\x01\x44\x8d\x00\xab\xcd\x90\xd3"
+    let data = std.slice.to_vec(flac)
+    data.push_bytes(suffix)
+    let decoded = decode_chd(CD_FLAC, data, CHD_UNIT)?
+    for i in 0u64..588u64 { assert std.bytes.load_u32_be(decoded, i * 4u64) == 0x1234_ABCDu32 }
+    assert std.bytes.eq(decoded[2352..], sub)
+    let little: Vec<u8> = ['L']
+    little.push_bytes(flac)
+    assert std.bytes.load_u32_be(decode_chd(CHD_FLAC, little, 2352u64)?, 0u64) == 0x3412_CDABu32
+    for codec in [CD_ZLIB, CD_LZMA, CD_FLAC, CHD_ZLIB, CHD_LZMA, CHD_FLAC] {
+        for n in 0u64..16u64 {
+            let invalid: Option<Vec<u8>> = try decode_chd(codec, flac[..n], CHD_UNIT)
+            assert invalid.is_none()
+        }
+    }
+}
+
+test "CHD MIL-CD automatically descrambles the final data session" {
+    provide { std.sys.MemFs } {
+        let bytes = test_chd(28u64)
+        test_metadata(mut bytes, "CHT2", [
+            "TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:4 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0",
+            "TRACK:2 TYPE:MODE1 SUBTYPE:NONE FRAMES:23 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0"
+        ])
+        let iso = sample_track(2048u64, 0u64, 4u32)
+        iso.copy_from_str(0u64, "SEGA SEGAKATANA ", 0u64, 16u64)
+        iso.copy_from_str(96u64, "1ST_READ.BIN", 0u64, 12u64)
+        let plain = std.Vec.from_fn<u8>(2051u64, { i => (i / 32u64).to_u8() })
+        iso.copy_from_slice(21u64 * 2048u64, scramble_1st_read(plain), 0u64, plain.len())
+        for i in 0u64..23u64 { bytes.copy_from_slice((8u64 + i) * CHD_UNIT, iso, i * 2048u64, 2048u64) }
+        std.sys.Fs.write("/mil.chd", bytes)?
+        let (image, _) = load_chd_file("/mil.chd")?
+        assert std.bytes.eq(image.segments[0].data, plain)
+    }
+}
+
+test "CHD FLAC fixed and LPC predictors, Rice residuals and left-side channel" {
+    // Two headerless 16-bit stereo FLAC frames. In both, R = L - 1.
+    let data: Vec<u8> = []
+    data.push_bytes(b"\xff\xf8\x69\x88\x00\x1f\x4b\x15\xff\x9c\xff\x42\x00\x7f\xff\xff\xfe\x00\x00\x01\xd4\x3c")
+    data.push_bytes(b"\xff\xf8\x69\x88\x00\x3f\xab\x42\x00\x00\x1c\x17\xb5\x37\x26\x0c\x81\x0e\xb3\xac\xb3\x67\xaa\x69")
+    data.push_bytes(b"\x3b\x7e\xed\xb1\xfd\xb8\x97\xd1\xa2\x79\x1b\x44\x5a\x6d\xb3\x5d\xdd\x97\x25\x49\xbb\xde\x14\x67")
+    data.push_bytes(b"\x39\xde\x5e\x37\x93\x14\x45\xaf\x78\x59\xff\x9c\x47\xb4\xc7\x3c\x4e\x02\x61\x58\xca\xac\x6e\x9b")
+    data.push_bytes(b"\xa2\xaf\xe5\xeb\x09\x83\x84\xf0\x31\x9d\x88\x8f\xd5\x9f\x78\x5a\xd4\x3e\x63\xba\x00\x00\x00\x80\x02\x69")
+    let (decoded, used) = chd_flac(data, 384u64, true)?
+    assert used == data.len()
+    for i in 0u64..96u64 {
+        let left = std.bytes.load_i16_be(decoded, i * 4u64).to_i32()
+        let right = std.bytes.load_i16_be(decoded, i * 4u64 + 2u64).to_i32()
+        assert right == left - 1i32
+        if i < 32u64 { assert left == i.to_i32() * 10i32 - 200i32 }
+    }
+    assert std.bytes.load_i16_be(decoded, 132u64) == 7191i16
+    assert std.bytes.load_i16_be(decoded, 380u64) == 1259i16
+}
+
+test "CHD compressed map reads zlib, aliases SELF and rejects corrupt hunk or map" {
+    provide { std.sys.MemFs } {
+        let bytes = test_chd(8u64)
+        test_metadata(mut bytes, "CHTR", ["TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:8"])
+        bytes.put_u32_be(16u64, CHD_ZLIB)
+        let hunk = std.Vec.filled(9792u64, 0xBAu8)
+        let compressed = std.compress.deflate.deflate(hunk)
+        let len = compressed.len()
+        let raw = std.Vec.filled(24u64, 0u8)
+        raw.put_u24_be(1u64, len.to_u32())
+        raw.put_u32_be(6u64, 2048u32)
+        raw.put_u16_be(10u64, chd_crc(hunk))
+        raw[12] = 5u8
+        bytes.put_u32_be(1024u64, 6u32)
+        bytes.put_u32_be(1030u64, 2048u32)
+        bytes.put_u16_be(1034u64, chd_crc(raw))
+        bytes[1036] = 12u8
+        // RLE lengths 4 x 16, then slots 0 and 5, 12-bit length, CRC.
+        bytes.put_u32_be(1040u64, 0x14D0_5000u32 | len.to_u32())
+        bytes.put_u16_be(1044u64, chd_crc(hunk))
+        bytes.copy_from_slice(2048u64, compressed, 0u64, len)
+        std.sys.Fs.write("/packed.chd", bytes)?
+        let d = open_disc("/packed.chd")?
+        assert d.read_blocks(3u64, 2u64)?[2048] == 0xBAu8 && d.cache.len() == 1u64
+        bytes[2048] = 0xFFu8
+        std.sys.Fs.write("/packed.chd", bytes)?
+        let corrupt = open_disc("/packed.chd")?
+        let bad: Option<Vec<u8>> = try corrupt.read_blocks(0u64, 1u64)
+        assert bad.is_none()
+        bytes[1034] = bytes[1034] ^ 1u8
+        std.sys.Fs.write("/packed.chd", bytes)?
+        let rejected: Option<DiscStream> = try open_disc("/packed.chd")
+        assert rejected.is_none()
+    }
+}

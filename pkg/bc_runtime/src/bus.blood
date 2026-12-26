@@ -426,8 +426,8 @@ priv fn RuntimeState.channel2(mut s: RuntimeState, ram: bc_core.GuestRam) {
     s.raise_irq(1u32 << 19u32)
 }
 
-fn Runtime.skip_cycles(rt: Runtime, cycles: u64, disc: Option<GdromDisc>, read_audio: |Option<GdromDisc>, u32, u32| -> Option<Vec<u8>>) {
-    rt.access({ mut s => s.advance(cycles, { fad, count => read_audio(disc, fad, count) }) })
+fn Runtime.skip_cycles(rt: Runtime, cycles: u64, mut disc: Option<GdromDisc>, read_audio: |mut Option<GdromDisc>, u32, u32| -> Option<Vec<u8>>) {
+    rt.access({ mut s => s.advance(cycles, { fad, count => read_audio(mut disc, fad, count) }) })
 }
 
 pub fn Runtime.tick(rt: Runtime, ram: bc_core.GuestRam, cycles: u32) -> bool {
@@ -451,7 +451,7 @@ struct Schedule {
 // An interrupt resumes a sleeping CPU, so its SLEEP is not a halt to report.
 fn Runtime.retire(rt: Runtime, mut ram: bc_core.GuestRam, cycles: u32, mut cpu: bc_core.CpuState,
     mut outcome: bc_core.StepExit, deadline: u64, queued: Option<u32>,
-    disc: Option<GdromDisc>, read_audio: |Option<GdromDisc>, u32, u32| -> Option<Vec<u8>>) -> Schedule
+    mut disc: Option<GdromDisc>, read_audio: |mut Option<GdromDisc>, u32, u32| -> Option<Vec<u8>>) -> Schedule
 {
     // MMIO can reprogram the scan generator and TMU. Only reuse the
     // remainder of the previous deadline across clean early exits.
@@ -463,7 +463,7 @@ fn Runtime.retire(rt: Runtime, mut ram: bc_core.GuestRam, cycles: u32, mut cpu: 
         if queued is .Some(addr) { s.submit(ram.sq_words(addr)) }
         s.channel2(ram)
         if s.g2_pending { s.aica_dma(mut ram) }
-        s.advance(cycles.to_u64(), { fad, count => read_audio(disc, fad, count) })
+        s.advance(cycles.to_u64(), { fad, count => read_audio(mut disc, fad, count) })
         let halted = outcome is .Halt
         if s.interrupt(mut cpu) {
             s.asleep = false

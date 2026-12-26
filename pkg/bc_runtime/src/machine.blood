@@ -50,6 +50,9 @@ pub fn DreamcastMachine.load_binary(mut m: DreamcastMachine, binary: bc_core.Bin
         // hands it bank 1 with exceptions blocked and interrupts masked.
         // Katana code may temporarily use bank 0 as scratch and restore RB.
         if binary.format is .GdiDisc {
+            // Bootstrap 2 leaves R15 just below the executable. Games may
+            // clear the top of RAM before installing their own stacks.
+            m.cpu.r[15] = 0x8C00_F400u32
             m.cpu.set_sr(bc_core.SR_MD | bc_core.SR_RB | bc_core.SR_BL | bc_core.SR_IMASK)
         }
     }
@@ -126,14 +129,14 @@ pub fn DreamcastMachine.step_frame_with(mut m: DreamcastMachine, budget: u64,
     -> bc_core.StepExit fails { bc_core.GuestTrap, E }
 {
     m.step_using(budget, { mut cpu, mut ram, rt, _budget, _probe => dispatch(mut cpu, mut ram, rt)? },
-        .Custom, { _d, _fad, _count => .None }, { _disc, _fad, _count => .None })?
+        .Custom, { mut _d, _fad, _count => .None }, { mut _disc, _fad, _count => .None })?
 }
 
 pub fn DreamcastMachine.step_disc_frame_with(mut m: DreamcastMachine, budget: u64,
     dispatch: |mut bc_core.CpuState, mut bc_core.GuestRam, Runtime| -> bc_core.StepExit fails E)
     -> bc_core.StepExit needs { std.sys.Fs } fails { bc_core.GuestTrap, E }
 {
-    m.step_using(budget, { mut cpu, mut ram, rt, _budget, _probe => dispatch(mut cpu, mut ram, rt)? }, .DiscCustom, { d, fad, count =>
+    m.step_using(budget, { mut cpu, mut ram, rt, _budget, _probe => dispatch(mut cpu, mut ram, rt)? }, .DiscCustom, { mut d, fad, count =>
         let data: Option<Vec<u8>> = try d.read(fad, count)
         data
     }, read_audio_track)?
@@ -148,7 +151,7 @@ pub fn DreamcastMachine.step_disc_frame_lifted(mut m: DreamcastMachine, budget: 
     full_period: bool = false) -> bc_core.StepExit needs { std.sys.Fs } fails { bc_core.GuestTrap }
 {
     m.step_using(budget, { mut cpu, mut ram, _rt, limit, probe => dispatch(mut cpu, mut ram, limit, probe) },
-        .Lifted, { d, fad, count =>
+        .Lifted, { mut d, fad, count =>
             let data: Option<Vec<u8>> = try d.read(fad, count)
             data
         }, read_audio_track, full_period)?
@@ -157,8 +160,8 @@ pub fn DreamcastMachine.step_disc_frame_lifted(mut m: DreamcastMachine, budget: 
 @overflow(wrap)
 priv fn DreamcastMachine.step_using(mut m: DreamcastMachine, budget: u64,
     dispatch: |mut bc_core.CpuState, mut bc_core.GuestRam, Runtime, u64, u64| -> bc_core.StepExit fails E,
-    mode: Execution, read: |GdromDisc, u32, u32| -> Option<Vec<u8>>,
-    audio_read: |Option<GdromDisc>, u32, u32| -> Option<Vec<u8>>, full_period: bool = false)
+    mode: Execution, read: |mut GdromDisc, u32, u32| -> Option<Vec<u8>>,
+    audio_read: |mut Option<GdromDisc>, u32, u32| -> Option<Vec<u8>>, full_period: bool = false)
     -> bc_core.StepExit fails { bc_core.GuestTrap, E }
 {
     let hz = m.frame_hz()
@@ -223,7 +226,7 @@ priv fn DreamcastMachine.step_using(mut m: DreamcastMachine, budget: u64,
             }
             if m.cpu.cycles == before { m.cpu.cycles = before + 1u64 }
             let cycles = std.num.min(m.cpu.cycles - before, 0xFFFF_FFFFu64).to_u32()
-            schedule = m.rt.retire(mut m.ram, cycles, mut m.cpu, mut outcome, schedule.deadline, queued, m.disc, audio_read)
+            schedule = m.rt.retire(mut m.ram, cycles, mut m.cpu, mut outcome, schedule.deadline, queued, mut m.disc, audio_read)
             if schedule.presented {
                 m.presented = true
                 if !full_period { break }
@@ -240,7 +243,7 @@ priv fn DreamcastMachine.step_using(mut m: DreamcastMachine, budget: u64,
                     let skip = limit / period * period
                     m.cpu.cycles = m.cpu.cycles + skip
                     if skip != 0u64 {
-                        m.rt.skip_cycles(skip, m.disc, audio_read)
+                        m.rt.skip_cycles(skip, mut m.disc, audio_read)
                         schedule.deadline = schedule.deadline - skip
                     }
                 }
@@ -261,7 +264,7 @@ pub fn DreamcastMachine.step_frame(mut m: DreamcastMachine, budget: u64 = 333333
     -> bc_core.StepExit fails { bc_core.GuestTrap }
 {
     m.step_using(budget, { mut cpu, mut _ram, _rt, _budget, _probe => bc_core.StepExit.FallbackInterp { pc: cpu.pc } },
-        .Interpreter, { _d, _fad, _count => .None }, { _disc, _fad, _count => .None })?
+        .Interpreter, { mut _d, _fad, _count => .None }, { mut _disc, _fad, _count => .None })?
 }
 
 /// Full-period playback counts CPU time. STARTRENDER and VBlank may both
@@ -270,14 +273,15 @@ pub fn DreamcastMachine.step_disc_frame(mut m: DreamcastMachine, budget: u64 = 3
     -> bc_core.StepExit needs { std.sys.Fs } fails { bc_core.GuestTrap }
 {
     m.step_using(budget, { mut cpu, mut _ram, _rt, _budget, _probe => bc_core.StepExit.FallbackInterp { pc: cpu.pc } },
-        .Disc, { d, fad, count =>
+        .Disc, { mut d, fad, count =>
             let data: Option<Vec<u8>> = try d.read(fad, count)
             data
         }, read_audio_track, full_period)?
 }
 
-fn read_audio_track(disc: Option<GdromDisc>, fad: u32, count: u32) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let .Some(d) = disc else { return .None }
+fn read_audio_track(mut disc: Option<GdromDisc>, fad: u32, count: u32) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Some(d) = disc.take() else { return .None }
     let data: Option<Vec<u8>> = try d.audio_sectors(fad, count)
+    disc = .Some(move d)
     data
 }

@@ -72,26 +72,129 @@ pub fn GdiReader.read_blocks(disc: GdiReader, lba: u64, count: u64) -> Vec<u8>
 pub fn GdiReader.boot_image(disc: GdiReader, scrambled: bool = false) -> bc_core.BinaryImage
     needs { std.sys.Fs } fails { LoadError, std.sys.IoError }
 {
+    disc_boot(boot_lba(disc.tracks, false)?, scrambled, false, { lba, count => disc.read_blocks(lba, count)? })?
+}
+
+fn disc_bytes(fd: std.os.Fd, size: u64, offset: u64, len: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { LoadError, std.sys.IoError }
+{
+    if offset > size || len > size - offset { fail .TooShort }
+    let bytes = std.bytes.Bytes.new()
+    let used = 0u64
+    while used < len {
+        let n = std.sys.Fs.read_at(fd, offset + used, len - used, mut bytes)?
+        if n == 0u64 { fail .TooShort }
+        used = used + n
+    }
+    bytes.into_vec()
+}
+
+/// Mounted disc with logical tracks and an optional CHD backing store.
+/// Reads take an exclusive borrow to keep the hunk cache across requests.
+pub struct DiscStream {
+    reader: GdiReader
+    cd: bool = false
+    files: Vec<ChdFile> = []
+    layout: Vec<ChdTrack> = []
+    cache: Vec<CachedHunk> = []
+}
+
+pub fn open_disc(path: str) -> DiscStream needs { std.sys.Fs } fails { LoadError, std.sys.IoError } {
+    if std.text.ascii_lower_str(path).ends_with(".chd") { return open_chd_stream(path)? }
+    DiscStream { reader: open_gdi(path)? }
+}
+
+pub fn load_chd_file(path: str, scrambled: bool = false) -> (bc_core.BinaryImage, DiscStream)
+    needs { std.sys.Fs } fails { LoadError, std.sys.IoError }
+{
+    let disc = open_chd_stream(path)?
+    let image = disc.boot_image(scrambled)?
+    (move image, move disc)
+}
+
+pub fn DiscStream.tracks(d: DiscStream) -> [GdiTrack] from { d } { d.reader.tracks }
+
+pub fn DiscStream.track_length(d: DiscStream, index: u64) -> u64
+    needs { std.sys.Fs } fails { LoadError, std.sys.IoError }
+{
+    if index >= d.reader.tracks.len() { fail .MalformedGdi }
+    if d.files.len() != 0u64 { return d.layout[index].length }
+    let t: view GdiTrack = d.reader.tracks[index]
+    let size = std.sys.Fs.stat(t.filename)?.len
+    if size < t.offset { fail .TooShort }
+    (size - t.offset) / t.sector_size.to_u64()
+}
+
+pub fn DiscStream.read_blocks(mut d: DiscStream, lba: u64, count: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { LoadError, std.sys.IoError }
+{
+    if d.files.len() != 0u64 { return d.chd_read(lba, count, false)? }
+    d.reader.read_blocks(lba, count)?
+}
+
+/// Read CD-DA sectors as 588 little-endian signed stereo pairs each.
+pub fn DiscStream.read_audio(mut d: DiscStream, lba: u64, count: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { LoadError, std.sys.IoError }
+{
+    if d.files.len() != 0u64 { return d.chd_read(lba, count, true)? }
+    if count > bc_core.RAM_SIZE / 2352u64 || lba > 0xFFFFFFu64 { fail .InvalidSegment }
+    let index = 0u64
+    let tracks = d.reader.tracks()
+    while index + 1u64 < tracks.len() && tracks[index + 1u64].lba.to_u64() <= lba { index = index + 1u64 }
+    let t: view GdiTrack = tracks[index]
+    if t.ctrl != 0u32 || t.sector_size != 2352u32 || lba < t.lba.to_u64() ||
+        (index + 1u64 < tracks.len() && lba + count > tracks[index + 1u64].lba.to_u64()) { fail .MalformedGdi }
+    let start = t.offset + (lba - t.lba.to_u64()) * 2352u64
+    let fd = std.sys.Fs.open(t.filename, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    disc_bytes(fd, std.u64.MAX, start, count * 2352u64)?
+}
+
+pub fn DiscStream.boot_image(mut d: DiscStream, scrambled: bool = false) -> bc_core.BinaryImage
+    needs { std.sys.Fs } fails { LoadError, std.sys.IoError }
+{
+    let start = boot_lba(d.reader.tracks, d.cd)?
+    disc_boot(start, scrambled, d.cd, { lba, count => d.read_blocks(lba, count)? })?
+}
+
+priv fn boot_lba(tracks: [GdiTrack], cd: bool) -> u32 fails { LoadError } {
     let selected: Option<u32> = .None
-    for t in disc.tracks {
+    for t in tracks {
         if (t.ctrl & 4u32) == 0u32 { continue }
-        if selected.is_none() || t.lba >= 45000u32 { selected = .Some(t.lba) }
-        if t.lba >= 45000u32 { break }
+        if cd || selected.is_none() || t.lba >= 45000u32 { selected = .Some(t.lba) }
+        if !cd && t.lba >= 45000u32 { break }
     }
     let .Some(start) = selected else { fail .MissingBootBinary }
+    start
+}
+
+priv fn disc_boot(start: u32, scrambled: bool, cd: bool, read: |u64, u64| -> Vec<u8> fails E)
+    -> bc_core.BinaryImage fails { LoadError, E }
+{
     let base = start.to_u64()
-    let ip = disc.read_blocks(base, 1u64)?
+    let ip = read(base, 1u64)?
     let boot = "1ST_READ.BIN"
     let title = ""
-    if std.bytes.eq(ip[..15], b"SEGA SEGAKATANA") {
+    let has_ip = std.bytes.eq(ip[..15], b"SEGA SEGAKATANA")
+    if has_ip {
         let info = parse_ip_bin(ip)?
         boot = info.boot_filename.clone()
         title = info.title.clone()
     }
-    let file = find_file(start, boot, { id => disc.read_blocks(base + id, 1u64)? })?
-    let data = disc.read_blocks(base + file.first, (file.length + BLOCK_SIZE - 1u64) / BLOCK_SIZE)?
-    let image = if scrambled { load_raw_bin(boot, data[..file.length], bc_core.DC_DEFAULT_ENTRY_PC, true)? }
-        else { load_auto(boot, data[..file.length])? }
+    // Bound directory I/O even if a sparse disc claims a multi-gigabyte root.
+    let scanned = 0u64
+    let file = find_file(start, boot, { id =>
+        if scanned >= bc_core.RAM_SIZE / BLOCK_SIZE { fail LoadError.MalformedHeader }
+        scanned = scanned + 1u64
+        read(base + id, 1u64)?
+    })?
+    let data = read(base + file.first, (file.length + BLOCK_SIZE - 1u64) / BLOCK_SIZE)?
+    // The MIL-CD bootstrap descrambles the last data session. GD-ROM
+    // executables are plain, and a standalone ISO may contain a direct ELF.
+    let payload = data[..file.length]
+    let image = if scrambled || (cd && has_ip && !has_elf_magic(payload)) {
+        load_auto(boot, descramble_1st_read(payload))?
+    } else { load_auto(boot, payload)? }
     if !title.is_empty() { image.name = move title }
     image.format = .GdiDisc
     image

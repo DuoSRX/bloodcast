@@ -393,6 +393,8 @@ priv fn StateIo.runtime(mut io: StateIo, mut s: RuntimeState) {
 
 // Disc images stay mounted on the host. Verify the TOC rather than trusting
 // paths from a snapshot or making a pure restore open files on the host.
+// The mounted stream exposes the same logical geometry for GDI and CHD.
+// Physical offsets, alignment frames and decompression caches stay local.
 priv fn disc_layout(disc: Option<GdromDisc>) -> Vec<u8> {
     let out: Vec<u8> = []
     if disc is .Some(d) {
