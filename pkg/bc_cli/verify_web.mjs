@@ -1,7 +1,7 @@
 // Drive an exported player in headless Chrome with real WebGPU:
 //   CHROME=<binary> node verify_web.mjs <export>/web
 // Scenes go through the same ABI the guest exposes, then through the page.
-import {raw} from './verify_guest.mjs';
+import {raw, dualGuest} from './verify_guest.mjs';
 import {spawn} from 'node:child_process';
 import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
 import {createServer} from 'node:http';
@@ -23,7 +23,8 @@ function harness(D) {
     const vertices = [], words = [];
     for (const c of calls) {
       words.push(vertices.length / 13, c.v.length, c.list ?? 0, c.isp ?? 0xc0000000, c.tsp ?? 0, c.pcw ?? 0,
-        c.tex ?? 0xffffffff, c.ref ?? 128, ...(c.clip ?? [0, 0, 640, 480]), c.adjust ?? 4, textures[c.tex]?.bump ?? 0);
+        c.tex ?? 0xffffffff, c.ref ?? 128, ...(c.clip ?? [0, 0, 640, 480]), c.adjust ?? 4,
+        (textures[c.tex]?.bump ?? 0) | ((c.mode ?? 0) << 1));
       vertices.push(...c.v.flat());
     }
     const header = [w, h, bits(640 + 2 * inset), bits(480), bits(inset), bg, wire, shadow,
@@ -88,6 +89,25 @@ function harness(D) {
   window.scene = async (s, points) => {
     const w = s.w ?? 640, data = await read(abi(s), 0, w, s.h ?? 480, s.crt, s.noStorage, s.depth24);
     return data && points.map(([x, y]) => [...data.slice((y * w + x) * 4, (y * w + x) * 4 + 3)]);
+  };
+  window.dualParity = async bytes => {
+    const {instance: {exports: e}} = await WebAssembly.instantiate(await (await fetch('/game.wasm')).arrayBuffer(), {});
+    e.__wasm_call_ctors?.();
+    const size = e.bc_output_size(), base = e.blood_alloc(size, 16) >>> 0, id = e.bc_init(base);
+    const ptr = e.blood_alloc(bytes.length, 16) >>> 0;
+    new Uint8Array(e.memory.buffer, ptr, bytes.length).set(bytes);
+    if (!e.bc_load_guest(id, ptr, bytes.length, 0) || e.bc_step_frame(id, base, size) !== 1 || !e.bc_extract_scene(id)) {
+      throw new Error('dual-volume guest did not present a TA scene');
+    }
+    const calls = new Uint32Array(e.memory.buffer, e.bc_scene_calls_ptr(id), e.bc_scene_calls_len(id) / 4);
+    const modes = [13, 27, 41].map(i => calls[i] >>> 1);
+    const sample = pixels => [4, 24].map(i => [...pixels.slice(i * 641 * 4, i * 641 * 4 + 3)]);
+    const cpu = sample(new Uint8Array(e.memory.buffer, e.bc_fb_ptr(id), e.bc_fb_len(id)));
+    const gpu = sample(await read(e, id, 640, 480));
+    e.bc_release(id);
+    e.blood_free(ptr, bytes.length);
+    e.blood_free(base, size);
+    return {modes, cpu, gpu};
   };
   // Share of pixels where WebGPU and the software renderer visibly disagree.
   window.parity = async () => {
@@ -264,6 +284,21 @@ try {
     {v: quad(320,240,640,480,2,[1,1,1,1])}, {list: 1, isp: 0, v: quad(0,0,640,240,1.5,${R})},
     {list: 1, isp: 0, v: quad(320,240,640,480,3,${R})}]}`,
     [[5, 5], [5, 300], [500, 300]], [[128, 128, 128], [255, 255, 255], [255, 255, 255]]);
+  for (const translucent of [false, true]) {
+    const pair = await run(`dualParity([${[...dualGuest(translucent)]}])`);
+    check(`dual-volume ${translucent ? 'translucent' : 'opaque'} software parity`,
+      pair.modes.join() === '1,2,0' && pair.cpu.join() === [[0, translucent ? 128 : 255, 0], red].join()
+      && pair.gpu.join() === pair.cpu.join(), pair);
+  }
+  await scene('dual punch-through uses receiver Z, independent of single-shadow enable', `{autosort:1,calls:[
+    ...[1,2].map(mode=>({mode,list:4,pcw:192,v:quad(0,0,640,480,2,mode===1?${R}:${G})})),
+    {list:1,isp:0,v:quad(0,0,320,480,3,${B})}, {list:1,isp:0,v:quad(320,0,640,480,1,${B})},
+    {list:2,tsp:tsp(1,0),v:quad(300,0,340,480,4,${B})}]}`, [[5,5],[320,5],[500,5]], [green,blue,red]);
+  await scene('dual layers use independent depths and masks', `{autosort:1,shadow:0x180,calls:[
+    ...[1,3].flatMap(z=>[1,2].map(mode=>({mode,list:2,pcw:192,isp:0xc4000000,tsp:tsp(4,5),
+      v:quad(0,0,640,480,z,mode===1?[1,0,0,.5]:[0,1,0,.5])}))),
+    {list:3,isp:0x20000000,v:quad(0,0,640,480,2,${B})},
+    {list:3,isp:0x40000000,v:quad(0,0,320,480,2,${B})}]}`, [[5,5],[500,5]], [[192,0,0],[128,64,0]]);
   await scene('secondary accumulation', `{bg: 0xff0000ff, calls: [
     {list: 2, tsp: tsp(1,0,0x1000000), v: quad(0,0,640,480,1,[0,1,0,.5])},
     {list: 2, tsp: tsp(4,5,0x2000000), v: quad(0,0,320,480,1,[0,0,0,1])}]}`, [[5, 5], [500, 5]], [[127, 128, 0], red]);
@@ -487,4 +522,4 @@ try {
   rmSync(profile, {recursive: true, force: true, maxRetries: 5});
 }
 if (failures) process.exit(1);
-console.log('WebGPU bump, mip, trilinear, OIT, overflow, CRT, software parity, LCD, files, input, device loss and trap recovery passed');
+console.log('WebGPU dual-volume software parity, bump, mip, trilinear, OIT, overflow, CRT, LCD, files, input, device loss and trap recovery passed');

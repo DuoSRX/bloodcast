@@ -1,7 +1,7 @@
 // Smoke test the exported guest with Node's built-in Wasm engine.
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {raw} from './verify_guest.mjs';
+import {raw, dualGuest} from './verify_guest.mjs';
 import {prepare} from './web/display.js';
 
 const bytes = readFileSync(process.argv[2]);
@@ -312,6 +312,16 @@ for (const [data, format] of [[Buffer.alloc(0), 0], [Buffer.alloc(0), 1], [Buffe
 }
 assert.deepEqual(save(), running, 'refused files change nothing');
 
+// Keep the draw ABI covered on machines without a WebGPU browser too.
+for (const translucent of [false, true]) {
+  assert.equal(send(e.bc_load_guest, dualGuest(translucent), 0), 1);
+  assert.equal(e.bc_advance(id, base, size), 1);
+  assert.equal(e.bc_extract_scene(id), 1);
+  assert.equal(e.bc_scene_calls_len(id), 3 * 56);
+  const calls = new Uint32Array(e.memory.buffer, e.bc_scene_calls_ptr(id) >>> 0, 42);
+  assert.deepEqual([calls[13], calls[27], calls[41]], [2, 4, 0], 'outside, inside and modifier flags');
+}
+
 // Every cycle handles a 27 MB state and a new 16 MB guest RAM.
 function cycle(times) {
   for (let i = 0; i < times; i++) {
@@ -330,6 +340,6 @@ const settled = cycle(30);
 assert.ok(cycle(90) - settled < 4 << 20, 'switching guests and states must not leak');
 e.bc_release(id);
 e.blood_free(base, size);
-console.log('BCSS v3, 128 KiB VMU, Maple LCD, BIN/ELF reload, autosort, bump and full mip chain passed');
+console.log('BCSS v3, 128 KiB VMU, Maple LCD, BIN/ELF reload, dual-volume flags, autosort, bump and full mip chain passed');
 console.log('Wasm', bytes.length, 'bytes, 0 imports, SCIF, RGBA', [...first.subarray(center, center + 4)],
             '948 vertices, 3 calls, 1 cached texture, opaque direct scanout, saturating full pad, flat heap, reset, WGSL, PCM, wireframe and 3416×1920 at 120 Hz cap passed');

@@ -212,7 +212,7 @@ fn execute(args: [str]) -> str needs { std.sys.Fs }
         else { bc_lift.emit_program(graph, ram, module_name) }
     if output.is_empty() { return source }
     if export {
-        export_package(output, image, source, cmd == "export-wasm", disc)?
+        export_package(output, image, source, if cmd == "export-wasm" { .Wasm } else { .Native }, disc)?
         return ""
     }
     std.sys.write_text(output, source)?

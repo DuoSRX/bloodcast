@@ -2,20 +2,80 @@ namespace bc_cli
 
 const BIOS_STUB: u32 = 0x8C00_1000u32
 
+const PAGE_MASK: u32 = 0xFFFF_FC00u32
+const MAX_TRACE_PAGES: u64 = 16384u64 // One main RAM's worth of snapshots.
+
+fn translated_pc(pc: u32) -> bool {
+    pc < 0x7C00_0000u32 || (pc >= 0xC000_0000u32 && pc < 0xE000_0000u32)
+}
+
+@derive(Copy)
+struct PageSample {
+    index: u64
+    physical: u32
+    frame: u64
+}
+
 struct CallRecorder {
     targets: Set<u32>
     limit: u64
     frames: u64 = 0u64
     trap: Option<u8> = .None
+    pages: Vec<bc_lift.MappedCodeRegion> = []
+    samples: Map<u32, PageSample> = std.Map.new()
+    mapped: u64 = 0u64
+    last_page: u32 = 1u32
+    last_phys: u32 = 0u32
+    pending: Option<u32> = .None
+}
+
+// The next fetch may still be cold. Consult both architectural TLBs on
+// a private copy so tracing cannot refill the ITLB or advance URC/LRUI.
+fn trace_address(cpu: bc_core.CpuState, ram: bc_core.GuestRam) -> u32 {
+    if !ram.mmu.enabled() { return cpu.pc }
+    let hit = ram.mmu.cached_fetch(cpu.pc, cpu.md_flag())
+    if hit.phys != 0u32 { return hit.phys }
+    let probe = bc_core.Mmu { mmucr: ram.mmu.mmucr, pteh: ram.mmu.pteh,
+        itlb: ram.mmu.itlb, utlb: ram.mmu.utlb }
+    probe.translate(cpu.pc, 2u32, .Fetch, cpu.md_flag()) ?? 0u32
+}
+
+fn CallRecorder.seed(mut calls: CallRecorder, pc: u32) {
+    if calls.targets.len() < calls.limit && (pc & 1u32) == 0u32 && pc.wrapping_sub(BIOS_STUB) >= 48u32 {
+        let _ = calls.targets.insert(pc)
+    }
+}
+
+// Bound each copy by the smallest SH-4 mapping. Retain evicted code,
+// refreshing on remap and on the first visit in each subsequent frame.
+fn CallRecorder.capture(mut calls: CallRecorder, ram: bc_core.GuestRam, pc: u32, phys: u32) {
+    let page = pc & PAGE_MASK
+    let physical = phys & PAGE_MASK
+    if calls.last_page == page && calls.last_phys == physical { return }
+    calls.last_page = page
+    calls.last_phys = physical
+    let index = calls.pages.len()
+    if calls.samples.lookup(page) is .Some(old) {
+        if old.frame == calls.frames && old.physical == physical { return }
+        index = old.index
+    } else {
+        if index >= MAX_TRACE_PAGES { return }
+        if translated_pc(pc) {
+            calls.mapped = calls.mapped + 1u64
+            calls.seed(pc)
+        }
+        calls.pages.push(bc_lift.MappedCodeRegion { vaddr: page, bytes: std.Vec.zeroed_u8(1024u64) })
+    }
+    calls.samples.insert(page, PageSample { index, physical, frame: calls.frames })
+    calls.pages[index].bytes.copy_from_slice(0u64, ram.data, (physical & bc_core.RAM_MASK).to_u64(), 1024u64)
 }
 
 // run_fast_slice returns only the last exit. Bound it by the first possible
 // transfer, including the transfer itself. Stop on potential stores too so a
 // rewrite of the next instruction cannot hide a call in the middle of a slice.
 fn trace_window(ram: bc_core.GuestRam, pc: u32) -> (u64, bool) {
-    if (pc & 1u32) != 0u32 || !(bc_core.classify_addr(pc) is .MainRam { .. }) { return (1u64, false) }
     let start = (pc & bc_core.RAM_MASK).to_u64()
-    let limit = std.num.min(64u64, (ram.data.len() - start) / 2u64)
+    let limit = std.num.min(64u64, (1024u64 - (start & 1023u64)) / 2u64)
     for i in 0u64..limit {
         let raw = std.bytes.load_u16_le(ram.data, start + i * 2u64)
         match raw >> 12u16 {
@@ -29,24 +89,60 @@ fn trace_window(ram: bc_core.GuestRam, pc: u32) -> (u64, bool) {
     (limit, false)
 }
 
-fn CallRecorder.step(mut calls: CallRecorder, mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam)
-    -> bc_core.StepExit needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
-    fails { bc_core.GuestTrap }
+// A slow transfer (e.g. BSRF or a device access in a slot) is executed
+// by the runtime. Accept its destination only when dispatch resumes there.
+fn slow_target(cpu: bc_core.CpuState, raw: u16, mapped: bool) -> Option<u32> {
+    match bc_sh4.decode_default(raw) {
+        .Jsr { m } | .Jmp { m } => .Some(cpu.r[m.to_u64()])
+        .Bsr { disp } => .Some(bc_sh4.branch_target(cpu.pc, disp))
+        .Bsrf { m } => .Some(cpu.pc.wrapping_add(4u32).wrapping_add(cpu.r[m.to_u64()]))
+        .Braf { m } if mapped => .Some(cpu.pc.wrapping_add(4u32).wrapping_add(cpu.r[m.to_u64()]))
+        .Bra { disp } if mapped => .Some(bc_sh4.branch_target(cpu.pc, disp))
+        .Bt { disp } | .BtS { disp } if mapped && cpu.t_flag() => .Some(bc_sh4.branch_target(cpu.pc, disp))
+        .Bf { disp } | .BfS { disp } if mapped && !cpu.t_flag() => .Some(bc_sh4.branch_target(cpu.pc, disp))
+        _ => .None
+    }
+}
+
+fn CallRecorder.step(mut calls: CallRecorder, mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam,
+    limit: u64 = 64u64) -> bc_core.StepExit
 {
-    let (budget, jump) = trace_window(ram, cpu.pc)
-    let result = bc_sh4.run_fast_slice(mut cpu, mut ram, budget, BIOS_STUB)?
+    let pc = cpu.pc
+    let phys = trace_address(cpu, ram)
+    if (pc & 1u32) != 0u32 || !bc_core.is_main_ram(phys) { return .FallbackInterp { pc } }
+    let mmu = ram.mmu.enabled()
+    if mmu {
+        // Bootloaders also unpack code outside the original segments.
+        // Save their direct P1/P2 targets once, as translation starts.
+        if calls.pages.is_empty() {
+            for dest in calls.targets.items() {
+                if !translated_pc(dest) && bc_core.is_main_ram(dest) { calls.capture(ram, dest, dest) }
+            }
+        }
+        calls.capture(ram, pc, phys)
+    }
+    if calls.pending.take() is .Some(dest) && dest == pc { calls.seed(pc) }
+    let (budget, jump) = trace_window(ram, phys)
+    let before = cpu.cycles
+    // has_prefix suppresses the slow interpreter step. Only the machine
+    // performs MMIO, exception delivery, delay-slot retries and TA submits.
+    let result = provide { bc_core.StubHw } {
+        bc_sh4.run_fast_slice_with_ta(mut cpu, mut ram, std.num.min(budget, limit), BIOS_STUB,
+            limit, { _addr => false }, true) ?? bc_core.StepExit.FallbackInterp { pc }
+    }
+    if before == cpu.cycles {
+        let raw = std.bytes.load_u16_le(ram.data, (phys & bc_core.RAM_MASK).to_u64())
+        calls.pending = slow_target(cpu, raw, mmu && translated_pc(pc))
+        return .FallbackInterp { pc }
+    }
     let dest = match result {
         .Call { target, .. } | .IndirectCall { target, .. } => target
-        // BRAF switch cases are local edges, JMP can be a tail call.
-        .IndirectJump { target } if jump => target
+        .IndirectJump { target } if jump || mmu => target
+        .Branch { target } if mmu && translated_pc(target) => target
         _ => return result
     }
-    // Match the runtime's virtual BIOS range exactly. P0/P2 code can
-    // share its physical pages without being an HLE call.
-    if calls.targets.len() < calls.limit && (dest & 1u32) == 0u32 &&
-        bc_core.classify_addr(dest) is .MainRam { .. } && dest.wrapping_sub(BIOS_STUB) >= 48u32 {
-        let _ = calls.targets.insert(dest)
-    }
+    if mmu && translated_pc(dest) { calls.pending = .Some(dest) }
+    else if bc_core.is_main_ram(dest) { calls.seed(dest) }
     result
 }
 
@@ -58,13 +154,11 @@ fn record_calls(mut m: bc_runtime.DreamcastMachine, options: RunOptions, mut cal
     let budget = 199999999u64 / m.frame_hz() + 1u64
     for i in 0u64..options.frames {
         update_pad(m, options, i)
-        let result = m.step_disc_frame_with(budget, { mut cpu, mut ram, rt =>
-            provide {
-                bc_runtime.Bus.Live(rt), bc_runtime.Pvr.Live(rt),
-                bc_runtime.Audio.Live(rt), bc_runtime.Input.Live(rt)
-            } {
-                calls.step(mut cpu, mut ram)?
-            }
+        // The ordinary custom callback is bypassed as soon as AT is set,
+        // including the rest of the frame that enabled translation.
+        calls.last_page = 1u32
+        let result = m.step_disc_frame_lifted_mmu(budget, { mut cpu, mut ram, limit, _probe =>
+            calls.step(mut cpu, mut ram, limit)
         })?
         calls.frames = i + 1u64
         let _ = m.mix_audio_frames(48000u64 / m.frame_hz())
@@ -73,7 +167,7 @@ fn record_calls(mut m: bc_runtime.DreamcastMachine, options: RunOptions, mut cal
     }
 }
 
-/// Run a loaded machine and return distinct, sorted call and tail-call PCs.
+/// Return sorted call and tail-call PCs plus mapped page and branch entries.
 pub fn trace_disc_calls(mut m: bc_runtime.DreamcastMachine, frames: u64, press_start_at: Option<u64>,
     max_seeds: u64) -> Vec<u32> needs { std.sys.Fs } fails { bc_core.GuestTrap }
 {
@@ -96,5 +190,5 @@ fn trace_image(path: str, scrambled: bool, options: RunOptions) -> str needs { s
     let outcome = try record_calls(mut m, options, mut calls)
     std.sys.write_text(options.seeds_out, bc_lift.format_seed_file(calls.targets.items_view()))?
     if outcome is .Err(trap) { fail trap }
-    "${calls.frames} frames, ${m.bios_calls} BIOS calls, ${m.sectors_read} sectors, ${calls.targets.len()} unique targets (limit ${calls.limit})\n"
+    "${calls.frames} frames, ${m.bios_calls} BIOS calls, ${m.sectors_read} sectors, ${calls.targets.len()} unique targets (limit ${calls.limit}), ${calls.mapped} mapped pages\n"
 }

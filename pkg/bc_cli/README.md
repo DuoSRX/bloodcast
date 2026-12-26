@@ -50,7 +50,10 @@ and a marker if truncated.
 
 The `trace` command records the destinations of BSR, BSRF, JSR and JMP.
 It writes up to 4,096 distinct aligned RAM addresses in numerical order,
-one hexadecimal PC per line. BIOS stubs and BRAF switch cases are excluded.
+one hexadecimal PC per line. It skips BIOS stubs and flat BRAF switch cases.
+With MMU translation active, it also records virtual page entries and taken
+branch targets, including mapped switch cases. The seed file contains PCs
+only. Use `export-native --trace-frames` to retain their code during recovery.
 The trace can include overlays loaded after boot. With only `--seeds`,
 recovery uses PCs backed by executable bytes in the original image, at the
 addresses where it was linked. P0, P2 and P3 aliases need `--trace-frames`.
@@ -82,7 +85,7 @@ separate hardware log and does not generate seeds.
 ## Exporting unpacked or relocated code
 
 Use `--trace-frames N` to boot the game, trace calls and recover functions
-directly from RAM at the end of the trace. Choose a frame after the game
+from live RAM. Choose a frame after the game
 loads the code of interest. Repeat `--press-start F` or use `--pad` to reach
 a particular screen. Passing `--seeds` adds extra roots to the trace, which
 records up to 16,384 distinct targets. Both GDI and CHD inputs work.
@@ -109,6 +112,43 @@ activity on stderr. A refused block that retires no instructions counts as
 zero entries. After a guest trap or fault the host still prints the serial
 log and these counts, saves the PNG and then exits with an error.
 
+### WinCE and translated code
+
+For a WinCE disc such as Sega Rally 2, use the same commands above. The
+tracer observes instruction fetches even during the frame that enables
+`MMUCR.AT`. It keeps 1 KiB snapshots indexed by virtual page, up to 16 MiB
+total. A cold instruction lookup uses a private copy of the active ITLB and
+UTLB so inspection leaves the guest's replacement state untouched. Each
+page is refreshed when remapped or revisited in a later frame. Evicted
+pages stay available. If several address spaces use the same virtual PC,
+the last captured version wins and runtime opcode guards protect replay.
+
+With mapped U0/P0 or P3 code, the exporter combines captured pages and
+direct P1/P2 targets with the original boot image. The virtual function
+count includes branch destinations recovered as separate entry points.
+The counted MMU dispatcher uses `step_disc_frame_lifted_mmu`. Its additional
+stderr line counts entries and cycles in dispatches that **started** at
+translated PCs with AT set, including any direct calls in those dispatches.
+Without mapped code, recovery reads final RAM and the native host keeps the
+flat dispatcher with no MMU instrumentation.
+
+On Sega Rally 2 (USA) with `--press-start 80`, the 600-frame trace captured
+693 translated pages and recovered 8,872 virtual entries. At 1,200 frames
+the counts rose to 714 and 9,216. The 600-frame ThinLTO build retired
+48,383,732 lifted block entries and 86,041,600 lifted cycles, including
+6,320,382 entries and 36,727,886 cycles in dispatches starting at translated
+PCs. The final 640×480 splash screen PNG matched the interpreter byte for
+byte (SHA-256 `3405b8aa9253bfec27be87202a0c20145abe0dab3f72e2fb457673f6010c99e4`).
+On an Apple M4 Max, median throughput over three 600-frame runs per engine
+was 26.84 FPS lifted and 31.42 FPS with the software-TLB interpreter. These
+wall times include process startup and saving the last frame.
+
+The same 600-frame export also matched the interpreter's title screen at
+frame 1,200. A separate recovery test used the [retail inputs](../bc_runtime/RETAIL.md#software-tlb-comparison)
+for 2,200 full video periods. It reached 125 mph in Desert SS1, captured
+1,096 translated pages and recovered 11,325 virtual entries. The timing
+and PNG checks above cover the shorter Start-only runs.
+
 ## Standalone builds
 
 Run both exports from the repository into new or empty directories.
@@ -126,7 +166,8 @@ after moving the disc. A final newline is ignored. The override is used verbatim
 start at the game's working directory. Large exports split the lifted
 source across several files in the same namespace. ELF and raw exports
 without a disc embed their segments and boot with the same registers and
-BIOS vectors as `run`. Wasm exports do not mount tracks.
+BIOS vectors as `run`, except that a traced MMU export also uses `guest.bin`
+and the counted host. Wasm exports do not mount tracks.
 
 ```sh
 out=$(mktemp -d)
@@ -212,6 +253,14 @@ volumes and devices or resolutions without space for two layers use direct
 blending. A draw that reads and writes the secondary buffer needs software
 rendering when OIT is unavailable.
 
+Dual-volume materials arrive in adjacent outside/inside pairs. WebGPU
+projects the receiver's depth into a separate texture and tests list 1
+modifiers for opaque and punch-through pairs, or list 3 for translucent
+pairs. Stencil selects exactly one material before blending, even with
+depth writes disabled. Neither half receives single-volume shadow scaling.
+Translucent pairs select direct blending for the entire translucent list,
+preserving the runtime's triangle order. Opaque pairs can precede OIT.
+
 The badge shows the active renderer. Unavailable or lost devices fall back
 to Canvas. The frame cap controls guest timing. A slower display may present
 several guest steps together.
@@ -277,7 +326,11 @@ ones at the end. A size mismatch selects software rendering.
 | --- | --- |
 | Header (580 bytes) | width, height, logical_w, logical_h, x_offset, bg_rgba, wireframe, shadow_scale, vertex_count, call_count, texture_count, fog_col_ram, fog_col_vert, fog_clamp_min, fog_clamp_max, fog_density, fog_table[128], translucent_autosort. Logical dimensions, offset and decoded density are f32. All other words are u32. |
 | Vertex (52 bytes) | 13 f32 values for x, y, inv_w, u, v, r, g, b, a, or, og, ob, oa |
-| Draw (56 bytes) | 14 u32 values for first_vertex, vertex_count, list_type, isp, tsp, pcw, tex_index (0xffffffff for none), pt_alpha_ref, clip_x0, clip_y0, clip_x1, clip_y1, mip_d_adjust, is_bump |
+| Draw (56 bytes) | 14 u32 values for first_vertex, vertex_count, list_type, isp, tsp, pcw, tex_index (0xffffffff for none), pt_alpha_ref, clip_x0, clip_y0, clip_x1, clip_y1, mip_d_adjust, flags |
+
+In the last draw word, bit 0 is `is_bump` and bits 1 and 2 hold `stencil_mode`.
+Mode 0 draws normally, 1 tests outside (clear) and 2 tests inside (set).
+Ordinary draws keep the same flag values and all byte offsets are unchanged.
 
 Fog colors and clamp bounds are raw ARGB. Each fog table word stores the
 start coefficient in bits 15–8 and the end coefficient in bits 7–0. Use
@@ -314,9 +367,10 @@ input, syntax-checks every exported JS file and verifies zero Wasm imports
 in Node. The Wasm tests also boot a raw LCD writer and a modified ELF with a
 mipmapped bump texture, then check BCSS and VMU round trips.
 
-With Chrome or Chromium installed the script also compiles WGSL and checks
-rendered pixels, OIT overflow, CRT, file controls, input, device loss and
-restart in the headless player. Set `CHROME` to select a specific executable.
+With Chrome or Chromium installed the script also compiles WGSL and compares
+opaque and translucent dual-volume pixels against the Wasm software rasterizer
+using the same SH-4 guest. It checks OIT overflow, CRT, file controls, input,
+device loss and restart in the headless player. Set `CHROME` to select a specific executable.
 The script reports a skip if no browser is found and removes temporary exports.
 
 The [fixture](../../fixtures/kos_demo.elf) is original, freestanding SH-4
