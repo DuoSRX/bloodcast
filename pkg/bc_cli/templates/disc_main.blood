@@ -8,15 +8,21 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs }
         let m = bc_runtime.DreamcastMachine.new(options.enhancements)
         defer m.release()
         m.load_binary(guest(std.sys.Fs.read("guest.bin")?)?)?
+        // DISC
         // Text editors append a newline when the path is edited by hand.
         let line = std.sys.Fs.read_text("disc.path")?
         let path = line.strip_suffix("\n") ?? line
         m.attach_disc_path(path.strip_suffix("\r") ?? path)?
+        // END
         m.set_pad(0u8, bc_core.PadState { buttons: options.pad })
         let budget = 199999999u64 / m.frame_hz() + 1u64
         let entries = 0u64
         let frames = 0u64
         let lifted_cycles = 0u64
+        // MMU
+        let mapped_entries = 0u64
+        let mapped_cycles = 0u64
+        // END
         let presented = 0u64
         let trap: Option<u8> = .None
         let fault: Option<bc_core.GuestTrap> = .None
@@ -27,8 +33,19 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs }
             } else {
                 try m.step_disc_frame_lifted(budget, { mut cpu, mut ram, limit, probe =>
                     let before = cpu.cycles
+                    // MMU
+                    let start_entries = entries
+                    let mapped = ram.mmu.enabled() && (cpu.pc < 0x7C00_0000u32 ||
+                        (cpu.pc >= 0xC000_0000u32 && cpu.pc < 0xE000_0000u32))
+                    // END
                     let exit = game.lifted.dispatch(mut cpu, mut ram, limit, probe, mut entries)
                     lifted_cycles = lifted_cycles.wrapping_add(cpu.cycles.wrapping_sub(before))
+                    // MMU
+                    if mapped {
+                        mapped_entries = mapped_entries.wrapping_add(entries.wrapping_sub(start_entries))
+                        mapped_cycles = mapped_cycles.wrapping_add(cpu.cycles.wrapping_sub(before))
+                    }
+                    // END
                     exit
                 })
             }
@@ -44,6 +61,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs }
         }
         std.sys.Stdio.write_out(m.scif_output())?
         std.sys.Stdio.eprintln("$frames frames, $presented presentations, $entries lifted block entries, $lifted_cycles lifted cycles, ${m.bios_calls} BIOS calls, ${m.sectors_read} sectors")
+        // MMU
+        std.sys.Stdio.eprintln("$mapped_entries mapped block entries, $mapped_cycles mapped cycles (dispatch began at a virtual PC with AT set)")
+        // END
         save_frame(m, options.png)?
         // Report a guest failure only after its serial log and last frame.
         if fault is .Some(error) { fail error }

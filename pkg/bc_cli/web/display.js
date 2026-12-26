@@ -69,6 +69,15 @@ fn fogFactor(invW: f32) -> f32 {
   return shade(v, front, false);
 }
 
+// A dual receiver may leave Z untouched. Test modifier crossings against
+// its projected depth, independently of earlier draws in the scene.
+@group(2) @binding(4) var receiverDepth: texture_depth_2d;
+@fragment fn crossing(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+  let color = shade(v, front, false);
+  if (v.pos.z < textureLoad(receiverDepth, vec2i(v.pos.xy), 0)) { discard; }
+  return color;
+}
+
 fn turn(value: f32) -> f32 {
   let steps = value * 255.0;
   return (steps + max(0.0, steps - 254.0)) / 256.0;
@@ -97,7 +106,7 @@ fn shade(v: Varyings, front: bool, gathering: bool) -> vec4f {
   let dx = dpdx(v.bary);
   let dy = dpdy(v.bary);
   let d = Draw(v.material.x, v.material.z, v.material.w, bitcast<i32>(v.bounds.x), v.bounds.y,
-               v.bounds.zw, v.sampling.xy, v.sampling.z, v.sampling.w);
+               v.bounds.zw, v.sampling.xy, v.sampling.z, v.sampling.w & 1u);
   let mip = mipLevel(v, d);
   let mode = (d.pcw >> 16u) & 3u;
   if (mode >= 2u) {
@@ -153,7 +162,8 @@ fn shade(v: Varyings, front: bool, gathering: bool) -> vec4f {
 }
 
 // Bit 0 marks receivers, bit 1 tracks current volume parity/open coverage,
-// and bit 2 accumulates shadow union across volumes.
+// and bit 2 accumulates shadow union across volumes. Bits 3 and 4 hold
+// the separate parity and accumulated coverage of the current dual pair.
 @vertex fn fullscreen(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
   return vec4f(select(-1.0, 3.0, i == 1u), select(-1.0, 3.0, i == 2u), 0, 1);
 }
@@ -181,11 +191,12 @@ function blend(tsp) {
   };
 }
 
-function pipelines(device, format, depthStencil, groups, oit) {
+function pipelines(device, format, depthStencil, groups, oit, receiverLayout) {
   const layout = device.createPipelineLayout({bindGroupLayouts: groups});
   const module = device.createShaderModule({code: shader + (oit ? gatherShader : ''), label: 'PVR2'});
   const withGroup = extra => device.createPipelineLayout({bindGroupLayouts: [...groups, extra]});
   const gatherLayout = oit && withGroup(oit.gather), replayLayout = oit && withGroup(oit.replay);
+  const crossingLayout = withGroup(receiverLayout);
   const buffers = [{arrayStride: vertexFloats * 4, attributes: [
     {shaderLocation: 0, offset: 0, format: 'float32x3'},
     {shaderLocation: 1, offset: 12, format: 'float32x2'},
@@ -194,13 +205,12 @@ function pipelines(device, format, depthStencil, groups, oit) {
   ]}, {arrayStride: drawWords * 4, stepMode: 'instance', attributes: [
     {shaderLocation: 4, offset: 8, format: 'uint32x4'},  // list, ISP, TSP, PCW
     {shaderLocation: 5, offset: 24, format: 'uint32x4'}, // texture, cutoff, clip minimum
-    {shaderLocation: 6, offset: 40, format: 'uint32x4'}, // clip maximum, D adjust, bump
+    {shaderLocation: 6, offset: 40, format: 'uint32x4'}, // clip maximum, D adjust, bump/stencil flags
   ]}];
   const cache = new Map();
-  function get(list, isp, tsp, stencil, outline = 0, warmup = false, pcw = 0, stage = '') {
-    // Only the ISP compare, culling, Z write and translucent blend modes
-    // change the pipeline. All other material state lives in the draw table.
+  function get(list, isp, tsp, stencil, outline = 0, warmup = false, pcw = 0, stage = '', mode = 0) {
     const gather = stage === 'gather', replay = stage === 'replay';
+    const receiver = stage === 'receiver', mask = stage === 'mask';
     // A 24-bit attachment may round the opaque surface up, past an equal
     // translucent depth that the shader still holds in full precision.
     const slack = gather && stencil && depthStencil !== floatStencil ? 2 ** -24 : 0;
@@ -208,26 +218,39 @@ function pipelines(device, format, depthStencil, groups, oit) {
     const openVol = volume && !(pcw & 64) && (isp >>> 29) !== 0;
     const shadow = list === -2;
     const foldInc = list === -3, foldExc = list === -4, clearPar = list === -5;
-    const fold = foldInc || foldExc || clearPar;
-    const special = shadow ? 1 : foldInc ? 2 : foldExc ? 3 : clearPar ? 4 : 0;
+    const clearMask = list === -6;
+    const fold = foldInc || foldExc || clearPar || clearMask;
+    const special = shadow ? 1 : foldInc ? 2 : foldExc ? 3 : clearPar ? 4 : clearMask ? 5 : 0;
     const key = gather ? 0x1000000 | (slack ? 4 : 0) | ((isp >>> 27) & 3) : (replay ? 0x2000000 : 0)
       | (isp >>> 26) | (list === 2 ? 0x1000 | ((tsp >>> 26) << 6) : 0)
       | (stencil ? 0x2000 : 0) | (volume ? 0x4000 : 0) | (openVol ? 0x8000 : 0)
-      | (outline << 16) | (special << 18);
+      | (outline << 16) | (special << 18) | (mode << 21) | (mask ? 0x800000 : 0) | (receiver ? 0x4000000 : 0);
     if (cache.has(key)) return cache.get(key);
     const depthState = {
       format: stencil ? depthStencil : 'depth32float',
-      depthCompare: (shadow || fold) ? 'always' : volume ? 'greater-equal' : comparisons[isp >>> 29],
-      depthWriteEnabled: !shadow && !fold && !volume && !(isp & 0x04000000),
+      depthCompare: (shadow || fold || mask || receiver) ? 'always' : volume ? 'greater-equal' : comparisons[isp >>> 29],
+      depthWriteEnabled: receiver || (!shadow && !fold && !volume && !(isp & 0x04000000)),
     };
     if (stencil) {
       let face, readMask = 7, writeMask = 7;
-      if (shadow) { face = {compare: 'equal', passOp: 'zero', failOp: 'zero'}; readMask = 5; writeMask = 7; }
-      else if (foldInc) { face = {compare: 'equal', passOp: 'replace'}; readMask = 3; writeMask = 4; }
-      else if (foldExc) { face = {compare: 'equal', passOp: 'zero'}; readMask = 3; writeMask = 6; }
-      else if (clearPar) { face = {compare: 'always', passOp: 'zero'}; readMask = 2; writeMask = 2; }
-      else if (volume) { face = {passOp: openVol ? 'replace' : 'invert'}; readMask = 7; writeMask = 2; }
-      else { face = {passOp: 'replace'}; readMask = 7; writeMask = 7; }
+      if (shadow) { face = {compare: 'equal', passOp: 'zero', failOp: 'zero'}; readMask = 5; writeMask = 31; }
+      else if (foldInc || foldExc) {
+        face = {compare: 'equal', passOp: foldInc ? 'replace' : 'zero'};
+        readMask = mask ? 8 : 3;
+        writeMask = mask ? 16 : 4;
+      } else if (clearPar || clearMask) {
+        face = {passOp: 'zero'};
+        writeMask = clearMask ? 24 : mask ? 8 : 2;
+      } else if (volume) {
+        face = {passOp: openVol ? 'replace' : 'invert'};
+        writeMask = mask ? 8 : 2;
+      } else if (mode) {
+        // Keep coverage for both halves, but clear any single-shadow
+        // receiver underneath only where the selected material survives.
+        face = {compare: mode === 1 ? 'equal' : 'not-equal', passOp: 'zero'};
+        readMask = 16;
+        writeMask = 1;
+      } else { face = {compare: 'always', passOp: 'replace'}; }
       Object.assign(depthState, {stencilFront: face, stencilBack: face,
         stencilReadMask: readMask, stencilWriteMask: writeMask});
     }
@@ -240,10 +263,10 @@ function pipelines(device, format, depthStencil, groups, oit) {
     };
     const full = shadow || fold;
     const desc = {
-      layout: gather ? gatherLayout : replay ? replayLayout : layout,
+      layout: gather ? gatherLayout : replay ? replayLayout : mask && volume ? crossingLayout : layout,
       depthStencil: gather ? undefined : depthState,
       vertex: {module, entryPoint: full ? 'fullscreen' : replay ? 'replay' : 'vs_main', buffers: full ? [] : buffers},
-      fragment: {module, entryPoint: full ? 'attenuate' : gather ? 'gather' : 'fs_main', targets: [target],
+      fragment: receiver ? undefined : {module, entryPoint: full ? 'attenuate' : gather ? 'gather' : mask ? 'crossing' : 'fs_main', targets: [target],
         constants: gather ? {outline, slack} : {outline}},
       primitive: {topology: 'triangle-list', frontFace: 'cw', cullMode: full ? 'none' : culling[(isp >>> 27) & 3]},
     };
@@ -370,14 +393,17 @@ export async function webgpu(canvas, device, format, adapterLimits = device.limi
     return null;
   });
   const crt = await phosphor(device, format);
-  const pipeline = pipelines(device, format, depthStencil, groups, oit);
+  const receiverLayout = device.createBindGroupLayout({entries: [
+    {binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: {sampleType: 'depth'}},
+  ]});
+  const pipeline = pipelines(device, format, depthStencil, groups, oit, receiverLayout);
   await pipeline(0, 0xc0000000, 0, false, 0, true);
   const material = materials(device, textureLayout);
   const uniforms = new Float32Array(16 + 128);
   const words = new Uint32Array(uniforms.buffer);
   const screen = device.createBuffer({size: uniforms.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
   const frameGroup = device.createBindGroup({layout: frameLayout, entries: [{binding: 0, resource: {buffer: screen}}]});
-  let vertexBuffer, callBuffer, depth, accum;
+  let vertexBuffer, callBuffer, depth, accum, receiver, receiverGroup;
   function upload(buffer, data) {
     if (!buffer || buffer.size < data.byteLength) {
       buffer?.destroy();
@@ -416,11 +442,16 @@ export async function webgpu(canvas, device, format, adapterLimits = device.limi
     const autosort = header[144];
     const calls = new Uint32Array(e.memory.buffer, callsAt, callsLen / 4).slice();
     let stencil = false, secondary = false, transVolume = false, feedback = false, firstTrans = -1, transCount = 0;
+    const modifiers = [[], []];
     for (let j = 0; j < calls.length; j += drawWords) {
       if (calls[j] % 3 || calls[j + 1] % 3 || calls[j] + calls[j + 1] > vertexCount) return false;
-      const list = calls[j + 2], tsp = calls[j + 4];
-      if ((list & 1) && (shadow & 256)) stencil = true;
-      if (list === 3 && stencil) transVolume = true;
+      const list = calls[j + 2], tsp = calls[j + 4], mode = calls[j + 13] >>> 1;
+      if (mode > 2) return false;
+      if (list === 1 || list === 3) modifiers[list >> 1].push(j);
+      if (mode || ((list & 1) && (shadow & 256))) stencil = true;
+      // Storage writes may run before stencil tests. Keep the entire
+      // translucent list in the runtime's order when it has a dual pair.
+      if ((list === 3 && (shadow & 256)) || (list === 2 && mode)) transVolume = true;
       if (list === 2) {
         if (firstTrans < 0) firstTrans = j;
         transCount += calls[j + 1] / 3;
@@ -434,6 +465,8 @@ export async function webgpu(canvas, device, format, adapterLimits = device.limi
     if (!depth || depth.width !== w || depth.height !== h || depth.format !== depthFormat) {
       oit?.reset();
       depth?.destroy();
+      receiver?.destroy();
+      receiver = receiverGroup = null;
       accum?.texture.destroy();
       accum = null;
       depth = device.createTexture({size: [w, h], format: depthFormat,
@@ -463,7 +496,7 @@ export async function webgpu(canvas, device, format, adapterLimits = device.limi
     if (sort) sort.clear(encoder);
     const clear = [bg & 255, (bg >>> 8) & 255, (bg >>> 16) & 255, bg >>> 24].map(n => n / 255);
     const depthView = depth.createView();
-    let pass, toAccum = false, cleared = false;
+    let pass, toAccum = false, cleared = false, replaying = false;
     function begin(useAccum, initial = false) {
       pass?.end();
       const loadOp = initial ? 'clear' : 'load';
@@ -474,12 +507,12 @@ export async function webgpu(canvas, device, format, adapterLimits = device.limi
         stencilLoadOp: loadOp, stencilStoreOp: 'store', stencilClearValue: 0,
       });
       pass = encoder.beginRenderPass({depthStencilAttachment, colorAttachments: [{
-        view: useAccum ? accum.view : (initial && sort ? sort.view : target), loadOp: useAccum && !cleared ? 'clear' : loadOp,
+        view: useAccum ? accum.view : (sort && !replaying ? sort.view : target), loadOp: useAccum && !cleared ? 'clear' : loadOp,
         storeOp: 'store', clearValue: useAccum ? [0, 0, 0, 0] : clear,
       }]});
       toAccum = useAccum;
       if (useAccum) cleared = true;
-      if (sort && !initial) pass.setBindGroup(2, sort.replay);
+      if (replaying) pass.setBindGroup(2, sort.replay);
       pass.setBindGroup(0, frameGroup);
       pass.setVertexBuffer(0, vertexBuffer);
       pass.setVertexBuffer(1, callBuffer);
@@ -504,15 +537,54 @@ export async function webgpu(canvas, device, format, adapterLimits = device.limi
       pass = null;
       sort.resolve(encoder, target);
     }
-    function foldVolume(exclude) {
+    function foldVolume(exclude, stage = '') {
       if (toAccum) begin(false);
       pass.setBindGroup(1, material.bind());
-      pass.setPipeline(pipeline(exclude ? -4 : -3, 0, 0, true));
-      pass.setStencilReference(exclude ? 3 : 7);
+      pass.setPipeline(pipeline(exclude ? -4 : -3, 0, 0, true, 0, false, 0, stage));
+      pass.setStencilReference(stage === 'mask' ? 24 : 7);
       pass.draw(3);
-      pass.setPipeline(pipeline(-5, 0, 0, true));
+      pass.setPipeline(pipeline(-5, 0, 0, true, 0, false, 0, stage));
       pass.setStencilReference(0);
       pass.draw(3);
+    }
+    function preparePair(j, volumes) {
+      if (!volumes.length) return;
+      if (!receiver) {
+        receiver = device.createTexture({size: [w, h], format: 'depth32float',
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING});
+        receiverGroup = device.createBindGroup({layout: receiverLayout, entries: [
+          {binding: 4, resource: receiver.createView()},
+        ]});
+      }
+      // The runtime batches only coplanar pairs. Render their common depth
+      // before either material can discard, blend or change the scene Z.
+      pass.end();
+      const pre = encoder.beginRenderPass({colorAttachments: [], depthStencilAttachment: {
+        view: receiver.createView(), depthLoadOp: 'clear', depthClearValue: 0, depthStoreOp: 'store',
+      }});
+      pre.setPipeline(pipeline(0, calls[j + 3], 0, false, 0, false, 0, 'receiver'));
+      pre.setBindGroup(0, frameGroup);
+      pre.setBindGroup(1, material.bind());
+      pre.setVertexBuffer(0, vertexBuffer);
+      pre.setVertexBuffer(1, callBuffer);
+      pre.draw(calls[j + 1], 1, calls[j], j / drawWords);
+      pre.end();
+      pass = null;
+      begin(false);
+      pass.setBindGroup(1, material.bind());
+      pass.setPipeline(pipeline(-6, 0, 0, true));
+      pass.draw(3);
+      let pending = false;
+      for (const at of volumes) {
+        const isp = calls[at + 3];
+        pass.setPipeline(pipeline(calls[at + 2], isp, 0, true, 0, false, calls[at + 5], 'mask'));
+        pass.setBindGroup(2, receiverGroup);
+        pass.setStencilReference(8);
+        pass.draw(calls[at + 1], 1, calls[at], at / drawWords);
+        pending = (isp >>> 29) === 0;
+        if (!pending) foldVolume((isp >>> 29) === 2, 'mask');
+      }
+      if (pending) foldVolume(false, 'mask');
     }
     function applyShadow() {
       if (toAccum) begin(false);
@@ -525,7 +597,8 @@ export async function webgpu(canvas, device, format, adapterLimits = device.limi
     let translucent = false, pendingVolume = false;
     for (let j = 0; j < calls.length; j += drawWords) {
       const list = calls[j + 2], isp = calls[j + 3], tsp = calls[j + 4], pcw = calls[j + 5];
-      if ((list & 1) && !stencil) continue;
+      const mode = calls[j + 13] >>> 1;
+      if ((list & 1) && !(shadow & 256)) continue;
       if (stencil && !translucent && (list === 2 || list === 3)) {
         if (pendingVolume) { foldVolume(false); pendingVolume = false; }
         applyShadow();
@@ -535,18 +608,20 @@ export async function webgpu(canvas, device, format, adapterLimits = device.limi
         gather();
         // With at most K submitted triangles no pixel can overflow.
         if (transCount <= sort.k) break;
+        replaying = true;
         begin(false);
       }
+      if (mode === 1) preparePair(j, modifiers[list === 2 ? 1 : 0]);
       const src = list === 2 && Boolean(tsp & 0x02000000);
       const dst = list === 2 && Boolean(tsp & 0x01000000);
       if (src && !cleared) begin(true);
       if (dst !== toAccum) begin(dst);
       const bind = texture => {
-        if (stencil) pass.setStencilReference((list & 1) ? 2 : ((pcw >>> 7) & 1));
+        if (stencil) pass.setStencilReference(mode ? 0 : (list & 1) ? 2 : ((pcw >>> 7) & (shadow >>> 8) & 1));
         pass.setBindGroup(1, material.bind(texture, tsp));
       };
       const triangles = (first, count, outline) => {
-        pass.setPipeline(pipeline(list, isp, tsp, stencil, outline, false, pcw, sort && list === 2 ? 'replay' : ''));
+        pass.setPipeline(pipeline(list, isp, tsp, stencil, outline, false, pcw, replaying ? 'replay' : '', mode));
         pass.draw(count, 1, first, j / drawWords);
       };
       const first = calls[j], end = first + calls[j + 1];

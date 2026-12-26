@@ -335,9 +335,11 @@ fn Scene.pack(mut s: Scene, move frame: bc_runtime.GpuScene) -> u32 {
     }
     for c in frame.calls {
         let bump = c.tex_index >= 0i32 && frame.textures[c.tex_index.to_u64()].is_bump
+        // Preserve the 56-byte stride and the low bump bit on the wire.
+        let flags = (c.stencil_mode.to_u32() << 1u32) | if bump { 1u32 } else { 0u32 }
         for word in [c.first_vertex, c.vertex_count, c.list_type.to_u32(), c.isp, c.tsp, c.pcw,
             c.tex_index.to_u32(), c.pt_alpha_ref.to_u32(), c.clip_x0, c.clip_y0, c.clip_x1, c.clip_y1,
-            c.mip_d_adjust.to_u32(), if bump { 1u32 } else { 0u32 }] {
+            c.mip_d_adjust.to_u32(), flags] {
             s.packed.push_u32_le(word)
         }
     }

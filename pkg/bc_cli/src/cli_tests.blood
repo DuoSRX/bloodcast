@@ -306,7 +306,7 @@ test "call recording excludes switch cases and BIOS stubs, and deduplicates repe
             cpu.pc = ENTRY
             cpu.r[1] = if op == 0x0123u16 { 4u32 } else if op == 0x412Bu16 { BIOS_STUB } else { ENTRY + 16u32 }
             ram.write_ram_u16(ENTRY, op)?
-            let _ = calls.step(mut cpu, mut ram)?
+            let _ = calls.step(mut cpu, mut ram)
         }
     }
     assert calls.targets.len() == 1u64 && calls.targets.contains(ENTRY + 16u32)
@@ -413,6 +413,7 @@ test "CHD export traces a P2 relocation and retains the original boot bytes and 
         assert source.contains("ram.data, 16384u64)") && source.contains("cpu.r[0] = 0x0000002au32")
         let main = std.sys.Fs.read_text("$out/src/main.blood")?
         assert main.contains("m.attach_disc_path(") && main.contains("lifted block entries")
+        assert main.contains("m.step_disc_frame_lifted(") && !main.contains("mmu") && !source.contains("mmu_fetch")
         assert run_options(["--interp"], .Disc)?.engine == "--interp"
     }
 }
@@ -453,4 +454,88 @@ test "standalone hosts boot through the machine loader with untrusted section na
     let source = boot_source(image)
     assert source.contains("m.load_binary(image)?") && source.contains("mem_size: 40000u32, executable: true, writable: false")
     assert source.split("append_copy(").len() == 3u64 && !source.contains("$$x") && !source.contains("a\"b")
+}
+
+test "trace snapshots U0 and P3 instructions without changing TLB state and keeps evicted pages" {
+    let calls = CallRecorder { targets: std.Set.new(), limit: 10u64 }
+    let ram = bc_core.GuestRam.new()
+    let cpu = bc_core.CpuState.new(0x0001_0010u32)
+    cpu.set_sr(bc_core.SR_MD)
+    ram.mmu = bc_core.Mmu { mmucr: 1u32, pteh: 7u32 }
+    ram.mmu.utlb[0] = bc_core.TlbEntry { pteh: 0x0001_0007u32, ptel: 0x0C00_1164u32 }
+    ram.write_ram_u16(0x1010u32, 0xE12Au16)?
+    ram.write_ram_u16(0x13FEu32, NOP)?
+    let _ = calls.step(mut cpu, mut ram)
+    assert cpu.cycles == 0u64 && ram.mmu.mmucr == 1u32 && ram.mmu.itlb == [bc_core.TlbEntry {}; 4]
+    assert ram.mmu.cached_fetch(cpu.pc, true).phys == 0u32
+    assert calls.targets.contains(cpu.pc) && calls.pages.len() == 1u64
+    assert calls.pages[0].vaddr == 0x0001_0000u32 && calls.pages[0].bytes.len() == 1024u64
+    assert std.bytes.load_u16_le(calls.pages[0].bytes, 16u64) == 0xE12Au16
+    assert std.bytes.load_u16_le(calls.pages[0].bytes, 1022u64) == NOP
+    // Same virtual page, different physical page, then an eviction and
+    // reuse of the original storage by a kernel mapping.
+    ram.mmu.utlb[0].ptel = 0x0C00_2164u32
+    ram.write_ram_u16(0x2010u32, 0xE12Bu16)?
+    let _ = calls.step(mut cpu, mut ram)
+    assert calls.pages.len() == 1u64 && std.bytes.load_u16_le(calls.pages[0].bytes, 16u64) == 0xE12Bu16
+    ram.mmu.utlb[0].pteh = 0xC001_0007u32
+    cpu.pc = 0xC001_0010u32
+    ram.write_ram_u16(0x2010u32, 0xE12Cu16)?
+    let _ = calls.step(mut cpu, mut ram)
+    assert calls.pages.len() == 2u64 && calls.targets.contains(cpu.pc)
+    assert std.bytes.load_u16_le(calls.pages[0].bytes, 16u64) == 0xE12Bu16
+    assert std.bytes.load_u16_le(calls.pages[1].bytes, 16u64) == 0xE12Cu16
+    // The loader can rewrite a page without changing its TLB entry.
+    calls.frames = 1u64
+    calls.last_page = 1u32
+    ram.write_ram_u16(0x2010u32, 0xE12Du16)?
+    let _ = calls.step(mut cpu, mut ram)
+    assert std.bytes.load_u16_le(calls.pages[1].bytes, 16u64) == 0xE12Du16
+    // A user fetch of P3 and a mapping to VRAM must both be refused.
+    cpu.set_sr(0u32)
+    assert trace_address(cpu, ram) == 0u32
+    cpu.pc = 0x0001_0010u32
+    ram.mmu.utlb[0] = bc_core.TlbEntry { pteh: 0x0001_0007u32, ptel: 0x0400_0164u32 }
+    let _ = calls.step(mut cpu, mut ram)
+    assert calls.mapped == 2u64 && calls.pages.len() == 2u64
+}
+
+test "a traced CHD that enables AT mid-frame compiles and executes counted MMU dispatch" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("mapped.chd")?
+        let dir = temp.join("native")?
+        let a = Assembly { labels: std.Map.new() }
+        // Map the boot page at U0 via PTEH, PTEL, LDTLB, MMUCR.AT.
+        a.literal(1u16, 0xFF00_0000u32)
+        a.literal(2u16, 0x0001_0000u32)
+        a.literal(3u16, 0x0C01_0164u32)
+        a.emit([0x2122u16, 0x1131u16, 0x0038u16, 0xE001u16, 0x1104u16])
+        a.literal(4u16, 0x0001_0040u32)
+        a.emit([0x442Bu16, NOP])
+        a.code.resize_u8(64u64, 0u8)
+        // SHLL8 in the BSR slot makes the DT/BF loop outlast the cold fetch slice.
+        a.emit([0xE103u16, 0xB003u16, 0x4118u16, 0x001Bu16, NOP, NOP, 0x4110u16, 0x8BFDu16, RTS, NOP])
+        a.code.resize_u8(768u64, 0u8)
+        a.code.append_copy(a.pool)
+        std.sys.Fs.write(path, boot_chd(a.code))?
+        let seeds = temp.join("seeds")?
+        let _ = execute(["trace", path.clone(), "-o", seeds.clone()])?
+        assert std.sys.Fs.read_text(seeds)? == "0x00010040\n0x0001004c\n"
+        let summary = execute(["export-native", path, "--trace-frames", "1", "-o", dir.clone()])?
+        assert summary.contains("1 mapped pages") && summary.contains("2 virtual")
+        let source = std.sys.Fs.read_text("$dir/src/lifted.blood")?
+        assert source.contains("fn_8c010000") && source.contains("fn_00010040") && source.contains("fn_0001004c")
+        assert source.contains("bc_lift.rt.mmu_fetch") && source.contains("mut entries: u64")
+        let host = std.sys.Fs.read_text("$dir/src/main.blood")?
+        assert host.contains("m.step_disc_frame_lifted_mmu(") && !host.contains("m.step_disc_frame_lifted(")
+        let build = std.sys.argv_command(["blood", "build", "game.main", "-o", "game"])
+        std.sys.in_dir(mut build, dir)
+        let _ = std.sys.Process.run(build)?
+        let play = std.sys.command("./game")
+        std.sys.in_dir(mut play, dir)
+        let log = std.sys.Process.run(play)?.stderr
+        assert log.contains("mapped block entries") && !log.contains("\n0 mapped block entries")
+    }
 }
