@@ -72,10 +72,12 @@ pub fn CpuState.new(entry_pc: u32) -> CpuState {
     cpu
 }
 
+@inline(always)
 pub fn CpuState.t_flag(c: CpuState) -> bool {
     (c.sr & SR_T) != 0u32
 }
 
+@inline(always)
 pub fn CpuState.set_t(mut c: CpuState, v: bool) {
     if v {
         c.sr = c.sr | SR_T
@@ -132,6 +134,7 @@ pub fn CpuState.md_flag(c: CpuState) -> bool {
     (c.sr & SR_MD) != 0u32
 }
 
+@inline(always)
 pub fn CpuState.fd_flag(c: CpuState) -> bool {
     (c.sr & SR_FD) != 0u32
 }

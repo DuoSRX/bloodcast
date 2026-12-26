@@ -171,3 +171,27 @@ test "BCSS MMU state round trips and v1 starts with empty translation and LCD" {
     assert !m.ram.mmu.enabled() && !m.vmu_lcd_active()
     assert m.ram.mmu.utlb[63].ptel == 0u32 && m.ram.mmu.itlb[3].ptel == 0u32
 }
+
+test "BCSS v3 restores architectural TLB state with cold software tags" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.ram.mmu = bc_core.Mmu { mmucr: 1u32, pteh: 0x402Au32, ptel: 0x0C00_0174u32 }
+    m.ram.mmu.ldtlb()
+    let _ = m.ram.mmu.translate(0x4000u32, 2u32, .Fetch, true)?
+    let _ = m.ram.mmu.translate(0x4000u32, 4u32, .Read, true)?
+    let bytes = m.save_state()
+    assert std.bytes.load_u32_le(bytes, 4u64) == 3u32
+    m.ram.mmu.invalidate_cache()
+    assert std.bytes.eq(bytes, m.save_state())
+    m.ram.mmu.mmucr = 1u32
+    m.ram.mmu.ptel = 0x0C01_0174u32
+    m.ram.mmu.ldtlb()
+    assert m.ram.mmu.translate(0x4000u32, 2u32, .Fetch, true)? == 0x0C01_0000u32
+    assert m.ram.mmu.translate(0x4000u32, 4u32, .Read, true)? == 0x0C01_0000u32
+    m.load_state(bytes)?
+    assert m.ram.mmu.cached_fetch(0x4000u32, true).phys == 0u32
+    assert m.ram.mmu.cached_data(0x4000u32, 4u32, .Write, true) == 0u32
+    assert std.bytes.eq(bytes, m.save_state())
+    assert m.ram.mmu.translate(0x4000u32, 2u32, .Fetch, true)? == 0x0C00_0000u32
+    assert m.ram.mmu.translate(0x4000u32, 4u32, .Read, true)? == 0x0C00_0000u32
+}

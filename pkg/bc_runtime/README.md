@@ -169,8 +169,17 @@ let exit = m.step_frame_with(budget, { mut cpu, mut ram, rt =>
 ```
 
 When `m.ram.mmu.enabled()` is true, the machine uses the SH-4 interpreter
-for translated fetches and data accesses. CPU translation faults enter the
-guest handler at VBR + 0x400 for misses or VBR + 0x100 for other faults.
+for every dispatcher. It batches instructions up to the hardware deadline
+using verified 1 KiB slices of main RAM. A cold page, a device access or
+an instruction that could change translation ends the batch before the
+ordinary interpreter step. Cached data accesses advance URC. A fetch
+advances it only on an ITLB miss, and still updates the four-way ITLB and
+LRUI. Software tags are local to the machine and absent from BCSS.
+Guest register and array writes invalidate them automatically. Host code
+that edits TLB entries directly must call `m.ram.mmu.invalidate_cache()`.
+
+CPU translation faults enter the guest handler at VBR + 0x400 for misses
+or VBR + 0x100 for other faults.
 A TLB multiple hit resets the CPU to 0xA0000000 as on hardware. No boot ROM
 is mapped there, so the next step reports a trap.
 DMA and host memory helpers use physical addresses. The HLE BIOS resolves

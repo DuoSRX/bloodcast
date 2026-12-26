@@ -165,3 +165,164 @@ test "a TLB multiple hit resets the CPU instead of entering a guest handler" {
     assert c.pc == 0xA000_0000u32 && c.vbr == 0u32 && c.spc == 77u32
     assert c.sr == bc_core.SR_MD | bc_core.SR_RB | bc_core.SR_BL | bc_core.SR_IMASK
 }
+
+// Compare guest state only. The oracle always searches the architectural
+// arrays, even when the fast path starts with a warm software cache.
+priv fn compare_mapped(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget: u64)
+    needs { std.test.Asserts } fails { bc_core.GuestTrap }
+{
+    let oracle = cpu.clone()
+    let other = ram.clone()
+    provide { bc_core.StubHw } {
+        let actual = run_fast_slice(mut cpu, mut ram, budget, 0x8C00_1000u32)?
+        let reference = bc_core.StepExit.Continue
+        while oracle.cycles < cpu.cycles { reference = step(mut oracle, mut other)? }
+        assert actual == reference && cpu == oracle
+        assert ram.mmu.mmucr == other.mmu.mmucr && ram.mmu.pteh == other.mmu.pteh
+        assert ram.mmu.tea == other.mmu.tea && ram.mmu.expevt == other.mmu.expevt
+        assert ram.mmu.itlb == other.mmu.itlb && ram.mmu.utlb == other.mmu.utlb
+        assert ram.sq0 == other.sq0 && ram.sq1 == other.sq1 && std.bytes.eq(ram.data, other.data)
+    }
+}
+
+test "mapped execution batches across ITLB eviction and URB wrap for every SH4 page size" {
+    for (sz, length) in [(0u32,1024u32), (16u32,4096u32), (128u32,65536u32), (144u32,1048576u32)] {
+        let ram = bc_core.GuestRam { data: std.Vec.filled(0x600000u64, 0u8) }
+        let start = length - 8u32
+        let c = bc_core.CpuState.new(0x1000_0000u32 + start)
+        c.r[1] = 0xC000_0000u32 + start
+        // Five code pages, each with a load, an addition and a jump
+        // whose slot stores the result through a translated P3 alias.
+        for i in 0u32..6u32 {
+            let va = if i == 5u32 { 0xC000_0000u32 } else { 0x1000_0000u32 + (i << 20u32) }
+            ram.mmu.mmucr = 1u32 | (i << 10u32)
+            ram.mmu.pteh = va | 7u32
+            ram.mmu.ptel = 0x0C00_0164u32 | (i << 20u32) | sz
+            ram.mmu.ldtlb()
+            if i < 5u32 {
+                let at = (i << 20u32) + start
+                ram.write_ram_u16(at, 0x6212u16)?
+                ram.write_ram_u16(at + 2u32, 0x7201u16)?
+                ram.write_ram_u16(at + 4u32, 0x482Bu16 + (i << 8u32).to_u16())?
+                ram.write_ram_u16(at + 6u32, 0x2122u16)?
+                c.r[8u64 + i.to_u64()] = c.pc + ((i + 1u32) % 5u32 << 20u32)
+            }
+        }
+        ram.mmu.mmucr = 0x000C_0801u32
+        let _ = ram.mmu.translate(c.r[1], 4u32, .Read, true)?
+        for i in 0u32..5u32 { let _ = ram.mmu.translate(c.pc + (i << 20u32), 2u32, .Fetch, true)? }
+        for _ in 0u64..24u64 { compare_mapped(mut c, mut ram, 1u64)? }
+        let before = c.cycles
+        compare_mapped(mut c, mut ram, 100u64)?
+        assert c.cycles == before + 100u64 && c.r[2] == 33u32
+    }
+}
+
+test "warm mapped slots defer miss, dirty, protection and multi-hit exceptions to step" {
+    for event in [0x40u32,0x60u32,0x80u32,0xA0u32,0xC0u32,0x140u32] {
+        let ram = bc_core.GuestRam { data: std.Vec.filled(8192u64, 0u8) }
+        let c = bc_core.CpuState.new(0x4000u32)
+        c.set_sr(0u32)
+        c.vbr = 0x8C00_8000u32
+        c.r[2] = 0x8000u32
+        c.pr = 77u32
+        let read = event == 0x40u32 || event == 0xA0u32
+        ram.mmu = bc_core.Mmu { mmucr: 1u32, pteh: 0x4055u32, ptel: 0x0C00_0174u32 }
+        ram.mmu.ldtlb()
+        if event >= 0x80u32 {
+            ram.mmu.mmucr = 0x401u32
+            ram.mmu.pteh = 0x8055u32
+            ram.mmu.ptel = 0x0C00_1110u32 | match event {
+                0x80u32 => 0x60u32
+                0xA0u32 => 0u32
+                0xC0u32 => 0x44u32
+                _ => 0x64u32
+            }
+            ram.mmu.ldtlb()
+            let _ = ram.mmu.translate(c.r[2], 4u32, .Read, event == 0xA0u32)?
+            if event == 0x140u32 { ram.mmu.ldtlb() }
+        }
+        ram.write_ram_u16(0u32, 0x7101u16)?
+        ram.write_ram_u16(2u32, 0xB010u16)?
+        ram.write_ram_u16(4u32, if read { 0x6126u16 } else { 0x2216u16 })?
+        if !read { c.r[2] = c.r[2] + 4u32 }
+        let _ = ram.mmu.translate(c.pc, 2u32, .Fetch, false)?
+        compare_mapped(mut c, mut ram, 10u64)?
+        assert c.pc == 0x4002u32 && c.cycles == 1u64 && c.pr == 77u32
+        compare_mapped(mut c, mut ram, 10u64)?
+        assert ram.mmu.tea == 0x8000u32 && ram.mmu.expevt == event && c.pr == 77u32
+        if event == 0x140u32 { assert c.pc == 0xA000_0000u32 && !ram.mmu.enabled() }
+        else { assert c.spc == 0x4002u32 && c.ssr == 0u32 && c.sgr == c.r[15] }
+    }
+}
+
+test "a mapped branch at the last halfword restarts on a slot fetch miss" {
+    let ram = bc_core.GuestRam { data: std.Vec.filled(1024u64, 0u8) }
+    let cpu = bc_core.CpuState.new(0x43FEu32)
+    ram.mmu = bc_core.Mmu { mmucr: 1u32, pteh: 0x4001u32, ptel: 0x0C00_0164u32 }
+    ram.mmu.ldtlb()
+    let _ = ram.mmu.translate(cpu.pc, 2u32, .Fetch, true)?
+    ram.write_ram_u16(1022u32, 0xB100u16)?
+    compare_mapped(mut cpu, mut ram, 4u64)?
+    assert cpu.spc == 0x43FEu32 && cpu.pr == 0u32 && ram.mmu.expevt == 0x40u32 && ram.mmu.tea == 0x4400u32
+}
+
+test "mapped poll waits for a whole URC revolution and refuses stores or an evicted ITLB page" {
+    let ram = bc_core.GuestRam { data: std.Vec.filled(4096u64, 0u8) }
+    let c = bc_core.CpuState.new(0x4000u32)
+    c.r[1] = 0x4100u32
+    c.set_t(true)
+    ram.mmu = bc_core.Mmu { mmucr: 0x000C_0001u32, pteh: 0x4000u32, ptel: 0x0C00_0174u32 }
+    ram.mmu.ldtlb()
+    ram.write_ram_u16(0u32, 0x6012u16)?
+    ram.write_ram_u16(2u32, 0x2008u16)?
+    ram.write_ram_u16(4u32, 0x89FCu16)?
+    let _ = ram.mmu.translate(c.pc, 2u32, .Fetch, true)?
+    assert poll_period(c, mut ram) == 0u64
+    let _ = ram.mmu.translate(c.r[1], 4u32, .Read, true)?
+    let control = ram.mmu.mmucr
+    assert poll_period(c, mut ram) == 9u64 && ram.mmu.mmucr == control
+    compare_mapped(mut c, mut ram, 9u64)?
+    assert c.pc == 0x4000u32 && ram.mmu.mmucr == control
+    ram.write_ram_u16(0u32, 0x2102u16)?
+    assert poll_period(c, mut ram) == 0u64
+    ram.write_ram_u16(0u32, 0x6012u16)?
+    provide { bc_core.StubHw } { bc_core.mem_write_u32(mut ram, 0xF200_0300u32, 0u32)? }
+    assert poll_period(c, mut ram) == 0u64 && ram.mmu.mmucr == control
+}
+
+test "mapped slices retire before PTEH, LDTLB and MMUCR.TI and see the new mapping" {
+    for op in [0u32, 1u32, 2u32] {
+        let ram = bc_core.GuestRam { data: std.Vec.filled(12288u64, 0u8) }
+        let c = bc_core.CpuState.new(0x8C00_0000u32)
+        c.vbr = 0x8C00_0000u32
+        ram.mmu = bc_core.Mmu { mmucr: 1u32, pteh: 0x4055u32, ptel: 0x0C00_1174u32 }
+        ram.mmu.ldtlb()
+        if op == 0u32 {
+            ram.mmu.mmucr = 0x401u32
+            ram.mmu.pteh = 0x4066u32
+            ram.mmu.ptel = 0x0C00_2174u32
+            ram.mmu.ldtlb()
+            ram.mmu.pteh = 0x4055u32
+        }
+        let _ = ram.mmu.translate(0x4000u32, 2u32, .Fetch, true)?
+        let _ = ram.mmu.translate(0x4000u32, 4u32, .Read, true)?
+        ram.mmu.mmucr = 1u32
+        ram.mmu.ptel = 0x0C00_2174u32
+        c.r[1] = if op == 0u32 { 0xFF00_0000u32 } else { 0xFF00_0010u32 }
+        c.r[2] = if op == 0u32 { 0x4066u32 } else { 5u32 }
+        ram.write_ram_u16(0u32, 0x0009u16)?
+        ram.write_ram_u16(2u32, if op == 1u32 { 0x0038u16 } else { 0x2122u16 })?
+        ram.write_ram_u16(4096u32, 0xE301u16)?
+        ram.write_ram_u16(8192u32, 0xE302u16)?
+        compare_mapped(mut c, mut ram, 6u64)?
+        assert c.pc == 0x8C00_0002u32 && ram.mmu.cached_fetch(0x4000u32, true).phys == 0x0C00_1000u32
+        compare_mapped(mut c, mut ram, 6u64)?
+        assert c.pc == 0x8C00_0004u32 && ram.mmu.cached_fetch(0x4000u32, true).phys == 0u32
+        assert ram.mmu.probe_data(0x4000u32, 4u32, .Read, true) == 0u32
+        c.pc = 0x4000u32
+        compare_mapped(mut c, mut ram, 1u64)?
+        if op == 2u32 { assert ram.mmu.expevt == 0x40u32 && c.spc == 0x4000u32 }
+        else { assert c.r[3] == 2u32 }
+    }
+}

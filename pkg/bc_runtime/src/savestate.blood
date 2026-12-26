@@ -583,6 +583,8 @@ pub fn DreamcastMachine.load_state(mut m: DreamcastMachine, bytes: [u8]) fails {
         if m.disc is .Some(d) { m.patch = widescreen_profile(d.product, d.version, crc) }
     }
     m.ram.data.copy_from_slice(0u64, io.bytes, ram_start, bc_core.RAM_SIZE)
+    // BCSS carries architectural TLB entries only. Start with cold host tags.
+    mmu.invalidate_cache()
     m.ram.mmu = move mmu
     m.ram.sq0 = f.sq0
     m.ram.sq1 = f.sq1

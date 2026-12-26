@@ -7,6 +7,7 @@ priv struct Stream {
     budget: u64
     slice: u64
     queues_to_ram: bool = false
+    translated: bool = false
 }
 
 priv fn stream(mut t: std.Tape) -> Stream {
@@ -58,6 +59,7 @@ priv struct SliceResult {
     qacr1: u32
     exit: bc_core.StepExit
     fault: Option<bc_core.GuestTrap>
+    translation: Vec<u32>
 }
 
 impl std.Show for SliceResult {
@@ -69,7 +71,7 @@ impl std.Show for SliceResult {
 
 @overflow(wrap)
 priv fn observe_slice(c: Stream, fast: bool) -> SliceResult {
-    let base = 0x8C00_0200u32
+    let base = if c.translated { 0x1200_0200u32 } else { 0x8C00_0200u32 }
     let cpu = bc_core.CpuState.new(base)
     let ram = bc_core.GuestRam { data: std.Vec.filled(4096u64, 0u8) }
     if c.queues_to_ram {
@@ -98,6 +100,21 @@ priv fn observe_slice(c: Stream, fast: bool) -> SliceResult {
         cpu.sr = cpu.sr & 0xFFFF_7FFFu32
         cpu.fpscr = cpu.fpscr & 0xFFE7_F07Fu32
     }
+    if c.translated {
+        let sz = [0u32, 16u32, 128u32, 144u32][(c.state[54] & 3u32).to_u64()]
+        ram.mmu = bc_core.Mmu { mmucr: 1u32, pteh: 0x1200_0055u32, ptel: 0x0C00_0164u32 | sz }
+        ram.mmu.ldtlb()
+        ram.mmu.mmucr = 0x401u32
+        ram.mmu.pteh = 0x0C00_0055u32
+        ram.mmu.ptel = 0x0D00_0110u32 | (c.state[55] & 0x64u32)
+        ram.mmu.ldtlb()
+        // Warm instruction and data tags so even one-step trials exercise
+        // the mapped decoder. Some data permissions intentionally refuse.
+        let _ = ram.mmu.translate(base, 2u32, .Fetch, cpu.md_flag()) ?? 0u32
+        let _ = ram.mmu.translate(0x0C00_0800u32, 4u32, .Read, cpu.md_flag()) ?? 0u32
+        cpu.r[8] = 0x0C00_0800u32
+        cpu.r[10] = 0x0C00_0840u32
+    }
     cpu.cycles = 0u64 - (c.state[53] & 63u32).to_u64()
     for i in 0u64..c.words.len() { std.bytes.store_u16_le_slice(mut ram.data, 512u64 + i * 2u64, c.words[i]) }
     let start = cpu.cycles
@@ -116,13 +133,34 @@ priv fn observe_slice(c: Stream, fast: bool) -> SliceResult {
             if exit is .Halt | .Trap { .. } { break }
         }
     }
-    SliceResult { cpu, bytes: ram.data, sq0: ram.sq0, sq1: ram.sq1, qacr0: ram.qacr0, qacr1: ram.qacr1, exit, fault }
+    let translation: Vec<u32> = []
+    if c.translated {
+        let m = ram.mmu
+        translation = [m.mmucr, m.pteh, m.ptel, m.tea, m.tra, m.expevt, m.ptea, m.ttb]
+        for e in m.itlb { translation.push(e.pteh); translation.push(e.ptel); translation.push(e.ptea) }
+        for e in m.utlb { translation.push(e.pteh); translation.push(e.ptel); translation.push(e.ptea) }
+    }
+    SliceResult { cpu, translation, bytes: ram.data, sq0: ram.sq0, sq1: ram.sq1, qacr0: ram.qacr0, qacr1: ram.qacr1, exit, fault }
 }
 
 test "fast slices match run_steps on randomized streams, RAM, faults and wrapping clocks" {
     verify.compare(
         verify.TrialOptions { seed: 0x5A14u64, trials: 4096u64 },
         { mut t => stream(mut t) },
+        { c => observe_slice(c, true) },
+        { c => observe_slice(c, false) },
+    )
+}
+
+test "mapped fast slices match step across randomized streams, permissions and slice boundaries" {
+    verify.compare(
+        verify.TrialOptions { seed: 0x5A17u64, trials: 4096u64 },
+        { mut t =>
+            let c = stream(mut t)
+            c.translated = true
+            if t.pick(2u64) == 0u64 { c.slice = 1u64 }
+            c
+        },
         { c => observe_slice(c, true) },
         { c => observe_slice(c, false) },
     )

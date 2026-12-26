@@ -55,9 +55,35 @@ mixing and exclude PNG capture. Other disc checks ran concurrently.
   of FAD 45183 and let the game load the track. The race countdown rendered
   at frame 1,500. The car reached 36 mph at 1,700 and 64 mph at 1,800.
 
-MMU execution still uses the interpreter. An uninterrupted 2,000-frame
-run took 483 seconds (4.1 frames/s) including periodic PNG captures. Its
-race captures matched the checkpoint run byte for byte through frame 2,000.
+### Software TLB comparison
+
+Blood 0.0.23 ARM64 release builds ran the same headless playback from
+boot, including audio mixing and excluding PNG and snapshot capture.
+Sega Rally 2 used the optional retail test's inputs with full right
+trigger from frame 1,300. Sonic Adventure used three interleaved pairs
+of 1,200-frame runs with the same Start and A pulses and no projection
+patch. The table gives cumulative frames per second and the Sonic median.
+
+| Game | Frames | Base `dd214b4` | MMU fast path |
+| --- | ---: | ---: | ---: |
+| Sega Rally 2 | 600 | 4.72 | 26.54 |
+| Sega Rally 2 | 2,200 | 3.63 | 34.64 |
+| Sonic Adventure | 1,200 | 183.53 | 186.19 |
+
+The host was shared, so timings varied with load. The earlier 4.1 frames/s
+measurement included periodic captures over 2,000 frames. The new comparison
+used a single uninterrupted Rally run per build. Both the PVR2 images and
+complete BCSS v3 snapshots matched byte for byte at frames 600, 1,500,
+1,800 and 2,200. VMU artwork appeared at frame 219 and the Peugeot reached
+125 mph at frame 2,200.
+
+Retiring devices after each instruction accounted for about a third of
+early boot samples in the baseline. In a six-second sample near frame 300,
+UTLB/ITLB lookup and page-mask selection accounted for over 40% of samples.
+The title sequence repeatedly visits more than four code pages. Its loop
+writes to RAM, so the interpreter continues to execute it even when the
+registers repeat.
+
 The disabled US candidate in the [widescreen table](https://github.com/flyinghead/flycast/blob/master/core/cheats.cpp)
 pointed to instructions in live RAM, so Sega Rally 2 has no projection patch.
 
