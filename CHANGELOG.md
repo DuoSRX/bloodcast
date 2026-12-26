@@ -5,6 +5,30 @@ All notable changes to Bloodcast are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-26
+
+### Added
+
+- **HD texture pack dumper & live Metal replacement (`pkg/bc_studio`):** Added `Dump All`, `Dump Tex`, `Reload HD`, and an `HD Tex` toggle (`--hd-textures` / `--no-hd-textures`) in the `⌘D` PVR2 debugger to write and live-reload PNG overrides under `textures/<slug>/<HASH16>.png` with full GPU mipmap chains, 16× anisotropic filtering, and a 256 MiB per-scene texture upload budget across Studio and exported standalone `.app` bundles.
+- **Double-clickable `Bloodcast Studio.app` packaging (`scripts/package_macos_app.sh`):** Added macOS bundle script building an ad-hoc signed `dist/Bloodcast Studio.app` with multi-resolution `Bloodcast.icns`, Finder document associations (`.chd`, `.gdi`, `.elf`, `.bin`) via Apple Event open-file handling, bundled `bloodcast` CLI and `kos_demo.elf`, and writable `~/Library/Application Support/Bloodcast/` storage.
+- **GitHub Actions CI (`.github/workflows/ci.yml`):** Added automated `macos-15` ARM64 CI workflow running `blood check`, `blood test`, `blood lint` across all 7 packages, `./pkg/bc_cli/verify.sh`, and `Bloodcast Studio.app` packaging with strict `codesign` verification.
+- **Expanded retail gameplay, standalone export, and multi-disc swap verification (`pkg/bc_runtime`):**
+  - Verified **Rez** (Japan, `.chd` · Katana) to Area 1 combat with **434 live RTT passes**, live Rez VMU logo, `1,200 → 2,045` lifted functions, **147.6 FPS** native lifted (`136.9` interp, +8%), and passing signed `.app` export.
+  - Verified **Ikaruga** (Japan, `.chd` · Katana) to Chapter 1 bullet waves with live `斑鳩` logo and chain counter VMU LCD, `906 → 1,248` lifted functions, **147.0 FPS** native lifted (`148.2` interp, −1%), and passing signed `.app` export.
+  - Verified **Resident Evil 2 (Disc 1)** (USA, `.chd` · Windows CE 2.0 MMU) to Leon in Raccoon City streets with live ammo and health VMU LCD, `1 → 11,652` lifted functions (`11,167` virtual entries, **731.7M** mapped lifted cycles), **35.8 FPS** native lifted (`35.5` interp, +1%), and passing signed `.app` export.
+  - Verified **Resident Evil 2 (Disc 2)** (USA, `.chd` · Windows CE 2.0 MMU) to Claire at the ARUKAS storefront with live ammo and health VMU LCD, `1 → 11,655` lifted functions (`11,169` virtual entries, **728.9M** mapped lifted cycles), **36.4 FPS** native lifted (`35.9` interp, +1%), and passing signed `.app` export.
+  - Verified live **Disc 1 → Disc 2 hot-swaps** on **Shenmue (1/4 → 2/4)** and **Resident Evil 2 (1/2 → 2/2)** across `NOT READY` and `UNIT ATTENTION` GD-ROM states with preserved guest state and cross-disc `BCSS` v4 snapshot identity checks (including sector checksums for unnumbered discs).
+
+### Changed
+
+- **WinCE MMU lifted turbo (`pkg/bc_lift`):** Reused 1 KiB instruction-fetch translations across block hops, hoisted `AT` and `MD` out of inner loops, emitted same-page PC-relative literal loads with exact URC retirement, added guarded inline wide `FMOV`, `NEGC`, `GBR`, `SWAP`, `ROTCL`, and `ROTCR` emission plus continuation entries, and reduced Sega Rally 2 dispatch groups from `9,643 → 3,422` (fuzz-verified across **4.72M** trials / **129.6M** lifted MMU instructions with **0 divergences** against the SH-4 interpreter).
+- **Sega Rally 2 lifted WinCE throughput (`pkg/bc_lift`, `pkg/bc_runtime`):** Expanded recovered functions to `1 → 9,511` (`9,007` virtual entries) and mapped lifted coverage to **93.1%** (**1.43B** mapped lifted cycles over 1,200 frames, up from 36.7M in `v0.1.0`), reaching **33.0 FPS** at 600 frames (`32.0` interp, +3%) and **56.0 FPS** over 1,200 frames (`50.5` interp, +11%; +27.5% vs. prior lifted) with byte-exact PNG parity at 600 and 1,200 frames.
+- **Workspace & export verification:** Verified all **12 commercial titles across 13 discs** on Apple M4 Max (Blood `0.0.23`, `--release --opt 3 --lto thin`) with 100% byte-identical 600-frame PNG renders across standalone native CLI and ad-hoc signed macOS `.app` exports (including all 2,400 new frame pairs across Rez, Ikaruga, and Resident Evil 2 Disc 1/2); expanded verification to **686/686** workspace tests (**0 lint findings** across all 7 packages), **146/146** Metal API & shader validation tests (**0 leaks**, including 61 malformed PNG inputs), and an **883 KB** (`883,294`-byte), **0-import** WebGPU `.wasm` build passing `./pkg/bc_cli/verify.sh`.
+
+### Fixed
+
+- **`ROMFONT` BIOS HLE syscall (`pkg/bc_runtime`):** Implemented `r1` function dispatch, guest RAM lock mutex storage at `0x8C00100E`, and uncached font base return (`0xA0100020`), unblocking Rez boot and gameplay.
+
 ## [0.1.0] - 2026-12-26
 
 Inaugural release of Bloodcast, a Sega Dreamcast (SH-4) static binary recompiler and desktop workbench written in `unsafe`-free Blood `0.0.23`.
