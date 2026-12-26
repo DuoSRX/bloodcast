@@ -61,6 +61,11 @@ pub fn Layout.of(width: f32, height: f32) -> Layout {
     }
 }
 
+/// Room for the picture inside the bezel, whose border takes a point per side.
+fn Layout.picture(at: Layout, e: bc_core.Enhancements, scale: f32) -> Raster {
+    picture_raster(at.stage_w - 2.0f32, at.stage_h - 2.0f32, scale, bc_runtime.frame_size(e))
+}
+
 /// Row tops of a virtual list. The last entry is the full content height.
 pub struct RowTops { tops: Vec<f32> = [0.0f32] }
 

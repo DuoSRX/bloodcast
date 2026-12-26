@@ -28,6 +28,24 @@ fn Pace.due(mut p: Pace, now: u64, hz: u64) -> u64 {
     std.num.min(frames, MAX_CATCH_UP)
 }
 
+/// The largest whole-point picture of this shape that fits the stage.
+fn fit_picture(w: f32, h: f32, size: bc_runtime.FrameSize) -> ui.Size {
+    let ratio = size.height.to_f32() / size.width.to_f32()
+    let fit = std.f32.max(std.f32.min(w, h / ratio), 1.0f32)
+    ui.Size { w: std.f32.max(std.f32.round(fit), 1.0f32), h: std.f32.max(std.f32.round(fit * ratio), 1.0f32) }
+}
+
+/// Centers the picture on whole points. A half point would blend every pair of
+/// texels and erase the scanlines.
+fn center_picture(w: f32, h: f32, fit: ui.Size) -> ui.Insets {
+    ui.Insets { left: std.f32.floor((w - fit.w) / 2.0f32), top: std.f32.floor((h - fit.h) / 2.0f32) }
+}
+
+fn picture_raster(w: f32, h: f32, scale: f32, size: bc_runtime.FrameSize) -> Raster {
+    let fit = fit_picture(w, h, size)
+    Raster { w: std.f32.round(fit.w * scale).to_u32(), h: std.f32.round(fit.h * scale).to_u32() }
+}
+
 /// Controller bit for a host key while the viewport has focus.
 pub fn pad_bit(key: ui.KeyIn) -> Option<u8> {
     match key {

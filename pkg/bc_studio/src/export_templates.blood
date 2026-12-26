@@ -154,6 +154,7 @@ struct Player {
     running: bool = true
     scanout: Scanout = Scanout {}
     crt: bool
+    raster: Raster = Raster {}
     muted: bool = false
     metal: bool
     hz: u64
@@ -164,9 +165,9 @@ priv fn Player.ratio(p: Player) -> f32 { p.size.height.to_f32() / p.size.width.t
 @NATIVE_FRAME@
 priv fn draw(mut v: ui.View<Msg>, p: Player) {
     let screen = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0u32, 1.0f32)) })
-    let w = std.f32.min(v.width(), v.height() / p.ratio())
-    v.col("screen", ui.Box { style: screen, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-        if !p.image.is_none() { v.image("frame", ui.Size { w, h: w * p.ratio() }, p.image) }
+    let fit = fit_picture(v.width(), v.height(), p.size)
+    v.col("screen", ui.Box { style: screen, w: .Fill, h: .Fill, pad: center_picture(v.width(), v.height(), fit) }) { mut v =>
+        if !p.image.is_none() { v.image("frame", fit, p.image) }
     }
     playback_shortcuts(mut v, p.size.inset != 0u32, p.crt)
     v.on_input({ move event =>
@@ -219,10 +220,14 @@ priv fn present(mut p: Player, mut w: ui.Window, m: bc_runtime.DreamcastMachine,
     let size = bc_runtime.frame_size(m.enhancements)
     p.size = size
     p.revision = .Some(m.video_revision())
-    if p.metal && p.scanout.bind(mut w, mut p.image, gpu, m, p.crt) { return }
-    if p.metal { p.metal = gpu.present(m, mut p.pixels, p.crt) }
-    if !p.metal { m.render_parallel_into(mut p.pixels) }
-    p.scanout.upload(mut w, mut p.image, p.pixels, size.width, size.height)
+    if p.metal && p.scanout.bind(mut w, mut p.image, gpu, m, p.raster) { return }
+    if p.metal { p.metal = gpu.present(m, mut p.pixels, p.raster) }
+    if !p.metal {
+        p.raster = Raster {}
+        m.render_parallel_into(mut p.pixels)
+    }
+    let out = if p.raster.is_empty() { Raster { w: size.width, h: size.height } } else { p.raster }
+    p.scanout.upload(mut w, mut p.image, p.pixels, out.w, out.h)
 }
 
 priv fn tick(mut p: Player, mut m: bc_runtime.DreamcastMachine, interpret: bool, mut pace: Pace,
@@ -328,7 +333,13 @@ priv fn play(mut m: bc_runtime.DreamcastMachine, o: Options, binary: bc_core.Bin
         })
     {
         if !menu_ready { menu_ready = MenuHost.free_command_m() != 0u32 }
-        if p.revision != .Some(m.video_revision()) {
+        // The CRT pass follows the window, so a resize redraws even a halted guest.
+        let raster = Raster {}
+        if p.crt && p.metal && runner.window(ui.app.MAIN) is .Some(info) {
+            raster = picture_raster(info.w, info.h, info.scale, bc_runtime.frame_size(m.enhancements))
+        }
+        if p.revision != .Some(m.video_revision()) || p.raster != raster {
+            p.raster = raster
             runner.with_window(ui.app.MAIN, { mut w => present(mut p, mut w, m, gpu) })
             runner.invalidate(ui.app.MAIN)
         }
@@ -353,7 +364,9 @@ priv fn snapshot(mut m: bc_runtime.DreamcastMachine, interpret: bool, crt: bool,
     std.sys.Stdio.eprintln(m.scif_output())
     std.sys.Stdio.eprintln("${m.cpu.cycles} cycles, ${m.bios_calls} BIOS calls, ${m.sectors_read} sectors")
     let pixels: Vec<u8> = []
-    if !gpu.present(m, mut pixels, crt) { m.render_parallel_into(mut pixels) }
+    let size = bc_runtime.frame_size(m.enhancements)
+    let raster = if crt { Raster { w: size.width, h: size.height } } else { Raster {} }
+    if !gpu.present(m, mut pixels, raster) { m.render_parallel_into(mut pixels) }
     let .Ok(png) = try bc_runtime.encode_png(move pixels, m.enhancements) else {
         std.sys.Stdio.eprintln("PNG encoding failed")
         return 1u8

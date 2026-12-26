@@ -163,12 +163,13 @@ test "CRT follows guest rows, keeps scanout opaque and turns off without changin
                 width: 640u32 * scale, height: 480u32 * scale, logical_w: 640.0f32, logical_h: 480.0f32,
                 x_offset: 0.0f32, wireframe: false, bg_rgba: 0x4080_8080u32
             }
+            let full = Raster { w: scene.width, h: scene.height }
             assert gpu.render(scene, mut pixels)
             let original = pixels.clone()
             let stride = scene.width.to_u64() * 4u64
             let center = stride * (scene.height.to_u64() / 2u64) + 318u64 * scale.to_u64() * 4u64
             assert std.bytes.load_u32_le(original, center) == 0xFF80_8080u32
-            assert gpu.render(scene, mut pixels, 0.0f32, true)
+            assert gpu.render(scene, mut pixels, 0.0f32, full)
             let peak = if scale == 4u32 { center + stride } else { center }
             let trough = peak + (if scale == 4u32 { 2u64 } else { 1u64 }) * stride
             let period = std.num.max(scale, 2u32).to_u64() * stride
@@ -180,8 +181,94 @@ test "CRT follows guest rows, keeps scanout opaque and turns off without changin
             assert original == pixels
             // A direct framebuffer bypasses the triangle pass but still uses CRT.
             scene.direct_fb = .Some(move original)
-            assert gpu.render(scene, mut pixels, 0.0f32, true)
+            assert gpu.render(scene, mut pixels, 0.0f32, full)
             assert pixels[peak] > pixels[trough]
+        }
+    }
+}
+
+test "CRT scanlines stay even at the picture's pixel size, whatever the guest scale" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let pixels: Vec<u8> = []
+        for scale in [1u32, 2u32, 4u32] {
+            let scene = bc_runtime.GpuScene {
+                width: 640u32 * scale, height: 480u32 * scale, logical_w: 640.0f32, logical_h: 480.0f32,
+                x_offset: 0.0f32, wireframe: false, bg_rgba: 0xFF80_8080u32
+            }
+            // A minimum window, the default at 1x and 2x, and larger players.
+            for out in [(176u32, 132u32), (365u32, 274u32), (731u32, 548u32), (960u32, 720u32), (1920u32, 1440u32), (2400u32, 1800u32)] {
+                let raster = Raster { w: out.0, h: out.1 }
+                assert gpu.render(scene, mut pixels, 0.0f32, raster)
+                assert pixels.len() == out.0.to_u64() * out.1.to_u64() * 4u64
+                let stride = out.0.to_u64() * 4u64
+                let period = std.num.max((out.1.to_u64() + 240u64) / 480u64, 2u64)
+                let column = out.0.to_u64() / 2u64 * 4u64
+                // The corners fall off slowly. Judge the flat middle of the tube.
+                for y in out.1.to_u64() / 3u64..out.1.to_u64() * 2u64 / 3u64 {
+                    let at = y * stride + column
+                    let low = 255u8
+                    let high = 0u8
+                    for row in 0u64..period {
+                        low = std.num.min(low, pixels[at + row * stride])
+                        high = std.num.max(high, pixels[at + row * stride])
+                    }
+                    assert high >= low + 8u8
+                    assert std.f32.abs(pixels[at].to_f32() - pixels[at + period * stride].to_f32()) <= 1.0f32
+                }
+            }
+        }
+    }
+}
+
+test "changing the output size frees every idle Metal target of the old size" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let pixels: Vec<u8> = []
+        let scene = bc_runtime.GpuScene {
+            width: 2560u32, height: 1920u32, logical_w: 640.0f32, logical_h: 480.0f32,
+            x_offset: 0.0f32, wireframe: false, bg_rgba: 0u32
+        }
+        for slot in 1u32..5u32 { assert gpu.render(scene, mut pixels, 0.0f32, Raster {}, slot) }
+        assert MetalHost.view_texture(gpu.handle, 4u32) != 0u64
+        scene.width = 640u32
+        scene.height = 480u32
+        assert gpu.render(scene, mut pixels, 0.0f32, Raster {}, 1u32)
+        assert MetalHost.view_texture(gpu.handle, 1u32) != 0u64
+        for slot in 2u32..5u32 { assert MetalHost.view_texture(gpu.handle, slot) == 0u64 }
+    }
+}
+
+test "the picture sits on whole display pixels, exactly as large as a CRT frame" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        for frame in [(1240.0f32, 760.0f32), (1440.0f32, 900.0f32), (1531.0f32, 977.0f32), (1920.0f32, 1200.0f32)] {
+            for wide in [false, true] {
+                let s = StudioState.demo(mut m, frame.0, frame.1)?
+                update(mut s, mut m, Msg.SetWidescreen(wide))
+                s.follow_window(2.0f32)
+                let w = ui.Window.open(frame.0, frame.1, "test", .Dark, .Headless { scale: .Scale1x })
+                defer w.close()
+                s.sync_viewport(mut w)
+                let scene = ui.Scene.open<Msg>(4096u64, frame.0, frame.1)
+                defer scene.close()
+                scene.prefer(.Instant)
+                for _ in 0u64..2u64 { let _ = scene.step_host_with(s, mut w, { s, mut v => studio_view(mut v, s) }) }
+                let bezel = node(["root", "page", "body", "columns", "runtime", "viewport", "bezel"])
+                let .Some(box) = scene.rect_of(bezel.child("frame")) else { assert false; return }
+                assert box.x == std.f32.round(box.x) && box.y == std.f32.round(box.y)
+                assert s.viewport.raster == Raster { w: (box.w * 2.0f32).to_u32(), h: (box.h * 2.0f32).to_u32() }
+                let .Some(stage) = scene.rect_of(bezel) else { assert false; return }
+                let right = stage.x + stage.w - box.x - box.w
+                let below = stage.y + stage.h - box.y - box.h
+                assert box.x >= stage.x + 1.0f32 && std.f32.abs(right - box.x + stage.x) < 2.0f32
+                assert box.y >= stage.y + 1.0f32 && std.f32.abs(below - box.y + stage.y) < 2.0f32
+            }
         }
     }
 }
@@ -196,6 +283,7 @@ test "Metal external scanout matches RGBA uploads, supports resize and returns t
         let s = StudioState.demo(mut m)?
         s.advance(mut m, 4u64)
         update(mut s, mut m, Msg.SetMetal(true))
+        s.follow_window(1.0f32)
         for crt in [false, true] {
             update(mut s, mut m, Msg.SetCrt(crt))
             s.finish_metal(m, gpu)
@@ -214,6 +302,14 @@ test "Metal external scanout matches RGBA uploads, supports resize and returns t
             update(mut s, mut m, Msg.SetScale(scale))
             s.sync_window(mut w, m, gpu)
             assert s.viewport.image.is_external() && s.viewport.uploaded == s.viewport.rev
+        }
+        // Only a CRT frame depends on the window's size.
+        for crt in [true, false] {
+            update(mut s, mut m, Msg.SetCrt(crt))
+            s.sync_window(mut w, m, gpu)
+            update(mut s, mut m, Msg.Resized(if crt { 1700.0f32 } else { 1440.0f32 }, 1100.0f32))
+            s.follow_window(2.0f32)
+            assert s.viewport.pending == crt
         }
         update(mut s, mut m, Msg.SetMetal(false))
         s.sync_window(mut w, m, gpu)

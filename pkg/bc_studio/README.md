@@ -43,12 +43,14 @@ the active renderer. Choose CPU or Metal in the right rail, or start with
 Studio switches to software rendering if Metal is unavailable.
 
 Choose **CRT** or start with `--crt` for a subtle RGB aperture grille, warm
-highlights and darker corners. At 2× and 4×, scanlines follow the 480 guest
-rows. At 1× the shader lightly alternates rows to keep small text legible.
+highlights and darker corners. The effect is drawn at the picture's size in
+display pixels, so scanlines stay even at every window size and resolution.
+Each one is a whole number of pixels tall, as close to a guest row as fits.
+Below two pixels per guest row they fade to keep small text legible.
 The preference stays set in CPU mode and takes effect when Metal is active.
 
 Studio and the native player bind an opaque sRGB view of the rendered Metal
-texture directly to the window. At 4× widescreen this avoids reading back
+texture directly to the window. At 4× widescreen without CRT this avoids reading back
 and uploading 26,234,880 bytes per guest frame. The renderer reuses a target
 only after its last UI submission completes. Hosts without external texture
 support fall back to RGBA uploads. Headless Studio captures read back the

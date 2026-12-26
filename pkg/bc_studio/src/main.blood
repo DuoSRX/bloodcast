@@ -64,6 +64,7 @@ priv fn render_still(gpu: MetalRenderer, o: Options, out: str, mut s: StudioStat
         update(mut s, mut m, Msg.PadUp(3u8))
     }
     if s.fault is .None && o.frames > s.frame { s.advance(mut m, o.frames - s.frame) }
+    s.follow_window(if o.retina { 2.0f32 } else { 1.0f32 })
     let frame = render_with(mut s, o.width, o.height, o.retina, { mut state, mut w => state.sync_window(mut w, m, gpu) }) catch { err => {
         complain(err.text())
         return 1u8
@@ -124,7 +125,9 @@ fn Pace.measure(mut p: Pace, now: u64, frames: u64) -> Option<u64> {
 fn StudioState.finish_metal(mut s: StudioState, m: bc_runtime.DreamcastMachine, gpu: MetalRenderer) needs { MetalHost } {
     if !s.metal || !s.viewport.pending { return }
     s.viewport.pending = false
-    if gpu.present(m, mut s.viewport.rgba, s.crt) { return }
+    s.viewport.drawn = s.crt_raster()
+    if gpu.present(m, mut s.viewport.rgba, s.viewport.drawn) { return }
+    s.viewport.drawn = Raster {}
     s.metal = false
     m.render_into(mut s.viewport.rgba)
     s.notify(.Info, "Metal unavailable · using CPU rendering")
@@ -211,6 +214,7 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
         if !menu_ready { menu_ready = MenuHost.free_command_m() != 0u32 }
         s.gamepad_count = pad.count()
         s.hw_pad = pad.poll(0u8)
+        if runner.window(ui.app.MAIN) is .Some(info) { s.follow_window(info.scale) }
         if s.viewport.rev != s.viewport.uploaded {
             runner.with_window(ui.app.MAIN, { mut w => s.sync_window(mut w, m, gpu) })
             runner.invalidate(ui.app.MAIN)
