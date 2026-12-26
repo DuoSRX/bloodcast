@@ -1,0 +1,127 @@
+namespace bc_loader
+
+// Raw LZMA1. CHD fixes lc/lp/pb at 3/0/2 and supplies the exact output
+// length externally. The output itself is the sliding dictionary.
+priv struct RangeDecoder {
+    code: u32
+    range: u32 = 0xFFFF_FFFFu32
+    cursor: u64 = 5u64
+    prob: Vec<u16>
+}
+
+priv fn RangeDecoder.normalize(mut r: RangeDecoder, data: [u8]) fails { LoadError } {
+    if r.range < 0x0100_0000u32 {
+        if r.cursor >= data.len() { fail .TooShort }
+        r.range = r.range << 8u32
+        r.code = (r.code << 8u32) | data[r.cursor].to_u32()
+        r.cursor = r.cursor + 1u64
+    }
+}
+
+priv fn RangeDecoder.bit(mut r: RangeDecoder, data: [u8], index: u64) -> u64 fails { LoadError } {
+    r.normalize(data)?
+    let p = r.prob[index]
+    let boundary = (r.range >> 11u32) * p.to_u32()
+    if r.code < boundary {
+        r.range = boundary
+        r.prob[index] = p + ((2048u16 - p) >> 5u16)
+        return 0u64
+    }
+    r.range = r.range - boundary
+    r.code = r.code - boundary
+    r.prob[index] = p - (p >> 5u16)
+    1u64
+}
+
+priv fn RangeDecoder.tree(mut r: RangeDecoder, data: [u8], base: u64, n: u64, reverse: bool = false)
+    -> u64 fails { LoadError }
+{
+    let node = 1u64
+    let rev = 0u64
+    for i in 0u64..n {
+        let b = r.bit(data, base + node)?
+        node = node * 2u64 + b
+        rev = rev | (b << i)
+    }
+    if reverse { rev } else { node - (1u64 << n) }
+}
+
+// Model layout: 48 isMatch, four sets of 12 repetition flags, 48
+// isRep0Long, 4x64 position slots, special distances, alignment, lengths,
+// then eight 768-node literal contexts.
+priv fn RangeDecoder.length(mut r: RangeDecoder, data: [u8], base: u64, pos: u64) -> u64 fails { LoadError } {
+    if r.bit(data, base)? == 0u64 { return 2u64 + r.tree(data, base + 2u64 + pos * 8u64, 3u64)? }
+    if r.bit(data, base + 1u64)? == 0u64 { return 10u64 + r.tree(data, base + 34u64 + pos * 8u64, 3u64)? }
+    18u64 + r.tree(data, base + 66u64, 8u64)?
+}
+
+priv fn RangeDecoder.distance(mut r: RangeDecoder, data: [u8], len: u64) -> u64 fails { LoadError } {
+    let slot = r.tree(data, 144u64 + std.num.min(3u64, len - 2u64) * 64u64, 6u64)?
+    if slot < 4u64 { return slot + 1u64 }
+    let n = slot / 2u64 - 1u64
+    let base = (2u64 + slot % 2u64) << n
+    if slot < 14u64 { return base + r.tree(data, 400u64 + base - slot - 1u64, n, true)? + 1u64 }
+    let direct = 0u64
+    for _ in 4u64..n {
+        r.normalize(data)?
+        r.range = r.range >> 1u32
+        direct = direct * 2u64
+        if r.code >= r.range {
+            r.code = r.code - r.range
+            direct = direct + 1u64
+        }
+    }
+    base + direct * 16u64 + r.tree(data, 516u64, 4u64, true)? + 1u64
+}
+
+fn chd_lzma(data: [u8], size: u64) -> Vec<u8> fails { LoadError } {
+    if data.len() < 5u64 || data[0] != 0u8 { fail .MalformedHeader }
+    let r = RangeDecoder { code: std.bytes.load_u32_be(data, 1u64), prob: std.Vec.filled(7320u64, 1024u16) }
+    let out = std.Vec.with_capacity_u8(size)
+    let state = 0u64
+    let rep = [1u64; 4]
+    while out.len() < size {
+        let at = out.len()
+        let pos = at % 4u64
+        if r.bit(data, state * 4u64 + pos)? == 0u64 {
+            let prev = if at == 0u64 { 0u64 } else { out[at - 1u64].to_u64() }
+            let base = 1176u64 + (prev >> 5u64) * 768u64
+            let node = 1u64
+            if state >= 7u64 {
+                let prediction = out[at - rep[0]].to_u64()
+                for i in 0u64..8u64 {
+                    let expected = (prediction >> (7u64 - i)) & 1u64
+                    let bit = r.bit(data, base + (1u64 + expected) * 256u64 + node)?
+                    node = node * 2u64 + bit
+                    if bit != expected { break }
+                }
+            }
+            while node < 256u64 { node = node * 2u64 + r.bit(data, base + node)? }
+            out.push(node.to_u8())
+            state = if state < 4u64 { 0u64 } else if state < 10u64 { state - 3u64 } else { state - 6u64 }
+            continue
+        }
+        let len = 1u64
+        if r.bit(data, 48u64 + state)? == 0u64 {
+            len = r.length(data, 532u64, pos)?
+            rep = [r.distance(data, len)?, rep[0], rep[1], rep[2]]
+            state = if state < 7u64 { 7u64 } else { 10u64 }
+        } else {
+            let short = false
+            if r.bit(data, 60u64 + state)? == 0u64 {
+                short = r.bit(data, 96u64 + state * 4u64 + pos)? == 0u64
+            } else if r.bit(data, 72u64 + state)? == 0u64 {
+                rep = [rep[1], rep[0], rep[2], rep[3]]
+            } else if r.bit(data, 84u64 + state)? == 0u64 {
+                rep = [rep[2], rep[0], rep[1], rep[3]]
+            } else {
+                rep = [rep[3], rep[0], rep[1], rep[2]]
+            }
+            if !short { len = r.length(data, 854u64, pos)? }
+            state = if state >= 7u64 { 11u64 } else if short { 9u64 } else { 8u64 }
+        }
+        if rep[0] > at || len > size - at { fail .MalformedHeader }
+        for _ in 0u64..len { out.push(out[out.len() - rep[0]]) }
+    }
+    out
+}

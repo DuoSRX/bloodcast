@@ -1,0 +1,286 @@
+namespace bc_loader
+
+const CHD_UNIT: u64 = 2448u64
+priv const MAX_FRAMES: u64 = 700000u64
+
+struct ChdFile {
+    path: str
+    size: u64
+    hunk: u64
+    frames: u64
+    meta: u64
+    codecs: [u32; 4]
+    entries: Vec<ChdEntry> = []
+}
+
+@derive(Copy)
+struct ChdTrack {
+    first: u64
+    length: u64
+    header: u64
+}
+
+struct CachedHunk {
+    offset: u64
+    kind: u64
+    bytes: Vec<u8>
+}
+
+priv fn chd_header(path: str, head: [u8], size: u64) -> ChdFile fails { LoadError } {
+    if head.len() < 124u64 { fail .TooShort }
+    if !std.bytes.eq(head[..8], b"MComprHD") { fail .BadMagic }
+    if std.bytes.load_u32_be(head, 8u64) != 124u32 || std.bytes.load_u32_be(head, 12u64) != 5u32 ||
+        size > 0xFFFF_FFFF_FFFFu64 { fail .MalformedHeader }
+    let logical = std.bytes.load_u64_be(head, 32u64)
+    let hunk = std.bytes.load_u32_be(head, 56u64).to_u64()
+    let unit = std.bytes.load_u32_be(head, 60u64)
+    if unit.to_u64() != CHD_UNIT { fail .UnsupportedSectorSize { size: unit } }
+    if hunk == 0u64 || hunk > CHD_UNIT * 64u64 || hunk % CHD_UNIT != 0u64 ||
+        logical == 0u64 || logical > MAX_FRAMES * CHD_UNIT || logical % CHD_UNIT != 0u64 {
+        fail .MalformedHeader
+    }
+    let codecs = [0u32; 4]
+    for i in 0u64..4u64 {
+        codecs[i] = std.bytes.load_u32_be(head, 16u64 + 4u64 * i)
+        match codecs[i] {
+            0u32 | CD_LZMA | CD_ZLIB | CD_FLAC | CHD_LZMA | CHD_ZLIB | CHD_FLAC | CHD_NONE => {}
+            _ => fail .MalformedHeader
+        }
+    }
+    ChdFile { path: path.clone(), size, hunk, frames: logical / CHD_UNIT,
+        meta: std.bytes.load_u64_be(head, 48u64), codecs }
+}
+
+priv fn chd_file(path: str, parent_id: [u8]) -> (ChdFile, Vec<u8>)
+    needs { std.sys.Fs } fails { LoadError, std.sys.IoError }
+{
+    let size = std.sys.Fs.stat(path)?.len
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = disc_bytes(fd, size, 0u64, 124u64)?
+    let file = chd_header(path, head, size)?
+    if !std.bytes.eq(head[104..124], parent_id) { fail .MalformedHeader }
+    let map = std.bytes.load_u64_be(head, 40u64)
+    if map < 124u64 || map > size { fail .MalformedHeader }
+    let count = (file.frames * CHD_UNIT + file.hunk - 1u64) / file.hunk
+    if file.codecs[0] == 0u32 {
+        let table = disc_bytes(fd, size, map, count * 4u64)?
+        let has_parent = !std.bytes.eq(parent_id, [0u8; 20])
+        for i in 0u64..count {
+            let offset = std.bytes.load_u32_be(table, i * 4u64).to_u64() * file.hunk
+            if offset == 0u64 && has_parent {
+                file.entries.push(ChdEntry { offset: i * (file.hunk / CHD_UNIT), length: 0u64, kind: 6u64 })
+            } else {
+                if offset != 0u64 && offset + file.hunk > size { fail .TooShort }
+                file.entries.push(ChdEntry { offset, length: file.hunk, kind: 4u64 })
+            }
+        }
+    } else {
+        let header = disc_bytes(fd, size, map, 16u64)?
+        let n = std.bytes.load_u32_be(header, 0u64).to_u64()
+        if n > count * 8u64 + 32u64 { fail .MalformedHeader }
+        let packed = disc_bytes(fd, size, map + 16u64, n)?
+        file.entries = chd_map(header, packed, count, file.hunk, size)?
+        for e in file.entries {
+            if e.kind < 4u64 && file.codecs[e.kind] == 0u32 { fail .MalformedHeader }
+            if e.kind == 6u64 && std.bytes.eq(parent_id, [0u8; 20]) { fail .MalformedHeader }
+        }
+    }
+    (move file, std.slice.to_vec(head[84..104]))
+}
+
+priv struct TrackFields {
+    number: u64 = 0u64
+    frames: u64 = 0u64
+    pad: u64 = 0u64
+    pre: u64 = 0u64
+    post: u64 = 0u64
+    stored: bool = false
+    format: str = ""
+}
+
+priv fn track_info(bytes: [u8]) -> TrackFields fails { LoadError } {
+    let t = TrackFields {}
+    let row = std.bytes.to_str(bytes[..std.bytes.find_byte(bytes, 0u64, bytes.len(), 0u8)]) ?? fail .MalformedHeader
+    for field in std.text.split_whitespace(row) {
+        let pair = std.text.split_once(field, ":") ?? fail .MalformedHeader
+        if pair.before == "TYPE" { t.format = pair.after.clone() }
+        else if pair.before == "PGTYPE" { t.stored = pair.after.starts_with("V") }
+        else if pair.before != "SUBTYPE" && pair.before != "PGSUB" {
+            let n = (std.num.parse_u32(pair.after) ?? fail .MalformedHeader).to_u64()
+            if pair.before == "TRACK" { t.number = n }
+            else if pair.before == "FRAMES" { t.frames = n }
+            else if pair.before == "PAD" { t.pad = n }
+            else if pair.before == "PREGAP" { t.pre = n }
+            else if pair.before == "POSTGAP" { t.post = n }
+        }
+    }
+    t
+}
+
+priv fn chd_tracks(file: ChdFile) -> (GdiReader, Vec<ChdTrack>, bool)
+    needs { std.sys.Fs } fails { LoadError, std.sys.IoError }
+{
+    let fd = std.sys.Fs.open(file.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let tracks: Vec<GdiTrack> = []
+    let layout: Vec<ChdTrack> = []
+    let pos = file.meta
+    let visited: Vec<u64> = []
+    let lba = 0u64
+    let physical = 0u64
+    let cd = false
+    while pos != 0u64 {
+        if pos < 124u64 || visited.len() >= 256u64 { fail .MalformedHeader }
+        for v in visited { if v == pos { fail .MalformedHeader } }
+        visited.push(pos)
+        let hdr = disc_bytes(fd, file.size, pos, 16u64)?
+        let len = std.bytes.load_u24_be(hdr, 5u64).to_u64()
+        let start = pos + 16u64
+        if start + len > file.size { fail .TooShort }
+        pos = std.bytes.load_u64_be(hdr, 8u64)
+        let gd = std.bytes.eq(hdr[..4], b"CHGD")
+        if !gd && !std.bytes.eq(hdr[..4], b"CHT2") && !std.bytes.eq(hdr[..4], b"CHTR") { continue }
+        if tracks.len() != 0u64 && cd == gd { fail .MalformedHeader }
+        cd = !gd
+        if len == 0u64 || len > 1024u64 || tracks.len() >= 99u64 { fail .MalformedHeader }
+        let t = track_info(disc_bytes(fd, file.size, start, len)?)?
+        // FRAMES includes PAD and any *stored* index-0 pregap. Virtual
+        // pregaps and postgaps advance only the disc clock. The extra CHD
+        // alignment frames advance only the storage cursor.
+        let skip = if t.stored { t.pre } else { 0u64 }
+        if t.number != tracks.len() + 1u64 || t.frames <= t.pad + skip || physical + t.frames > file.frames {
+            fail .MalformedHeader
+        }
+        lba = lba + t.pre
+        if gd && t.number == 3u64 {
+            if lba > 45000u64 { fail .MalformedHeader }
+            lba = 45000u64
+        }
+        if lba + t.frames + t.post > MAX_FRAMES { fail .MalformedHeader }
+        let audio = t.format == "AUDIO"
+        let header = if t.format == "MODE1_RAW" { 16u64 }
+            else if t.format == "MODE2_RAW" { 24u64 }
+            else if audio || t.format == "MODE1" { 0u64 }
+            else { fail .MalformedHeader }
+        tracks.push(GdiTrack { track_num: t.number.to_u32(), lba: lba.to_u32(),
+            ctrl: if audio { 0u32 } else { 4u32 }, sector_size: if t.format == "MODE1" { 2048u32 } else { 2352u32 },
+            filename: file.path.clone(), offset: (physical + skip) * CHD_UNIT })
+        layout.push(ChdTrack { first: physical + skip, length: t.frames - t.pad - skip, header })
+        physical = physical + (t.frames + 3u64) / 4u64 * 4u64
+        lba = lba + t.frames - skip + t.post
+    }
+    if tracks.len() == 0u64 { fail .MalformedHeader }
+    (GdiReader { tracks: move tracks }, move layout, cd)
+}
+
+/// Supply a standalone parent explicitly for a differential image.
+/// Never open a path supplied by disc metadata.
+pub fn open_chd_stream(path: str, parent_path: str = "") -> DiscStream
+    needs { std.sys.Fs } fails { LoadError, std.sys.IoError }
+{
+    let files: Vec<ChdFile> = []
+    let id = std.Vec.filled(20u64, 0u8)
+    if !parent_path.is_empty() {
+        let (parent, sha) = chd_file(parent_path, id)?
+        if std.bytes.eq(sha, id) { fail .MalformedHeader }
+        id = move sha
+        files.push(move parent)
+    }
+    let (file, _) = chd_file(path, id)?
+    if files.len() != 0u64 {
+        for e in file.entries {
+            if e.kind == 6u64 && e.offset + file.hunk / CHD_UNIT > files[0].entries.len() * files[0].hunk / CHD_UNIT {
+                fail .MalformedHeader
+            }
+        }
+    }
+    let (reader, layout, cd) = chd_tracks(file)?
+    files.push(move file)
+    DiscStream { reader, files: move files, layout, cd }
+}
+
+priv fn ChdFile.unpack(file: ChdFile, entry: ChdEntry) -> Vec<u8>
+    needs { std.sys.Fs } fails { LoadError, std.sys.IoError }
+{
+    if entry.offset == 0u64 { return std.Vec.filled(file.hunk, 0u8) }
+    let fd = std.sys.Fs.open(file.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let data = disc_bytes(fd, file.size, entry.offset, entry.length)?
+    let bytes = if entry.kind == 4u64 { move data }
+        else { decode_chd(file.codecs[entry.kind], data, file.hunk)? }
+    if file.codecs[0] != 0u32 && chd_crc(bytes) != entry.crc { fail .MalformedHeader }
+    bytes
+}
+
+priv fn parent_hunk(parent: ChdFile, first: u64, size: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { LoadError, std.sys.IoError }
+{
+    let out = std.Vec.with_capacity_u8(size)
+    while out.len() < size {
+        let at = first * CHD_UNIT + out.len()
+        let start = at % parent.hunk
+        let n = std.num.min(size - out.len(), parent.hunk - start)
+        let bytes = parent.unpack(parent.entries[at / parent.hunk])?
+        out.push_bytes(bytes[start..start + n])
+    }
+    out
+}
+
+// MRU at the front. Self-references share their source's cache slot.
+priv fn fetch_hunk(files: [ChdFile], mut cache: Vec<CachedHunk>, index: u64)
+    needs { std.sys.Fs } fails { LoadError, std.sys.IoError }
+{
+    let file: view ChdFile = files[files.len() - 1u64]
+    let e = file.entries[index]
+    let slot = 0u64
+    while slot < cache.len() {
+        if cache[slot].offset == e.offset && cache[slot].kind == e.kind { break }
+        slot = slot + 1u64
+    }
+    if slot == cache.len() {
+        let bytes = if e.kind == 6u64 { parent_hunk(files[0], e.offset, file.hunk)? } else { file.unpack(e)? }
+        let value = CachedHunk { kind: e.kind, offset: e.offset, bytes }
+        if slot == std.num.min(48u64, 1048576u64 / file.hunk) {
+            slot = slot - 1u64
+            cache[slot] = move value
+        } else { cache.push(move value) }
+    }
+    while slot != 0u64 {
+        cache.swap(slot, slot - 1u64)
+        slot = slot - 1u64
+    }
+}
+
+fn DiscStream.chd_read(mut d: DiscStream, lba: u64, count: u64, audio: bool) -> Vec<u8>
+    needs { std.sys.Fs } fails { LoadError, std.sys.IoError }
+{
+    let stride = if audio { 2352u64 } else { BLOCK_SIZE }
+    if count > bc_core.RAM_SIZE / stride || lba > 0xFFFFFFu64 { fail .InvalidSegment }
+    let result = std.Vec.with_capacity_u8(count * stride)
+    let per = d.files[d.files.len() - 1u64].hunk / CHD_UNIT
+    let cursor = lba
+    for i in 0u64..d.layout.len() {
+        let track: view GdiTrack = d.reader.tracks[i]
+        let layout: ChdTrack = d.layout[i]
+        let start = track.lba.to_u64()
+        let end = std.num.min(lba + count, start + layout.length)
+        if cursor >= end { continue }
+        if cursor < start || (track.ctrl == 0u32) != audio { fail .TooShort }
+        while cursor < end {
+            let frame = layout.first + cursor - start
+            fetch_hunk(d.files, mut d.cache, frame / per)?
+            let offset = frame % per * CHD_UNIT + layout.header
+            let data = d.cache[0].bytes[offset..offset + stride]
+            if audio {
+                // All CHGD/CHT2 CD-DA frames are big-endian in the CHD,
+                // independent of which codec was best for this hunk.
+                for j in 0u64..1176u64 { result.push_u16_le(std.bytes.load_u16_be(data, j * 2u64)) }
+            } else { result.push_bytes(data) }
+            cursor = cursor + 1u64
+        }
+        if cursor == lba + count { break }
+    }
+    if cursor != lba + count { fail .TooShort }
+    result
+}

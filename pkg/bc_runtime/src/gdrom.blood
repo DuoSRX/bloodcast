@@ -1,18 +1,18 @@
 namespace bc_runtime
 
 pub struct GdromDisc {
-    disc: bc_loader.GdiReader
+    disc: bc_loader.DiscStream
     cd_leadout: u32
     audio_ends: Vec<u32>
     leadout: u32
 }
 
-priv fn leadout(t: bc_loader.GdiTrack) -> u32 needs { std.sys.Fs }
+priv fn leadout(disc: bc_loader.DiscStream, t: bc_loader.GdiTrack) -> u32 needs { std.sys.Fs }
     fails { bc_loader.LoadError, std.sys.IoError }
 {
-    let size = std.sys.Fs.stat(t.filename)?.len
-    if size < t.offset { fail .TooShort }
-    let end = t.lba.to_u64() + 150u64 + (size - t.offset) / t.sector_size.to_u64()
+    let length = disc.track_length(t.track_num.to_u64() - 1u64)?
+    if length > 0xFFFFFFu64 { fail .MalformedGdi }
+    let end = t.lba.to_u64() + 150u64 + length
     if end > 0xFFFFFFu64 { fail .MalformedGdi }
     end.to_u32()
 }
@@ -20,14 +20,19 @@ priv fn leadout(t: bc_loader.GdiTrack) -> u32 needs { std.sys.Fs }
 pub fn GdromDisc.open(path: str) -> GdromDisc needs { std.sys.Fs }
     fails { bc_loader.LoadError, std.sys.IoError }
 {
-    let disc = bc_loader.open_gdi(path)?
+    GdromDisc.from_stream(bc_loader.open_disc(path)?)?
+}
+
+pub fn GdromDisc.from_stream(move disc: bc_loader.DiscStream) -> GdromDisc needs { std.sys.Fs }
+    fails { bc_loader.LoadError, std.sys.IoError }
+{
     let tracks = disc.tracks()
-    let end = leadout(tracks[tracks.len() - 1u64])?
+    let end = leadout(disc, tracks[tracks.len() - 1u64])?
     let cd_leadout = end
     for i in 1u64..tracks.len() {
         if tracks[i].lba >= 45000u32 {
             // An omitted audio track need not block booting the data area.
-            cd_leadout = leadout(tracks[i - 1u64]) ?? (tracks[i].lba + 150u32)
+            cd_leadout = leadout(disc, tracks[i - 1u64]) ?? (tracks[i].lba + 150u32)
             break
         }
     }
@@ -35,13 +40,13 @@ pub fn GdromDisc.open(path: str) -> GdromDisc needs { std.sys.Fs }
     // Never request a partial final batch past EOF, or cross into a data track.
     let audio_ends: Vec<u32> = []
     for t in tracks {
-        let last = if t.ctrl == 0u32 { leadout(t) ?? 0u32 } else { 0u32 }
+        let last = if t.ctrl == 0u32 { leadout(disc, t) ?? 0u32 } else { 0u32 }
         audio_ends.push(last)
     }
     GdromDisc { disc: move disc, cd_leadout, leadout: end, audio_ends: move audio_ends }
 }
 
-pub fn GdromDisc.read(d: GdromDisc, fad: u32, count: u32) -> Vec<u8>
+pub fn GdromDisc.read(mut d: GdromDisc, fad: u32, count: u32) -> Vec<u8>
     needs { std.sys.Fs } fails { bc_loader.LoadError, std.sys.IoError }
 {
     if fad < 150u32 || fad.to_u64() + count.to_u64() > d.leadout.to_u64() { fail .TooShort }
@@ -51,10 +56,22 @@ pub fn GdromDisc.read(d: GdromDisc, fad: u32, count: u32) -> Vec<u8>
 pub fn DreamcastMachine.attach_gdi(mut m: DreamcastMachine, path: str)
     needs { std.sys.Fs } fails { bc_loader.LoadError, std.sys.IoError }
 {
+    m.attach_disc_path(path)?
+}
+
+pub fn DreamcastMachine.attach_chd(mut m: DreamcastMachine, path: str, parent_path: str = "")
+    needs { std.sys.Fs } fails { bc_loader.LoadError, std.sys.IoError }
+{
+    m.attach_disc(.Some(GdromDisc.from_stream(bc_loader.open_chd_stream(path, parent_path)?)?))
+}
+
+pub fn DreamcastMachine.attach_disc_path(mut m: DreamcastMachine, path: str)
+    needs { std.sys.Fs } fails { bc_loader.LoadError, std.sys.IoError }
+{
     m.attach_disc(.Some(GdromDisc.open(path)?))
 }
 
-pub fn GdromDisc.boot_image(d: GdromDisc, scrambled: bool = false) -> bc_core.BinaryImage
+pub fn GdromDisc.boot_image(mut d: GdromDisc, scrambled: bool = false) -> bc_core.BinaryImage
     needs { std.sys.Fs } fails { bc_loader.LoadError, std.sys.IoError }
 {
     d.disc.boot_image(scrambled)?
@@ -183,14 +200,16 @@ priv fn Gdc.check(mut g: Gdc, mut ram: bc_core.GuestRam, id: u32, ptr: u32) -> u
 // A stream request may span many megabytes. Read only the sectors touched
 // by each transfer, retaining a byte cursor for sub-sector requests.
 priv fn DreamcastMachine.transfer(mut m: DreamcastMachine, dst: u32, size: u32, dma: bool,
-    read: |GdromDisc, u32, u32| -> Option<Vec<u8>>) -> bool
+    read: |mut GdromDisc, u32, u32| -> Option<Vec<u8>>) -> bool
 {
     if size == 0u32 || size > m.gdc.remaining || !guest_range(dst, size) { return false }
     let skip = m.gdc.bytes % 2048u32
     let count = (skip + size + 2047u32) / 2048u32
     let fad = (m.gdc.args[0] & 0xFFFFFFu32) + m.gdc.bytes / 2048u32
-    let .Some(disc) = m.disc else { return false }
-    let .Some(bytes) = read(disc, fad, count) else { return false }
+    let .Some(disc) = m.disc.take() else { return false }
+    let data = read(mut disc, fad, count)
+    m.disc = .Some(move disc)
+    let .Some(bytes) = data else { return false }
     m.ram.data.copy_from_slice((dst & bc_core.RAM_MASK).to_u64(), bytes, skip.to_u64(), size.to_u64())
     m.sectors_read = m.sectors_read + count.to_u64()
     m.gdc.fad = fad + count - 1u32
@@ -225,7 +244,7 @@ priv fn Gdc.subcode(g: Gdc, status: u32, d: GdromDisc, mut ram: bc_core.GuestRam
 // Complete one queued command per EXEC_SERVER call. Streaming commands stay
 // active across transfers until the declared byte count has been delivered.
 priv fn DreamcastMachine.execute_command(mut m: DreamcastMachine,
-    read: |GdromDisc, u32, u32| -> Option<Vec<u8>>) -> bool
+    read: |mut GdromDisc, u32, u32| -> Option<Vec<u8>>) -> bool
 {
     let p = m.gdc.args
     let cmd = m.gdc.cmd
@@ -309,7 +328,7 @@ priv fn DreamcastMachine.execute_command(mut m: DreamcastMachine,
 }
 
 fn DreamcastMachine.gdrom(mut m: DreamcastMachine,
-    read: |GdromDisc, u32, u32| -> Option<Vec<u8>>) -> u32
+    read: |mut GdromDisc, u32, u32| -> Option<Vec<u8>>) -> u32
 {
     let op = m.cpu.r[7]
     let a = m.cpu.r[4]
@@ -423,7 +442,7 @@ priv fn GdromDisc.track_end(d: GdromDisc, track: u32) -> u32 {
     if audio_end != 0u32 { std.num.min(limit, audio_end) } else { limit }
 }
 
-fn GdromDisc.audio_sectors(d: GdromDisc, fad: u32, count: u32) -> Vec<u8>
+fn GdromDisc.audio_sectors(mut d: GdromDisc, fad: u32, count: u32) -> Vec<u8>
     needs { std.sys.Fs } fails { std.sys.IoError, bc_loader.LoadError }
 {
     let track = d.track_at(fad)
@@ -435,17 +454,7 @@ fn GdromDisc.audio_sectors(d: GdromDisc, fad: u32, count: u32) -> Vec<u8>
     let len = std.num.min(4u32, std.num.min(count, if gap { limit - fad } else { end - fad })).to_u64() * 2352u64
     // A range of several tracks plays straight through the missing pregap.
     if gap { return std.Vec.filled(len, 0u8) }
-    let start = t.offset + (fad - t.lba - 150u32).to_u64() * 2352u64
-    let fd = std.sys.Fs.open(t.filename, .Read)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let bytes = std.bytes.Bytes.new()
-    let used = 0u64
-    while used < len {
-        let n = std.sys.Fs.read_at(fd, start + used, len - used, mut bytes)?
-        if n == 0u64 { fail .TooShort }
-        used = used + n
-    }
-    bytes.into_vec()
+    d.disc.read_audio((fad - 150u32).to_u64(), len / 2352u64)?
 }
 
 fn Cdda.sample(mut c: Cdda, mut regs: [u32], read: |u32, u32| -> Option<Vec<u8>>) {

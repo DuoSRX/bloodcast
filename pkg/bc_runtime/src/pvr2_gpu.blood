@@ -289,7 +289,8 @@ priv fn unit_sprite(t: Triangle, tex: Sampler, scale: u32, grid: bool) -> bool {
 }
 
 priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
-    mut depth: [f32], mut pixels: [u8], mut shadows: [u8], mut accum: [u32], mut fill: u64, first: u32, end: u32)
+    mut depth: [f32], mut pixels: [u8], mut shadows: [u8], mut touched: Vec<u32>,
+    mut accum: [u32], mut fill: u64, first: u32, end: u32)
 {
     let a = t.a
     let b = t.b
@@ -362,9 +363,14 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
             if !std.f32.is_finite(sum) || sum <= 0.0f32 { continue }
             let z = if constant_z { a.z } else { sum }
             if (t.mat.list & 1u32) != 0u32 {
-                // A volume crossing in front of a shadow receiver changes
-                // parity. Back faces behind the receiver leave it alone.
-                if z >= depth[index] && shadows[index] != 0u8 { shadows[index] = shadows[index] ^ 2u8 }
+                // Closed volumes toggle parity on every crossing. Open
+                // volumes set coverage, even where their triangles overlap.
+                let mask = shadows[index]
+                if z >= depth[index] && (mask & 1u8) != 0u8 {
+                    if (mask & 8u8) == 0u8 { touched.push(index.to_u32()) }
+                    let open = (t.mat.pcw & 64u32) == 0u32 && (t.mat.isp >> 29u32) != 0u32
+                    shadows[index] = (if open { mask | 2u8 } else { mask ^ 2u8 }) | 8u8
+                }
                 continue
             }
             if !depth_pass(t.mat.isp >> 29u32, z, depth[index]) { continue }
@@ -428,6 +434,20 @@ fn render_parallel(pvr: PvrState, enh: bc_core.Enhancements, mut pixels: Vec<u8>
     })
 }
 
+// Keep receiver (bit 0), current parity (bit 1) and accumulated shadow
+// (bit 2) separate. Only visit pixels touched since the previous group.
+// Inclusion unions finished volumes so adjacent objects cannot erase each
+// other's shadows. Exclusion removes the covered part of that union.
+priv fn finish_volume(mut shadows: [u8], mut touched: Vec<u32>, mode: u32) {
+    for pixel in touched {
+        let i = pixel.to_u64()
+        let mask = shadows[i]
+        if (mask & 2u8) == 0u8 { shadows[i] = mask & 5u8 }
+        else { shadows[i] = if mode == 2u32 { 1u8 } else { 5u8 } }
+    }
+    touched.clear()
+}
+
 priv fn draw_rows(pvr: PvrState, size: FrameSize, wireframe: bool, mut pixels: [u8], limit: u64, first: u32) {
     let fill = limit
     let count = pixels.len() / 4u64
@@ -439,6 +459,7 @@ priv fn draw_rows(pvr: PvrState, size: FrameSize, wireframe: bool, mut pixels: [
     let accum: Vec<u32> = []
     if pvr.accumulation { accum = std.Vec.filled(count, 0u32) }
     let shadows: Vec<u8> = []
+    let touched: Vec<u32> = []
     // In single-volume mode FPU_SHAD_SCALE controls the attenuation.
     if (pvr.reg(0x74u32) & 256u32) != 0u32 { shadows.resize_u8(count, 0u8) }
     for list in [0u32, 4u32, 1u32, 2u32, 3u32] {
@@ -447,19 +468,26 @@ priv fn draw_rows(pvr: PvrState, size: FrameSize, wireframe: bool, mut pixels: [
         if list == 2u32 {
             for key in pvr.translucent {
                 let t: view Triangle = pvr.scene[key & 0xFFFF_FFFFu64]
-                rasterize(t, pvr, size, wireframe, mut depth, mut pixels, mut shadows, mut accum, mut fill, first, end)
+                rasterize(t, pvr, size, wireframe, mut depth, mut pixels, mut shadows, mut touched, mut accum, mut fill, first, end)
             }
             continue
         }
+        let mode = 0u32
         for t in pvr.scene {
             if t.mat.list == list {
-                rasterize(t, pvr, size, wireframe, mut depth, mut pixels, mut shadows, mut accum, mut fill, first, end)
+                if modifier {
+                    let next = t.mat.isp >> 29u32
+                    if mode != 0u32 && mode != next { finish_volume(mut shadows, mut touched, mode) }
+                    mode = next
+                }
+                rasterize(t, pvr, size, wireframe, mut depth, mut pixels, mut shadows, mut touched, mut accum, mut fill, first, end)
             }
         }
         if modifier {
+            finish_volume(mut shadows, mut touched, mode)
             let scale = pvr.reg(0x74u32) & 255u32
             for i in 0u64..count {
-                if shadows[i] == 3u8 {
+                if shadows[i] == 5u8 {
                     for j in 0u64..3u64 {
                         let at = i * 4u64 + j
                         pixels[at] = ((pixels[at].to_u32() * scale) >> 8u32).to_u8()

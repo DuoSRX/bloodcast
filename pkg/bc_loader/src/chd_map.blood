@@ -1,0 +1,165 @@
+namespace bc_loader
+
+// CHD maps and FLAC both pack bits most significant first. No speculative
+// loads past the payload, even at the end of a short Huffman code.
+@derive(Copy)
+struct ChdBits {
+    pos: u64 = 0u64
+}
+
+fn ChdBits.take(mut b: ChdBits, data: [u8], n: u64) -> u64 fails { LoadError } {
+    if n > 48u64 || b.pos + n > data.len() * 8u64 { fail .TooShort }
+    let left = n
+    let value = 0u64
+    while left > 0u64 {
+        let avail = 8u64 - b.pos % 8u64
+        let size = std.num.min(avail, left)
+        let part = data[b.pos / 8u64].to_u64() >> (avail - size)
+        value = (value << size) | (part & ((1u64 << size) - 1u64))
+        b.pos = b.pos + size
+        left = left - size
+    }
+    value
+}
+
+// CRC-16/CCITT-FALSE, over the expanded map or the interleaved hunk.
+fn chd_crc(data: [u8]) -> u16 {
+    let crc = 0xFFFFu16
+    for x in data {
+        let t = (crc >> 8u16) ^ x.to_u16()
+        t = t ^ (t >> 4u16)
+        crc = (crc << 8u16) ^ (t << 12u16) ^ (t << 5u16) ^ t
+    }
+    crc
+}
+
+priv struct MapTree {
+    codes: [u64; 16] = [0u64; 16]
+    lengths: [u64; 16] = [0u64; 16]
+}
+
+priv fn map_tree(mut bits: ChdBits, data: [u8]) -> MapTree fails { LoadError } {
+    let tree = MapTree {}
+    let hist = [0u64; 9]
+    let i = 0u64
+    while i < 16u64 {
+        let n = bits.take(data, 4u64)?
+        let run = 1u64
+        if n == 1u64 {
+            n = bits.take(data, 4u64)?
+            if n != 1u64 { run = 3u64 + bits.take(data, 4u64)? }
+        }
+        if n > 8u64 || i + run > 16u64 { fail .MalformedHeader }
+        hist[n] = hist[n] + run
+        for _ in 0u64..run {
+            tree.lengths[i] = n
+            i = i + 1u64
+        }
+    }
+    // MAME allocates codes from the longest length down.
+    let start = 0u64
+    for j in 0u64..8u64 {
+        let n = 8u64 - j
+        let end = start + hist[n]
+        if end > (1u64 << n) || (n > 1u64 && end % 2u64 != 0u64) { fail .MalformedHeader }
+        hist[n] = start
+        start = end / 2u64
+    }
+    for j in 0u64..16u64 {
+        let n = tree.lengths[j]
+        tree.codes[j] = hist[n]
+        hist[n] = hist[n] + 1u64
+    }
+    tree
+}
+
+priv fn MapTree.symbol(tree: MapTree, mut bits: ChdBits, data: [u8]) -> u64 fails { LoadError } {
+    let code = 0u64
+    for n in 1u64..9u64 {
+        code = code * 2u64 + bits.take(data, 1u64)?
+        for i in 0u64..16u64 {
+            if tree.lengths[i] == n && tree.codes[i] == code { return i }
+        }
+    }
+    fail .MalformedHeader
+}
+
+@derive(Copy)
+struct ChdEntry {
+    offset: u64
+    length: u64
+    kind: u64
+    crc: u16 = 0u16
+}
+
+fn chd_map(header: [u8], data: [u8], count: u64, hunk: u64, file_size: u64)
+    -> Vec<ChdEntry> fails { LoadError }
+{
+    let cursor = std.bytes.load_u64_be(header, 2u64) & 0xFFFF_FFFF_FFFFu64
+    let len_bits = header[12].to_u64()
+    let self_bits = header[13].to_u64()
+    let parent_bits = header[14].to_u64()
+    if len_bits > 24u64 || self_bits > 32u64 || parent_bits > 48u64 { fail .MalformedHeader }
+    let bits = ChdBits {}
+    let tree = map_tree(mut bits, data)?
+    let raw = std.Vec.filled(count * 12u64, 0u8)
+    let pos = 0u64
+    let last = 0u64
+    while pos < count {
+        let sym = tree.symbol(mut bits, data)?
+        let run = 1u64
+        if sym == 7u64 {
+            run = 3u64 + tree.symbol(mut bits, data)?
+        } else if sym == 8u64 {
+            run = 19u64 + 16u64 * tree.symbol(mut bits, data)? + tree.symbol(mut bits, data)?
+        } else {
+            if sym > 13u64 { fail .MalformedHeader }
+            last = sym
+        }
+        if run > count - pos { fail .MalformedHeader }
+        for _ in 0u64..run {
+            raw[pos * 12u64] = last.to_u8()
+            pos = pos + 1u64
+        }
+    }
+    let entries: Vec<ChdEntry> = []
+    let local = 0u64
+    let parent = 0u64
+    for i in 0u64..count {
+        let at = i * 12u64
+        let kind = raw[at].to_u64()
+        let e = ChdEntry { kind, offset: cursor, length: 0u64 }
+        if kind <= 4u64 {
+            e.length = if kind == 4u64 { hunk } else { bits.take(data, len_bits)? }
+            if e.length == 0u64 || e.length > hunk || cursor < 124u64 || cursor + e.length > file_size {
+                fail .MalformedHeader
+            }
+            cursor = cursor + e.length
+            e.crc = bits.take(data, 16u64)?.to_u16()
+        } else if kind == 5u64 || kind == 9u64 || kind == 10u64 {
+            if kind == 5u64 { local = bits.take(data, self_bits)? }
+            if kind == 10u64 { local = local + 1u64 }
+            if local >= i { fail .MalformedHeader }
+            e.kind = 5u64
+            e.offset = local
+        } else {
+            if kind == 6u64 { parent = bits.take(data, parent_bits)? }
+            if kind == 11u64 { parent = i * (hunk / CHD_UNIT) }
+            if kind == 13u64 { parent = parent + hunk / CHD_UNIT }
+            if parent >= 0x1_0000_0000_0000u64 { fail .MalformedHeader }
+            e.kind = 6u64
+            e.offset = parent
+        }
+        raw[at] = e.kind.to_u8()
+        raw.put_u24_be(at + 1u64, e.length.to_u32())
+        raw.put_u16_be(at + 4u64, (e.offset >> 32u64).to_u16())
+        raw.put_u32_be(at + 6u64, e.offset.to_u32())
+        raw.put_u16_be(at + 10u64, e.crc)
+        // Resolve backward references once. Even a chain spanning the entire
+        // disc cannot cause recursion or repeated decompression.
+        if e.kind == 5u64 { e = entries[local] }
+        entries.push(e)
+    }
+    if chd_crc(raw) != std.bytes.load_u16_be(header, 10u64) { fail .MalformedHeader }
+    entries
+}

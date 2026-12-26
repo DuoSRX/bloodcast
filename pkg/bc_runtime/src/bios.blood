@@ -117,7 +117,7 @@ priv fn flashrom(mut flash: Vec<u8>, mut ram: bc_core.GuestRam, op: u32, a: u32,
 }
 
 fn DreamcastMachine.bios_call(mut m: DreamcastMachine, code: u32,
-    read: |GdromDisc, u32, u32| -> Option<Vec<u8>>) -> bc_core.StepExit
+    read: |mut GdromDisc, u32, u32| -> Option<Vec<u8>>) -> bc_core.StepExit
 {
     let op = m.cpu.r[7]
     let a = m.cpu.r[4]

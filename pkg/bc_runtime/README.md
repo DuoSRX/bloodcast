@@ -48,10 +48,11 @@ let samples = m.mix_audio_frames(48000u64 / m.frame_hz())
 
 ## Booting a disc
 
-Use a host with `std.sys.Fs`. The reader fetches the IP.BIN header, ISO9660
-directory records and boot executable using positional reads. The machine
-keeps the track layout for later BIOS requests. A reset through `load_binary`
-keeps the disc mounted and clears pending transfers and counters.
+Use a host with `std.sys.Fs` and pass a GDI or CHD path. The reader fetches
+the IP.BIN header, ISO9660 directory records and boot executable using
+positional reads. The machine keeps the track layout for later BIOS requests.
+A reset through `load_binary` keeps the disc mounted and clears pending
+transfers and counters.
 
 ```blood
 let disc = bc_runtime.GdromDisc.open(path)?
@@ -61,7 +62,9 @@ m.attach_disc(.Some(move disc))
 let exit = m.step_disc_frame(3333334u64)?
 ```
 
-If the image is already loaded, call `m.attach_gdi(path)?`. Eject with
+If the image is already loaded, call `m.attach_disc_path(path)?`. The existing
+`m.attach_gdi(path)?` accepts either extension. For a differential CHD, use
+`m.attach_chd(path, parent_path)?` with its standalone parent. Eject with
 `m.attach_disc(.None)`. Use `step_disc_frame_with` for a lifted dispatcher.
 The filesystem-free `step_frame` and `step_frame_with` are suitable for Wasm
 and embedded images. A guest sector read through either returns a drive error.
@@ -70,6 +73,14 @@ The loader accepts cooked 2048-byte and raw 2352-byte Mode 1 and Mode 2
 data tracks. A contiguous file can span data tracks. `disc.read(fad, count)?`
 returns 2048 bytes per sector, with FAD equal to LBA plus 150. Requests that
 cross an audio track, hit a short sector or exceed guest RAM capacity fail.
+
+MAME CHD v5 images use 2448-byte frames and CHGD, CHT2 or CHTR track
+metadata. The reader checks the compressed map and each decoded hunk by
+CRC-16. It supports uncompressed images, CD Deflate, LZMA and FLAC, and
+their single-stream variants. It keeps up to 48 decoded hunks within 1 MiB.
+Disc images are limited to 700,000 frames and 64 frames per hunk. The MIL-CD
+boot path uses the last data session and descrambles raw executables with
+a Dreamcast IP.BIN. GD-ROM boots use the first high-density data track.
 
 Images starting at or above `0x8C010000` that leave low RAM free receive
 BIOS vectors for SYSINFO, ROMFONT, FLASHROM, GD-ROM and SYSTEM. Only the

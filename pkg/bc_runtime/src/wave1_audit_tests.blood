@@ -239,7 +239,7 @@ test "CDDA plays silence across a pregap missing from the dump" {
         let m = DreamcastMachine.new()
         defer m.release()
         m.attach_gdi("/gap.gdi")?
-        let .Some(d) = m.disc else { assert false }
+        let .Some(d) = m.disc.take() else { assert false }
         assert d.audio_sectors(250u32, 9u32)?.len() == 4704u64
         let gap = d.audio_sectors(252u32, 9u32)?
         assert gap.len() == 9408u64 && gap[0] == 0u8 && gap[9407] == 0u8
@@ -249,12 +249,13 @@ test "CDDA plays silence across a pregap missing from the dump" {
             let bad: Option<Vec<u8>> = try d.audio_sectors(fad, 0xFFFF_FFFFu32)
             assert bad.is_none()
         }
+        m.disc = .Some(move d)
         // Eight sectors end to end: two of sound, four silent, two of sound.
         let c = Cdda { status: CD_PLAY, first: 250u32, fad: 250u32, end: 258u32 }
         let regs = std.Vec.filled(16384u64, 0u32)
         for i in 0u64..(8u64 * 588u64) {
             assert c.status == CD_PLAY
-            c.sample(mut regs, { fad, count => read_audio_track(m.disc, fad, count) })
+            c.sample(mut regs, { fad, count => read_audio_track(mut m.disc, fad, count) })
             let quiet = i >= 2u64 * 588u64 && i < 6u64 * 588u64
             assert regs[EXTS] == if quiet { 0u32 } else { 0x1234u32 }
         }

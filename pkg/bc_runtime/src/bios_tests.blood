@@ -333,6 +333,7 @@ test "disc bootstrap preserves mesh pointers across a bank-zero scratch routine"
         for fast in [false, true] {
             m.load_binary(image)?
             assert m.cpu.sr == 0x7000_00F0u32
+            assert m.cpu.r[15] == 0x8C00_F400u32
             // The guest uses bank 0 temporarily, explicitly selects bank 1
             // on return, then loads the next UV pair via a banked pointer.
             m.cpu.r[2] = BUF
@@ -452,5 +453,63 @@ test "CDDA raw sectors feed stereo EXTS, pause resume and GETSCD at 75 Hz" {
         let _ = m.step_disc_frame(2700000u64, true)?
         cdda_cmd(mut m, 34u32, [1u32, 14u32, dst])?
         assert m.ram.read_ram_u8(dst + 1u32) == 0x13u8
+    }
+}
+
+test "CHD mount uses logical TOC, DMA and little-endian CDDA across save and restore" {
+    provide { std.sys.MemFs } {
+        let bytes = std.Vec.filled(4u64 * 9792u64, 0u8)
+        bytes.copy_from_str(0u64, "MComprHD", 0u64, 8u64)
+        bytes.put_u32_be(8u64, 124u32)
+        bytes.put_u32_be(12u64, 5u32)
+        bytes.put_u64_be(32u64, 12u64 * 2448u64)
+        bytes.put_u64_be(40u64, 124u64)
+        bytes.put_u64_be(48u64, 136u64)
+        bytes.put_u32_be(56u64, 9792u32)
+        bytes.put_u32_be(60u64, 2448u32)
+        let rows = ["TRACK:1 TYPE:MODE1 FRAMES:3 PAD:1", "TRACK:2 TYPE:AUDIO FRAMES:4 PAD:1",
+            "TRACK:3 TYPE:MODE1_RAW FRAMES:4 PAD:0"]
+        let pos = 136u64
+        for i in 0u64..3u64 {
+            bytes.put_u32_be(124u64 + i * 4u64, i.to_u32() + 1u32)
+            bytes.copy_from_str(pos, "CHGD", 0u64, 4u64)
+            bytes.put_u32_be(pos + 4u64, rows[i].len().to_u32())
+            let next = pos + 16u64 + rows[i].len()
+            if i < 2u64 { bytes.put_u64_be(pos + 8u64, next) }
+            bytes.copy_from_str(pos + 16u64, rows[i], 0u64, rows[i].len())
+            pos = next
+        }
+        bytes.put_u32_le(3u64 * 9792u64 + 16u64, 0xCAFE_BABEu32)
+        for i in 0u64..588u64 { bytes.put_u32_be(2u64 * 9792u64 + 4u64 * i, 0x4000_E000u32) }
+        std.sys.Fs.write("/music.chd", bytes)?
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.load_bytes("loop.bin", [0xFEu8, 0xAFu8, 9u8, 0u8])?
+        m.attach_gdi("/music.chd")?
+        let dst = 0x0C04_0000u32
+        cdda_cmd(mut m, 19u32, [0u32, dst])?
+        assert get(m.ram, dst + 4u32) == (0x0100_0000u32 | 153u32)
+        assert get(m.ram, dst + 404u32) == (0x0100_0000u32 | 156u32)
+        cdda_cmd(mut m, 19u32, [1u32, dst])?
+        assert get(m.ram, dst + 8u32) == (0x4100_0000u32 | 45150u32)
+        assert get(m.ram, dst + 404u32) == (0x4100_0000u32 | 45154u32)
+        cdda_cmd(mut m, 17u32, [45150u32, 1u32, dst])?
+        assert get(m.ram, dst) == 0xCAFE_BABEu32
+        cdda_cmd(mut m, 20u32, [2u32, 2u32, 0u32])?
+        let _ = m.step_disc_frame(18000u64)?
+        let state = m.save_state()
+        let original = m.mix_audio_frames(4u64)
+        assert original.samples[4] == 0.5f32 && original.samples[5] == -0.25f32
+        m.attach_chd("/music.chd")?
+        m.load_state(state)?
+        let restored = m.mix_audio_frames(4u64)
+        assert restored.samples[4] == 0.5f32 && restored.samples[5] == -0.25f32
+        bytes[pos - 1u64] = '1'
+        std.sys.Fs.write("/short.chd", bytes)?
+        m.attach_disc_path("/short.chd")?
+        assert try {
+            m.load_state(state)?
+            false
+        } catch { SavestateError.DiscMismatch => true, _ => ? }
     }
 }
