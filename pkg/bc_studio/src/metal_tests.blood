@@ -767,6 +767,77 @@ test "Metal AF has no mip seams across repeat, mirror and clamp boundaries" {
     }
 }
 
+// Flat levels turn the sampled LOD into a brightness, 25 steps per level.
+priv fn flat_levels(mut tex: bc_runtime.GpuTexture, width: u32, height: u32) {
+    tex.width = width
+    tex.height = height
+    tex.mip_levels = []
+    for level in 0u32..7u32 {
+        let w = std.num.max(width >> level, 1u32)
+        let h = std.num.max(height >> level, 1u32)
+        let rgba = std.Vec.filled<u8>((w * h * 4u32).to_u64(), level.to_u8() * 25u8)
+        if level == 0u32 { tex.rgba = move rgba } else { tex.mip_levels.push(move rgba) }
+    }
+}
+
+test "Metal AF footprint is exact at every pixel, even where a derivative quad crosses the horizon" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let scene = stripe_plane(1.0f32)
+        flat_levels(mut scene.textures[0], 64u32, 64u32)
+        let frames: Vec<Vec<u8>> = []
+        // Moving the plane by one row changes which pixels share a quad. The
+        // first row lies half a pixel past the edge. Its upper neighbour can
+        // be a helper invocation behind the camera.
+        for top in [16.0f32, 17.0f32] {
+            for (i, x, y) in [(0u64, 0.0f32, top), (1u64, 512.0f32, top), (2u64, 0.0f32, top + 32.0f32)] {
+                let z = 0.05f32 + (y - top) * 0.2f32
+                scene.vertices[i].x = x
+                scene.vertices[i].y = y
+                scene.vertices[i].inv_w = z
+                scene.vertices[i].u = x * 0.002f32 / z
+                scene.vertices[i].v = 0.02f32 / z
+            }
+            let pixels: Vec<u8> = []
+            assert gpu.render(scene, mut pixels)
+            frames.push(move pixels)
+        }
+        for row in 16u64..40u64 {
+            let at = row * 256u64 + 16u64
+            assert frames[0][at + 3u64] == 255u8
+            assert std.f32.abs(frames[0][at].to_f32() - frames[1][at + 256u64].to_f32()) <= 1.0f32
+        }
+        // A row at the edge covers 11 texels along V but less than one along
+        // U, which stays within 16 to 1 and must not drop to a smaller level.
+        assert frames[0][16u64 * 256u64 + 16u64] == 0u8
+    }
+}
+
+test "Metal AF measures non-square chains in texels along each axis" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let pixels: Vec<u8> = []
+        for (width, height) in [(64u32, 16u32), (16u32, 64u32)] {
+            let scene = stripe_plane(1.0f32)
+            flat_levels(mut scene.textures[0], width, height)
+            for v in mut scene.vertices {
+                v.u = v.x / width.to_f32()
+                v.v = v.y / height.to_f32()
+            }
+            // One texel per pixel on both axes, then two and none.
+            for (adjust, expected) in [(4u8, 0.0f32), (8u8, 25.0f32), (0u8, 0.0f32)] {
+                scene.calls[0].mip_d_adjust = adjust
+                assert gpu.render(scene, mut pixels)
+                for at in [0u64, 8192u64, 16380u64] { assert std.f32.abs(pixels[at].to_f32() - expected) <= 1.0f32 }
+            }
+        }
+    }
+}
+
 test "Metal AF redraws the paused PVR2 draw prefix without advancing the guest" {
     provide { MetalHost, std.sys.MemFs } {
         let gpu = MetalRenderer.open()

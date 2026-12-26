@@ -207,7 +207,9 @@ fn theater_view(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
 
 priv fn lcd_screen(mut v: ui.View<Msg>, lcd: Preview, scale: f32) {
     let size = ui.Size { w: 48.0f32 * scale, h: 32.0f32 * scale }
-    let live = !lcd.changed && !lcd.texture.is_none()
+    // A game can redraw the LCD every frame. Until the window has uploaded the
+    // next picture keep the last one, so an animation never blinks to idle.
+    let live = lcd.picture.is_some() && !lcd.texture.is_none()
     let glass = v.style(ui.Style {
         bg: .Some(ink(if live { LCD_GLASS } else { LCD_IDLE })),
         border: .Some(ink(LCD_INK)), border_w: 1.0f32, radius: 4.0f32

@@ -76,20 +76,26 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
         float steps = value * 255.f;
         return (steps + max(0.f, steps - 254.f)) / 256.f;
     }
+    // Screen-space steps of the normalized UVs, scaled by the guest's bias.
+    // U/W and V/W are linear on screen, so the quotient rule is exact at each
+    // pixel. Differences of the divided UVs are not: they average over the
+    // quad, and a helper pixel beyond the horizon even flips their sign.
+    struct Footprint { float2 dx, dy; };
+    inline Footprint footprint(Interpolants v, constant Draw &d) {
+        float2 st = v.uv * v.invW;
+        float scale = float(d.mipAdjust) * 0.25f / max(v.invW, 1.e-20f);
+        return {(dfdx(st) - v.uv * dfdx(v.invW)) * scale, (dfdy(st) - v.uv * dfdy(v.invW)) * scale};
+    }
     // The hardware takes D, the longer screen-space texel step, and reads one
     // level: its exponent. Trilinear pass A scales that level by one minus the
     // fraction of D, pass B the next level by the fraction, and the guest adds
     // them. With AF the two passes share one filtered color but still need
     // their complementary weights, even when submitted separately.
-    // U/W and V/W are linear on screen, so this quotient rule is exact.
     // Returns the level and the weight of the finished color.
-    inline float2 mipLevel(Interpolants v, constant Draw &d, float2 size) {
-        float w = 1.f / max(v.invW, 1.e-20f);
-        float2 st = v.uv * v.invW;
-        float2 dx = (dfdx(st) - v.uv * dfdx(v.invW)) * w * size;
-        float2 dy = (dfdy(st) - v.uv * dfdy(v.invW)) * w * size;
+    inline float2 mipLevel(Footprint f, constant Draw &d, float2 size) {
+        float2 dx = f.dx * size, dy = f.dy * size;
         // Interpolation can leave an exact power of two a few ulps short.
-        float D = sqrt(max(dot(dx,dx), dot(dy,dy))) * float(d.mipAdjust) * (0.25f * 1.0005f);
+        float D = sqrt(max(dot(dx,dx), dot(dy,dy))) * 1.0005f;
         uint bits = D >= 1.f ? as_type<uint>(D) : 0x3f800000u;
         float level = float((bits >> 23) - 127);
         float part = float(bits & 0x7fffff) / 8388608.f;
@@ -115,17 +121,15 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
         if (d.texture >= 0) {
             float2 uv = clamp(v.uv, -65536.f, 65536.f);
             float4 t;
-            if (d.aniso == 16) {
+            if (tex.get_num_mip_levels() > 1) {
                 // Derive the footprint before clamping. The sampler handles
                 // repeat and mirror, so tile boundaries never enter the deltas.
-                float scale = float(d.mipAdjust) * 0.25f;
-                t = tex.sample(smp, uv, gradient2d(dfdx(v.uv) * scale, dfdy(v.uv) * scale));
-                if (d.tsp & 0x4000)
-                    weight = mipLevel(v, d, float2(tex.get_width(), tex.get_height())).y;
-            } else if (tex.get_num_mip_levels() > 1) {
-                float2 choice = mipLevel(v, d, float2(tex.get_width(), tex.get_height()));
-                t = tex.sample(smp, uv, level(choice.x));
+                Footprint f = footprint(v, d);
+                float2 choice = mipLevel(f, d, float2(tex.get_width(), tex.get_height()));
                 weight = choice.y;
+                t = d.aniso == 16
+                    ? tex.sample(smp, uv, gradient2d(clamp(f.dx, -65536.f, 65536.f), clamp(f.dy, -65536.f, 65536.f)))
+                    : tex.sample(smp, uv, level(choice.x));
             } else t = tex.sample(smp, uv, level(0.f));
             if (d.bump) {
                 // The high byte spans a quadrant, the low byte a full turn.

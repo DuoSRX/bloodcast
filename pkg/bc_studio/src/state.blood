@@ -392,7 +392,12 @@ fn StudioState.stop_with(mut s: StudioState, move reason: str) {
 
 fn StudioState.set_enhancements(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, next: bc_core.Enhancements) {
     if next == s.enhancements { return }
+    // Patching the projection moves the video revision, but the latched
+    // scene is the same. Do not make the inspector capture it again, which
+    // would drop the selected draw and texture.
+    let latched = m.video_revision() == s.viewport.source
     apply_display(mut m, next)
+    if latched { s.viewport.source = m.video_revision() }
     s.enhancements = m.enhancements
     s.refresh(m)
 }

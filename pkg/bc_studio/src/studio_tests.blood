@@ -245,7 +245,7 @@ test "Studio widescreen patch follows live projection, quickload and rewind" {
             assert !m.widescreen_patch_name().is_empty()
             update(mut s, mut m, Msg.SetWidescreen(true))
             for i in 0u64..2100u64 {
-                if m.widescreen_patch_active() { break }
+                if m.widescreen_patch_active() && m.extract_gpu_scene().calls.len() > 2u64 { break }
                 m.set_pad(0u8, bc_core.PadState { buttons: if i % 211u64 < 9u64 { 0xFFF7u16 } else { 0xFFFFu16 } })
                 let exit = m.step_disc_frame()?
                 assert !(exit is .Halt | .Trap { .. })
@@ -258,6 +258,21 @@ test "Studio widescreen patch follows live projection, quickload and rewind" {
     provide { std.sys.MemFs } {
         update(mut s, mut m, Msg.SetWidescreen(false))
         assert !s.widescreen_patch_active && !m.widescreen_patch_active()
+        // The inspector keeps its place in the paused draw list.
+        update(mut s, mut m, Msg.SetDebug(true))
+        update(mut s, mut m, Msg.Scrub(.Some(2u32)))
+        let prefix = s.debug.max_calls
+        assert prefix.is_some() == retail
+        for wide in [true, false] {
+            let rev = s.viewport.rev
+            update(mut s, mut m, Msg.SetWidescreen(wide))
+            assert s.widescreen_patch_active == (wide && retail)
+            assert s.debug.max_calls == prefix && s.viewport.rev == rev + 1u64
+            let expected: Vec<u8> = []
+            m.render_calls_into(prefix ?? 0xFFFF_FFFFu32, mut expected)
+            assert s.viewport.rgba == expected
+        }
+        update(mut s, mut m, Msg.SetDebug(false))
         let before = m.video_revision()
         s.rewind.push(0u64, m.save_state())
         s.frame = 1u64
@@ -1199,6 +1214,44 @@ test "VMU LCD caches exact dots independently of PVR presents and refreshes on r
         s.open(mut m, "/other.elf")
         s.sync_previews(mut w)
         assert s.vmu_lcd_rev == m.vmu_lcd_revision() && s.vmu_lcd.picture.is_none() && s.vmu_lcd.texture.is_none()
+    }
+}
+
+test "an animated VMU LCD never blinks to idle between a guest write and its upload" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let rig = Rig { state: session(mut m)? }
+        let w = ui.Window.open(1440.0f32, 900.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+        defer w.close()
+        let scene = ui.Scene.open<Msg>(4096u64, 1440.0f32, 900.0f32)
+        defer scene.close()
+        for theater in [false, true] {
+            rig.state.theater = theater
+            let row = if theater { node(["root", "page", "bar"]) } else { node(["root", "page", "body", "runtime", "devices"]) }
+            let dots = row.child("vmu").child("lcd").child("pixels")
+            for frame in 0u8..4u8 {
+                write_lcd(mut m, frame)?
+                rig.state.advance(mut m, 0u64)
+                assert rig.state.vmu_lcd.changed
+                // The first write has nothing to show until its upload.
+                for ready in [frame > 0u8, true] {
+                    if ready { assert !rig.state.vmu_lcd.texture.is_none() }
+                    scene.invalidate()
+                    let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) })
+                    assert scene.rect_of(dots).is_some() == ready
+                    rig.state.sync_previews(mut w)
+                }
+            }
+            // A reset clears the glass at once, even before the window catches up.
+            update(mut rig.state, mut m, Msg.Reset)
+            rig.state.notice = .None
+            scene.invalidate()
+            let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) })
+            assert scene.rect_of(dots).is_none()
+            rig.state.sync_previews(mut w)
+            assert rig.state.vmu_lcd.texture.is_none()
+        }
     }
 }
 
