@@ -100,6 +100,40 @@ test "mapped waits, device reads and timer interrupts match single instruction r
     }
 }
 
+test "lifted bootstrap hands off to mapped fetch as soon as the guest writes MMUCR.AT" {
+    provide { std.sys.MemFs } {
+        let m = DreamcastMachine.new()
+        defer m.release()
+        let entry = bc_loader.IP_BIN_ENTRY
+        m.cpu.pc = entry
+        m.cpu.set_sr(bc_core.SR_MD)
+        m.cpu.r[2] = 0xFF00_0010u32
+        m.cpu.r[3] = 0x4000u32
+        m.ram.mmu = bc_core.Mmu { pteh: 0x4000u32, ptel: 0x0C01_0174u32 }
+        m.ram.mmu.ldtlb()
+        // MOV #1,R0 / MOV.L R0,@R2 / JMP @R3 / NOP
+        m.ram.write_ram_u32(entry, 0x2202_E001u32)?
+        m.ram.write_ram_u32(entry + 4u32, 0x0009_432Bu32)?
+        // Only the translated destination contains MOV #42,R4 and a wait loop.
+        m.ram.write_ram_u16(0x10000u32, 0xE42Au16)?
+        m.ram.write_ram_u16(0x10002u32, 0xAFFEu16)?
+        m.ram.write_ram_u16(0x10004u32, 9u16)?
+        let lifted = false
+        let _ = m.step_disc_frame_lifted(64u64, { mut cpu, mut ram, _limit, _probe =>
+            assert !ram.mmu.enabled()
+            if cpu.pc == entry {
+                lifted = true
+                cpu.r[0] = 1u32
+                cpu.pc = entry + 2u32
+                cpu.cycles += 1u64
+            }
+            bc_core.StepExit.FallbackInterp { pc: cpu.pc }
+        })?
+        assert lifted && m.ram.mmu.enabled() && m.ram.mmu.expevt == 0u32
+        assert m.cpu.r[4] == 42u32 && m.cpu.pc == 0x4002u32
+    }
+}
+
 test "a lifted slice that overshoots its deadline cannot give the interpreter an unlimited budget" {
     provide { std.sys.MemFs } {
         let m = DreamcastMachine.new()

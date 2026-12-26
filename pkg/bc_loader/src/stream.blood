@@ -171,7 +171,9 @@ priv fn boot_lba(tracks: [GdiTrack], cd: bool) -> u32 fails { LoadError } {
     start
 }
 
-pub const IP_BIN_BASE: u32 = 0x8C00_8000u32
+// Describe the bootstrap at its uncached execution address. P1 and P2
+// share the same RAM, but static recovery checks virtual segment bounds.
+pub const IP_BIN_BASE: u32 = 0xAC00_8000u32
 pub const IP_BIN_ENTRY: u32 = 0xAC00_8300u32
 priv const WINCE_HEADER: u32 = 0x8CE0_1000u32
 

@@ -79,9 +79,9 @@ fn run_options(args: [str], mode: Mode) -> RunOptions fails { Usage } {
                 "60" => 60u16, "120" => 120u16
                 _ => fail Usage { message: "Expected --fps 60 or 120" }
             }
-            "--interp" | "--lifted" => {
+            "--interp" | "--interpret" | "--lifted" => {
                 if mode is .Compiled || !run.engine.is_empty() { fail Usage { message: "Unexpected engine option $opt" } }
-                run.engine = opt.clone()
+                run.engine = if opt == "--interpret" { "--interp" } else { opt.clone() }
             }
             _ => fail Usage { message: "Unknown run option $opt" }
         }

@@ -32,8 +32,63 @@ In three paired 1,200-frame headless runs, median Sonic throughput was
 195.8 frames/s versus 197.5 at the base commit. These measurements include
 mixing and exclude PNG capture. Other disc checks ran concurrently.
 
+## Standalone native exports on Apple M4 Max
+
+All nine US discs above were re-exported with Blood 0.0.23 and built with
+`sh build.sh` (`--release --opt 3 --lto thin`). Sonic Adventure used GDI
+and the other eight used CHD. Static counts come from `bloodcast inspect`.
+[CLI exports](../bc_cli/README.md#exporting-unpacked-or-relocated-code)
+used `--trace-frames 600 --press-start 80` without extra seeds. The live
+counts describe the recovered graph at the end of that specific trace.
+
+The generated CLI player ran `--frames 600 --press-start 80` from boot with
+direct calls and again with `--interpret`. FPS is the median of three
+wall-clock runs per engine, alternating which ran first in each pair. Runs
+include process startup, disc access and audio mixing. PNG captures ran
+separately. Entries and cycles count only work retired by lifted code.
+The SHA-256 column shows the first 12 hex digits of the matching frame-600
+PNGs. Every pair passed both a full digest comparison and a byte comparison.
+
+| Game | Static → live functions | Lifted block entries | Lifted cycles | Lifted FPS | Interpreter FPS | PNG SHA-256 | Signed app |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| Metropolis Street Racer Rev A | 555 → 1,603 | 101,740,479 | 873,817,842 | 198.7 | 151.0 | `13690a13a0a3` | Pass |
+| Jet Grind Radio | 895 → 1,632 | 21,666,617 | 111,577,098 | 448.5 | 408.5 | `5fbd76be7634` | Pass |
+| Shenmue Disc 1 | 1 → 1,883 | 47,416,133 | 186,380,120 | 466.3 | 382.3 | `b6c0fc69122d` | Pass |
+| Marvel vs. Capcom 2 | 618 → 1,256 | 47,794,849 | 266,446,879 | 130.3 | 125.8 | `f5c000dd2df7` | Pass |
+| Sega Rally 2 | 1 → 171 | 40,318,665 | 40,988,181 | 33.6 | 37.1 | `3405b8aa9253` | Pass |
+| Sonic Adventure | 1,235 → 2,248 | 37,234,539 | 354,157,465 | 391.6 | 317.0 | `5cd835c35dfe` | Pass |
+| Crazy Taxi | 1 → 1,109 | 126,354,360 | 515,706,622 | 328.9 | 229.0 | `23c3029f1216` | Pass |
+| Power Stone | 3 → 1,766 | 48,364,571 | 283,525,461 | 551.2 | 411.1 | `f07136c49500` | Pass |
+| Soulcalibur | 636 → 1,291 | 16,614,894 | 115,221,354 | 554.1 | 504.0 | `2f021e17f988` | Pass |
+
+For MSR, Jet Grind Radio, Shenmue, Marvel vs. Capcom 2 and Sega Rally 2,
+separate copies of the CLI hosts also saved a PNG after each frame. All
+3,000 pairs matched byte for byte and by SHA-256.
+
+Each ad hoc signed [Studio export](../bc_studio/README.md) passed
+`codesign --verify --deep --strict` before and after launch. The executable
+in `Contents/MacOS` ran from outside the project with a
+fresh VMU and `--cpu-render --snapshot 600 frame.png`. Its PNG, cycles,
+BIOS calls and sector counts matched a second run with `--interpret`.
+Studio uses full frame periods and no Start pulse for these snapshots.
+The CLI can end a frame upon presentation, so comparisons are within each
+player. Both require the original disc at the path in `disc.path`.
+
+Shenmue starts with one statically visible function. With the unpacked
+program in RAM the trace recovered 1,883 functions, and the exported
+player ran 22% faster than its interpreter over this boot sequence.
+
 ## WinCE boot and race loading
 
+- The native exporters pack the kernel, its 2,048-byte header and the
+  32 KiB bootstrap into identical `guest.bin` files. Describing the bootstrap
+  at `0xAC008000` puts the uncached entry inside its executable segment for
+  static lifting. Its physical address and bytes are unchanged.
+- Both CLI engines first showed `MMUCR.AT` set at the end of frame 89,
+  at PC `0x8C02D068`. All 40,988,181 lifted cycles had retired by then.
+  The runtime bypassed direct calls while translation was enabled and
+  used the SH-4 interpreter's software TLB through frame 600. The lifted
+  player was 9.3% slower on this boot sequence.
 - On this disc the final peripheral digit at IP.BIN offset `0x3E` is `1`.
   Offset `0x37` is a space. The loader additionally checks the GD media and
   the `0WINCEOS.BIN` name. The [BIOS handoff](https://github.com/flyinghead/flycast/blob/master/core/reios/reios.cpp)

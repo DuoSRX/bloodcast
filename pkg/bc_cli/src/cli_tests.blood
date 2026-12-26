@@ -159,6 +159,48 @@ test "GDI locates IP.BIN boot file relative to the descriptor and honors the tra
     }
 }
 
+test "WinCE static recovery starts at the uncached IP entry and traced exports keep all three segments" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let desc = temp.join("ce.gdi")?
+        let track = boot_track(45000u32, std.Vec.filled(2048u64, 0xABu8))
+        track.push_u16_le(NOP)
+        track.append_copy(std.Vec.zeroed_u8(2046u64))
+        let ip = 16u64
+        track[ip + 0x3Eu64] = '1'
+        track.copy_from_str(ip + 96u64, "0WINCEOS.BIN", 0u64, 12u64)
+        track.put_u16_le(ip + 0x300u64, 0xE12Au16) // MOV #42,R1
+        track.put_u16_le(ip + 0x302u64, 0x001Bu16) // SLEEP
+        let record = ip + 18u64 * 2048u64
+        track[record] = 48u8
+        track.put_u32_le(record + 10u64, 2050u32)
+        track[record + 32u64] = 14u8
+        track.copy_from_str(record + 33u64, "0WINCEOS.BIN;1", 0u64, 14u64)
+        std.sys.Fs.write(temp.join("ce.iso")?, track)?
+        std.sys.write_text(desc, "1\n1 45000 4 2048 ce.iso 16\n")?
+        let listing = execute(["disasm", desc.clone()])?
+        assert listing.contains("ac008300  e12a") && listing.contains("ac008302  001b")
+        let dir = temp.join("native")?
+        let _ = execute(["export-native", desc, "--trace-frames", "1", "-o", dir.clone()])?
+        let data = std.sys.Fs.read("$dir/guest.bin")?
+        assert std.bytes.load_u16_le(data, 0u64) == NOP
+        assert std.bytes.eq(data[2..2050], track[record + 2048u64..record + 4096u64])
+        assert std.bytes.eq(data[2050..], track[ip..ip + 32768u64])
+        let guest = std.sys.Fs.read_text("$dir/src/guest.blood")?
+        assert guest.contains("entry_pc: 0xac008300u32") && guest.contains("vaddr: 0xac008000u32")
+        assert guest.contains("vaddr: 0x8ce01000u32") && guest.contains("vaddr: 0x8c010000u32")
+    }
+}
+
+test "both interpreter spellings select the same disc engine" {
+    for flag in ["--interp", "--interpret"] {
+        assert run_options([flag.clone()], .Disc)?.engine == "--interp"
+    }
+    let mixed: Option<RunOptions> = try run_options(["--interpret", "--lifted"], .Disc)
+    assert mixed.is_none()
+}
+
 test "invalid flags fail before attempting to read guest bytes" {
     provide { std.sys.Host } {
         for args in [["--scale", "3"], ["--fps", "90"], ["--frames", "0"], ["--lifted", "--interp"],

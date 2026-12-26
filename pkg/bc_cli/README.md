@@ -92,9 +92,9 @@ disc="path/to/game.chd"
 ./bloodcast export-native "$disc" --trace-frames 600 --press-start 80 -o native
 (
   cd native
-  blood build game.main --release --opt 3 --lto thin -o game
+  sh build.sh
   ./game --frames 600 --press-start 80 --png lifted.png
-  ./game --interp --frames 600 --press-start 80 --png reference.png
+  ./game --interpret --frames 600 --press-start 80 --png reference.png
   cmp lifted.png reference.png
 )
 ```
@@ -103,7 +103,8 @@ The export retains the original boot executable. At runtime the loader
 runs again, and each compiled block checks its instruction words against
 RAM. Earlier or later overlays at the same address use interpreter fallback
 while their bytes differ. The disc host defaults to lifted execution and
-reports frames, presentations, lifted block entries, lifted cycles and disc
+accepts `--interpret` or `--interp` for the reference run. It reports
+frames, presentations, lifted block entries, lifted cycles and disc
 activity on stderr. A refused block that retires no instructions counts as
 zero entries. After a guest trap or fault the host still prints the serial
 log and these counts, saves the PNG and then exits with an error.

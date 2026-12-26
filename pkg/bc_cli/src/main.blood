@@ -5,7 +5,7 @@ bloodcast trace <binary> [--frames N] [--press-start F] [--pad a,right] -o <file
 bloodcast disasm <binary> [--fn <name|hex>]
 bloodcast lift <binary> [--seeds <file>] [-o <file>] [--module <namespace>]
 bloodcast run <binary> [--frames N] [--png <file>] [--pad a,right]
-    [--press-start N] [--trace <file>] [--widescreen] [--scale 1|2|4] [--wireframe] [--fps 60|120] [--lifted|--interp]
+    [--press-start N] [--trace <file>] [--widescreen] [--scale 1|2|4] [--wireframe] [--fps 60|120] [--lifted|--interp|--interpret]
 bloodcast export-native <binary> -o <dir> [--seeds <file>] [--gdi <path>]
     [--trace-frames N [--press-start F] [--pad a,right]]
 bloodcast export-wasm <binary> -o <dir>

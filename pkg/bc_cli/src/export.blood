@@ -139,6 +139,7 @@ fn export_package(dir: str, image: bc_core.BinaryImage, source: str, wasm: bool,
         for file in ["index.html", "boot.js", "display.js", "effects.js"] { copy_file("$cli/web/$file", "$dir/web/$file")? }
     } else {
         let host = if disc.is_empty() { "main" } else { "disc_main" }
+        copy_file("$templates/build.sh", "$dir/build.sh")?
         copy_file("$templates/$host.blood", "$dir/src/main.blood")?
         let options = std.sys.Fs.read_text("$cli/src/options.blood") ?? fail Usage { message: "Cannot load run options" }
         std.sys.write_text("$dir/src/options.blood", options.replace("namespace bc_cli", "namespace game"))?

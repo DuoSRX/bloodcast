@@ -59,8 +59,8 @@ dd if=/dev/zero of="$tmp/track.bin" bs=2048 count=20 2> /dev/null
 printf '1\n1 0 4 2048 track.bin 0\n' > "$tmp/a \"\$b\" c.gdi"
 "$cli" export-native "$tmp/trap.bin" --gdi "$tmp/a \"\$b\" c.gdi" -o "$tmp/disc"
 echo >> "$tmp/disc/disc.path"
-(cd "$tmp/disc" && blood build game.main -o game)
-for engine in --lifted --interp; do
+sh "$tmp/disc/build.sh"
+for engine in --lifted --interp --interpret; do
     if (cd "$tmp/disc" && ./game "$engine" > "$tmp/serial" 2> "$tmp/log"); then exit 1; else test $? = 2; fi
     test "$(cat "$tmp/serial")" = 07
     grep -x 'Guest trap 42' "$tmp/log"
