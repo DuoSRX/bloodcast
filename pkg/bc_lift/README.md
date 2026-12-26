@@ -72,8 +72,10 @@ interpreter.
 - Each direct call or cross-group jump consumes one of 32 native nesting
   levels. Nested groups and resumed callers share the original cycle and
   poll deadlines. On a depth limit or unexpected return, dispatch resumes
-  from the live guest PC. The disc host handles guard misses with a bounded
-  interpreter slice that stops at BIOS stubs.
+  from the live guest PC. A nested or resumed block that does not fit before
+  the poll threshold exits with `Continue`, so the next dispatch still runs
+  it natively. The disc host handles guard misses and hardware deadlines
+  with a bounded interpreter slice that stops at BIOS stubs.
   `emit_counted_disc` emits the same disc dispatch with a final
   `mut entries: u64` argument. It counts each block that retires at least
   one instruction, including local branches and nested invocations.

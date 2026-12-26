@@ -147,6 +147,39 @@ test "direct budgets and probes bound nested calls and both continuations across
     }
 }
 
+test "direct probe yields nested and resumed blocks to a fresh dispatch, not to the interpreter" {
+    let stops = [3u64, 6u64, 8u64, 10u64, 13u64]
+    for probe in 3u64..13u64 {
+        let ram = direct_ram()?
+        let cpu = direct_cpu(0u32)
+        let start = 0xFFFF_FFFF_FFFF_FFFBu64
+        cpu.cycles = start
+        let entries = 0u64
+        let exit = bc_lift.direct_fixture.dispatch(mut cpu, mut ram, 13u64, probe, mut entries)
+        let used = cpu.cycles.wrapping_sub(start)
+        assert !(exit is .FallbackInterp { .. }) && used == stops[entries - 1u64] && used <= probe
+        // A block that merely overlaps the probe reports no control transfer.
+        assert (exit is .Continue) == (used < probe)
+        // The disc host passes on what remains, eventually a zero probe.
+        for _ in 0u64..4u64 {
+            if entries == 5u64 { break }
+            let spent = cpu.cycles.wrapping_sub(start)
+            exit = bc_lift.direct_fixture.dispatch(mut cpu, mut ram, 13u64 - spent, probe.saturating_sub(spent), mut entries)
+            assert !(exit is .FallbackInterp { .. }) && cpu.cycles.wrapping_sub(start) > spent
+        }
+        assert exit == bc_core.StepExit.Return { target: BASE + 0x100u32 }
+        assert entries == 5u64 && cpu.cycles.wrapping_sub(start) == 13u64 && cpu.r[0] == 6u32
+    }
+    // The hardware deadline still belongs to the interpreter.
+    for budget in [4u64, 7u64, 9u64, 11u64] {
+        let ram = direct_ram()?
+        let cpu = direct_cpu(0u32)
+        let entries = 0u64
+        let exit = bc_lift.direct_fixture.dispatch(mut cpu, mut ram, budget, 100u64, mut entries)
+        assert exit == bc_core.StepExit.FallbackInterp { pc: cpu.pc } && cpu.cycles < budget
+    }
+}
+
 test "direct cross-group taken and untaken branches and fallthrough chain to RTS" {
     for offset in [0x60u32, 0x80u32] {
         for taken in [false, true] {

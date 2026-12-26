@@ -7,12 +7,12 @@ pub fn fn_8c000000(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
     loop (_hops: u32 = 0u32) {
         match cpu.pc {
             0x8c000000u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 1u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 1u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000000: bt/s 0x8c000008
                 return .FallbackInterp { pc: cpu.pc }
             }
             0x8c000002u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000002: bra 0x8c00000c
                 if std.bytes.load_u16_le(ram.data, 2u64) != 0xa003u16 { return .FallbackInterp { pc: cpu.pc } }
                 // 8c000004: mov #1, r0  [delay slot]
@@ -25,7 +25,7 @@ pub fn fn_8c000000(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 continue(_hops + 1u32)
             }
             0x8c00000cu32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c00000c: rts
                 if std.bytes.load_u16_le(ram.data, 12u64) != 0x000bu16 { return .FallbackInterp { pc: cpu.pc } }
                 let dest = cpu.pr
@@ -49,7 +49,7 @@ pub fn fn_8c000010(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
     loop (_hops: u32 = 0u32) {
         match cpu.pc {
             0x8c000010u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000010: bf/s 0x8c000016
                 if std.bytes.load_u16_le(ram.data, 16u64) != 0x8f01u16 { return .FallbackInterp { pc: cpu.pc } }
                 let taken = !cpu.t_flag()
@@ -68,7 +68,7 @@ pub fn fn_8c000010(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 continue(_hops + 1u32)
             }
             0x8c000014u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 1u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 1u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000014: movt r0
                 if std.bytes.load_u16_le(ram.data, 20u64) != 0x0029u16 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[0] = cpu.sr & 1u32
@@ -79,7 +79,7 @@ pub fn fn_8c000010(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 continue(_hops + 1u32)
             }
             0x8c000016u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000016: bt/s 0x8c00001a
                 if std.bytes.load_u16_le(ram.data, 22u64) != 0x8d00u16 { return .FallbackInterp { pc: cpu.pc } }
                 let taken = cpu.t_flag()
@@ -98,7 +98,7 @@ pub fn fn_8c000010(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 continue(_hops + 1u32)
             }
             0x8c00001au32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c00001a: rts
                 if std.bytes.load_u16_le(ram.data, 26u64) != 0x000bu16 { return .FallbackInterp { pc: cpu.pc } }
                 let dest = cpu.pr
@@ -122,7 +122,7 @@ pub fn fn_8c000020(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
     loop (_hops: u32 = 0u32) {
         match cpu.pc {
             0x8c000020u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000020: bt/s 0x8c000022
                 if std.bytes.load_u16_le(ram.data, 32u64) != 0x8dffu16 { return .FallbackInterp { pc: cpu.pc } }
                 let taken = cpu.t_flag()
@@ -141,7 +141,7 @@ pub fn fn_8c000020(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 continue(_hops + 1u32)
             }
             0x8c000022u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 1u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 1u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000022: add #1, r0
                 if std.bytes.load_u16_le(ram.data, 34u64) != 0x7001u16 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[0] = cpu.r[0] + 1u32
@@ -152,7 +152,7 @@ pub fn fn_8c000020(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 continue(_hops + 1u32)
             }
             0x8c000024u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 1u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 1u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000024: bt 0x8c000028
                 if std.bytes.load_u16_le(ram.data, 36u64) != 0x8900u16 { return .FallbackInterp { pc: cpu.pc } }
                 let taken = cpu.t_flag()
@@ -167,7 +167,7 @@ pub fn fn_8c000020(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 continue(_hops + 1u32)
             }
             0x8c000026u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 1u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 1u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000026: sett
                 if std.bytes.load_u16_le(ram.data, 38u64) != 0x0018u16 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.set_t(true)
@@ -178,7 +178,7 @@ pub fn fn_8c000020(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 continue(_hops + 1u32)
             }
             0x8c000028u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000028: rts
                 if std.bytes.load_u16_le(ram.data, 40u64) != 0x000bu16 { return .FallbackInterp { pc: cpu.pc } }
                 let dest = cpu.pr
@@ -201,7 +201,7 @@ pub fn fn_8c000030(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
     loop (_hops: u32 = 0u32) {
         match cpu.pc {
             0x8c000030u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 1u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 1u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000030: bt 0x8c000038
                 if std.bytes.load_u16_le(ram.data, 48u64) != 0x8902u16 { return .FallbackInterp { pc: cpu.pc } }
                 let taken = cpu.t_flag()
@@ -216,7 +216,7 @@ pub fn fn_8c000030(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 continue(_hops + 1u32)
             }
             0x8c000032u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 4u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 4u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000032: add #2, r1
                 if ram.data.len() < 54u64 || std.bytes.load_u32_le(ram.data, 50u64) != 0x00097102u32 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[1] = cpu.r[1] + 2u32
@@ -237,7 +237,7 @@ pub fn fn_8c000030(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 continue(_hops + 1u32)
             }
             0x8c000038u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 3u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 3u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000038: add #1, r1
                 if ram.data.len() < 60u64 || std.bytes.load_u32_le(ram.data, 56u64) != 0x000b7101u32 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[1] = cpu.r[1] + 1u32
@@ -254,7 +254,7 @@ pub fn fn_8c000030(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 return .Return { target: dest }
             }
             0x8c00003eu32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c00003e: rts
                 if std.bytes.load_u16_le(ram.data, 62u64) != 0x000bu16 { return .FallbackInterp { pc: cpu.pc } }
                 let dest = cpu.pr
@@ -278,7 +278,7 @@ pub fn fn_8c000044(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
     loop (_hops: u32 = 0u32) {
         match cpu.pc {
             0x8c000044u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000044: rts
                 if std.bytes.load_u16_le(ram.data, 68u64) != 0x000bu16 { return .FallbackInterp { pc: cpu.pc } }
                 let dest = cpu.pr
@@ -302,7 +302,7 @@ pub fn fn_8c000048(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
     loop (_hops: u32 = 0u32) {
         match cpu.pc {
             0x8c000048u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000048: jsr @r8
                 if std.bytes.load_u16_le(ram.data, 72u64) != 0x480bu16 { return .FallbackInterp { pc: cpu.pc } }
                 let dest = cpu.r[8]
@@ -316,7 +316,7 @@ pub fn fn_8c000048(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 return .IndirectCall { target: dest, ret_pc: 0x8c00004cu32 }
             }
             0x8c00004cu32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c00004c: rts
                 if std.bytes.load_u16_le(ram.data, 76u64) != 0x000bu16 { return .FallbackInterp { pc: cpu.pc } }
                 let dest = cpu.pr
@@ -339,7 +339,7 @@ pub fn fn_8c000050(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
     loop (_hops: u32 = 0u32) {
         match cpu.pc {
             0x8c000050u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000050: bsrf r12
                 if std.bytes.load_u16_le(ram.data, 80u64) != 0x0c03u16 { return .FallbackInterp { pc: cpu.pc } }
                 let dest = 0x8c000054u32 + cpu.r[12]
@@ -353,7 +353,7 @@ pub fn fn_8c000050(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 return .IndirectCall { target: dest, ret_pc: 0x8c000054u32 }
             }
             0x8c000054u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000054: rts
                 if std.bytes.load_u16_le(ram.data, 84u64) != 0x000bu16 { return .FallbackInterp { pc: cpu.pc } }
                 let dest = cpu.pr
@@ -376,7 +376,7 @@ pub fn fn_8c000058(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
     loop (_hops: u32 = 0u32) {
         match cpu.pc {
             0x8c000058u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000058: braf r12
                 if std.bytes.load_u16_le(ram.data, 88u64) != 0x0c23u16 { return .FallbackInterp { pc: cpu.pc } }
                 let dest = 0x8c00005cu32 + cpu.r[12]
@@ -400,7 +400,7 @@ pub fn fn_8c000060(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
     loop (_hops: u32 = 0u32) {
         match cpu.pc {
             0x8c000060u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 12u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 12u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000060: lds r1, fpscr
                 if ram.data.len() < 104u64 || std.bytes.load_u64_le(ram.data, 96u64) != 0xf42cf3fdf420416au64 { return .FallbackInterp { pc: cpu.pc } }
                 if !bc_sh4.try_linear(mut cpu, mut ram, 0x8c000060u32) { return .FallbackInterp { pc: cpu.pc } }
@@ -462,7 +462,7 @@ pub fn fn_8c000060(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 continue(_hops + 1u32)
             }
             0x8c000078u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 1u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 1u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000078: fmov fr2, fr0
                 if std.bytes.load_u16_le(ram.data, 120u64) != 0xf02cu16 { return .FallbackInterp { pc: cpu.pc } }
                 if !bc_sh4.try_float_move(mut cpu, mut ram, 0xf02cu16) { return .FallbackInterp { pc: cpu.pc } }
@@ -473,7 +473,7 @@ pub fn fn_8c000060(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 continue(_hops + 1u32)
             }
             0x8c00007au32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 3u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 3u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c00007a: fcnvsd fpul, dr4
                 if std.bytes.load_u16_le(ram.data, 122u64) != 0xf4adu16 { return .FallbackInterp { pc: cpu.pc } }
                 if !bc_sh4.try_float_misc(mut cpu, 0xf4adu16) { return .FallbackInterp { pc: cpu.pc } }
@@ -502,7 +502,7 @@ pub fn fn_8c000080(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
     loop (_hops: u32 = 0u32) {
         match cpu.pc {
             0x8c000080u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 4u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 4u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000080: mov #2, r3
                 if ram.data.len() < 132u64 || std.bytes.load_u32_le(ram.data, 128u64) != 0x3136e302u32 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[3] = 0x00000002u32
@@ -529,7 +529,7 @@ pub fn fn_8c000080(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 continue(_hops + 1u32)
             }
             0x8c000088u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 5u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 5u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000088: mova @(0x8,pc), r0
                 if ram.data.len() < 144u64 || std.bytes.load_u64_le(ram.data, 136u64) != 0x0023600c001cc702u64 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[0] = 0x8c000094u32
@@ -554,7 +554,7 @@ pub fn fn_8c000080(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 return .IndirectJump { target: dest }
             }
             0x8c000098u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000098: rts
                 if std.bytes.load_u16_le(ram.data, 152u64) != 0x000bu16 { return .FallbackInterp { pc: cpu.pc } }
                 let dest = cpu.pr
@@ -567,7 +567,7 @@ pub fn fn_8c000080(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 return .Return { target: dest }
             }
             0x8c00009cu32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c00009c: rts
                 if std.bytes.load_u16_le(ram.data, 156u64) != 0x000bu16 { return .FallbackInterp { pc: cpu.pc } }
                 let dest = cpu.pr
@@ -580,7 +580,7 @@ pub fn fn_8c000080(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 return .Return { target: dest }
             }
             0x8c0000a0u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c0000a0: rts
                 if std.bytes.load_u16_le(ram.data, 160u64) != 0x000bu16 { return .FallbackInterp { pc: cpu.pc } }
                 let dest = cpu.pr
@@ -593,7 +593,7 @@ pub fn fn_8c000080(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 return .Return { target: dest }
             }
             0x8c0000a4u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c0000a4: rts
                 if std.bytes.load_u16_le(ram.data, 164u64) != 0x000bu16 { return .FallbackInterp { pc: cpu.pc } }
                 let dest = cpu.pr
@@ -605,7 +605,7 @@ pub fn fn_8c000080(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 return .Return { target: dest }
             }
             0x8c0000a8u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c0000a8: rts
                 if std.bytes.load_u16_le(ram.data, 168u64) != 0x000bu16 { return .FallbackInterp { pc: cpu.pc } }
                 let dest = cpu.pr
@@ -629,7 +629,7 @@ pub fn fn_8c0000ac(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
     loop (_hops: u32 = 0u32) {
         match cpu.pc {
             0x8c0000acu32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 4u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 4u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c0000ac: mov #1, r3
                 if ram.data.len() < 176u64 || std.bytes.load_u32_le(ram.data, 172u64) != 0x3136e301u32 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[3] = 0x00000001u32
@@ -657,7 +657,7 @@ pub fn fn_8c0000ac(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 continue(_hops + 1u32)
             }
             0x8c0000b4u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 4u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 4u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c0000b4: mova @(0x4,pc), r0
                 if ram.data.len() < 184u64 || std.bytes.load_u32_le(ram.data, 180u64) != 0x021dc701u32 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[0] = 0x8c0000bcu32
@@ -678,7 +678,7 @@ pub fn fn_8c0000ac(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 return .IndirectJump { target: dest }
             }
             0x8c0000c0u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c0000c0: rts
                 if std.bytes.load_u16_le(ram.data, 192u64) != 0x000bu16 { return .FallbackInterp { pc: cpu.pc } }
                 let dest = cpu.pr
@@ -691,7 +691,7 @@ pub fn fn_8c0000ac(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 return .Return { target: dest }
             }
             0x8c0000c4u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c0000c4: rts
                 if std.bytes.load_u16_le(ram.data, 196u64) != 0x000bu16 { return .FallbackInterp { pc: cpu.pc } }
                 let dest = cpu.pr
@@ -715,7 +715,7 @@ pub fn fn_8c0000d0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
     loop (_hops: u32 = 0u32) {
         match cpu.pc {
             0x8c0000d0u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 4u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 4u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c0000d0: mov.w r1, @r6
                 if std.bytes.load_u16_le(ram.data, 208u64) != 0x2611u16 { return .FallbackInterp { pc: cpu.pc } }
                 if !bc_sh4.try_store(mut ram, cpu.r[6], 2u32, cpu.r[1]) { return .FallbackInterp { pc: cpu.pc } }
@@ -743,7 +743,7 @@ pub fn fn_8c0000d0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 continue(_hops + 1u32)
             }
             0x8c0000d8u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 1u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 1u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c0000d8: add #4, r0
                 if std.bytes.load_u16_le(ram.data, 216u64) != 0x7004u16 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[0] = cpu.r[0] + 4u32
@@ -754,7 +754,7 @@ pub fn fn_8c0000d0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 continue(_hops + 1u32)
             }
             0x8c0000dau32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c0000da: rts
                 if std.bytes.load_u16_le(ram.data, 218u64) != 0x000bu16 { return .FallbackInterp { pc: cpu.pc } }
                 let dest = cpu.pr
@@ -778,12 +778,12 @@ pub fn fn_8c0000e0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
     loop (_hops: u32 = 0u32) {
         match cpu.pc {
             0x8c0000e0u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c0000e0: bf/s 0x8c0000e8
                 return .FallbackInterp { pc: cpu.pc }
             }
             0x8c0000e4u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c0000e4: add #1, r0
                 if ram.data.len() < 232u64 || std.bytes.load_u32_le(ram.data, 228u64) != 0x001b7001u32 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[0] = cpu.r[0] + 1u32
@@ -793,7 +793,7 @@ pub fn fn_8c0000e0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 return .FallbackInterp { pc: cpu.pc }
             }
             0x8c0000e8u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c0000e8: rts
                 if std.bytes.load_u16_le(ram.data, 232u64) != 0x000bu16 { return .FallbackInterp { pc: cpu.pc } }
                 let dest = cpu.pr
@@ -817,7 +817,7 @@ pub fn fn_8c0000f0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
     loop (_hops: u32 = 0u32) {
         match cpu.pc {
             0x8c0000f0u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 1u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 1u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c0000f0: bt 0x8c0000f4
                 if std.bytes.load_u16_le(ram.data, 240u64) != 0x8900u16 { return .FallbackInterp { pc: cpu.pc } }
                 let taken = cpu.t_flag()
@@ -832,12 +832,12 @@ pub fn fn_8c0000f0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 continue(_hops + 1u32)
             }
             0x8c0000f2u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c0000f2: rte
                 return .FallbackInterp { pc: cpu.pc }
             }
             0x8c0000f4u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 2u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c0000f4: stc sr, r3
                 if std.bytes.load_u16_le(ram.data, 244u64) != 0x0302u16 { return .FallbackInterp { pc: cpu.pc } }
                 if !bc_sh4.try_linear(mut cpu, mut ram, 0x8c0000f4u32) { return .FallbackInterp { pc: cpu.pc } }
@@ -858,7 +858,7 @@ pub fn fn_8c0000f8(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
     loop (_hops: u32 = 0u32) {
         match cpu.pc {
             0x8c0000f8u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 3u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 3u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c0000f8: add #1, r0
                 if ram.data.len() < 252u64 || std.bytes.load_u32_le(ram.data, 248u64) != 0xaffd7001u32 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[0] = cpu.r[0] + 1u32
@@ -885,7 +885,7 @@ pub fn fn_8c000100(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
     loop (_hops: u32 = 0u32) {
         match cpu.pc {
             0x8c000100u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 64u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 64u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000100: swap.b r1, r1
                 if ram.data.len() < 264u64 || std.bytes.load_u64_le(ram.data, 256u64) != 0xca5a4105621e6118u64 { return .FallbackInterp { pc: cpu.pc } }
                 if !bc_sh4.try_linear(mut cpu, mut ram, 0x8c000100u32) { return .FallbackInterp { pc: cpu.pc } }
@@ -1184,7 +1184,7 @@ pub fn fn_8c000100(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 continue(_hops + 1u32)
             }
             0x8c000180u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 48u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 48u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000180: sts.l pr, @-r4
                 if std.bytes.load_u16_le(ram.data, 384u64) != 0x4422u16 { return .FallbackInterp { pc: cpu.pc } }
                 if !bc_sh4.try_store(mut ram, cpu.r[4] - 4u32, 4u32, cpu.pr) { return .FallbackInterp { pc: cpu.pc } }
@@ -1412,7 +1412,7 @@ pub fn fn_8c0001e0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
     loop (_hops: u32 = 0u32) {
         match cpu.pc {
             0x8c0001e0u32 => {
-                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 1u64 { return .FallbackInterp { pc: cpu.pc } }
+                if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 1u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c0001e0: bf/s 0x8c0001e4
                 return .FallbackInterp { pc: cpu.pc }
             }

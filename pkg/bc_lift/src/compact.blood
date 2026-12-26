@@ -187,8 +187,12 @@ priv fn emit_linked_slice(mut out: FunctionSource, block: bc_core.BasicBlock, at
 {
     // Near a deadline the fast interpreter handles partial blocks and the
     // one-cycle overrun allowed for a taken transfer and its slot.
-    let limit = if links.groups.is_empty() { "budget" } else { "limit" }
-    line(mut out, "if ${limit}.saturating_sub(cpu.cycles.wrapping_sub(start)) < ${at.end - at.first}u64 { $REFUSE }")
+    // A probe is not a refusal. Only a nested or resumed block can have
+    // limit < budget, so clocks have already retired and dispatch can run
+    // the block natively at top level, up to the next back edge.
+    let (limit, late) = if links.groups.is_empty() { ("budget", REFUSE) }
+        else { ("limit", "return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } }") }
+    line(mut out, "if ${limit}.saturating_sub(cpu.cycles.wrapping_sub(start)) < ${at.end - at.first}u64 { $late }")
     let guarded = at.first
     for i in at.first..at.end {
         let slot = block.insns[i]
