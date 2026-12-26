@@ -39,6 +39,33 @@ if cmp -s "$tmp/frame.png" "$tmp/pad.png"; then
     echo 'Maple input did not change the frame' >&2
     exit 1
 fi
+# Print whether GBR is zero, then the TMU ticks spent in a RAM-only loop.
+# Compiled hosts must agree with `run` on boot registers and device time.
+clock() {
+    printf '\022\000\010\040\051\002\060\162\010\321\040\041\010\321\001\340\024\200\023\124'
+    printf '\074\343\020\103\375\213\023\125\130\064\060\340\114\060\002\321\000\041'
+    printf "$1"
+    printf '\011\000\011\000\014\000\350\377\000\000\330\377'
+}
+clock '\033\000' > "$tmp/clock.bin"
+test "$("$cli" run "$tmp/clock.bin")" = 07
+"$cli" export-native "$tmp/clock.bin" --trace-frames 1 -o "$tmp/clock"
+(cd "$tmp/clock" && blood build game.main -o game)
+test "$("$tmp/clock/game")" = 07
+# End in TRAPA #42 instead, on a disc whose path was edited by hand. The
+# host must still open it, and report the serial log before the trap.
+clock '\052\303' > "$tmp/trap.bin"
+dd if=/dev/zero of="$tmp/track.bin" bs=2048 count=20 2> /dev/null
+printf '1\n1 0 4 2048 track.bin 0\n' > "$tmp/a \"\$b\" c.gdi"
+"$cli" export-native "$tmp/trap.bin" --gdi "$tmp/a \"\$b\" c.gdi" -o "$tmp/disc"
+echo >> "$tmp/disc/disc.path"
+(cd "$tmp/disc" && blood build game.main -o game)
+for engine in --lifted --interp; do
+    if (cd "$tmp/disc" && ./game "$engine" > "$tmp/serial" 2> "$tmp/log"); then exit 1; else test $? = 2; fi
+    test "$(cat "$tmp/serial")" = 07
+    grep -x 'Guest trap 42' "$tmp/log"
+    grep '1 frames, ' "$tmp/log"
+done
 (cd "$tmp/wasm" && blood check && blood build game --target wasm32-unknown-unknown --emit cdylib -o web/game.wasm)
 node --check "$tmp/wasm/web/boot.js"
 node --check "$tmp/wasm/web/display.js"

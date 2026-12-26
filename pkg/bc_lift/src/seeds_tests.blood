@@ -111,3 +111,76 @@ test "an overlaid loader falls back, installs a loop and reenters compiled code"
     assert lifted == bc_core.StepExit.Branch { target: pc }
     assert cpu.r[0] == 2u32 && cpu.cycles == 9u64
 }
+
+test "live recovery and guards cross the end of physical RAM in every alias" {
+    let image = test_image([RTS, NOP])
+    let ram = bc_core.GuestRam.new()
+    bc_core.load_image_into_ram(image, mut ram)?
+    // MOV.L @(12,pc),R1 / NOP / NOP / JSR @R1, whose slot, return code
+    // and literal all lie in the next 16 MB mirror.
+    let words = [0xD103u16, NOP, NOP, 0x410Bu16, NOP, RTS, NOP, NOP, 0x0100u16, 0x8C00u16]
+    for i in 0u32..10u32 { ram.write_ram_u16(0x0CFF_FFF8u32 + 2u32 * i, words[i.to_u64()])? }
+    let target = BASE + 0x100u32
+    ram.write_ram_u16(target, RTS)?
+    ram.write_ram_u16(target + 2u32, NOP)?
+    for seed in [0x0CFF_FFF8u32, 0x8CFF_FFF8u32, 0xACFF_FFF8u32, 0xCEFF_FFF8u32] {
+        let graph = recover_from_ram(image, ram, [seed])?
+        let f: view bc_core.FunctionIr = graph.functions[1]
+        assert f.entry_pc == seed && f.calls.len() == 1u64 && f.calls[0] == target && !f.has_unresolved
+        assert f.blocks[0].insns.len() == 5u64 && f.blocks[0].insns[4].is_delay_slot
+        assert f.blocks[1].start_pc == seed + 10u32
+        // Guards must fold the next mirror to offset zero, never past RAM.
+        let source = emit_counted_disc(graph, "game.lifted")
+        assert source.contains("load_u64_le(ram.data, 16777208u64) != 0x410b00090009d103u64")
+        assert source.contains("load_u16_le(ram.data, 2u64) != 0x000bu16")
+        assert !source.contains("ram.data, 16777216u64")
+        provide { bc_core.StubHw } {
+            let a = bc_core.CpuState.new(seed)
+            let b = a.clone()
+            let _ = eval_steps(graph, mut a, mut ram, 6u64)?
+            let _ = bc_sh4.run_steps(mut b, mut ram, 6u64)?
+            assert a == b && a.pc == seed + 10u32
+        }
+    }
+    // The last mirror has no successor. Keep the JSR but not a slot.
+    let edge = recover_from_ram(image, ram, [0x8FFF_FFFEu32, 0xDFFF_FFFFu32])?
+    assert edge.functions.len() == 2u64 && edge.functions[1].has_unresolved
+    assert edge.functions[1].blocks[0].insns.len() == 1u64
+}
+
+test "a jump table ends at its first case body even through another alias" {
+    // The first case starts CLRT / BRA, which also reads as the plausible
+    // pointer AC000008. Virtual order says nothing about a P0 or P2 table.
+    for high in [0x0C00u16, 0x8C00u16, 0xAC00u16, 0xCC00u16] {
+        let image = test_image([
+            0xD103u16, 0x4208u16, 0x312Cu16, 0x6312u16, 0x432Bu16, NOP, 0u16, 0u16,
+            20u16, high, 28u16, 0x8C00u16, 36u16, 0x8C00u16,
+            0x0008u16, 0xAC00u16, NOP, NOP, RTS, NOP
+        ])
+        let ram = test_ram()
+        bc_core.load_image_into_ram(image, mut ram)?
+        let graph = recover_from_ram(image, ram, [])?
+        assert graph.functions[0].blocks[0].term is .IndirectJump { table: .Some(t), .. }
+            && t.targets.len() == 2u64 && t.targets[0] == BASE + 28u32 && t.targets[1] == BASE + 36u32
+        // A P1 object symbol sizes the same bytes however they are reached.
+        image.symbols.push(bc_core.Symbol { name: "cases", addr: BASE + 20u32, size: 4u32, kind: .Object })
+        let sized = recover_from_ram(image, ram, [])?
+        assert sized.functions[0].blocks[0].term is .IndirectJump { table: .Some(t), .. } && t.targets.len() == 1u64
+        // An entry that points back into its own table is not a case.
+        image.symbols.clear()
+        ram.write_ram_u16(BASE + 20u32, 22u16)?
+        let inside = recover_from_ram(image, ram, [])?
+        assert inside.functions[0].blocks[0].term is .IndirectJump { table: .None, .. }
+        assert inside.functions[0].has_unresolved
+    }
+}
+
+test "standalone compact dispatch retires a RAM prefix before stepping hardware" {
+    let image = test_image([RTS, NOP])
+    let ram = test_ram()
+    bc_core.load_image_into_ram(image, mut ram)?
+    let source = emit_compact(recover_from_ram(image, ram, [])?, "game.lifted")
+    let refused = source.find("else if cpu.cycles != before { .Continue }") ?? 0u64
+    let step = source.find("else { bc_lift.rt.step_fallback(mut cpu, mut ram)? }") ?? 0u64
+    assert refused > 0u64 && step > refused
+}

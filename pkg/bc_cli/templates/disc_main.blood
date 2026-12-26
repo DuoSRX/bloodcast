@@ -8,35 +8,46 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs }
         let m = bc_runtime.DreamcastMachine.new(options.enhancements)
         defer m.release()
         m.load_binary(guest(std.sys.Fs.read("guest.bin")?)?)?
-        let disc_path = std.sys.Fs.read_text("disc.path")?
-        m.attach_disc_path(disc_path)?
+        // Text editors append a newline when the path is edited by hand.
+        let line = std.sys.Fs.read_text("disc.path")?
+        let path = line.strip_suffix("\n") ?? line
+        m.attach_disc_path(path.strip_suffix("\r") ?? path)?
         m.set_pad(0u8, bc_core.PadState { buttons: options.pad })
         let budget = 199999999u64 / m.frame_hz() + 1u64
         let entries = 0u64
         let frames = 0u64
         let lifted_cycles = 0u64
         let presented = 0u64
+        let trap: Option<u8> = .None
+        let fault: Option<bc_core.GuestTrap> = .None
         for i in 0u64..options.frames {
             update_pad(m, options, i)
-            let result = if options.engine == "--interp" {
-                m.step_disc_frame(budget)?
+            let outcome = if options.engine == "--interp" {
+                try m.step_disc_frame(budget)
             } else {
-                m.step_disc_frame_lifted(budget, { mut cpu, mut ram, limit, probe =>
+                try m.step_disc_frame_lifted(budget, { mut cpu, mut ram, limit, probe =>
                     let before = cpu.cycles
                     let exit = game.lifted.dispatch(mut cpu, mut ram, limit, probe, mut entries)
                     lifted_cycles = lifted_cycles.wrapping_add(cpu.cycles.wrapping_sub(before))
                     exit
-                })?
+                })
+            }
+            let result = match outcome {
+                .Ok(exit) => exit
+                .Err(error) => { fault = .Some(error); break }
             }
             frames = i + 1u64
             if m.presented { presented = presented + 1u64 }
             let _ = m.mix_audio_frames(48000u64 / m.frame_hz())
-            if result is .Trap { code } { fail Usage { message: "Guest trap $code" } }
+            if result is .Trap { code } { trap = .Some(code); break }
             if result is .Halt { break }
         }
         std.sys.Stdio.write_out(m.scif_output())?
         std.sys.Stdio.eprintln("$frames frames, $presented presentations, $entries lifted block entries, $lifted_cycles lifted cycles, ${m.bios_calls} BIOS calls, ${m.sectors_read} sectors")
         save_frame(m, options.png)?
+        // Report a guest failure only after its serial log and last frame.
+        if fault is .Some(error) { fail error }
+        if trap is .Some(code) { fail Usage { message: "Guest trap $code" } }
         0u8
     } catch {
         Usage { message } => {

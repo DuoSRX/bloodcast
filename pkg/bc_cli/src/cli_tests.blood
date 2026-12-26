@@ -376,3 +376,26 @@ test "a guest trap stops trace-guided export before writing a package" {
         assert trapped && !std.sys.Fs.exists(out)?
     }
 }
+
+test "a traced export rejects an occupied directory before it opens or runs the guest" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        std.sys.write_text(temp.join("keep")?, "x")?
+        let missing = temp.join("missing.chd")?
+        let rejected = try {
+            let _ = execute(["export-native", missing.clone(), "--trace-frames", "600", "-o", temp.path().clone()])?
+            false
+        } catch { Usage { message } => message.contains("empty directory"), _ => ? }
+        assert rejected
+    }
+}
+
+test "standalone hosts boot through the machine loader with untrusted section names left out" {
+    let image = bc_core.BinaryImage { name: "a\"b", format: .RawBin, entry_pc: ENTRY }
+    image.segments.push(bc_core.Segment { name: ".text\"\n$$x", vaddr: ENTRY, mem_size: 40000u32,
+        executable: true, data: std.Vec.filled(20000u64, 0xABu8) })
+    let source = boot_source(image)
+    assert source.contains("m.load_binary(image)?") && source.contains("mem_size: 40000u32, executable: true, writable: false")
+    assert source.split("append_copy(").len() == 3u64 && !source.contains("$$x") && !source.contains("a\"b")
+}
