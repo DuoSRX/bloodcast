@@ -255,3 +255,36 @@ test "standalone source splits only at definition boundaries including a final b
         assert std.sys.Fs.read_text("$dir/src/lifted.blood")? == "$header$rest"
     }
 }
+
+test "a guest fault keeps the calls traced before it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("fault.bin")?
+        let output = temp.join("seeds.txt")?
+        // BSR +4, then a misaligned long load in the callee.
+        let bytes: Vec<u8> = []
+        for w in [0xB002u16, NOP, NOP, NOP, 0xE101u16, 0x6212u16] { bytes.push_u16_le(w) }
+        std.sys.Fs.write(path, bytes)?
+        let faulted = try { let _ = execute(["trace", path.clone(), "-o", output.clone()])?
+            false } catch { bc_core.GuestTrap.AlignmentFault { .. } => true, _ => ? }
+        assert faulted && std.sys.Fs.read_text(output)? == "0x8c010008\n"
+    }
+}
+
+test "seeds never cost a large program its statically recovered functions" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("chain.bin")?
+        let seeds = temp.join("seeds.txt")?
+        // Every function calls the next one: BSR +8, NOP, RTS, NOP.
+        let bytes: Vec<u8> = []
+        for _ in 0u64..4200u64 { for w in [0xB002u16, NOP, 0x000Bu16, NOP] { bytes.push_u16_le(w) } }
+        for w in [0x000Bu16, NOP] { bytes.push_u16_le(w) }
+        std.sys.Fs.write(path, bytes)?
+        std.sys.write_text(seeds, "0x8c010000\n0x8c010010\n")?
+        assert execute(["inspect", path.clone()])?.contains("4201 functions")
+        assert execute(["inspect", path.clone(), "--seeds", seeds.clone()])?.contains("4201 functions")
+    }
+}

@@ -6,6 +6,10 @@ pub enum SavestateError { BadMagic, UnsupportedVersion, Corrupt, DiscMismatch }
 priv const STATE_VERSION: u32 = 1u32
 // Two TA lists of 262144 triangles plus fixed hardware memory and logs.
 priv const MAX_STATE: u64 = 144u64 * 1024u64 * 1024u64
+// Longest disc layout: both lead-outs and 99 tracks of four words each.
+priv const MAX_LAYOUT: u64 = 1600u64
+// At least the disc layout and every machine field before the RAM image.
+priv const HEADER_SIZE: u64 = 4096u64
 
 // A single schema, traversed in the same order for save and restore. All
 // scalars are little endian, floats retain their IEEE bits. On read, short
@@ -65,6 +69,19 @@ priv fn StateIo.float(mut io: StateIo, mut v: f32) {
     let bits = std.f32.to_bits(v)
     io.word(mut bits)
     if io.reading { v = std.f32.from_bits(bits) }
+}
+
+// Statistics advance under trapping arithmetic. No real session comes near
+// 2^63, so refuse a counter which would overflow after resuming.
+priv fn StateIo.counter(mut io: StateIo, mut v: u64) {
+    io.wide(mut v)
+    if (v >> 63u64) != 0u64 { io.bad = true }
+}
+
+// Queued samples reach the host's audio device without another check.
+priv fn StateIo.sample(mut io: StateIo, mut v: f32) {
+    io.float(mut v)
+    if !std.f32.is_finite(v) { io.bad = true }
 }
 
 priv fn StateIo.signed(mut io: StateIo, mut v: i32) {
@@ -130,7 +147,7 @@ priv fn StateIo.cpu(mut io: StateIo, mut c: bc_core.CpuState) {
     io.word(mut c.fpul)
     io.flag(mut c.in_delay_slot)
     io.word(mut c.delay_target)
-    io.wide(mut c.cycles)
+    io.counter(mut c.cycles)
 }
 
 priv fn StateIo.drive(mut io: StateIo, mut g: Gdc) {
@@ -148,6 +165,7 @@ priv fn StateIo.drive(mut io: StateIo, mut g: Gdc) {
     io.words(mut g.params)
     io.words(mut g.dma_callback)
     io.words(mut g.pio_callback)
+    if g.drive < 1u32 || g.drive > 3u32 { io.bad = true }
     if g.bytes > std.u32.MAX - g.remaining { io.bad = true }
 }
 
@@ -192,7 +210,10 @@ priv fn StateIo.triangles(mut io: StateIo, mut items: Vec<Triangle>) {
 
 priv fn StateIo.pvr(mut io: StateIo, mut p: PvrState) {
     io.raw(mut p.vram)
-    io.wide(mut p.revision)
+    // Hosts compare revisions to skip unchanged frames. The count belongs to
+    // the running session, so load_state advances it instead.
+    let revision = 0u64
+    io.wide(mut revision)
     io.words(mut p.regs)
     io.word(mut p.line)
     io.material(mut p.ta.mat)
@@ -284,14 +305,14 @@ priv fn StateIo.aica(mut io: StateIo, mut a: Aica) {
             !(v.eg >= 0.0f32 && v.eg <= 1024.0f32) { io.bad = true }
     }
     io.wide(mut a.active)
-    for v in mut a.ring { io.float(mut v) }
+    for v in mut a.ring { io.sample(mut v) }
     io.wide(mut a.head)
     io.wide(mut a.queued)
-    io.float(mut a.last_l)
-    io.float(mut a.last_r)
+    io.sample(mut a.last_l)
+    io.sample(mut a.last_r)
     io.word(mut a.resample)
-    io.float(mut a.direct.0)
-    io.float(mut a.direct.1)
+    io.sample(mut a.direct.0)
+    io.sample(mut a.direct.1)
     io.word(mut a.direct_phase)
     if a.head >= 8192u64 || a.queued > 8192u64 || a.resample > 147u32 || a.direct_phase > 307u32 ||
         a.sample_phase >= CPU_HZ || a.driver.phase >= CPU_HZ * 44u64 { io.bad = true }
@@ -304,7 +325,7 @@ priv fn StateIo.runtime(mut io: StateIo, mut s: RuntimeState) {
     io.string(mut s.log_state.prev)
     io.word(mut s.log_state.value)
     io.word(mut s.log_state.addr)
-    io.wide(mut s.log_state.repeats)
+    io.counter(mut s.log_state.repeats)
     io.raw(mut s.yuv)
     io.wide(mut s.yuv_used)
     io.flag(mut s.g2_pending)
@@ -410,8 +431,8 @@ priv fn StateIo.machine(mut io: StateIo, mut f: MachineFields) {
     io.half(mut f.enh.fps_cap)
     io.flag(mut f.enh.wireframe)
     io.flag(mut f.presented)
-    io.wide(mut f.sectors)
-    io.wide(mut f.calls)
+    io.counter(mut f.sectors)
+    io.counter(mut f.calls)
     io.flag(mut f.bios)
     io.flag(mut f.dirty)
     io.raw(mut f.sq0)
@@ -423,7 +444,7 @@ priv fn StateIo.machine(mut io: StateIo, mut f: MachineFields) {
 pub fn DreamcastMachine.save_state(m: DreamcastMachine) -> Vec<u8> {
     let io = StateIo { bytes: std.Vec.with_capacity_u8(28u64 * 1024u64 * 1024u64) }
     let layout = disc_layout(m.disc)
-    io.blob(mut layout, 1600u64)
+    io.blob(mut layout, MAX_LAYOUT)
     let f = MachineFields {
         cpu: m.cpu.clone(), gdc: m.gdc.clone(), enh: m.enhancements, presented: m.presented,
         sectors: m.sectors_read, calls: m.bios_calls, bios: m.bios, dirty: m.rt.is_dirty(),
@@ -439,18 +460,32 @@ pub fn DreamcastMachine.save_state(m: DreamcastMachine) -> Vec<u8> {
     out
 }
 
+// Everything before the RAM image. Hostile files and states for another disc
+// are refused here, from a few KiB, before inflating the full state.
+priv fn StateIo.header(mut io: StateIo, m: DreamcastMachine, mut f: MachineFields) fails { SavestateError } {
+    let layout: Vec<u8> = []
+    io.blob(mut layout, MAX_LAYOUT)
+    if io.bad { fail .Corrupt }
+    if !std.bytes.eq(layout, disc_layout(m.disc)) { fail .DiscMismatch }
+    io.machine(mut f)
+    if io.bad { fail .Corrupt }
+}
+
+/// Validate the entire state before changing the machine. The VMU stays
+/// dirty unless the restored card is what the host last saw as clean.
 pub fn DreamcastMachine.load_state(mut m: DreamcastMachine, bytes: [u8]) fails { SavestateError } {
     if bytes.len() < 8u64 || !std.bytes.eq(bytes[..4], b"BCSS") { fail .BadMagic }
     if std.bytes.load_u32_le(bytes, 4u64) != STATE_VERSION { fail .UnsupportedVersion }
+    let start: Vec<u8> = []
+    let _ = std.compress.deflate.inflate_zlib_prefix_into(bytes[8..],
+        std.compress.deflate.Options { max_out: HEADER_SIZE, size_hint: HEADER_SIZE }, mut start) ?? fail .Corrupt
+    let head = StateIo { bytes: move start, reading: true }
+    head.header(m, mut MachineFields {})?
     let raw = std.compress.deflate.inflate_zlib(bytes[8..],
         std.compress.deflate.Options { max_out: MAX_STATE, size_hint: bc_core.RAM_SIZE }) ?? fail .Corrupt
     let io = StateIo { bytes: move raw, reading: true }
-    let layout: Vec<u8> = []
-    io.blob(mut layout, 1600u64)
-    if io.bad { fail .Corrupt }
-    if !std.bytes.eq(layout, disc_layout(m.disc)) { fail .DiscMismatch }
     let f = MachineFields {}
-    io.machine(mut f)
+    io.header(m, mut f)?
     if !io.available(bc_core.RAM_SIZE) { fail .Corrupt }
     let ram_start = io.pos
     io.pos = ram_start + bc_core.RAM_SIZE
@@ -470,7 +505,13 @@ pub fn DreamcastMachine.load_state(mut m: DreamcastMachine, bytes: [u8]) fails {
     m.cpu = move f.cpu
     m.gdc = move f.gdc
     m.rt.dirty.store(if f.dirty { 1u32 } else { 0u32 }, .Relaxed)
-    m.rt.access({ mut s => std.mem.swap(mut s, mut restored) })
+    m.rt.access({ mut s =>
+        restored.pvr.revision = s.pvr.revision.wrapping_add(1u64)
+        // Dirty means the card differs from the host's file. Rolling back to
+        // an older card must not leave the two silently out of step.
+        if s.vmu.dirty || !std.bytes.eq(s.vmu.data, restored.vmu.data) { restored.vmu.dirty = true }
+        std.mem.swap(mut s, mut restored)
+    })
 }
 
 pub fn DreamcastMachine.save_state_file(m: DreamcastMachine, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {

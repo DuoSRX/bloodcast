@@ -63,11 +63,11 @@ interpreter.
 
 ## Compiled fixtures
 
-The tests compile and execute `src/fixture_tests.blood` and
-`src/audit_fixture_tests.blood`, and check their contents against fresh
+The tests compile and execute `src/fixture_tests.blood`,
+`src/audit_fixture_tests.blood` and `src/compact_fixture_tests.blood`, and check their contents against fresh
 emitter output. The second holds delay-slot, FPSCR, switch and
 self-modification hazards. After an intentional emitter change regenerate
-both from the workspace root and rerun the tests.
+them from the workspace root and rerun the tests.
 
 ```sh
 BC_UPDATE_LIFT_FIXTURE=1 blood test pkg/bc_lift -k 'exactly the emitted'

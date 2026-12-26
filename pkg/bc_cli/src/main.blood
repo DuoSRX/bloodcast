@@ -183,7 +183,9 @@ fn execute(args: [str]) -> str needs { std.sys.Fs }
             std.Malformed { .. } => fail Usage { message: "Seed file is not valid UTF-8" }
             _ => ?
         }
-        bc_lift.recover_program_with_seeds(image, ram, bc_lift.parse_seed_file(text))?
+        // Seeds add functions. The work budget alone limits both paths, or a
+        // large program would lose code by supplying a trace.
+        bc_lift.recover_program_with_seeds(image, ram, bc_lift.parse_seed_file(text), 0xFFFF_FFFFu64)?
     }
     if cmd == "inspect" { return inspect(image, graph) }
     if cmd == "disasm" { return disasm(graph, name)? }

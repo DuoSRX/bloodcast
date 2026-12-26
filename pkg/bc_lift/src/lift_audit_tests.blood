@@ -199,7 +199,7 @@ fn attack_cpu(c: Attack, size: u32) -> bc_core.CpuState {
 // `goal` is the cycle count of a lifted run that may have ended in a fault.
 // The reference replays exactly that many instructions, plus the fault.
 @derive(Copy)
-enum Driver { Steps, Ir, Compiled, Catch { goal: u64, fault: bool } }
+enum Driver { Steps, Ir, Compiled, Compact, Catch { goal: u64, fault: bool } }
 
 fn drive(c: Attack, driver: Driver, image: bc_core.BinaryImage, mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam)
     -> bc_core.StepExit needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input } fails { bc_core.GuestTrap }
@@ -220,6 +220,16 @@ fn drive(c: Attack, driver: Driver, image: bc_core.BinaryImage, mut cpu: bc_core
                 if exit is .Trap { .. } | .Halt { break }
             }
             if exit is .FallbackInterp { .. } { .Continue } else { exit }
+        }
+        .Compact => {
+            // The disc host interprets whatever the program hands back.
+            let exit = bc_core.StepExit.Continue
+            for _ in 0u64..c.steps {
+                exit = bc_lift.compact_fixture.dispatch(mut cpu, mut ram)?
+                if exit is .FallbackInterp { .. } { exit = bc_sh4.step(mut cpu, mut ram)? }
+                if exit is .Trap { .. } | .Halt { break }
+            }
+            exit
         }
         .Catch { goal, fault } => {
             let exit = bc_core.StepExit.Continue
@@ -249,8 +259,8 @@ fn attack(c: Attack, driver: Driver) -> Observation {
     Observation { cpu, bytes: ram.data.slice(0u64, ARENA), sq0: ram.sq0, sq1: ram.sq1, qacr0: ram.qacr0, qacr1: ram.qacr1, outcome }
 }
 
-fn catch_up(c: Attack) -> Observation {
-    let lifted = attack(c, .Compiled)
+fn catch_up(c: Attack, driver: Driver) -> Observation {
+    let lifted = attack(c, driver)
     let ended = lifted.outcome
     let normal = ended.starts_with("continue") || ended.starts_with("branch") || ended.starts_with("call")
         || ended.starts_with("jsr") || ended.starts_with("jmp") || ended.starts_with("return")
@@ -354,7 +364,34 @@ test "audit: compiled hazards match the interpreter, with and without overlays" 
         verify.TrialOptions { seed: 7003u64, trials: 6000u64 },
         { mut t => fixture_attack(mut t) },
         { c => attack(c, .Compiled) },
-        { c => catch_up(c) },
+        { c => catch_up(c, .Compiled) },
+    )
+}
+
+test "audit: compact fixture is exactly the emitted disc program" {
+    let ram = arena()
+    let image = audit_image()
+    bc_core.load_image_into_ram(image, mut ram)?
+    let source = emit_compact(recover_program(image, ram)?, "bc_lift.compact_fixture", true)
+    // The long block is split, with its delayed return kept in one piece.
+    assert source.contains("0x8c000180u32 => {")
+    provide { std.sys.Host } { assert fixture_current("compact_fixture_tests.blood", source)? }
+}
+
+// Unlike the fixture entries, any halfword may be a compact dispatch target.
+fn compact_attack(mut t: std.Tape) -> Attack {
+    let c = fixture_attack(mut t)
+    if t.bool() { c.start = (t.pick(241u64) * 2u64).to_u32() }
+    c.steps = 1u64 + t.pick(8u64)
+    c
+}
+
+test "audit: compact blocks match the interpreter from any entry, with and without overlays" {
+    verify.compare(
+        verify.TrialOptions { seed: 7005u64, trials: 6000u64 },
+        { mut t => compact_attack(mut t) },
+        { c => attack(c, .Compact) },
+        { c => catch_up(c, .Compact) },
     )
 }
 

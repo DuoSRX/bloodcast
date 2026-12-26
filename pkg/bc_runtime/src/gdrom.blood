@@ -407,14 +407,20 @@ struct Cdda {
     pos: u64 = 0u64
 }
 
-priv fn GdromDisc.track_end(d: GdromDisc, track: u32) -> u32 {
+// The first FAD that no longer belongs to a track, including any pregap
+// of the next one, which dumps leave out of both files.
+priv fn GdromDisc.track_limit(d: GdromDisc, track: u32) -> u32 {
     let tracks = d.disc.tracks()
     let t: view bc_loader.GdiTrack = tracks[track.to_u64() - 1u64]
     let limit = if t.lba < 45000u32 { d.cd_leadout } else { d.leadout }
-    let audio_end = d.audio_ends[track.to_u64() - 1u64]
-    if audio_end != 0u32 { limit = std.num.min(limit, audio_end) }
     if track.to_u64() < tracks.len() { limit = std.num.min(limit, tracks[track.to_u64()].lba + 150u32) }
     limit
+}
+
+priv fn GdromDisc.track_end(d: GdromDisc, track: u32) -> u32 {
+    let audio_end = d.audio_ends[track.to_u64() - 1u64]
+    let limit = d.track_limit(track)
+    if audio_end != 0u32 { std.num.min(limit, audio_end) } else { limit }
 }
 
 fn GdromDisc.audio_sectors(d: GdromDisc, fad: u32, count: u32) -> Vec<u8>
@@ -423,9 +429,13 @@ fn GdromDisc.audio_sectors(d: GdromDisc, fad: u32, count: u32) -> Vec<u8>
     let track = d.track_at(fad)
     let t: view bc_loader.GdiTrack = d.disc.tracks()[track.to_u64() - 1u64]
     let end = d.track_end(track)
-    if t.ctrl != 0u32 || t.sector_size != 2352u32 || fad < t.lba + 150u32 || fad >= end { fail .MalformedGdi }
+    let limit = d.track_limit(track)
+    if t.ctrl != 0u32 || t.sector_size != 2352u32 || fad < t.lba + 150u32 || fad >= limit { fail .MalformedGdi }
+    let gap = fad >= end
+    let len = std.num.min(4u32, std.num.min(count, if gap { limit - fad } else { end - fad })).to_u64() * 2352u64
+    // A range of several tracks plays straight through the missing pregap.
+    if gap { return std.Vec.filled(len, 0u8) }
     let start = t.offset + (fad - t.lba - 150u32).to_u64() * 2352u64
-    let len = std.num.min(4u32, std.num.min(count, end - fad)).to_u64() * 2352u64
     let fd = std.sys.Fs.open(t.filename, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let bytes = std.bytes.Bytes.new()

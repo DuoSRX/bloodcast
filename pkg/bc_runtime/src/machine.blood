@@ -58,6 +58,8 @@ pub fn DreamcastMachine.load_binary(mut m: DreamcastMachine, binary: bc_core.Bin
         let fresh = RuntimeState.new()
         std.mem.swap(mut fresh.vmu.data, mut s.vmu.data)
         fresh.vmu.dirty = s.vmu.dirty
+        // A host may have cached this revision for the previous program.
+        fresh.pvr.revision = s.pvr.revision.wrapping_add(1u64)
         s = move fresh
         s.pads = pads
         if bios { install_bios(mut ram, s.flash) }
@@ -237,7 +239,7 @@ pub fn DreamcastMachine.step_disc_frame(mut m: DreamcastMachine, budget: u64 = 3
         }, read_audio_track, full_period)?
 }
 
-priv fn read_audio_track(disc: Option<GdromDisc>, fad: u32, count: u32) -> Option<Vec<u8>> needs { std.sys.Fs } {
+fn read_audio_track(disc: Option<GdromDisc>, fad: u32, count: u32) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let .Some(d) = disc else { return .None }
     let data: Option<Vec<u8>> = try d.audio_sectors(fad, count)
     data
