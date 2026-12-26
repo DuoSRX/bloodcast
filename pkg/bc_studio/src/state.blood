@@ -26,6 +26,9 @@ pub enum Msg {
     TogglePlay
     StepFrame
     Reset
+    QuickSave
+    QuickLoad
+    SetMetal(bool)
     ToggleMute
     Select(u64)
     GoTo(u32)
@@ -68,6 +71,7 @@ pub struct Viewport {
     pub h: u32 = 0u32
     pub image: ui.ImageId = ui.ImageId.none()
     source: u64 = 0u64
+    pending: bool = false
     pub rev: u64 = 0u64
     pub uploaded: u64 = 0u64
 }
@@ -86,10 +90,14 @@ pub struct StudioState {
     pub selected: u64 = 0u64
     pub filter: str = ""
     pub path: str = ""
+    // Keep the mounted source independent of edits to the Open field.
+    disc_path: str = ""
     pub show_guards: bool = false
     pub playing: bool = false
     /// Guest frames completed since reset, including skipped presentations.
     pub frame: u64 = 0u64
+    saved_frame: Option<(u64, u64)> = .None
+    pub metal: bool = false
     pub bios_calls: u64 = 0u64
     pub sectors_read: u64 = 0u64
     /// Completed guest frames per wall-clock second, or zero when unknown.
@@ -205,10 +213,10 @@ pub fn StudioState.notify(mut s: StudioState, tone: NoticeTone, move text: str) 
 
 // Pulls registers, console and pixels out of the machine for display.
 fn StudioState.refresh(mut s: StudioState, m: bc_runtime.DreamcastMachine, force: bool = true) {
-    if s.needs_pixels(m, force) { m.render_into(mut s.viewport.rgba) }
+    if s.needs_cpu_pixels(m, force) { m.render_into(mut s.viewport.rgba) }
 }
 
-fn StudioState.needs_pixels(mut s: StudioState, m: bc_runtime.DreamcastMachine, force: bool) -> bool {
+fn StudioState.needs_cpu_pixels(mut s: StudioState, m: bc_runtime.DreamcastMachine, force: bool) -> bool {
     s.telemetry(m)
     let revision = m.video_revision()
     if !force && revision == s.viewport.source { return false }
@@ -217,7 +225,8 @@ fn StudioState.needs_pixels(mut s: StudioState, m: bc_runtime.DreamcastMachine, 
     s.viewport.w = size.width
     s.viewport.h = size.height
     s.viewport.rev = s.viewport.rev + 1u64
-    true
+    s.viewport.pending = s.metal
+    !s.metal
 }
 
 fn StudioState.telemetry(mut s: StudioState, m: bc_runtime.DreamcastMachine) {
@@ -237,7 +246,7 @@ fn StudioState.tick_guest(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
 {
     s.sound.samples.clear()
     if s.run_frames(mut m, count, true, yield_at) {
-        if s.needs_pixels(m, false) { m.render_parallel_into(mut s.viewport.rgba) }
+        if s.needs_cpu_pixels(m, false) { m.render_parallel_into(mut s.viewport.rgba) }
     } else { s.telemetry(m) }
 }
 
@@ -299,11 +308,13 @@ fn StudioState.run_frames(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
                 s.frame = s.frame + 1u64
                 let sound = m.mix_audio_frames(audio.SR.to_u64() / m.frame_hz())
                 if audible { s.sound.samples.append_copy(sound.samples) }
+                if !s.flush_vmu(mut m) { return presented }
                 continue
             }
         }
         break
     }
+    if s.fault.is_some() { let _ = s.flush_vmu(mut m) }
     presented
 }
 
@@ -327,7 +338,8 @@ fn StudioState.set_enhancements(mut s: StudioState, mut m: bc_runtime.DreamcastM
     s.refresh(m)
 }
 
-fn StudioState.reboot(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) {
+fn StudioState.reboot(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) needs { std.sys.Fs } {
+    if !s.flush_vmu(mut m) { return }
     s.frame = 0u64
     s.measured_fps = 0u64
     s.fault = .None
@@ -354,14 +366,22 @@ pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, 
             return
         }
     }
-    let program = Program.load(move image, mut m) catch {
+    if !s.flush_vmu(mut m) { return }
+    let next = bc_runtime.DreamcastMachine.new(m.enhancements)
+    defer next.release()
+    mount_vmu(mut next, image.name) catch { std.sys.IoError { .. } => {
+        s.notify(.Failure, "Could not read the 128 KB VMU for ${image.name}")
+        return
+    } }
+    let program = Program.load(move image, mut next) catch {
         trap => {
-            s.reboot(mut m)
             s.notify(.Failure, trap_text(trap))
             return
         }
     }
-    m.attach_disc(move disc)
+    next.attach_disc(move disc)
+    std.mem.swap(mut m, mut next)
+    s.saved_frame = .None
     s.cut_sound()
     s.program = move program
     s.frame = 0u64
@@ -370,6 +390,7 @@ pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, 
     s.hover = .None
     s.filter = ""
     s.path = wanted.clone()
+    s.disc_path = if s.program.image.format is .GdiDisc { std.sys.Fs.resolve(wanted) ?? wanted.clone() } else { "" }
     s.listing = Listing {}
     s.code_tops = RowTops {}
     s.filter_functions()
@@ -402,9 +423,15 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
             s.cut_sound()
             if s.fault is .None { s.advance(mut m, 1u64) }
         }
+        .QuickSave => s.quick_save(m)
+        .QuickLoad => s.quick_load(mut m)
+        .SetMetal(on) => {
+            s.metal = on
+            s.refresh(m)
+        }
         .Reset => {
             s.reboot(mut m)
-            if s.fault is .None { s.notify(.Info, "Guest reset") }
+            if s.fault is .None && !m.vmu_dirty() { s.notify(.Info, "Guest reset") }
         }
         .ToggleMute => s.muted = !s.muted
         .Select(index) => s.select(index, m)
@@ -459,7 +486,7 @@ fn StudioState.export(mut s: StudioState, m: bc_runtime.DreamcastMachine, target
         s.notify(.Failure, ExportError.NoToolkit.text())
         return
     }
-    let done = export_project(s.program, m.ram, target, s.export_root, toolkit) catch {
+    let done = export_project(s.program, m.ram, target, s.export_root, toolkit, s.disc_path) catch {
         err => {
             s.notify(.Failure, err.text())
             return

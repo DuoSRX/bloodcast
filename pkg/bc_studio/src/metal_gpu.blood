@@ -1,0 +1,128 @@
+namespace bc_studio
+
+// Only the linear owner calls the host. The bridge copies every borrowed
+// slice before returning and waits for the GPU before exposing scanout.
+extern service MetalHost {
+    fn open() -> u64 = "bc_metal_open"
+    fn close(handle: u64) = "bc_metal_close"
+    fn begin(handle: u64) = "bc_metal_begin"
+    fn texture(handle: u64, id: u64, w: u32, h: u32, pixels: [u8]) -> u32 = "bc_metal_texture"
+    fn render(handle: u64, w: u32, h: u32, logical_w: f32, logical_h: f32, inset: f32,
+        background: u32, shadow: u32, wire: u32, vertices: [f32],
+        calls: [MetalDraw], mut pixels: [u8]) -> u32 = "bc_metal_render"
+    fn uploads(handle: u64) -> u32 = "bc_metal_uploads"
+}
+
+// Keep the ABI independent of padding around GpuDrawCall's byte fields.
+@repr(C)
+@derive(Copy)
+struct MetalDraw {
+    first: u32
+    count: u32
+    list: u32
+    isp: u32
+    tsp: u32
+    pcw: u32
+    texture: i32
+    cutoff: u32
+    x0: u32
+    y0: u32
+    x1: u32
+    y1: u32
+}
+
+linear struct MetalRenderer {
+    priv handle: u64
+}
+
+fn MetalRenderer.open(disabled: bool = false) -> MetalRenderer needs { MetalHost } {
+    MetalRenderer { handle: if disabled { 0u64 } else { MetalHost.open() } }
+}
+
+fn MetalRenderer.is_live(g: MetalRenderer) -> bool { g.handle != 0u64 }
+
+fn MetalRenderer.close(move g: MetalRenderer) needs { MetalHost } {
+    let MetalRenderer { handle } = move g
+    if handle != 0u64 { MetalHost.close(handle) }
+}
+
+fn MetalRenderer.uploads(g: MetalRenderer) -> u32 needs { MetalHost } {
+    if g.is_live() { MetalHost.uploads(g.handle) } else { 0u32 }
+}
+
+// The small-polygon threshold is a live PVR register outside GpuScene.
+// Resolve it only for mode 1. Metal handles the two winding modes directly.
+fn MetalRenderer.present(g: MetalRenderer, m: bc_runtime.DreamcastMachine, mut pixels: Vec<u8>) -> bool needs { MetalHost } {
+    if !g.is_live() { return false }
+    let scene = m.extract_gpu_scene()
+    let threshold = 0.0f32
+    for c in scene.calls {
+        if ((c.isp >> 27u32) & 3u32) == 1u32 {
+            provide { bc_runtime.Pvr.Live(m.rt) } {
+                threshold = std.f32.from_bits(bc_core.Pvr.reg_read(0x78u32) ?? 0u32)
+            }
+            break
+        }
+    }
+    g.render(scene, mut pixels, threshold)
+}
+
+fn MetalRenderer.render(g: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels: Vec<u8>, threshold: f32 = 0.0f32)
+    -> bool needs { MetalHost }
+{
+    if !g.is_live() { return false }
+    MetalHost.begin(g.handle)
+    if scene.direct_fb is .Some(fb) {
+        pixels.clear()
+        pixels.push_bytes(fb)
+        return true
+    }
+    for t in scene.textures {
+        if MetalHost.texture(g.handle, t.id, t.width, t.height, t.rgba) == 0u32 { return false }
+    }
+    let vertices: Vec<f32> = []
+    vertices.reserve(scene.vertices.len() * 12u64)
+    for v in scene.vertices {
+        vertices.append_copy([v.x, v.y, v.inv_w, v.u, v.v, v.r, v.g, v.b, v.a, v.or, v.og, v.ob])
+    }
+    let calls: Vec<MetalDraw> = []
+    calls.reserve(scene.calls.len())
+    for c in scene.calls {
+        if threshold > 0.0f32 && ((c.isp >> 27u32) & 3u32) == 1u32 {
+            let first = c.first_vertex.to_u64()
+            for t in 0u64..(c.vertex_count.to_u64() / 3u64) {
+                let i = first + t * 3u64
+                let a = scene.vertices[i]
+                let b = scene.vertices[i + 1u64]
+                let d = scene.vertices[i + 2u64]
+                let area = (b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x)
+                if std.f32.abs(area) < threshold {
+                    // Collapse the triangle without renumbering subsequent calls.
+                    vertices[i * 12u64] = b.x
+                    vertices[i * 12u64 + 1u64] = b.y
+                }
+            }
+        }
+        calls.push(MetalDraw {
+            first: c.first_vertex, count: c.vertex_count, list: c.list_type.to_u32(),
+            isp: c.isp, tsp: c.tsp, pcw: if c.has_clip { c.pcw } else { c.pcw & 0xFFFC_FFFFu32 },
+            texture: c.tex_index, cutoff: c.pt_alpha_ref.to_u32(),
+            x0: c.clip_x0, y0: c.clip_y0, x1: c.clip_x1, y1: c.clip_y1
+        })
+    }
+    pixels.resize_u8(scene.width.to_u64() * scene.height.to_u64() * 4u64, 0u8)
+    MetalHost.render(g.handle, scene.width, scene.height, scene.logical_w, scene.logical_h, scene.x_offset,
+        scene.bg_rgba, scene.shadow_scale, if scene.wireframe { 1u32 } else { 0u32 },
+        vertices, calls, mut pixels) != 0u32
+}
+
+// The shell owns the renderer alongside the machine. Finish the presentation
+// after reducing a message and before handing the new revision to the window.
+fn StudioState.finish_metal(mut s: StudioState, m: bc_runtime.DreamcastMachine, gpu: MetalRenderer) needs { MetalHost } {
+    if !s.metal || !s.viewport.pending { return }
+    s.viewport.pending = false
+    if gpu.present(m, mut s.viewport.rgba) { return }
+    s.metal = false
+    m.render_into(mut s.viewport.rgba)
+    s.notify(.Info, "Metal unavailable · using CPU rendering")
+}

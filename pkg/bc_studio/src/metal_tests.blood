@@ -1,0 +1,99 @@
+namespace bc_studio
+
+// Drive the real TA so the reference uses the runtime's rasterizer, including
+// strip winding, half-open tile clips and ISP ordering.
+priv fn surface(pcw: u32, isp: u32, tsp: u32, color: u32, z: f32 = 1.0f32, z1: f32 = 1.0f32)
+    needs { bc_core.Pvr } fails { bc_core.GuestTrap }
+{
+    bc_core.Pvr.ta_submit_32([0x8000_0000u32 | pcw, isp, tsp, 0x0800_0000u32, 0u32, 0u32, 0u32, 0u32])?
+    for i in 0u64..3u64 {
+        let last = i == 2u64
+        let x = if i == 1u64 { 128.0f32 } else { 0.0f32 }
+        let y = if last { 128.0f32 } else { 0.0f32 }
+        let depth = if i == 1u64 { z1 } else { z }
+        bc_core.Pvr.ta_submit_32([if last { 0xF000_0000u32 } else { 0xE000_0000u32 },
+            std.f32.to_bits(x), std.f32.to_bits(y), std.f32.to_bits(depth),
+            std.f32.to_bits(x / 128.0f32), std.f32.to_bits(y / 128.0f32), color, 0u32])?
+    }
+    bc_core.Pvr.ta_submit_32([0u32; 8])?
+}
+
+priv fn check_pixels(m: bc_runtime.DreamcastMachine, gpu: MetalRenderer, mut pixels: Vec<u8>)
+    needs { std.test.Asserts, MetalHost, bc_core.Pvr } fails { bc_core.GuestTrap }
+{
+    bc_core.Pvr.reg_write(bc_runtime.PVR_STARTRENDER, 1u32)?
+    let scene = m.extract_gpu_scene()
+    assert scene.direct_fb.is_none() && !scene.calls.is_empty()
+    assert gpu.present(m, mut pixels)
+    let reference = m.framebuffer_rgba()
+    assert pixels.len() == reference.len()
+    for i in 0u64..pixels.len() {
+        if i % 4u64 == 3u64 { assert pixels[i] == 255u8 }
+        else if std.f32.abs(pixels[i].to_f32() - reference[i].to_f32()) > 1.0f32 {
+            std.test.fail_msg("CPU / Metal differ at byte $i: ${reference[i]} vs ${pixels[i]}")
+            return
+        }
+    }
+}
+
+test "Metal matches CPU culling, user clips, reciprocal depth, texture cache and direct scanout" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.is_live() { return }
+        let m = bc_runtime.DreamcastMachine.new(bc_core.Enhancements { widescreen_16_9: true })
+        defer m.release()
+        let pixels: Vec<u8> = []
+        assert gpu.render(m.extract_gpu_scene(), mut pixels)
+        assert pixels == m.framebuffer_rgba()
+        provide { bc_runtime.Pvr.Live(m.rt) } {
+            for i in 0u32..32u32 { bc_core.Pvr.vram_write32(i * 4u32, 0x001F_F800u32)? }
+            bc_core.Pvr.reg_write(0x78u32, std.f32.to_bits(16385.0f32))?
+            surface(0u32, 0xE800_0000u32, 0u32, 0xFFFF_FFFFu32)?
+            check_pixels(m, gpu, mut pixels)?
+            for mode in [2u32, 3u32] {
+                bc_core.Pvr.ta_submit_32([0x2000_0000u32, 0u32, 0u32, 0u32, 1u32, 0u32, 1u32, 1u32])?
+                surface(8u32 | (mode << 16u32), 0xD000_0000u32, 0x2000u32, 0u32, 1.0f32, 4.0f32)?
+                surface(0u32, 0xD800_0000u32, 0u32, 0xFF00_FF00u32, 5.0f32, 5.0f32)?
+                surface(0u32, 0xC000_0000u32, 0u32, 0xFFFF_FFFFu32, 2.0f32, 2.0f32)?
+                check_pixels(m, gpu, mut pixels)?
+                assert gpu.uploads() == (if mode == 2u32 { 1u32 } else { 0u32 })
+                assert gpu.render(m.extract_gpu_scene(), mut pixels) && gpu.uploads() == 0u32
+            }
+        }
+    }
+}
+
+test "Metal preserves accumulation alpha, punch-through and modifier volume parity" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.is_live() { return }
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let pixels: Vec<u8> = []
+        provide { bc_runtime.Pvr.Live(m.rt) } {
+            surface(0x0400_0000u32, 0xE000_0000u32, 0x10_0000u32, 0x7FFF_FFFFu32, 2.0f32, 2.0f32)?
+            surface(0x0200_0000u32, 0xC000_0000u32, 0x2110_0000u32, 0x80FF_0000u32)?
+            surface(0x0200_0000u32, 0xC000_0000u32, 0x2000_0000u32, 0xFF00_00FFu32)?
+            surface(0x0200_0000u32, 0xC000_0000u32, 0x9600_0000u32, 0xFFFF_FFFFu32)?
+            check_pixels(m, gpu, mut pixels)?
+            assert std.bytes.load_u32_le(pixels, 0u64) == 0xFF7F_0080u32
+            bc_core.Pvr.reg_write(0x74u32, 0x180u32)?
+            for crossings in 1u64..3u64 {
+                surface(0x80u32, 0xC000_0000u32, 0u32, 0xFFFF_FFFFu32)?
+                for _ in 0u64..crossings {
+                    bc_core.Pvr.ta_submit_32([0x8100_0000u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32])?
+                    let z = std.f32.to_bits(2.0f32)
+                    let side = std.f32.to_bits(64.0f32)
+                    bc_core.Pvr.ta_submit_32([0xF000_0000u32, 0u32, 0u32, z, side, 0u32, z, 0u32])?
+                    bc_core.Pvr.ta_submit_32([side, z, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32])?
+                    bc_core.Pvr.ta_submit_32([0u32; 8])?
+                }
+                check_pixels(m, gpu, mut pixels)?
+                let expected = if crossings == 1u64 { 0xFF7F_7F7Fu32 } else { 0xFFFF_FFFFu32 }
+                assert std.bytes.load_u32_le(pixels, 0u64) == expected
+            }
+        }
+    }
+}

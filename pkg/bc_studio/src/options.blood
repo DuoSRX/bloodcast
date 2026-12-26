@@ -10,10 +10,11 @@ Opens an .elf, .bin or .gdi file, or the built-in demo guest when none is given.
   --height <points>         frame height, 760 or more, default 900
   --dpr <1|2>               pixels per point in the PNG, default 2
   --frames <count>          guest frames to run before rendering, default 60
-  --press-start <frame>     press Start after N frames in headless mode
+  --press-start <frame>     press Start for four frames, repeatable in headless mode
   --function <name>         function to open in the split view
   --full                    show replay guards and bookkeeping in the split view
   --widescreen              start in 16:9
+  --cpu-render              use the software PVR2 renderer
   --wireframe               start with wireframe geometry
   --scale <1|2|4>           guest render scale, default 1, or 2 when headless
   --fps <60|120>            guest frame rate cap
@@ -29,11 +30,12 @@ pub struct Options {
     pub height: f32 = 900.0f32
     pub retina: bool = true
     pub frames: u64 = 60u64
-    pub press_start: Option<u64> = .None
+    pub press_start: Vec<u64> = []
     pub function: Option<str> = .None
     pub full: bool = false
     pub scale: Option<u8> = .None
     pub widescreen: bool = false
+    pub cpu_render: bool = false
     pub wireframe: bool = false
     pub fps: u16 = 60u16
     pub export: Option<ExportTarget> = .None
@@ -80,6 +82,7 @@ pub fn parse_options(args: Vec<str>) -> Options fails { UsageError } {
             "--help" | "-h" => o.help = true
             "--full" => o.full = true
             "--widescreen" => o.widescreen = true
+            "--cpu-render" => o.cpu_render = true
             "--wireframe" => o.wireframe = true
             _ => {
                 if !flag.starts_with("-") {
@@ -93,6 +96,7 @@ pub fn parse_options(args: Vec<str>) -> Options fails { UsageError } {
             }
         }
     }
+    o.press_start.sort()
     o
 }
 
@@ -112,7 +116,7 @@ priv fn Options.set(mut o: Options, flag: str, value: str) fails { UsageError } 
         "--height" => o.height = number(flag, value, 760u32, 4096u32)?.to_f32()
         "--dpr" => o.retina = one_of(flag, value, [1u32, 2u32])? == 2u32
         "--frames" => o.frames = number(flag, value, 0u32, 100000u32)?.to_u64()
-        "--press-start" => o.press_start = .Some(number(flag, value, 0u32, 100000u32)?.to_u64())
+        "--press-start" => o.press_start.push(number(flag, value, 0u32, 100000u32)?.to_u64())
         "--function" => o.function = .Some(value.clone())
         "--scale" => o.scale = .Some(one_of(flag, value, [1u32, 2u32, 4u32])?.to_u8())
         "--fps" => o.fps = one_of(flag, value, [60u32, 120u32])?.to_u16()

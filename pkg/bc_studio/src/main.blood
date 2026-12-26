@@ -29,11 +29,17 @@ priv fn start(o: Options, mut m: bc_runtime.DreamcastMachine) -> Option<StudioSt
         complain("the built-in demo guest failed to load: ${err.text()}")
         return .None
     } }
+    if o.binary is .None {
+        mount_vmu(mut m, state.program.image.name) catch { std.sys.IoError { .. } => {
+            complain("Could not read the demo VMU")
+            return .None
+        } }
+    }
     if o.binary is .Some(path) {
         state.open(mut m, path)
         if state.notice is .Some(notice) && notice.tone == NoticeTone.Failure {
             complain(notice.text)
-            if o.out is .Some(_) { return .None }
+            if o.out is .Some(_) || o.export is .Some(_) { return .None }
         }
     }
     if o.full { update(mut state, mut m, Msg.ToggleGuards) }
@@ -47,18 +53,21 @@ priv fn start(o: Options, mut m: bc_runtime.DreamcastMachine) -> Option<StudioSt
     .Some(move state)
 }
 
-priv fn render_still(o: Options, out: str, mut s: StudioState, mut m: bc_runtime.DreamcastMachine) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost }
+priv fn render_still(gpu: MetalRenderer, o: Options, out: str, mut s: StudioState, mut m: bc_runtime.DreamcastMachine) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, MetalHost }
 {
     s.playing = true
     s.notice = .None
-    if o.press_start is .Some(at) && at < o.frames {
-        s.advance(mut m, at)
+    for at in o.press_start {
+        if at >= o.frames || s.fault.is_some() { break }
+        if at > s.frame { s.advance(mut m, at - s.frame) }
         update(mut s, mut m, Msg.PadDown(3u8))
-        if s.fault is .None { s.advance(mut m, std.num.min(4u64, o.frames - at)) }
+        let end = std.num.min(at + 4u64, o.frames)
+        if s.fault is .None && end > s.frame { s.advance(mut m, end - s.frame) }
         update(mut s, mut m, Msg.PadUp(3u8))
-        if s.fault is .None { s.advance(mut m, o.frames - s.frame) }
-    } else { s.advance(mut m, o.frames) }
+    }
+    if s.fault is .None && o.frames > s.frame { s.advance(mut m, o.frames - s.frame) }
+    s.finish_metal(m, gpu)
     let png = render_studio_png(mut s, o.width, o.height, o.retina) catch { err => {
         complain(err.text())
         return 1u8
@@ -67,7 +76,7 @@ priv fn render_still(o: Options, out: str, mut s: StudioState, mut m: bc_runtime
         complain("could not write $out: $err")
         return 1u8
     } }
-    say("Wrote $out, ${grouped(png.len())} bytes. ${s.frame} frames, ${s.cpu.cycles} cycles, ${s.bios_calls} BIOS calls, ${s.sectors_read} sectors.\n")
+    say("Wrote $out, ${grouped(png.len())} bytes. ${if s.metal { "Metal" } else { "CPU" }}, ${s.frame} frames, ${s.cpu.cycles} cycles, ${s.bios_calls} BIOS calls, ${s.sectors_read} sectors.\n")
     if s.fault is .Some(reason) {
         complain(reason)
         return 1u8
@@ -153,8 +162,8 @@ priv fn tick(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, mut pace: P
     if pace.measure(std.perf.now_ns(), completed) is .Some(rate) { s.measured_fps = rate }
 }
 
-priv fn run_window(o: Options, mut s: StudioState, mut m: bc_runtime.DreamcastMachine)
-    needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, AudioHost, MenuHost, GamepadHost }
+priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc_runtime.DreamcastMachine)
+    needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, AudioHost, MenuHost, GamepadHost, MetalHost }
 {
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
@@ -192,13 +201,14 @@ priv fn run_window(o: Options, mut s: StudioState, mut m: bc_runtime.DreamcastMa
                     pace = Pace {}
                 }
                 other => {
-                    if other is .TogglePlay | .Reset | .SetFps(_) | .OpenPath {
+                    if other is .TogglePlay | .Reset | .QuickSave | .QuickLoad | .SetFps(_) | .OpenPath | .Export(_) {
                         pace = Pace {}
                         state.measured_fps = 0u64
                     }
                     update(mut state, mut m, move other)
                 }
             }
+            state.finish_metal(m, gpu)
             player.follow(state)
         })
     {
@@ -212,7 +222,7 @@ priv fn run_window(o: Options, mut s: StudioState, mut m: bc_runtime.DreamcastMa
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Live, std.tasks.PoolTasks, AudioHost, MenuHost, GamepadHost } {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Live, std.tasks.PoolTasks, AudioHost, MenuHost, GamepadHost, MetalHost } {
         let options = parse_options(arguments()) catch { err => {
             complain(err.text())
             std.sys.Stdio.eprintln(USAGE)
@@ -227,8 +237,18 @@ pub fn main() -> u8 {
         let Option.Some(state) = start(options, mut m) else { return 1u8 }
         state.export_root = options.export_dir.clone()
         if options.export is .Some(target) { return export_and_exit(target, mut state, mut m) }
-        if options.out is .Some(out) { return render_still(options, out, mut state, mut m) }
-        run_window(options, mut state, mut m)
+        let gpu = MetalRenderer.open(options.cpu_render && options.out.is_some())
+        defer gpu.close()
+        state.metal = !options.cpu_render && gpu.is_live()
+        let status = if options.out is .Some(out) { render_still(gpu, options, out, mut state, mut m) }
+            else {
+                run_window(gpu, options, mut state, mut m)
+                0u8
+            }
+        if !state.flush_vmu(mut m) {
+            complain("Could not save the VMU on exit")
+            return 1u8
+        }
+        return status
     }
-    0u8
 }

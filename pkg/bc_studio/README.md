@@ -20,6 +20,8 @@ blood build bc_studio.main --release -o /tmp/bc_studio
 | ⌘ Return | Play or pause |
 | ⌘ . | Step one frame |
 | ⌘ R | Reset the guest |
+| ⌘ S or F5 | Quicksave |
+| ⌘ L or F9 | Quickload |
 | ⌘ M | Mute or unmute. Minimize moves to ⇧ ⌘ M |
 | ⌘ ↑, ⌘ ↓ | Previous or next function |
 | ⌘ O | Open a file |
@@ -27,7 +29,20 @@ blood build bc_studio.main --release -o /tmp/bc_studio
 
 Click the viewport to send keys to the pad in port A. The arrows drive both the
 D-pad and the analog stick. Return presses Start, and Z, X, A, S press the
-A, B, X, Y buttons.
+A, B, X, Y buttons. Q and E hold the left and right triggers.
+
+## Rendering and saves
+
+On Apple Silicon, Studio uses Metal by default. The viewport badge shows
+the active renderer. Choose CPU or Metal in the right rail, or start with
+`--cpu-render`. Direct framebuffer display uses the runtime's scanout pixels.
+Studio switches to software rendering if Metal is unavailable.
+
+Save and Load share one quicksave slot per game. Studio writes a machine
+snapshot to `saves/<game>.bcss` and automatically saves the 128 KB VMU to
+`saves/<game>.vmu`. These paths are relative to the working directory.
+A missing card starts formatted. Reset keeps the card. A quickload restores
+the snapshot's machine state, including its VMU and video settings.
 
 ## Sound
 
@@ -43,22 +58,29 @@ executable and streams later sectors on demand. Use Play to resume a paused
 guest. During startup, watch the SH-4 cycle count and the BIOS and sector
 counters above the serial log. Play after a fault restarts the guest.
 
-Sonic Adventure asks about the missing memory card because the runtime has
-no VMU. Once the prompt appears, click the viewport and press Return or Z.
-The interpreter can run below real time, particularly during movie playback.
-For a reproducible headless run, send Start for four frames after frame 80.
+For reproducible headless input, each `--press-start` holds Start for four
+guest frames. This example reaches the Sonic Adventure v1.005 title screen
+with a fresh VMU.
 
 ```sh
-/tmp/bc_studio path/to/game.gdi --frames 2060 --press-start 80 --headless-render title.png --dpr 1
+/tmp/bc_studio path/to/game.gdi --frames 700 --press-start 80 --press-start 300 \
+    --press-start 540 --headless-render title.png --dpr 1
 ```
 
 ## Exported projects
 
 An export is a separate workspace. It holds the guest image, the lifted functions
 and copies of the five toolkit packages, so run the export from inside a Bloodcast
-checkout. Build it with its own `build.sh`.
+checkout. Run `sh build.sh` in the exported directory.
 
-- The Wasm build needs `wasm-ld`; set `BLOOD_WASM_LD` if it is not on the path.
+For a native GDI export, Studio traces the first 120 frames on a separate
+machine at export time, pressing Start at frame 80. The recorded targets
+in `seeds.txt` guide control-flow recovery. The generated player reads the
+original descriptor path from `disc.path` and streams the original tracks.
+If you move the disc, update that file. Large lifts are split across multiple
+source files.
+
+- The Wasm build needs `wasm-ld`. Set `BLOOD_WASM_LD` if it is not on the path.
 - The web page needs a browser with WebAssembly JavaScript Promise Integration.
 - A lifted function cannot yield in the middle of a loop that polls hardware. If a
   guest hangs, run it with `--interpret`, or `?interpret` on the web page.
@@ -69,5 +91,5 @@ checkout. Build it with its own `build.sh`.
   command line.
 - The coverage strip caps the width of a large BSS segment, closes address gaps and
   widens a jump table to at least one 2 pt column. The rest is to scale.
-- Rendering is in software. At 2x and 4x the studio can draw fewer frames than the
-  guest runs; the viewport badge shows the measured rate.
+- The viewport rate counts completed guest frames. Studio can skip
+  presentations to keep guest time moving during expensive frames.

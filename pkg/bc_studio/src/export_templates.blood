@@ -21,6 +21,38 @@ priv fn run_frame(mut m: bc_runtime.DreamcastMachine, interpret: bool) -> bool f
 }
 "#
 
+priv const NATIVE_FRAME: str = r#"
+priv fn run_frame(mut m: bc_runtime.DreamcastMachine, interpret: bool) -> bool
+    needs { std.sys.Fs } fails { bc_core.GuestTrap }
+{
+    let budget = 199999999u64 / m.frame_hz() + 1u64
+    let exit = if interpret { m.step_disc_frame(budget)? } else {
+        m.step_disc_frame_with(budget, { mut cpu, mut ram, rt =>
+            provide {
+                bc_runtime.Bus.Live(rt), bc_runtime.Pvr.Live(rt), bc_runtime.Audio.Live(rt), bc_runtime.Input.Live(rt)
+            } {
+                let result = @NS@.lifted.dispatch(mut cpu, mut ram)?
+                if result is .FallbackInterp { .. } {
+                    bc_sh4.run_fast_slice(mut cpu, mut ram, 64u64, 0x8C00_1000u32)?
+                } else { result }
+            }
+        })?
+    }
+    let _ = m.mix_audio_frames(48000u64 / m.frame_hz())
+    !(exit is .Halt | .Trap { .. })
+}
+"#
+
+priv const ATTACH_DISC: str = r#"        let disc = std.sys.Fs.read_text("disc.path") catch { _ => {
+            std.sys.Stdio.eprintln("Could not read disc.path")
+            return 1u8
+        } }
+        m.attach_gdi(disc.trim()) catch { _ => {
+            std.sys.Stdio.eprintln("Could not mount $disc")
+            return 1u8
+        } }
+"#
+
 pub const NATIVE_MAIN: str = r#"namespace @NS@
 
 // @TITLE@, lifted to Blood by Bloodcast Recompiler Studio.
@@ -42,7 +74,7 @@ struct Player {
     running: bool = true
     fresh: bool = false
 }
-@FRAME@
+@NATIVE_FRAME@
 priv fn pad_bit(key: ui.KeyIn) -> Option<u8> {
     match key {
         .Up => .Some(4u8)
@@ -74,7 +106,7 @@ priv fn draw(mut v: ui.View<Msg>, p: Player) {
     })
 }
 
-priv fn advance(mut p: Player, mut m: bc_runtime.DreamcastMachine, interpret: bool) needs { std.sys.Stdio } {
+priv fn advance(mut p: Player, mut m: bc_runtime.DreamcastMachine, interpret: bool) needs { std.sys.Fs, std.sys.Stdio } {
     m.set_pad(0u8, bc_core.PadState { buttons: p.buttons })
     p.running = run_frame(mut m, interpret) catch { _ => {
         std.sys.Stdio.eprintln("@NS@: the guest trapped")
@@ -84,7 +116,7 @@ priv fn advance(mut p: Player, mut m: bc_runtime.DreamcastMachine, interpret: bo
     p.fresh = true
 }
 
-priv fn play(mut m: bc_runtime.DreamcastMachine, interpret: bool) needs { ui.WindowHost, std.sys.Stdio } {
+priv fn play(mut m: bc_runtime.DreamcastMachine, interpret: bool) needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
     let p = Player {}
@@ -154,7 +186,7 @@ pub fn main() -> u8 {
         let m = bc_runtime.DreamcastMachine.new()
         defer m.release()
         m.load_binary(binary) catch { _ => return 1u8 }
-        if shot is .Some(pair) { return snapshot(mut m, interpret, pair.0, pair.1) }
+@ATTACH@        if shot is .Some(pair) { return snapshot(mut m, interpret, pair.0, pair.1) }
         play(mut m, interpret)
     }
     0u8
@@ -279,10 +311,12 @@ sh build.sh
 
 Arrow keys move, Z is A, X is B, A is X, S is Y and Return is Start.
 
-- `src/lifted.blood` holds one function per recovered SH-4 function.
+- The lifted sources in `src/` hold the recovered SH-4 code.
 - `src/guest.blood` and `guest.bin` hold the original segments.
 - `vendor/` holds the Bloodcast runtime this project builds against.
 - `./@NS@ --snapshot 60 frame.png` runs 60 frames without a window.
+- For GDI builds, keep the original tracks with their descriptor. Update
+  `disc.path` if the descriptor moves. `seeds.txt` lists the traced call targets.
 
 A lifted function runs until it leaves its own blocks. A guest loop that waits
 for hardware inside one function never lets the devices advance. Run such a
@@ -303,7 +337,7 @@ Serve the `web` folder with any static file server and open `index.html`. The
 build needs `wasm-ld`. Set `BLOOD_WASM_LD` when it is not on your PATH. The page
 needs a browser with WebAssembly JSPI.
 
-- `src/lifted.blood` holds one function per recovered SH-4 function.
+- The lifted sources in `src/` hold the recovered SH-4 code.
 - `src/guest.blood` and `web/guest.bin` hold the original segments.
 - `vendor/` holds the Bloodcast runtime this project builds against.
 
@@ -317,7 +351,6 @@ Keep only binaries you have the right to redistribute in `web/guest.bin`.
 pub const NATIVE_BUILD: str = r#"#!/bin/sh
 set -e
 cd "$(dirname "$0")"
-blood pkg lock
 blood build @NS@.main -o ./@NS@
 echo "Built ./@NS@"
 "#
@@ -325,7 +358,6 @@ echo "Built ./@NS@"
 pub const WASM_BUILD: str = r#"#!/bin/sh
 set -e
 cd "$(dirname "$0")"
-blood pkg lock
 blood build @NS@ --target wasm32-unknown-unknown --emit cdylib -o web/@NS@.wasm
 echo "Built web/@NS@.wasm"
 "#
@@ -364,6 +396,7 @@ pub const WORKSPACE: str = r#"Workspace {
 }
 "#
 
-pub fn fill_template(template: str, ns: str, title: str) -> str {
-    template.replace("@FRAME@", FRAME_SOURCE).replace("@NS@", ns).replace("@TITLE@", title)
+pub fn fill_template(template: str, ns: str, title: str, disc: bool = false) -> str {
+    let host = template.replace("@NATIVE_FRAME@", NATIVE_FRAME).replace("@ATTACH@", if disc { ATTACH_DISC } else { "" })
+    host.replace("@FRAME@", FRAME_SOURCE).replace("@NS@", ns).replace("@TITLE@", title)
 }

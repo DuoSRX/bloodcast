@@ -76,7 +76,8 @@ priv fn viewport_card(mut v: ui.View<Msg>, s: StudioState, stage_h: f32) {
             write(mut v, "name", "PVR2 viewport", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
             gap(mut v, "space")
             let rate = if s.playing && s.measured_fps > 0u64 { "${s.measured_fps} guest fps" } else { "${s.enhancements.fps_cap} fps cap" }
-            write(mut v, "badge", "${s.viewport.w} × ${s.viewport.h}  ·  $rate", MUTED, sans(PT_BODY))
+            let renderer = if s.metal { "Metal" } else { "CPU" }
+            write(mut v, "badge", "$renderer  ·  ${s.viewport.w} × ${s.viewport.h}  ·  $rate", MUTED, sans(PT_BODY))
         }
         display(mut v, s, stage_h)
         v.row("transport", ui.Box { gap: 8.0f32, align: .Center }) { mut v =>
@@ -122,6 +123,19 @@ priv fn enhancements_card(mut v: ui.View<Msg>, s: StudioState) {
                 segment(mut v, "On", e.wireframe, Msg.SetWireframe(true))
             })
         }
+        v.row("c", ui.Box { gap: 12.0f32 }) { mut v =>
+            control(mut v, "renderer", "Renderer", { mut v =>
+                segment(mut v, "Metal", s.metal, Msg.SetMetal(true))
+                segment(mut v, "CPU", !s.metal, Msg.SetMetal(false))
+            })
+            v.col("state", ui.Box { gap: 5.0f32 }) { mut v =>
+                write(mut v, "label", "Quick state", MUTED, sans(PT_SMALL))
+                v.row("actions", ui.Box { gap: 8.0f32 }) { mut v =>
+                    action_button(mut v, "save", "square.and.arrow.down", "Save", 84.0f32, .Quiet, Msg.QuickSave)
+                    action_button(mut v, "load", "arrow.uturn.backward", "Load", 84.0f32, .Quiet, Msg.QuickLoad)
+                }
+            }
+        }
     }
 }
 
@@ -140,7 +154,7 @@ priv fn console_card(mut v: ui.View<Msg>, s: StudioState, height: f32) {
         let room = (std.f32.max(height - 52.0f32, CONSOLE_LINE) / CONSOLE_LINE).to_u64()
         v.col("log", ui.Box { style: well, h: .Fill, pad: ui.Insets.xy(12.0f32, 8.0f32) }) { mut v =>
             if s.console.len() == 0u64 {
-                let hint = if s.program.image.format is .GdiDisc { "Arrows = Stick/D-Pad · Z/X/A/S · Q/E = L/R · Return = Start" }
+                let hint = if s.program.image.format is .GdiDisc { "Arrows · Z/X/A/S · Q/E triggers · Return to start" }
                     else { "No serial output yet" }
                 write(mut v, "empty", hint, FAINT, mono(PT_CODE))
             }

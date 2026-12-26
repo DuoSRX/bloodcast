@@ -11,12 +11,14 @@ pub struct ExportResult {
 pub enum ExportError {
     NoToolkit
     NoFunctions
+    DiscTrace
     WriteFailed { path: str }
 }
 
 pub fn ExportError.text(err: ExportError) -> str {
     match err {
         .NoToolkit => "Runtime sources not found. Start Studio inside the Bloodcast checkout to export."
+        .DiscTrace => "Could not trace the disc. Check the descriptor and track files."
         .NoFunctions => "There are no lifted functions to export"
         .WriteFailed { path } => "Could not write $path"
     }
@@ -139,10 +141,84 @@ priv fn vendor(mut w: Writer, from: str, to: str) needs { std.sys.Fs } fails { E
     }
 }
 
-pub fn export_project(program: Program, ram: bc_core.GuestRam, target: ExportTarget, root: str, toolkit: str)
+// Keep the workspace's exact Blood pins. Only native players depend on ui.
+priv fn project_lock(toolkit: str, native: bool) -> str needs { std.sys.Fs } fails { ExportError } {
+    let root = std.path.parent(toolkit) ?? fail .NoToolkit
+    let lock = std.sys.Fs.read_text(std.path.join(root, "package.lock")) ?? fail .NoToolkit
+    let out = std.text.Builder.new()
+    out.push_line("Lock {")
+    out.push_line("  deps: [")
+    let entry = std.text.Builder.new()
+    let copying = false
+    let keep = false
+    for line in lock.lines() {
+        let trimmed = line.trim()
+        if trimmed == "LockedDep {" {
+            copying = true
+            keep = false
+            entry = std.text.Builder.new()
+        }
+        if !copying { continue }
+        entry.push_line(line)
+        if trimmed.starts_with("name: ") {
+            keep = match trimmed {
+                "name: \"audio\"" | "name: \"color\"" | "name: \"gpu\"" | "name: \"image\"" | "name: \"shader\"" | "name: \"verify\"" => true
+                "name: \"ui.desktop\"" => false
+                _ => native && (trimmed == "name: \"abi\"" || trimmed.starts_with("name: \"ui"))
+            }
+        }
+        if trimmed == "}" {
+            if keep { out.push_str(entry.finish()) }
+            entry = std.text.Builder.new()
+            copying = false
+        }
+    }
+    out.push_line("  ]")
+    out.push_line("}")
+    out.finish()
+}
+
+// Trace only at export time, on a fresh machine. Reboot before lifting so
+// guards refer to the packaged executable, even if the guest rewrote RAM.
+priv fn disc_source(image: bc_core.BinaryImage, path: str, ns: str, mut w: Writer) -> str
+    needs { std.sys.Fs } fails { ExportError }
+{
+    let m = bc_runtime.DreamcastMachine.new()
+    defer m.release()
+    m.load_binary(image) catch { _ => fail .DiscTrace }
+    m.attach_gdi(path) catch { _ => fail .DiscTrace }
+    let seeds = bc_cli.trace_disc_calls(mut m, 120u64, .Some(80u64), 4096u64) catch { _ => fail .DiscTrace }
+    m.load_binary(image) catch { _ => fail .DiscTrace }
+    let graph = bc_lift.recover_program_with_seeds(image, m.ram, seeds) catch { _ => fail .DiscTrace }
+    if graph.functions.is_empty() { fail .NoFunctions }
+    w.put("disc.path", path)?
+    w.put("seeds.txt", bc_lift.format_seed_file(seeds))?
+    bc_lift.emit_compact(graph, "$ns.lifted", true)
+}
+
+// Stay below the compiler's per-file limit. Blank lines in the compact
+// emitter occur between definitions, never between an annotation and its fn.
+priv fn Writer.lifted(mut w: Writer, source: str, ns: str) needs { std.sys.Fs } fails { ExportError } {
+    let start = 0u64
+    let part = 0u64
+    while start < source.len() {
+        let end = source.len()
+        if end - start > 2000000u64 && std.text.find_sub_in(source, start + 2000000u64, end, "\n\n") is .Some(at) {
+            end = at + 2u64
+        }
+        let prefix = if start == 0u64 { "" } else { "namespace $ns.lifted\n\n" }
+        let name = if end == source.len() { "lifted" } else { "lifted_$part" }
+        w.put("src/$name.blood", "$prefix${source[start..end]}")?
+        start = end
+        part = part + 1u64
+    }
+}
+
+pub fn export_project(program: Program, ram: bc_core.GuestRam, target: ExportTarget, root: str, toolkit: str, disc_path: str = "")
     -> ExportResult needs { std.sys.Fs } fails { ExportError }
 {
-    if program.graph.functions.len() == 0u64 { fail .NoFunctions }
+    let disc = target == ExportTarget.Native && program.image.format is .GdiDisc
+    if !disc && program.graph.functions.len() == 0u64 { fail .NoFunctions }
     let ns = namespace_for(program.image.name)
     let title = plain_title(program.image.name)
     let kind = if target == ExportTarget.Native { "native" } else { "wasm" }
@@ -150,13 +226,16 @@ pub fn export_project(program: Program, ram: bc_core.GuestRam, target: ExportTar
     let native = target == ExportTarget.Native
     let packed: Vec<u8> = []
     let guest = guest_source(program.image, ns, title, mut packed)
+    let source = if disc { disc_source(program.image, disc_path, ns, mut w)? }
+        else { bc_lift.emit_program(program.graph, ram, "$ns.lifted") }
     w.put("workspace.blood", WORKSPACE)?
+    w.put("package.lock", project_lock(toolkit, native)?)?
     w.put("package.blood", fill_template(if native { NATIVE_PACKAGE } else { WASM_PACKAGE }, ns, title))?
     w.put("README.md", fill_template(if native { NATIVE_README } else { WASM_README }, ns, title))?
     w.put("build.sh", fill_template(if native { NATIVE_BUILD } else { WASM_BUILD }, ns, title))?
-    w.put("src/main.blood", fill_template(if native { NATIVE_MAIN } else { WASM_MAIN }, ns, title))?
+    w.put("src/main.blood", fill_template(if native { NATIVE_MAIN } else { WASM_MAIN }, ns, title, disc))?
     w.put("src/guest.blood", guest)?
-    w.put("src/lifted.blood", bc_lift.emit_program(program.graph, ram, "$ns.lifted"))?
+    w.lifted(source, ns)?
     w.put(if native { "guest.bin" } else { "web/guest.bin" }, packed)?
     if !native { w.put("web/index.html", fill_template(WEB_PAGE, ns, title))? }
     for name in TOOLKIT { vendor(mut w, std.path.join(toolkit, name), "vendor/$name")? }

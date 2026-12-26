@@ -353,6 +353,7 @@ test "export writes a complete project for each target" {
             std.sys.Fs.write_atomic("/kit/pkg/$name/src/a.blood", "namespace $name")?
             std.sys.Fs.write_atomic("/kit/pkg/$name/src/a_tests.blood", "namespace $name")?
         }
+        std.sys.write_text("/kit/package.lock", "Lock { deps: [] }")?
         std.sys.Fs.make_dir_all("/kit/deep/er")?
         assert find_toolkit("/kit/deep/er") == .Some("/kit/pkg")
         assert find_toolkit("/") is .None
@@ -391,6 +392,8 @@ test "export names are valid and quoting is safe" {
 }
 
 test "command line options" {
+    let playback = parse_options(["--cpu-render", "--press-start", "300", "--press-start", "80"])?
+    assert playback.cpu_render && playback.press_start == [80u64, 300u64]
     let o = parse_options(["game.elf", "--headless-render", "out.png", "--width", "1600", "--scale", "4", "--widescreen", "--wireframe", "--dpr", "1"])?
     assert o.binary == .Some("game.elf") && o.out == .Some("out.png")
     assert o.width == 1600.0f32 && o.height == 900.0f32 && o.scale == .Some(4u8)
@@ -929,5 +932,159 @@ test "keyboard triggers, IJKL, arrows, and blur reach the guest pad cleanly" {
         scene.invalidate()
         let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) })
         assert scene.rect_of(node(["root", "page", "status", "pad"])) is .Some(_)
+    }
+}
+
+test "quicksave restores the guest, enhancements and picture, with atomic failures" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        let path = "saves/bloodcast_demo.bcss"
+        update(mut s, mut m, Msg.QuickLoad)
+        assert s.notice is .Some(n) && n.tone == NoticeTone.Failure
+        s.advance(mut m, 4u64)
+        let picture = s.viewport.rgba.clone()
+        let cycles = s.cpu.cycles
+        update(mut s, mut m, Msg.QuickSave)
+        assert s.notice is .Some(n) && n.tone == NoticeTone.Success
+        assert std.sys.Fs.exists(path)?
+        update(mut s, mut m, Msg.SetScale(2u8))
+        s.advance(mut m, 3u64)
+        s.fault = .Some("test fault")
+        s.sound.samples.push(1.0f32)
+        let before = s.sound_cuts
+        let rev = s.viewport.rev
+        update(mut s, mut m, Msg.QuickLoad)
+        assert s.fault.is_none() && s.viewport.rev > rev && s.viewport.rgba == picture
+        assert s.cpu.cycles == cycles && m.cpu.cycles == cycles && s.frame == 4u64
+        assert s.sound.samples.is_empty() && s.sound_cuts == before + 1u64 && s.enhancements == m.enhancements
+        assert s.notice is .Some(n) && n.tone == NoticeTone.Success
+        std.sys.write_text("/card.gdi", "1\n1 45000 4 2048 boot.iso 0\n")?
+        std.sys.Fs.write("/boot.iso", data_track([9u8, 0u8], 45000u32))?
+        m.attach_gdi("/card.gdi")?
+        update(mut s, mut m, Msg.QuickLoad)
+        assert s.notice is .Some(n) && n.tone == NoticeTone.Failure && n.text.contains("disc")
+        std.sys.write_text(path, "broken")?
+        update(mut s, mut m, Msg.QuickLoad)
+        assert s.notice is .Some(n) && n.tone == NoticeTone.Failure && n.text.contains("damaged")
+        assert m.cpu.cycles == cycles && s.viewport.rgba == picture
+    }
+}
+
+// Write block 7 through the actual four-phase Maple protocol.
+priv fn dirty_card(mut m: bc_runtime.DreamcastMachine, value: u32) fails { bc_core.GuestTrap } {
+    for phase in 0u32..4u32 {
+        let words = [0x8000_0022u32, 0x0C00_2000u32, 0x2200_010Cu32, bc_runtime.FT1_STORAGE,
+            0x0700_0000u32 | (phase << 8u32), value]
+        for i in 0u64..words.len() { m.ram.write_ram_u32(0x1000u32 + i.to_u32() * 4u32, words[i])? }
+        provide { bc_runtime.Input.Live(m.rt) } { bc_core.Input.maple_dma(mut m.ram, 0x0C00_1000u32)? }
+    }
+}
+
+test "VMU autosaves after frames, survives reset and stays isolated when switching games" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        std.sys.Fs.write("/Game A.elf", demo_elf())?
+        std.sys.Fs.write("/Game B.elf", demo_elf())?
+        s.open(mut m, "/Game A.elf")
+        let fresh = m.vmu_bytes()
+        let path = "saves/game_a.vmu"
+        assert !std.sys.Fs.exists(path)?
+        dirty_card(mut m, 42u32)?
+        assert m.vmu_dirty()
+        let notices = s.notices
+        s.advance(mut m, 1u64)
+        assert !m.vmu_dirty() && s.notices == notices
+        let card = std.sys.Fs.read(path)?
+        assert card.len() == 131072u64 && card == m.vmu_bytes() && card[3584] == 42u8
+        dirty_card(mut m, 43u32)?
+        update(mut s, mut m, Msg.Reset)
+        assert !m.vmu_dirty() && m.vmu_bytes()[3584] == 43u8 && std.sys.Fs.read(path)? == m.vmu_bytes()
+        dirty_card(mut m, 44u32)?
+        s.open(mut m, "/Game B.elf")
+        assert m.vmu_bytes() == fresh && std.sys.Fs.read(path)?[3584] == 44u8
+        s.open(mut m, "/Game A.elf")
+        assert m.vmu_bytes()[3584] == 44u8
+        std.sys.write_text("saves/game_b.vmu", "broken")?
+        s.open(mut m, "/Game B.elf")
+        assert s.notice is .Some(n) && n.tone == NoticeTone.Failure
+        assert s.program.image.name == "Game A.elf" && m.vmu_bytes()[3584] == 44u8
+    }
+}
+
+test "native GDI export seeds indirect calls without moving the live machine or using the edited path" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = session(mut m)?
+        let path = "/a disc.gdi"
+        std.sys.write_text(path, "1\n1 45000 4 2048 boot.iso 0\n")?
+        // mov.l @(1,pc),r1 / jsr @r1 / nop / sleep / target address / sleep
+        let boot: Vec<u8> = []
+        for word in [0xD101u16, 0x410Bu16, 9u16, 0x001Bu16, 12u16, 0x8C01u16, 0x001Bu16] {
+            boot.push_u16_le(word)
+        }
+        std.sys.Fs.write("/boot.iso", data_track(boot, 45000u32))?
+        s.open(mut m, path)
+        update(mut s, mut m, Msg.PathChanged("some other name"))
+        for name in TOOLKIT {
+            std.sys.Fs.make_dir_all("/pkg/$name")?
+            std.sys.write_text("/pkg/$name/package.blood", "Package { name: \"$name\" }")?
+        }
+        std.sys.write_text("/package.lock", "Lock {\n  deps: [\n    LockedDep {\n      name: \"audio\"\n    }\n    LockedDep {\n      name: \"ui.desktop\"\n    }\n  ]\n}\n")?
+        let before = m.cpu.clone()
+        let done = export_project(s.program, m.ram, .Native, "/out", "/pkg", s.disc_path)?
+        assert m.cpu == before && m.sectors_read == 0u64
+        assert std.sys.Fs.read_text("${done.dir}/disc.path")? == path
+        assert std.sys.Fs.read_text("${done.dir}/seeds.txt")? == "0x8c01000c\n"
+        assert std.sys.Fs.read_text("${done.dir}/src/lifted.blood")?.contains("fn_8c01000c")
+        let main = std.sys.Fs.read_text("${done.dir}/src/main.blood")?
+        assert main.contains("m.attach_gdi(") && main.contains("step_disc_frame_with") && main.contains("run_fast_slice")
+        let lock = std.sys.Fs.read_text("${done.dir}/package.lock")?
+        assert lock.contains("audio") && !lock.contains("ui.desktop")
+    }
+}
+
+test "quick-state controls and shortcuts work at minimum width with viewport focus" {
+    provide { std.sys.MemFs, ui.WindowHost, MetalHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let rig = Rig { state: StudioState.demo(mut m, 1240.0f32, 760.0f32)? }
+        let w = ui.Window.open(1240.0f32, 760.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+        defer w.close()
+        let scene = ui.Scene.open<Msg>(4096u64, 1240.0f32, 760.0f32)
+        defer scene.close()
+        scene.prefer(.Instant)
+        for _ in 0u64..2u64 { let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) }) }
+        let rail = node(["root", "page", "body", "columns", "runtime"])
+        let controls = rail.child("enhancements").child("c")
+        let buttons = controls.child("state").child("actions")
+        let track = controls.child("renderer").child("track")
+        let gpu = MetalRenderer.open(true)
+        defer gpu.close()
+        click(mut scene, mut w, mut rig, mut m, track.child("Metal"))
+        assert rig.state.metal && rig.state.viewport.pending
+        rig.state.finish_metal(m, gpu)
+        assert !rig.state.metal && !rig.state.viewport.pending && rig.state.viewport.rgba == m.framebuffer_rgba()
+        click(mut scene, mut w, mut rig, mut m, buttons.child("save").child("action"))
+        assert std.sys.Fs.exists("saves/bloodcast_demo.bcss")?
+        rig.state.advance(mut m, 1u64)
+        click(mut scene, mut w, mut rig, mut m, buttons.child("load").child("action"))
+        assert rig.state.frame == 0u64
+        click(mut scene, mut w, mut rig, mut m, rail.child("viewport").child("bezel"))
+        for command in [false, true] {
+            let mods = ui.Mods { cmd: command }
+            let save: ui.KeyIn = if command { .Char { ch: 115u32 } } else { .F { n: 5u8 } }
+            let load: ui.KeyIn = if command { .Char { ch: 108u32 } } else { .F { n: 9u8 } }
+            rig.state.advance(mut m, 2u64)
+            let frame = rig.state.frame
+            send(mut scene, mut w, mut rig, mut m, .Key { key: save, mods })
+            rig.state.advance(mut m, 2u64)
+            send(mut scene, mut w, mut rig, mut m, .Key { key: load, mods })
+            assert rig.state.frame == frame && rig.state.buttons == 0xFFFFu16
+        }
     }
 }
