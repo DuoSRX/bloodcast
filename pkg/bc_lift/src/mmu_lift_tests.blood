@@ -33,6 +33,15 @@ priv fn captures() -> Vec<MappedCodeRegion> {
     put_words(mut words, 0x80u64, [0xE81Au16, 0x0803u16, 0x082Au16, 0x452Au16, RTS, NOP])
     put_words(mut words, 0xA0u64, [0xA1BEu16, NOP])
     put_words(mut words, 0xB0u64, [0x8D01u16, 0x6146u16, NOP, RTS, NOP])
+    put_words(mut words, 0xC0u64, [0x6142u16, 0x4310u16, 0x8BFCu16, RTS, NOP])
+    put_words(mut words, 0xD0u64, [0x481Eu16, 0x0912u16, 0xC600u16, 0x610Au16, 0x611Au16, RTS, NOP])
+    put_words(mut words, 0xE0u64, [0x6141u16, 0x601Du16, 0x621Au16, RTS, NOP])
+    put_words(mut words, 0xF0u64, [0x410Eu16, 0x6142u16, 0x621Au16, RTS, NOP])
+    put_words(mut words, 0x100u64, [0x2421u16, 0xA001u16, NOP, 0u16, 0x7001u16, RTS, NOP])
+    put_words(mut words, 0x110u64, [0x0102u16, RTS, NOP])
+    put_words(mut words, 0x120u64, [0xF47Bu16, 0xF249u16, 0xF427u16, 0xFF46u16, RTS, NOP])
+    put_words(mut words, 0x130u64, [0x6228u16, 0x6329u16, 0x4225u16, 0x4324u16, RTS, NOP])
+    put_words(mut words, 0x3E0u64, [0xD107u16, RTS, NOP])
     put_words(mut words, 0x3FEu64, [0xB00Fu16])
     let tail = std.Vec.filled<u16>(20u64, 0u16)
     put_words(mut tail, 0u64, [0x082Au16, 0x452Au16, RTS, NOP])
@@ -43,7 +52,9 @@ priv fn captures() -> Vec<MappedCodeRegion> {
 
 priv fn roots() -> Vec<u32> {
     [USER + 0x20u32, USER + 0x40u32, USER + 0x50u32, USER + 0x60u32, USER + 0x70u32,
-        USER + 0x80u32, USER + 0xB0u32, USER + 0x3FEu32, KERNEL + 1020u32]
+        USER + 0x80u32, USER + 0xB0u32, USER + 0xC0u32, USER + 0xD0u32, USER + 0xE0u32,
+        USER + 0xF0u32, USER + 0x100u32, USER + 0x110u32, USER + 0x120u32, USER + 0x130u32,
+        USER + 0x3E0u32, USER + 0x3FEu32, KERNEL + 1020u32]
 }
 
 test "MMU fixture is exactly the emitted counted disc program" {
@@ -151,7 +162,7 @@ test "MMU live recovery translates all UTLB page sizes without warming or mutati
         seeds.push(USER)
         seeds.push(0x0C00_0000u32)
         let graph = recover_from_ram(boot_image(), ram, seeds)?
-        assert graph.functions.len() == 14u64 && graph.coverage.unresolved_count == 0u64
+        assert graph.functions.len() == 23u64 && graph.coverage.unresolved_count == 0u64
         let source = emit_counted_disc_mmu(graph, "bc_lift.mmu_fixture")
         let snapshots = recover_from_mapped_code(captures(), USER, roots(), .Some(boot_image()))?
         assert source == emit_counted_disc_mmu(snapshots, "bc_lift.mmu_fixture")
@@ -398,7 +409,7 @@ test "MMU cold data, truncated RAM and cross-page prefix refusals leave precise 
     let ram = mmu_ram()
     let _ = ram.mmu.translate(USER, 2u32, .Fetch, true)?
     evict(mut ram)?
-    assert refused(mmu_cpu(USER), ram)
+    assert refused(mmu_cpu(USER + 0x50u32), ram)
     let _ = ram.mmu.translate(KERNEL, 2u32, .Fetch, true)?
     let cpu = mmu_cpu(KERNEL + 1020u32)
     let c = cpu.clone()
@@ -425,7 +436,10 @@ priv struct MmuTrial {
 
 priv fn mmu_trial(mut t: std.Tape) -> MmuTrial {
     let starts = [USER, USER, USER + 32u32, USER + 64u32, USER + 80u32, USER + 96u32, USER + 112u32,
-        USER + 128u32, USER + 176u32, USER + 1022u32, KERNEL + 1020u32, CALLEE, BOOT]
+        USER + 128u32, USER + 176u32, USER + 178u32, USER + 192u32, USER + 208u32, USER + 224u32,
+        USER + 226u32, USER + 242u32, USER + 256u32, USER + 272u32, USER + 288u32, USER + 304u32,
+        USER + 992u32, USER + 1022u32,
+        KERNEL + 1020u32, CALLEE, BOOT]
     let pages = [0u32, 16u32, 128u32, 144u32]
     let ptrs = [HEAP + 32u32, HEAP + 32u32, HEAP + 4u32, USER + 68u32, HEAP + 2u32,
         BASE + 512u32, 0x7C00_0000u32, 0xE000_0000u32, 0xA05F_810Cu32]
@@ -461,7 +475,9 @@ priv fn mmu_trace(t: MmuTrial, stop: Option<u64>) -> MmuTrace {
     if (t.seed & 8u32) != 0u32 { cpu.sr = cpu.sr | bc_core.SR_FD }
     cpu.r[0] = t.seed
     cpu.r[2] = t.seed
+    cpu.r[3] = t.seed & 7u32
     cpu.r[4] = t.ptr
+    cpu.r[8] = t.ptr
     cpu.fr[6] = t.seed
     let start = 0xFFFF_FFFF_FFFF_FFFBu64
     cpu.cycles = start
@@ -480,7 +496,9 @@ priv fn mmu_trace(t: MmuTrial, stop: Option<u64>) -> MmuTrace {
             while cpu.cycles.wrapping_sub(start) < end.wrapping_sub(start) && cpu.cycles.wrapping_sub(start) < 32u64 {
                 match cpu.pc.wrapping_sub(USER) {
                     0u32 | 10u32 | 32u32 | 64u32 | 80u32 | 96u32 | 100u32 | 112u32 | 118u32 |
-                    128u32 | 134u32 | 160u32 | 176u32 | 180u32 | 182u32 | 1022u32 | 1026u32 |
+                    128u32 | 134u32 | 160u32 | 176u32 | 178u32 | 180u32 | 182u32 | 192u32 | 198u32 |
+                    208u32 | 224u32 | 226u32 | 242u32 | 256u32 | 264u32 | 272u32 | 288u32 | 304u32 |
+                    992u32 | 1022u32 | 1026u32 |
                     1056u32 => entries = entries + 1u64
                     _ => if cpu.pc == KERNEL || cpu.pc == KERNEL + 1020u32 || cpu.pc == BOOT {
                         entries = entries + 1u64
@@ -682,4 +700,273 @@ test "a flat function stops lowering as soon as one of its stores sets AT" {
     }
     assert cpu == c && cpu.cycles == 6u64 && cpu.spc == BASE + 0x10Au32
     assert ram.mmu.expevt == 0xE0u32 && same_mmu(r.mmu, ram.mmu)
+}
+
+test "MMU same-page literals need no data tag but each charges URC even across a refill" {
+    for md in [false, true] {
+        for boundary in [0u32, 1u32, 4u32, 63u32] {
+            let ram = mmu_ram()
+            let cpu = mmu_cpu(USER)
+            if !md { cpu.set_sr(0u32) }
+            let _ = ram.mmu.translate(USER, 2u32, .Fetch, md)?
+            evict(mut ram, md)?
+            ram.mmu.mmucr = (ram.mmu.mmucr & 0xFC00_0001u32) | (boundary << 18u32) | (62u32 << 10u32)
+            let c = cpu.clone()
+            let r = ram.clone()
+            let entries = 0u64
+            let exit = bc_lift.mmu_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+            // Both literal reads retire. The unrelated stack page is cold.
+            assert exit == bc_core.StepExit.FallbackInterp { pc: USER + 4u32 }
+            assert entries == 1u64 && cpu.cycles == 2u64 && replay(cpu, ram, mut c, mut r)?
+        }
+    }
+    let ram = mmu_ram()
+    warm(mut ram)?
+    ram.data.truncate(17u64)
+    assert refused(mmu_cpu(USER), ram)
+}
+
+test "MMU literal beyond the fetch page uses its own mapping and permissions" {
+    let ram = mmu_ram()
+    let cpu = mmu_cpu(USER + 0x3E0u32)
+    warm(mut ram)?
+    assert refused(cpu, ram)
+    let _ = ram.mmu.translate(USER + 1024u32, 4u32, .Read, true)?
+    let c = cpu.clone()
+    let r = ram.clone()
+    let entries = 0u64
+    let exit = bc_lift.mmu_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+    assert exit is .Return { .. } && entries == 1u64 && cpu.r[1] == 0x452A_082Au32
+    assert replay(cpu, ram, mut c, mut r)?
+}
+
+test "MMU local hops after eviction touch one ITLB way and retire every translated load" {
+    for md in [false, true] {
+        let ram = mmu_ram()
+        let cpu = mmu_cpu(USER + 0xC0u32)
+        if !md { cpu.set_sr(0u32) }
+        cpu.r[3] = 9u32
+        warm(mut ram, md)?
+        evict(mut ram, md)?
+        ram.mmu.mmucr = (ram.mmu.mmucr & 0xFC00_0001u32) | (4u32 << 18u32) | (2u32 << 10u32)
+        let c = cpu.clone()
+        let r = ram.clone()
+        let entries = 0u64
+        let exit = bc_lift.mmu_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+        assert exit is .Return { .. } && entries == 10u64 && cpu.cycles == 29u64
+        assert replay(cpu, ram, mut c, mut r)?
+    }
+}
+
+test "MMU cached page still guards a local branch target modified by a preceding store" {
+    let ram = mmu_ram()
+    warm(mut ram)?
+    let cpu = mmu_cpu(USER + 0x100u32)
+    cpu.r[4] = USER + 0x108u32
+    cpu.r[2] = 0x7005u32
+    let c = cpu.clone()
+    let r = ram.clone()
+    let entries = 0u64
+    let exit = bc_lift.mmu_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+    assert exit == bc_core.StepExit.FallbackInterp { pc: cpu.r[4] }
+    assert entries == 1u64 && cpu.cycles == 3u64 && replay(cpu, ram, mut c, mut r)?
+}
+
+test "MMU dispatch resumes after an interpreted SR load in the new privilege mode" {
+    let ram = mmu_ram()
+    let cpu = mmu_cpu(USER + 0xF0u32)
+    cpu.r[1] = 0u32
+    warm(mut ram)?
+    assert refused(cpu, ram)
+    provide { bc_core.StubHw } { let _ = bc_sh4.step(mut cpu, mut ram)? }
+    assert !cpu.md_flag() && cpu.pc == USER + 0xF2u32 && refused(cpu, ram)
+    warm(mut ram, false)?
+    let c = cpu.clone()
+    let r = ram.clone()
+    let entries = 0u64
+    let exit = bc_lift.mmu_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+    assert exit is .Return { .. } && entries == 1u64 && replay(cpu, ram, mut c, mut r)?
+    cpu.pc = USER + 0x110u32
+    assert refused(cpu, ram)
+}
+
+test "MMU user GBR transfers and NEGC preserve the input carry for aliased operands" {
+    for bits in [0u32, 1u32, 0x8000_0000u32, 0xFFFF_FFFFu32] {
+        for carry in [false, true] {
+            let ram = mmu_ram()
+            warm(mut ram, false)?
+            ram.write_ram_u32(BASE + 3104u32, bits)?
+            let cpu = mmu_cpu(USER + 0xD0u32)
+            cpu.set_sr(0u32)
+            cpu.set_t(carry)
+            cpu.r[8] = cpu.r[4]
+            let c = cpu.clone()
+            let r = ram.clone()
+            let entries = 0u64
+            let exit = bc_lift.mmu_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+            assert exit is .Return { .. } && entries == 1u64 && cpu.r[9] == cpu.r[4] && cpu.r[0] == bits
+            assert replay(cpu, ram, mut c, mut r)?
+        }
+    }
+}
+
+test "MMU untaken slot and device-read continuations are independent guarded leaders" {
+    for pc in [USER + 0xB2u32, USER + 0xE2u32] {
+        let ram = mmu_ram()
+        warm(mut ram)?
+        let cpu = mmu_cpu(pc)
+        cpu.r[1] = 0xFFFF_8001u32
+        let c = cpu.clone()
+        let r = ram.clone()
+        let entries = 0u64
+        let exit = bc_lift.mmu_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+        assert exit is .Return { .. } && entries > 0u64 && replay(cpu, ram, mut c, mut r)?
+        ram.write_ram_u16(BASE + (pc - USER), NOP)?
+        assert refused(mmu_cpu(pc), ram)
+    }
+}
+
+test "MMU disc bootstrap yields a cache RAM stack only while translation is off" {
+    let ram = mmu_ram()
+    let cpu = mmu_cpu(BOOT)
+    cpu.r[15] = 0x7C00_1000u32
+    cpu.r[4] = BASE + 512u32
+    ram.mmu.mmucr = 0u32
+    assert refused(cpu, ram)
+    ram.mmu.mmucr = 1u32
+    assert !refused(cpu, ram)
+}
+
+test "MMU mode and page cache expire on SV transitions and overlapping ASIDs" {
+    let ram = mmu_ram()
+    let cpu = mmu_cpu(USER + 0xC0u32)
+    cpu.r[3] = 2u32
+    ram.mmu.utlb[10] = mapping(USER, 7168u32)
+    ram.mmu.utlb[10].pteh = USER | 8u32
+    warm(mut ram)?
+    assert !refused(cpu, ram)
+    evict(mut ram)?
+    provide { bc_core.StubHw } {
+        bc_core.mem_write_u32(mut ram, 0xFF00_0010u32, 0x101u32)?
+    }
+    assert refused(cpu, ram)
+    let fault = try ram.mmu.translate(USER, 2u32, .Fetch, true)
+    assert fault is .Err(bc_core.MmuFault { event: 0x140u32, .. })
+    cpu.set_sr(0u32)
+    warm(mut ram, false)?
+    let c = cpu.clone()
+    let r = ram.clone()
+    let entries = 0u64
+    let exit = bc_lift.mmu_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+    assert exit is .Return { .. } && entries == 3u64 && replay(cpu, ram, mut c, mut r)?
+}
+
+test "MMU read and write probes match translated URC and bypass both direct mirrors" {
+    for md in [true, false] {
+        for bits in [0u32, 0xFC00u32, 0x80000u32, 0xC0800u32, 0xFCF800u32] {
+            let ram = mmu_ram()
+            let cpu = mmu_cpu(USER)
+            if !md { cpu.set_sr(0u32) }
+            warm(mut ram, md)?
+            ram.mmu.mmucr = (ram.mmu.mmucr & 0xFC00_0001u32) | bits
+            let expected = ram.mmu.clone()
+            let mode = bc_lift.rt.slice_mode(cpu, ram)
+            for addr in [HEAP, BASE + 512u32, 0xAC00_0200u32, HEAP + 8u32] {
+                for size in [1u32, 2u32, 4u32] {
+                    if addr >= 0x8000_0000u32 && !md {
+                        assert !mode.write(mut ram, addr, size, 0u32)
+                        assert mode.read(mut ram, addr, size) is .None
+                    } else {
+                        let _ = expected.translate(addr, size, .Write, md)?
+                        assert mode.write(mut ram, addr, size, 0xFFFF_FFFFu32)
+                        assert same_mmu(expected, ram.mmu)
+                        let _ = expected.translate(addr, size, .Read, md)?
+                        assert mode.read(mut ram, addr, size) == Option.Some(0xFFFF_FFFFu32)
+                    }
+                    assert same_mmu(expected, ram.mmu)
+                }
+            }
+        }
+    }
+}
+
+test "MMU wide FMOV transfers use one translation per pair in both FR and XF" {
+    for md in [true, false] {
+        let ram = mmu_ram()
+        let cpu = mmu_cpu(USER + 0x120u32)
+        if !md { cpu.set_sr(0u32) }
+        warm(mut ram, md)?
+        cpu.fpscr = bc_core.FPSCR_SZ | bc_core.FPSCR_PR
+        cpu.xf[6] = 0x7FF0_0001u32
+        cpu.xf[7] = 0xFFFF_FFFEu32
+        cpu.r[0] = 8u32
+        let c = cpu.clone()
+        let r = ram.clone()
+        let entries = 0u64
+        let exit = bc_lift.mmu_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+        assert exit is .Return { .. } && entries == 1u64 && cpu.r[4] == c.r[4]
+        assert cpu.fr[2] == cpu.xf[6] && cpu.fr[3] == cpu.xf[7]
+        assert cpu.xf[14] == cpu.fr[2] && cpu.xf[15] == cpu.fr[3]
+        assert replay(cpu, ram, mut c, mut r)?
+    }
+}
+
+test "MMU wide FMOV refusal preserves the address register, both words and the TLB" {
+    let cpu = mmu_cpu(USER + 0x120u32)
+    cpu.fpscr = bc_core.FPSCR_SZ
+    for flags in [0x144u32, 0x160u32, 0x164u32] {
+        let ram = mmu_ram()
+        ram.mmu.utlb[3] = mapping(HEAP, 3072u32, flags)
+        warm(mut ram)?
+        if flags == 0x164u32 {
+            cpu.r[4] = HEAP + 28u32
+            assert refused(cpu, ram)
+            cpu.r[4] = HEAP + 32u32
+            ram.data.truncate(3100u64)
+        }
+        assert refused(cpu, ram)
+    }
+    let ram = mmu_ram()
+    warm(mut ram)?
+    cpu.sr = cpu.sr | bc_core.SR_FD
+    assert refused(cpu, ram)
+}
+
+test "MMU SWAP and rotate through carry use the old register and T bit" {
+    for value in [0u32, 1u32, 0xFEDC_BA98u32, 0x8000_0001u32, 0xFFFF_FFFFu32] {
+        for carry in [true, false] {
+            let ram = mmu_ram()
+            warm(mut ram)?
+            let cpu = mmu_cpu(USER + 0x130u32)
+            cpu.r[2] = value
+            cpu.set_t(carry)
+            let c = cpu.clone()
+            let r = ram.clone()
+            let entries = 0u64
+            let exit = bc_lift.mmu_fixture.dispatch(mut cpu, mut ram, 64u64, 64u64, mut entries)
+            assert exit is .Return { .. } && entries == 1u64 && replay(cpu, ram, mut c, mut r)?
+        }
+    }
+}
+
+test "MMU large traces group neighboring roots while retaining exact dispatch entries" {
+    // Ten two-word functions on the first page, then more than three
+    // groups of functions on the second page.
+    let start = USER + 984u32
+    let words: Vec<u16> = []
+    let seeds: Vec<u32> = []
+    for i in 0u32..66u32 {
+        words.push(RTS)
+        words.push(NOP)
+        seeds.push(start + 4u32 * i)
+    }
+    let graph = recover_from_mapped_code([capture(start, words)], start, seeds)?
+    assert graph.functions.len() == 66u64
+    let source = emit_counted_disc_mmu(graph, "game.lifted")
+    for i in 0u32..66u32 {
+        let pc = start + 4u32 * i
+        assert source.contains("${literal(pc)} => {")
+        let group = i is 0u32 | 10u32 | 26u32 | 42u32 | 58u32
+        assert source.contains("pub fn fn_${hex_pc(pc)}(") == group
+    }
 }

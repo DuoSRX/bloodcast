@@ -88,21 +88,43 @@ fn emit_routes(mut out: std.text.Builder, groups: [Group], name: str, counted: b
     emit_routes(mut out, upper, name, counted, level + 1u64)
 }
 
-// Each slice contains at most two 1 KiB pages. Use the virtual page
-// number to name the speculative hit and the physical guard base.
+// P1/P2 main RAM has the same physical backing during boot and with
+// AT set. The latter still requires privileged access.
+fn direct_page(pc: u32) -> bool {
+    (pc & 0xDC00_0000u32) == 0x8C00_0000u32
+}
+
+// Reuse only the last retired instruction page. Data translations can
+// change URC, but never LRUI or a mapping. Control writes and device
+// accesses leave dispatch. A nested call may touch other ITLB ways, so
+// invalidate the caller's page before resuming its continuation.
 priv fn fetch_page(mut out: FunctionSource, pc: u32, stable: bool) {
+    if direct_page(pc) {
+        line(mut out, "if !_mode.direct() { $REFUSE }")
+        return
+    }
     let page = hex_pc(pc & PAGE_MASK)
-    line(mut out, "let hit_$page = bc_lift.rt.mmu_fetch(cpu, ram, ${literal(pc)}, $stable)")
-    line(mut out, "if hit_${page}.phys == 0u32 { $REFUSE }")
-    line(mut out, "let page_$page = (hit_${page}.phys & 0x00FF_FC00u32).to_u64()")
+    line(mut out, "let hit_$page = if _vpage == 0x${page}u32 { bc_core.CachedFetch {} } else {")
+    line(mut out, "    let probe_hit = bc_lift.rt.mmu_fetch_in_mode(_mode, ram, ${literal(pc)}, $stable)")
+    line(mut out, "    if probe_hit.phys == 0u32 { $REFUSE }")
+    // Replace the tag and base together. A crossing branch probes its
+    // slot before either fetch commits, possibly back on the old page.
+    line(mut out, "    _vpage = 0x${page}u32")
+    line(mut out, "    _base = (probe_hit.phys & 0x00FF_FC00u32).to_u64()")
+    line(mut out, "    probe_hit")
+    line(mut out, "}")
 }
 
 priv fn commit_page(mut out: FunctionSource, pc: u32, indent: str = "") {
-    line(mut out, "${indent}ram.mmu.retire_fetch(${literal(pc)}, hit_${hex_pc(pc & PAGE_MASK)})")
+    if direct_page(pc) { return }
+    let page = hex_pc(pc & PAGE_MASK)
+    line(mut out, "${indent}if hit_${page}.phys != 0u32 {")
+    line(mut out, "${indent}    ram.mmu.retire_fetch(${literal(pc)}, hit_$page)")
+    line(mut out, "$indent}")
 }
 
 priv fn mapped_guard(mut out: FunctionSource, pc: u32, size: u64, expected: str) {
-    let at = "page_${hex_pc(pc & PAGE_MASK)} + ${pc & 1023u32}u64"
+    let at = if direct_page(pc) { "${pc & bc_core.RAM_MASK}u64" } else { "_base + ${pc & 1023u32}u64" }
     line(mut out, "if ram.data.len() < $at + ${size / 8u64}u64 || std.bytes.load_u${size}_le(ram.data, $at) != $expected { $REFUSE }")
 }
 
@@ -169,6 +191,7 @@ priv fn chain(mut out: FunctionSource, links: Links, dest: u32, exit: str,
     if resume is .Some(pc) && out.local.contains(pc) {
         line(mut out, "${indent}let result = $call")
         line(mut out, "${indent}if result is .Return { target } && target == ${literal(pc)} && _hops < 63u32 {")
+        if out.mmu { line(mut out, "${indent}    _vpage = 1u32") }
         line(mut out, "${indent}    limit = std.num.min(budget, probe)")
         line(mut out, "${indent}    if cpu.cycles.wrapping_sub(start) < limit { continue(_hops + 1u32) }")
         line(mut out, "$indent}")
@@ -220,9 +243,11 @@ priv fn emit_linked_slice(mut out: FunctionSource, block: bc_core.BasicBlock, at
     let guarded = at.first
     for i in at.first..at.end {
         let slot = block.insns[i]
+        // A separately entered untaken /S slot is an ordinary instruction.
+        if out.mmu && i == at.first { slot.is_delay_slot = false }
         let inst = decode_static(slot.raw)
         comment(mut out, slot, 0u32)
-        if slot.pc.wrapping_sub(0x8C00_1000u32) < 48u32 || interpreted(block, i, out.mmu) ||
+        if (out.mmu && (slot.pc & 1u32) != 0u32) || slot.pc.wrapping_sub(0x8C00_1000u32) < 48u32 || interpreted(block, i, out.mmu) ||
             (out.mmu && inst is .Ldc { reg: .Sr, .. } | .Rte | .Ldtlb) ||
             (inst.has_delay_slot() && i + 1u64 >= at.end) {
             line(mut out, REFUSE)
@@ -349,6 +374,27 @@ pub fn emit_counted_disc_mmu(prog: bc_core.ProgramGraph, module_name: str) -> st
     emit_slices(prog, module_name, .CountedDisc, true)
 }
 
+// An interpreter-only SR change or TLB load resumes at the following
+// instruction. The same happens after a device access. Limit extra splits
+// to common polling, pointer-chasing and streaming patterns rather than
+// turning every RAM transfer (including stack spills) into a dispatch.
+priv fn resume_after(raw: u16, next: u16) -> bool {
+    match decode_static(raw) {
+        .Ldc { reg: .Sr, .. } | .Ldtlb | .Pref { .. } => true
+        .Load { addr: .Indirect(_) | .Indexed(_), .. } => match decode_static(next) {
+            .Alu { op: .ExtuW | .ExtuB | .CmpEq | .Tst, .. } | .LogicImm { memory: false, .. } |
+            .Load { addr: .Pc(_), .. } => true
+            _ => false
+        }
+        .Store { addr: .Indirect(r) | .Indexed(r), .. } => match decode_static(next) {
+            .AddImm { n, .. } => n == r
+            .Load { addr: .Pc(_), .. } | .Alu { op: .CmpGt | .And, .. } => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
 priv fn emit_slices(prog: bc_core.ProgramGraph, module_name: str, mode: DispatchMode, mmu: bool = false) -> str {
     let counted = mode is .CountedDisc
     let entries = std.Set.new<u32>()
@@ -362,10 +408,23 @@ priv fn emit_slices(prog: bc_core.ProgramGraph, module_name: str, mode: Dispatch
             let first = 0u64
             while first < slots.len() {
                 let end = std.num.min(first + CHUNK, slots.len())
+                if mmu {
+                    for next in (first + 1u64)..end {
+                        if !slots[next].is_delay_slot && resume_after(slots[next - 1u64].raw, slots[next].raw) {
+                            end = next
+                            break
+                        }
+                    }
+                }
                 // Transfers and their delay slots are one retirement unit.
                 if end < slots.len() && slots[end].is_delay_slot { end = end + 1u64 }
                 let pc = slots[first].pc
                 if seen.insert(pc) { leaders.push(Leader { pc, func: f, block: b, first, end }) }
+                if mmu && end >= first + 2u64 && slots[end - 1u64].is_delay_slot &&
+                    decode_static(slots[end - 2u64].raw) is .BtS { .. } | .BfS { .. } {
+                    let delay = slots[end - 1u64].pc
+                    if seen.insert(delay) { leaders.push(Leader { pc: delay, func: f, block: b, first: end - 1u64, end }) }
+                }
                 first = end
             }
         }
@@ -387,7 +446,13 @@ priv fn emit_slices(prog: bc_core.ProgramGraph, module_name: str, mode: Dispatch
             links.groups.insert(at.pc, name.clone())
             slots = slots + (at.end - at.first)
             end = end + 1u64
-            if end == leaders.len() || end - i == CHUNK || slots >= GROUP_SLOTS || entries.contains(leaders[end].pc) { break }
+            if end == leaders.len() || end - i == CHUNK || slots >= GROUP_SLOTS { break }
+            // Tracing treats taken virtual branches as function roots.
+            // Keep nearby roots together so back edges can reuse the
+            // fetch page. Bound the match size even for tiny blocks.
+            if mmu && leaders.len() > CHUNK {
+                if end - i >= 16u64 || (leaders[end].pc & PAGE_MASK) != (pc & PAGE_MASK) { break }
+            } else if entries.contains(leaders[end].pc) { break }
         }
         groups.push(Group { pc, name, end })
         i = end
@@ -398,7 +463,12 @@ priv fn emit_slices(prog: bc_core.ProgramGraph, module_name: str, mode: Dispatch
         let chunk = FunctionSource { body: std.text.Builder.new(), sliced: true, mmu, local: std.Set.new<u32>() }
         for at in leaders[i..end] { let _ = chunk.local.insert(at.pc) }
         write_signature(mut chunk.body, group.name, counted, true)
-        if mmu { chunk.body.push_line("    if cpu.in_delay_slot || cpu.delay_target != 0u32 { $REFUSE }") }
+        if mmu {
+            chunk.body.push_line("    if cpu.in_delay_slot || cpu.delay_target != 0u32 { $REFUSE }")
+            chunk.body.push_line("    let _mode = bc_lift.rt.slice_mode(cpu, ram)")
+            chunk.body.push_line("    let _vpage = 1u32")
+            chunk.body.push_line("    let _base = 0u64")
+        }
         chunk.body.push_line("    let start = cpu.cycles")
         // At top level the runtime probes on backward branches. Within a
         // native chain, even forward blocks must fit before the probe.
@@ -420,8 +490,19 @@ priv fn emit_slices(prog: bc_core.ProgramGraph, module_name: str, mode: Dispatch
         out.push_line("    }")
         out.push_line("}\n")
     }
-    if mode is .Disc | .CountedDisc { emit_routes(mut out, groups, "dispatch", counted) }
-    else {
+    if mode is .Disc | .CountedDisc {
+        if mmu {
+            // Keep the common refusal in the disc callback. Only the live
+            // bus can access an operand-cache stack during flat boot.
+            emit_routes(mut out, groups, "dispatch_groups", counted)
+            out.push_line("@inline(always)")
+            slice_signature(mut out, "dispatch", counted)
+            let counter = if counted { ", mut entries" } else { "" }
+            out.push_line("    if !ram.mmu.enabled() && (cpu.r[15] & 0xFC00_0000u32) == 0x7C00_0000u32 { $REFUSE }")
+            out.push_line("    dispatch_groups(mut cpu, mut ram, budget, probe$counter)")
+            out.push_line("}\n")
+        } else { emit_routes(mut out, groups, "dispatch", counted) }
+    } else {
         emit_routes(mut out, groups, "dispatch_slice", counted)
         signature(mut out, "dispatch")
         // Hand the RAM-only prefix back before stepping a refused

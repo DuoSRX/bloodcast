@@ -91,15 +91,36 @@ guards cannot tell a virtual page from RAM with the same low bits. Code
 from `emit_program` and `eval_steps` hands each instruction to the
 interpreter once a guest store sets AT.
 
-The emitter probes each 1 KiB instruction page once per slice and retires
-the fetch on the first successful instruction. A store ends the current
-opcode guard. A branch and its slot commit together. If a slice begins
-with a branch across a page boundary, the branch fetch must leave the
-ITLB unchanged so the speculative slot translation stays valid. Untaken
-BT/S and BF/S retire alone. Cold software tags, permission faults, device
-accesses, wide FMOV memory operations, SR loads and TLB writes go
-through the interpreter. Guest execution warms the software tags. RAM
-hits preserve the hardware URC and ITLB replacement state.
+MMU groups snapshot AT and MD at entry. A local branch can reuse the
+last 1 KiB fetch translation because a RAM-only slice cannot change ASID,
+SV, MD, AT or the TLB mappings. A nested call can replace an ITLB way or
+change LRUI, so a returning caller probes again. Every visit still checks
+the live instruction words. A store ends the current opcode guard.
+
+The first successful instruction commits the page's fetch. A branch and
+its slot commit together. If a slice begins with a branch across a page
+boundary, the branch fetch must leave the ITLB unchanged so the speculative
+slot translation stays valid. Untaken BT/S and BF/S retire alone and
+their slots have independent dispatch entries.
+
+A translated code tag also proves a unique readable UTLB mapping. A
+PC-relative literal on that page uses the same physical base and charges
+one UTLB access, including at the URB wrap boundary. Other translated
+data accesses use the normal software data tags. An aligned wide FMOV
+translates both words together and transfers their raw bits in register
+order. P1/P2 main RAM bypasses both TLBs in privileged mode.
+
+Cold tags, protection faults, device accesses, SR loads and TLB writes
+go through the interpreter. The emitter adds
+continuations after mode changes and common device polling and streaming
+patterns so the next dispatch can resume within the original block. During
+flat boot, MMU disc dispatch yields directly to the interpreter when the
+stack is in operand-cache RAM. That memory belongs to the live bus.
+
+Large MMU traces often mark branch destinations as function roots. The
+emitter groups up to 16 neighboring leaders on the same page, including
+those roots, to keep local loops together. The entry counter includes
+each continuation that retires at least one instruction.
 
 ## Running lifted code
 
