@@ -86,6 +86,11 @@ dispatch with an entry counter. These modules work both during flat boot
 and after translation starts. The host must select MMU-aware dispatch
 while AT is set and honor `FallbackInterp` at the returned guest PC.
 
+Flat modules refuse every PC outside the main RAM mirrors, since their
+guards cannot tell a virtual page from RAM with the same low bits. Code
+from `emit_program` and `eval_steps` hands each instruction to the
+interpreter once a guest store sets AT.
+
 The emitter probes each 1 KiB instruction page once per slice and retires
 the fetch on the first successful instruction. A store ends the current
 opcode guard. A branch and its slot commit together. If a slice begins

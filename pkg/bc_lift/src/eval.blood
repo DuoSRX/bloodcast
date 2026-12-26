@@ -231,7 +231,9 @@ pub fn eval_steps(prog: bc_core.ProgramGraph, mut cpu: bc_core.CpuState, mut ram
     }
     let result = bc_core.StepExit.Continue
     for _ in 0u64..max_steps {
-        if index.lookup(cpu.pc) is .Some(pos) {
+        // The IR paths below use flat addresses. A guest store can set AT
+        // between any two steps.
+        if !ram.mmu.enabled() && index.lookup(cpu.pc) is .Some(pos) {
             let block: view bc_core.BasicBlock = prog.functions[pos.0].blocks[pos.1]
             let raw = block.insns[pos.2].raw
             let inst = bc_sh4.decode(raw, cpu.fpscr)

@@ -258,7 +258,10 @@ priv fn emit_with_pr(mut out: FunctionSource, slot: bc_core.InsnSlot, pr: str) -
 
 // Traps, halts and transfers that cannot complete their slot leave the
 // function through the interpreter, which owns their exact exit state.
-fn interpreted(block: bc_core.BasicBlock, i: u64) -> bool {
+// Flat guards fold every PC onto RAM, so they cannot vouch for a virtual
+// one. With AT clear such a PC names a device, whatever RAM holds.
+fn interpreted(block: bc_core.BasicBlock, i: u64, mmu: bool = false) -> bool {
+    if !mmu && !bc_core.is_main_ram(block.insns[i].pc) { return true }
     let inst = decode_static(block.insns[i].raw)
     if inst is .Unknown { .. } | .Trapa { .. } | .Sleep { return true }
     if !inst.has_delay_slot() { return false }
@@ -388,8 +391,9 @@ fn emit_span(mut out: FunctionSource, block: bc_core.BasicBlock, hint: u32, firs
             return
         }
         // Validate just before use: an earlier store or DMA can replace
-        // code even within the current block.
-        line(mut out, "if ram.read_ram_u16(cpu.pc)? != ${opcode(slot.raw)} { return $STEP }")
+        // code even within the current block. A store may also set AT,
+        // after which only the interpreter translates addresses.
+        line(mut out, "if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != ${opcode(slot.raw)} { return $STEP }")
         if inst.is_branch_or_jump() {
             emit_transfer(mut out, block, i, hint)
             return

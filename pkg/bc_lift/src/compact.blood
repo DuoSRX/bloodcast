@@ -222,7 +222,7 @@ priv fn emit_linked_slice(mut out: FunctionSource, block: bc_core.BasicBlock, at
         let slot = block.insns[i]
         let inst = decode_static(slot.raw)
         comment(mut out, slot, 0u32)
-        if slot.pc.wrapping_sub(0x8C00_1000u32) < 48u32 || interpreted(block, i) ||
+        if slot.pc.wrapping_sub(0x8C00_1000u32) < 48u32 || interpreted(block, i, out.mmu) ||
             (out.mmu && inst is .Ldc { reg: .Sr, .. } | .Rte | .Ldtlb) ||
             (inst.has_delay_slot() && i + 1u64 >= at.end) {
             line(mut out, REFUSE)

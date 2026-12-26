@@ -10,7 +10,7 @@ pub fn fn_8c000000(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
         match block_pc {
             0x8c000000u32 => {
                 // 8c000000: bt/s 0x8c000008
-                if ram.read_ram_u16(cpu.pc)? != 0x8d02u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x8d02u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if cpu.t_flag() { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c000002u32
@@ -18,7 +18,7 @@ pub fn fn_8c000000(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c000002u32 => {
                 // 8c000002: bra 0x8c00000c
-                if ram.read_ram_u16(cpu.pc)? != 0xa003u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xa003u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c000004u32)? != 0xe001u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = 0x8c00000cu32
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -44,7 +44,7 @@ pub fn fn_8c000000(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c00000cu32 => {
                 // 8c00000c: rts
-                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c00000eu32)? != 0x7001u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -83,7 +83,7 @@ pub fn fn_8c000010(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
         match block_pc {
             0x8c000010u32 => {
                 // 8c000010: bf/s 0x8c000016
-                if ram.read_ram_u16(cpu.pc)? != 0x8f01u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x8f01u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c000012u32)? != 0x8801u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let cond = !cpu.t_flag()
                 let target = if cond { 0x8c000016u32 } else { 0x8c000014u32 }
@@ -110,7 +110,7 @@ pub fn fn_8c000010(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c000016u32 => {
                 // 8c000016: bt/s 0x8c00001a
-                if ram.read_ram_u16(cpu.pc)? != 0x8d00u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x8d00u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c000018u32)? != 0x0008u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let cond = cpu.t_flag()
                 let target = if cond { 0x8c00001au32 } else { 0x8c00001au32 }
@@ -137,7 +137,7 @@ pub fn fn_8c000010(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c000014u32 => {
                 // 8c000014: movt r0
-                if ram.read_ram_u16(cpu.pc)? != 0x0029u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x0029u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 cpu.r[0] = cpu.sr & 1u32
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c000016u32
@@ -145,7 +145,7 @@ pub fn fn_8c000010(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c00001au32 => {
                 // 8c00001a: rts
-                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c00001cu32)? != 0x0129u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -184,7 +184,7 @@ pub fn fn_8c000020(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
         match block_pc {
             0x8c000020u32 => {
                 // 8c000020: bt/s 0x8c000022
-                if ram.read_ram_u16(cpu.pc)? != 0x8dffu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x8dffu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c000022u32)? != 0x7001u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let cond = cpu.t_flag()
                 let target = if cond { 0x8c000022u32 } else { 0x8c000024u32 }
@@ -211,7 +211,7 @@ pub fn fn_8c000020(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c000022u32 => {
                 // 8c000022: add #1, r0
-                if ram.read_ram_u16(cpu.pc)? != 0x7001u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x7001u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 cpu.r[0] = cpu.r[0] + 1u32
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c000024u32
@@ -219,7 +219,7 @@ pub fn fn_8c000020(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c000024u32 => {
                 // 8c000024: bt 0x8c000028
-                if ram.read_ram_u16(cpu.pc)? != 0x8900u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x8900u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let cond = cpu.t_flag()
                 let target = if cond { 0x8c000028u32 } else { 0x8c000026u32 }
                 cpu.cycles = cpu.cycles + 1u64
@@ -228,7 +228,7 @@ pub fn fn_8c000020(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c000028u32 => {
                 // 8c000028: rts
-                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c00002au32)? != 0x0009u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -253,7 +253,7 @@ pub fn fn_8c000020(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c000026u32 => {
                 // 8c000026: sett
-                if ram.read_ram_u16(cpu.pc)? != 0x0018u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x0018u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 cpu.set_t(true)
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c000028u32
@@ -274,7 +274,7 @@ pub fn fn_8c000030(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
         match block_pc {
             0x8c000030u32 => {
                 // 8c000030: bt 0x8c000038
-                if ram.read_ram_u16(cpu.pc)? != 0x8902u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x8902u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let cond = cpu.t_flag()
                 let target = if cond { 0x8c000038u32 } else { 0x8c000032u32 }
                 cpu.cycles = cpu.cycles + 1u64
@@ -283,12 +283,12 @@ pub fn fn_8c000030(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c000038u32 => {
                 // 8c000038: add #1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x7101u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x7101u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 cpu.r[1] = cpu.r[1] + 1u32
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c00003au32
                 // 8c00003a: rts
-                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c00003cu32)? != 0x7104u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -314,16 +314,16 @@ pub fn fn_8c000030(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c000032u32 => {
                 // 8c000032: add #2, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x7102u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x7102u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 cpu.r[1] = cpu.r[1] + 2u32
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c000034u32
                 // 8c000034: nop
-                if ram.read_ram_u16(cpu.pc)? != 0x0009u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x0009u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c000036u32
                 // 8c000036: bra 0x8c00003e
-                if ram.read_ram_u16(cpu.pc)? != 0xa002u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xa002u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c000038u32)? != 0x7101u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = 0x8c00003eu32
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -349,7 +349,7 @@ pub fn fn_8c000030(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c00003eu32 => {
                 // 8c00003e: rts
-                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c000040u32)? != 0x7108u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -388,7 +388,7 @@ pub fn fn_8c000044(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
         match block_pc {
             0x8c000044u32 => {
                 // 8c000044: rts
-                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c000046u32)? != 0x442au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -427,7 +427,7 @@ pub fn fn_8c000048(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
         match block_pc {
             0x8c000048u32 => {
                 // 8c000048: jsr @r8
-                if ram.read_ram_u16(cpu.pc)? != 0x480bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x480bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c00004au32)? != 0x082au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.r[8]
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -454,7 +454,7 @@ pub fn fn_8c000048(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c00004cu32 => {
                 // 8c00004c: rts
-                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c00004eu32)? != 0x0009u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -492,7 +492,7 @@ pub fn fn_8c000050(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
         match block_pc {
             0x8c000050u32 => {
                 // 8c000050: bsrf r12
-                if ram.read_ram_u16(cpu.pc)? != 0x0c03u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x0c03u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c000052u32)? != 0x0c2au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = 0x8c000054u32 + cpu.r[12]
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -519,7 +519,7 @@ pub fn fn_8c000050(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c000054u32 => {
                 // 8c000054: rts
-                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c000056u32)? != 0x0009u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -557,7 +557,7 @@ pub fn fn_8c000058(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
         match block_pc {
             0x8c000058u32 => {
                 // 8c000058: braf r12
-                if ram.read_ram_u16(cpu.pc)? != 0x0c23u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x0c23u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c00005au32)? != 0x3cccu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = 0x8c00005cu32 + cpu.r[12]
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -596,37 +596,37 @@ pub fn fn_8c000060(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
         match block_pc {
             0x8c000060u32 => {
                 // 8c000060: lds r1, fpscr
-                if ram.read_ram_u16(cpu.pc)? != 0x416au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x416au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000062: fadd fr2, fr4
-                if ram.read_ram_u16(cpu.pc)? != 0xf420u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xf420u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.fpu_step(mut cpu, mut ram, 0xf420u16)?
                 // 8c000064: fschg
-                if ram.read_ram_u16(cpu.pc)? != 0xf3fdu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xf3fdu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.fpu_step(mut cpu, mut ram, 0xf3fdu16)?
                 // 8c000066: fmov fr2, fr4
-                if ram.read_ram_u16(cpu.pc)? != 0xf42cu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xf42cu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.fpu_step(mut cpu, mut ram, 0xf42cu16)?
                 // 8c000068: fmul fr4, fr6
-                if ram.read_ram_u16(cpu.pc)? != 0xf642u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xf642u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.fpu_step(mut cpu, mut ram, 0xf642u16)?
                 // 8c00006a: frchg
-                if ram.read_ram_u16(cpu.pc)? != 0xfbfdu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xfbfdu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.fpu_step(mut cpu, mut ram, 0xfbfdu16)?
                 // 8c00006c: fmov fr3, fr5
-                if ram.read_ram_u16(cpu.pc)? != 0xf53cu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xf53cu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.fpu_step(mut cpu, mut ram, 0xf53cu16)?
                 // 8c00006e: lds r2, fpscr
-                if ram.read_ram_u16(cpu.pc)? != 0x426au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x426au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000070: fsqrt fr4
-                if ram.read_ram_u16(cpu.pc)? != 0xf46du16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xf46du16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.fpu_step(mut cpu, mut ram, 0xf46du16)?
                 // 8c000072: sts.l fpscr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4462u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4462u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000074: bf/s 0x8c00007a
-                if ram.read_ram_u16(cpu.pc)? != 0x8f01u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x8f01u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c000076u32)? != 0xf3fdu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let cond = !cpu.t_flag()
                 let target = if cond { 0x8c00007au32 } else { 0x8c000078u32 }
@@ -652,10 +652,10 @@ pub fn fn_8c000060(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c00007au32 => {
                 // 8c00007a: fcnvsd fpul, dr4
-                if ram.read_ram_u16(cpu.pc)? != 0xf4adu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xf4adu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.fpu_step(mut cpu, mut ram, 0xf4adu16)?
                 // 8c00007c: rts
-                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c00007eu32)? != 0xf38du16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -680,7 +680,7 @@ pub fn fn_8c000060(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c000078u32 => {
                 // 8c000078: fmov fr2, fr0
-                if ram.read_ram_u16(cpu.pc)? != 0xf02cu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xf02cu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.fpu_step(mut cpu, mut ram, 0xf02cu16)?
                 continue(cpu.pc)
             }
@@ -699,17 +699,17 @@ pub fn fn_8c000080(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
         match block_pc {
             0x8c000080u32 => {
                 // 8c000080: mov #2, r3
-                if ram.read_ram_u16(cpu.pc)? != 0xe302u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xe302u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 cpu.r[3] = 0x00000002u32
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c000082u32
                 // 8c000082: cmp/hi r3, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x3136u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x3136u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 cpu.set_t(cpu.r[1] > cpu.r[3])
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c000084u32
                 // 8c000084: bt/s 0x8c0000a4
-                if ram.read_ram_u16(cpu.pc)? != 0x8d0eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x8d0eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c000086u32)? != 0x0009u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let cond = cpu.t_flag()
                 let target = if cond { 0x8c0000a4u32 } else { 0x8c000088u32 }
@@ -735,7 +735,7 @@ pub fn fn_8c000080(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c0000a4u32 => {
                 // 8c0000a4: rts
-                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c0000a6u32)? != 0x0009u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -760,20 +760,20 @@ pub fn fn_8c000080(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c000088u32 => {
                 // 8c000088: mova @(0x8,pc), r0
-                if ram.read_ram_u16(cpu.pc)? != 0xc702u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xc702u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 cpu.r[0] = 0x8c000094u32
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c00008au32
                 // 8c00008a: mov.b @(r0,r1), r0
-                if ram.read_ram_u16(cpu.pc)? != 0x001cu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x001cu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 cpu.r[0] = bc_core.mem_read_u8(ram, cpu.r[0] + cpu.r[1])?.to_i8().to_i32().to_u32()
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c00008cu32
                 // 8c00008c: extu.b r0, r0
-                if ram.read_ram_u16(cpu.pc)? != 0x600cu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x600cu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00008e: braf r0
-                if ram.read_ram_u16(cpu.pc)? != 0x0023u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x0023u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c000090u32)? != 0x7101u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = 0x8c000092u32 + cpu.r[0]
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -804,7 +804,7 @@ pub fn fn_8c000080(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c000098u32 => {
                 // 8c000098: rts
-                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c00009au32)? != 0x7210u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -830,7 +830,7 @@ pub fn fn_8c000080(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c00009cu32 => {
                 // 8c00009c: rts
-                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c00009eu32)? != 0x7220u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -856,7 +856,7 @@ pub fn fn_8c000080(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c0000a0u32 => {
                 // 8c0000a0: rts
-                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c0000a2u32)? != 0x7240u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -895,17 +895,17 @@ pub fn fn_8c0000ac(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
         match block_pc {
             0x8c0000acu32 => {
                 // 8c0000ac: mov #1, r3
-                if ram.read_ram_u16(cpu.pc)? != 0xe301u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xe301u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 cpu.r[3] = 0x00000001u32
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c0000aeu32
                 // 8c0000ae: cmp/hi r3, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x3136u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x3136u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 cpu.set_t(cpu.r[1] > cpu.r[3])
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c0000b0u32
                 // 8c0000b0: bt/s 0x8c0000c4
-                if ram.read_ram_u16(cpu.pc)? != 0x8d08u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x8d08u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c0000b2u32)? != 0x4100u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let cond = cpu.t_flag()
                 let target = if cond { 0x8c0000c4u32 } else { 0x8c0000b4u32 }
@@ -932,7 +932,7 @@ pub fn fn_8c0000ac(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c0000c4u32 => {
                 // 8c0000c4: rts
-                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c0000c6u32)? != 0x7203u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -958,17 +958,17 @@ pub fn fn_8c0000ac(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c0000b4u32 => {
                 // 8c0000b4: mova @(0x4,pc), r0
-                if ram.read_ram_u16(cpu.pc)? != 0xc701u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xc701u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 cpu.r[0] = 0x8c0000bcu32
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c0000b6u32
                 // 8c0000b6: mov.w @(r0,r1), r2
-                if ram.read_ram_u16(cpu.pc)? != 0x021du16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x021du16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 cpu.r[2] = bc_core.mem_read_u16(ram, cpu.r[0] + cpu.r[1])?.to_i16().to_i32().to_u32()
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c0000b8u32
                 // 8c0000b8: braf r2
-                if ram.read_ram_u16(cpu.pc)? != 0x0223u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x0223u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c0000bau32)? != 0x0009u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = 0x8c0000bcu32 + cpu.r[2]
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -997,7 +997,7 @@ pub fn fn_8c0000ac(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c0000a8u32 => {
                 // 8c0000a8: rts
-                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c0000aau32)? != 0x7201u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -1023,7 +1023,7 @@ pub fn fn_8c0000ac(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c0000c0u32 => {
                 // 8c0000c0: rts
-                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c0000c2u32)? != 0x7202u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -1062,17 +1062,17 @@ pub fn fn_8c0000d0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
         match block_pc {
             0x8c0000d0u32 => {
                 // 8c0000d0: mov.w r1, @r6
-                if ram.read_ram_u16(cpu.pc)? != 0x2611u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x2611u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_core.mem_write_u16(mut ram, cpu.r[6], cpu.r[1].to_u16())?
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c0000d2u32
                 // 8c0000d2: add #1, r0
-                if ram.read_ram_u16(cpu.pc)? != 0x7001u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x7001u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 cpu.r[0] = cpu.r[0] + 1u32
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c0000d4u32
                 // 8c0000d4: bf/s 0x8c0000da
-                if ram.read_ram_u16(cpu.pc)? != 0x8f01u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x8f01u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c0000d6u32)? != 0x7002u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let cond = !cpu.t_flag()
                 let target = if cond { 0x8c0000dau32 } else { 0x8c0000d8u32 }
@@ -1099,7 +1099,7 @@ pub fn fn_8c0000d0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c0000dau32 => {
                 // 8c0000da: rts
-                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c0000dcu32)? != 0x7008u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -1125,7 +1125,7 @@ pub fn fn_8c0000d0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c0000d8u32 => {
                 // 8c0000d8: add #4, r0
-                if ram.read_ram_u16(cpu.pc)? != 0x7004u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x7004u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 cpu.r[0] = cpu.r[0] + 4u32
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c0000dau32
@@ -1150,7 +1150,7 @@ pub fn fn_8c0000e0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c0000e8u32 => {
                 // 8c0000e8: rts
-                if ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x000bu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 if ram.read_ram_u16(0x8c0000eau32)? != 0x7002u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let target = cpu.pr
                 let (saved_pr, saved_sr, saved_cycles) = (cpu.pr, cpu.sr, cpu.cycles)
@@ -1176,7 +1176,7 @@ pub fn fn_8c0000e0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c0000e4u32 => {
                 // 8c0000e4: add #1, r0
-                if ram.read_ram_u16(cpu.pc)? != 0x7001u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x7001u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 cpu.r[0] = cpu.r[0] + 1u32
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c0000e6u32
@@ -1198,7 +1198,7 @@ pub fn fn_8c0000f0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
         match block_pc {
             0x8c0000f0u32 => {
                 // 8c0000f0: bt 0x8c0000f4
-                if ram.read_ram_u16(cpu.pc)? != 0x8900u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x8900u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 let cond = cpu.t_flag()
                 let target = if cond { 0x8c0000f4u32 } else { 0x8c0000f2u32 }
                 cpu.cycles = cpu.cycles + 1u64
@@ -1207,7 +1207,7 @@ pub fn fn_8c0000f0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             }
             0x8c0000f4u32 => {
                 // 8c0000f4: stc sr, r3
-                if ram.read_ram_u16(cpu.pc)? != 0x0302u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x0302u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0000f6: .word 0x0000
                 return bc_lift.rt.step_fallback(mut cpu, mut ram)?
@@ -1230,334 +1230,334 @@ pub fn fn_8c000100(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
         match block_pc {
             0x8c000100u32 => {
                 // 8c000100: swap.b r1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000102: exts.b r1, r2
-                if ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000104: rotr r1
-                if ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000106: xor #0x5a, r0
-                if ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000108: sts.l pr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00010a: swap.b r1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00010c: exts.b r1, r2
-                if ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00010e: rotr r1
-                if ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000110: xor #0x5a, r0
-                if ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000112: sts.l pr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000114: swap.b r1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000116: exts.b r1, r2
-                if ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000118: rotr r1
-                if ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00011a: xor #0x5a, r0
-                if ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00011c: sts.l pr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00011e: swap.b r1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000120: exts.b r1, r2
-                if ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000122: rotr r1
-                if ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000124: xor #0x5a, r0
-                if ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000126: sts.l pr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000128: swap.b r1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00012a: exts.b r1, r2
-                if ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00012c: rotr r1
-                if ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00012e: xor #0x5a, r0
-                if ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000130: sts.l pr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000132: swap.b r1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000134: exts.b r1, r2
-                if ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000136: rotr r1
-                if ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000138: xor #0x5a, r0
-                if ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00013a: sts.l pr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00013c: swap.b r1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00013e: exts.b r1, r2
-                if ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000140: rotr r1
-                if ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000142: xor #0x5a, r0
-                if ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000144: sts.l pr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000146: swap.b r1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000148: exts.b r1, r2
-                if ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00014a: rotr r1
-                if ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00014c: xor #0x5a, r0
-                if ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00014e: sts.l pr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000150: swap.b r1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000152: exts.b r1, r2
-                if ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000154: rotr r1
-                if ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000156: xor #0x5a, r0
-                if ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000158: sts.l pr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00015a: swap.b r1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00015c: exts.b r1, r2
-                if ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00015e: rotr r1
-                if ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000160: xor #0x5a, r0
-                if ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000162: sts.l pr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000164: swap.b r1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000166: exts.b r1, r2
-                if ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000168: rotr r1
-                if ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00016a: xor #0x5a, r0
-                if ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00016c: sts.l pr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00016e: swap.b r1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000170: exts.b r1, r2
-                if ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000172: rotr r1
-                if ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000174: xor #0x5a, r0
-                if ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000176: sts.l pr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000178: swap.b r1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00017a: exts.b r1, r2
-                if ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00017c: rotr r1
-                if ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00017e: xor #0x5a, r0
-                if ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000180: sts.l pr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000182: swap.b r1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000184: exts.b r1, r2
-                if ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000186: rotr r1
-                if ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000188: xor #0x5a, r0
-                if ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00018a: sts.l pr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00018c: swap.b r1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00018e: exts.b r1, r2
-                if ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000190: rotr r1
-                if ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000192: xor #0x5a, r0
-                if ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000194: sts.l pr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000196: swap.b r1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c000198: exts.b r1, r2
-                if ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00019a: rotr r1
-                if ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00019c: xor #0x5a, r0
-                if ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c00019e: sts.l pr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001a0: swap.b r1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001a2: exts.b r1, r2
-                if ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001a4: rotr r1
-                if ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001a6: xor #0x5a, r0
-                if ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001a8: sts.l pr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001aa: swap.b r1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001ac: exts.b r1, r2
-                if ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001ae: rotr r1
-                if ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001b0: xor #0x5a, r0
-                if ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001b2: sts.l pr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001b4: swap.b r1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001b6: exts.b r1, r2
-                if ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001b8: rotr r1
-                if ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001ba: xor #0x5a, r0
-                if ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001bc: sts.l pr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001be: swap.b r1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001c0: exts.b r1, r2
-                if ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001c2: rotr r1
-                if ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001c4: xor #0x5a, r0
-                if ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001c6: sts.l pr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001c8: swap.b r1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001ca: exts.b r1, r2
-                if ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001cc: rotr r1
-                if ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001ce: xor #0x5a, r0
-                if ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001d0: sts.l pr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001d2: swap.b r1, r1
-                if ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6118u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001d4: exts.b r1, r2
-                if ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x621eu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001d6: rotr r1
-                if ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4105u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001d8: xor #0x5a, r0
-                if ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0xca5au16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001da: sts.l pr, @-r4
-                if ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
+                if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x4422u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
                 bc_lift.rt.step_linear(mut cpu, mut ram)?
                 // 8c0001dc: rts
                 return bc_lift.rt.step_fallback(mut cpu, mut ram)?
