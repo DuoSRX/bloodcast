@@ -156,11 +156,12 @@ fn next_speed(speed: u8) -> u8 {
 
 // Studio and the exported native player share playback shortcuts. AppKit
 // handles Command-W and Command-Q before the view sees them.
-priv fn playback_shortcuts(mut v: ui.View<Msg>, wide: bool, crt: bool, speed: u8) {
+priv fn playback_shortcuts(mut v: ui.View<Msg>, wide: bool, crt: bool, aniso: u32, speed: u8) {
     let cmd = ui.Mods { cmd: true }
     v.key(.Char { ch: 93u32 }, cmd, Msg.SetSpeed(next_speed(speed)))
     v.key(.Char { ch: 102u32 }, cmd, Msg.ToggleFullscreen)
     v.key(.Char { ch: 116u32 }, cmd, Msg.SetCrt(!crt))
+    v.key(.Char { ch: 121u32 }, cmd, Msg.SetAniso(if aniso == 16u32 { 1u32 } else { 16u32 }))
     v.key(.Char { ch: 49u32 }, cmd, Msg.SetScale(1u8))
     v.key(.Char { ch: 50u32 }, cmd, Msg.SetScale(2u8))
     v.key(.Char { ch: 52u32 }, cmd, Msg.SetScale(4u8))

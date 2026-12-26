@@ -10,7 +10,7 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: StudioState) {
         v.key(.Escape, ui.Mods {}, Msg.EscapeControls)
         return
     }
-    playback_shortcuts(mut v, s.enhancements.widescreen_16_9, s.crt, s.speed)
+    playback_shortcuts(mut v, s.enhancements.widescreen_16_9, s.crt, s.aniso, s.speed)
     v.key(.Char { ch: 92u32 }, COMMAND, Msg.ToggleTheater)
     // macOS keeps Shift-Command-3, 4 and 5 for screenshots, so the advertised
     // chord uses Option. The Shift chord works where those are turned off.

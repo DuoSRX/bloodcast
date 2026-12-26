@@ -30,6 +30,7 @@ blood build bc_studio.main --release -o /tmp/bc_studio
 | ⌘ 1, ⌘ 2, ⌘ 4 | Set the rendering scale |
 | ⌘ 9 | Switch between 4:3 and 16:9 |
 | ⌘ T | Toggle the Metal CRT effect |
+| ⌘ Y | Toggle 16× anisotropic filtering on Metal |
 | ⌘ R | Reset the guest |
 | ⌥ ⌘ 1–5 | Select a save slot. ⇧ ⌘ 1–5 also works, except where macOS keeps ⇧ ⌘ 3–5 for screenshots |
 | ⌘ S or F5 | Save to the selected slot |
@@ -84,10 +85,22 @@ the active renderer. Choose CPU or Metal in the right rail, or start with
 `--cpu-render`. Direct framebuffer display uses the runtime's scanout pixels.
 Studio switches to software rendering if Metal is unavailable.
 
-Metal picks one mip level per pixel from the texel footprint and the
-per-draw adjustment. The two trilinear passes carry their own weights, so
-their sum blends adjacent levels. Bump textures are shaded using the
-polygon's offset color. In autosort mode, Metal
+Metal defaults to **Aniso 16×**. It keeps floors and roads sharp at shallow
+angles by filtering along the longer axis of each pixel's texture footprint.
+Only bilinear and trilinear draws with mipmaps use this filter. Point-sampled
+sprites, single-level textures and bump maps keep their original sampling.
+Choose **Off** in Studio or Theater, or press ⌘ Y in either player. The
+change redraws a paused frame and survives rewind. CPU mode remembers the
+setting until you switch back to Metal.
+
+Studio and the exported native player accept `--aniso 16` or `--aniso 16x`
+to enable filtering and `--no-aniso`, `--aniso off` or `--aniso 1` to disable
+it. With filtering off, Metal picks one mip level per pass from the texel
+footprint and the guest's adjustment. With filtering on, both trilinear
+passes sample the same filtered color. In both modes, the guest's two
+weights still add up to one.
+
+Bump textures are shaded using the polygon's offset color. In autosort mode, Metal
 sorts translucent fragments by reciprocal W at each pixel, preserving scene
 order for equal depths. It keeps two layers in tile memory and spills up to
 16 layers total per pixel into a pool capped at 128 MiB. Overflow replays
@@ -98,6 +111,14 @@ Use `--scale 4 --widescreen --frames 700 --bench-metal 180` to time
 180 guest frames after a 700-frame warm-up. The rate includes emulation,
 scene extraction, uploads and GPU completion. It excludes UI compositing,
 display pacing and pixel readback. The output counts frames using OIT.
+To measure filtering on mipmapped scenery in Sonic Adventure v1.005 with a
+fresh VMU, let the title screen advance into the demo. Repeat with
+`--aniso 1` for comparison.
+
+```sh
+/tmp/bc_studio path/to/game.gdi --scale 4 --widescreen --aniso 16 \
+    --press-start 80 --press-start 300 --press-start 540 --frames 1600 --bench-metal 180
+```
 
 Choose **CRT** or start with `--crt` for a subtle RGB aperture grille, warm
 highlights and darker corners. The effect is drawn at the picture's size in

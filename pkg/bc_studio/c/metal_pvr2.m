@@ -8,9 +8,9 @@
 typedef struct {
     uint32_t first, count, list, isp, tsp, pcw;
     int32_t texture;
-    uint32_t cutoff, x0, y0, x1, y1, bump, mipAdjust;
+    uint32_t cutoff, x0, y0, x1, y1, bump, mipAdjust, aniso;
 } Draw;
-_Static_assert(sizeof(Draw) == 56, "MetalDraw ABI");
+_Static_assert(sizeof(Draw) == 60, "MetalDraw ABI");
 
 typedef struct {
     float logicalW, logicalH, inset, maxInvW;
@@ -38,7 +38,7 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
     struct Draw {
         uint first, count, list, isp, tsp, pcw;
         int texture;
-        uint cutoff, x0, y0, x1, y1, bump, mipAdjust;
+        uint cutoff, x0, y0, x1, y1, bump, mipAdjust, aniso;
     };
     struct Vertex {
         float x,y,invW,u,v,r,g,b,a,ro,go,bo,ao;
@@ -79,7 +79,8 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
     // The hardware takes D, the longer screen-space texel step, and reads one
     // level: its exponent. Trilinear pass A scales that level by one minus the
     // fraction of D, pass B the next level by the fraction, and the guest adds
-    // them. A mip filter here would blend both levels in both passes.
+    // them. With AF the two passes share one filtered color but still need
+    // their complementary weights, even when submitted separately.
     // U/W and V/W are linear on screen, so this quotient rule is exact.
     // Returns the level and the weight of the finished color.
     inline float2 mipLevel(Interpolants v, constant Draw &d, float2 size) {
@@ -112,13 +113,20 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
         if (fog == 3) c = float4(argb(s.fogRam).rgb, fogFactor(v.invW, s));
         float weight = 1.f;
         if (d.texture >= 0) {
-            float mip = 0.f;
-            if (tex.get_num_mip_levels() > 1) {
+            float2 uv = clamp(v.uv, -65536.f, 65536.f);
+            float4 t;
+            if (d.aniso == 16) {
+                // Derive the footprint before clamping. The sampler handles
+                // repeat and mirror, so tile boundaries never enter the deltas.
+                float scale = float(d.mipAdjust) * 0.25f;
+                t = tex.sample(smp, uv, gradient2d(dfdx(v.uv) * scale, dfdy(v.uv) * scale));
+                if (d.tsp & 0x4000)
+                    weight = mipLevel(v, d, float2(tex.get_width(), tex.get_height())).y;
+            } else if (tex.get_num_mip_levels() > 1) {
                 float2 choice = mipLevel(v, d, float2(tex.get_width(), tex.get_height()));
-                mip = choice.x;
+                t = tex.sample(smp, uv, level(choice.x));
                 weight = choice.y;
-            }
-            float4 t = tex.sample(smp, clamp(v.uv, -65536.f, 65536.f), level(mip));
+            } else t = tex.sample(smp, uv, level(0.f));
             if (d.bump) {
                 // The high byte spans a quadrant, the low byte a full turn.
                 // The offset word holds K1/K2/K3/Q. R and Q share an encoding.
@@ -334,6 +342,8 @@ static NSString *const shader = @"#include <metal_stdlib>\n" MSL(
 );
 #undef MSL
 
+// Four address bits for each of point, linear and anisotropic filtering.
+enum { SamplerCount = 3 * 16 };
 typedef struct {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
@@ -347,7 +357,7 @@ typedef struct {
     id<MTLRenderPipelineState> crt;
     NSMutableDictionary *pipelines, *previous, *current;
     NSMutableArray *textures;
-    id<MTLSamplerState> samplers[32];
+    id<MTLSamplerState> samplers[SamplerCount];
     id<MTLDepthStencilState> depths[38];
     uint32_t uploads;
 } Renderer;
@@ -365,7 +375,7 @@ void bc_metal_close(uint64_t handle) {
     Renderer *r = (Renderer *)(uintptr_t)handle;
     if (!r) return;
     @autoreleasepool {
-        for (int i = 0; i < 32; i++) [r->samplers[i] release];
+        for (int i = 0; i < SamplerCount; i++) [r->samplers[i] release];
         for (int i = 0; i < 38; i++) [r->depths[i] release];
         [r->pipelines release];
         [r->previous release];
@@ -491,15 +501,18 @@ static MTLSamplerAddressMode addressMode(uint32_t tsp, uint32_t clamp, uint32_t 
     return (tsp & flip) ? MTLSamplerAddressModeMirrorRepeat : MTLSamplerAddressModeRepeat;
 }
 
-static id<MTLSamplerState> sampler(Renderer *r, uint32_t tsp) {
-    unsigned key = ((tsp >> 15) & 15) | ((tsp & 0x6000) ? 16 : 0);
+static id<MTLSamplerState> sampler(Renderer *r, const Draw *draw) {
+    uint32_t tsp = draw->tsp;
+    bool aniso = draw->aniso == 16;
+    bool linear = tsp & 0x6000;
+    unsigned key = ((tsp >> 15) & 15) | (aniso ? 32 : linear ? 16 : 0);
     if (!r->samplers[key]) {
         MTLSamplerDescriptor *d = [MTLSamplerDescriptor new];
         d.sAddressMode = addressMode(tsp, 0x10000, 0x40000);
         d.tAddressMode = addressMode(tsp, 0x8000, 0x20000);
-        d.minFilter = d.magFilter = (key & 16) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
-        // The shader picks the level. Blending two belongs to the guest.
-        d.mipFilter = MTLSamplerMipFilterNearest;
+        d.minFilter = d.magFilter = linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+        d.mipFilter = aniso ? MTLSamplerMipFilterLinear : MTLSamplerMipFilterNearest;
+        d.maxAnisotropy = aniso ? 16 : 1;
         r->samplers[key] = [r->device newSamplerStateWithDescriptor:d];
         [d release];
     }
@@ -770,7 +783,7 @@ static bool encode(Renderer *r, id<MTLRenderCommandEncoder> enc, const Screen *s
         id<MTLRenderPipelineState> p = pipeline(r, pass, d->list == 2 && !gather, d->tsp, accum, stencil, s->wire);
         // Compare all translucent surfaces to opaque/punch depth only.
         id<MTLDepthStencilState> depth = depthState(r, dk, gather ? d->isp | 0x04000000 : d->isp, stencil && !gather);
-        id<MTLSamplerState> smp = sampler(r, d->tsp);
+        id<MTLSamplerState> smp = sampler(r, d);
         if (!p || !depth || !smp) return false;
         [enc setRenderPipelineState:p];
         [enc setDepthStencilState:depth];

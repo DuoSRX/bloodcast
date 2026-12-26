@@ -41,6 +41,7 @@ fn start(o: Options, mut m: bc_runtime.DreamcastMachine) -> Option<StudioState>
         }
     }
     state.crt = o.crt
+    state.aniso = o.aniso
     state.theater = o.theater
     if o.full { update(mut state, mut m, Msg.ToggleGuards) }
     if o.function is .Some(name) {
@@ -75,18 +76,19 @@ priv fn benchmark(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc_
     if !s.metal { complain("Metal is unavailable"); return 1u8 }
     warm_up(o, mut s, mut m)
     let empty: Vec<u8> = []
-    if !gpu.present(m, mut empty, Raster {}, 1u32) { complain("Metal warm-up failed"); return 1u8 }
+    let display = MetalDisplay { aniso: s.aniso }
+    if !gpu.present(m, mut empty, display, 1u32) { complain("Metal warm-up failed"); return 1u8 }
     let oit = 0u64
     let start = std.perf.now_ns()
     for _ in 0u64..o.bench {
         if s.fault.is_none() { s.advance(mut m, 1u64) }
         if s.fault is .Some(reason) { complain(reason); return 1u8 }
-        if !gpu.present(m, mut empty, Raster {}, 1u32) { complain("Metal render failed"); return 1u8 }
+        if !gpu.present(m, mut empty, display, 1u32) { complain("Metal render failed"); return 1u8 }
         if gpu.sorted() { oit = oit + 1u64 }
     }
     let elapsed = std.perf.now_ns() - start
     let fps = o.bench * 10000000000u64 / std.num.max(elapsed, 1u64)
-    say("Metal ${s.viewport.w}×${s.viewport.h} · ${o.bench} frames after ${o.frames} warm-up · $oit with OIT · ${fps / 10u64}.${fps % 10u64} FPS\n")
+    say("Metal ${s.viewport.w}×${s.viewport.h} · ${s.aniso}× AF · ${o.bench} frames after ${o.frames} warm-up · $oit with OIT · ${fps / 10u64}.${fps % 10u64} FPS\n")
     0u8
 }
 
@@ -165,8 +167,9 @@ fn Pace.measure(mut p: Pace, now: u64, frames: u64) -> Option<u64> {
 fn StudioState.finish_metal(mut s: StudioState, m: bc_runtime.DreamcastMachine, gpu: MetalRenderer) needs { MetalHost } {
     if !s.metal || !s.viewport.pending { return }
     s.viewport.pending = false
-    s.viewport.drawn = s.crt_raster()
-    if gpu.present(m, mut s.viewport.rgba, s.viewport.drawn, 0u32, s.debug.max_calls) {
+    let display = s.metal_display()
+    s.viewport.drawn = display.crt
+    if gpu.present(m, mut s.viewport.rgba, display, 0u32, s.debug.max_calls) {
         s.debug.sorted = gpu.sorted()
         return
     }

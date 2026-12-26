@@ -21,6 +21,8 @@ Opens an .elf, .bin, .gdi or .chd file, or the built-in demo guest when none is 
   --widescreen              start in 16:9
   --cpu-render              use the software PVR2 renderer
   --crt                     enable CRT scanlines and phosphor glow (Metal only)
+  --aniso <1|16>            Metal anisotropic filtering, default 16 (also off|16x)
+  --no-aniso                disable anisotropic filtering
   --wireframe               start with wireframe geometry
   --scale <1|2|4>           guest render scale, default 1, or 2 when headless
   --fps <60|120>            guest frame rate cap
@@ -47,6 +49,7 @@ pub struct Options {
     pub scale: Option<u8> = .None
     pub widescreen: bool = false
     pub crt: bool = false
+    pub aniso: u32 = 16u32
     pub cpu_render: bool = false
     pub wireframe: bool = false
     pub fps: u16 = 60u16
@@ -99,6 +102,7 @@ pub fn parse_options(args: Vec<str>) -> Options fails { UsageError } {
             "--full" => o.full = true
             "--widescreen" => o.widescreen = true
             "--crt" => o.crt = true
+            "--no-aniso" => o.aniso = 1u32
             "--cpu-render" => o.cpu_render = true
             "--wireframe" => o.wireframe = true
             _ => {
@@ -120,7 +124,7 @@ pub fn parse_options(args: Vec<str>) -> Options fails { UsageError } {
 priv fn takes_value(flag: str) -> bool {
     match flag {
         "--binary" | "--headless-render" | "--width" | "--height" | "--dpr" | "--frames" | "--function" | "--scale" | "--fps"
-            | "--bench-metal" | "--export" | "--export-dir" | "--press-start" => true
+            | "--bench-metal" | "--export" | "--export-dir" | "--press-start" | "--aniso" => true
         _ => false
     }
 }
@@ -136,6 +140,7 @@ priv fn Options.set(mut o: Options, flag: str, value: str) fails { UsageError } 
         "--frames" => o.frames = number(flag, value, 0u32, 100000u32)?.to_u64()
         "--press-start" => o.press_start.push(number(flag, value, 0u32, 100000u32)?.to_u64())
         "--function" => o.function = .Some(value.clone())
+        "--aniso" => o.aniso = parse_aniso(value) ?? fail .BadValue { flag: flag.clone(), value: value.clone() }
         "--scale" => o.scale = .Some(one_of(flag, value, [1u32, 2u32, 4u32])?.to_u8())
         "--fps" => o.fps = one_of(flag, value, [60u32, 120u32])?.to_u16()
         "--export-dir" => o.export_dir = value.clone()

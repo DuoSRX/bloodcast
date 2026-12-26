@@ -75,11 +75,12 @@ priv fn Paths.resource(paths: Paths, name: str) -> str needs { std.sys.Fs } {
     std.path.join(paths.resources, name)
 }
 
-priv const USAGE: str = "@NS@ [guest.bin] [--widescreen] [--scale 1|2|4] [--fps 60|120] [--crt] [--cpu-render] [--interpret] [--snapshot <frames> <out.png>]"
+priv const USAGE: str = "@NS@ [guest.bin] [--widescreen] [--scale 1|2|4] [--fps 60|120] [--crt] [--aniso 1|16] [--no-aniso] [--cpu-render] [--interpret] [--snapshot <frames> <out.png>]"
 
 struct Options {
     guest: Option<str> = .None
     crt: bool = false
+    aniso: u32 = 16u32
     enh: bc_core.Enhancements = bc_core.Enhancements {}
     interpret: bool = false
     cpu_render: bool = false
@@ -94,6 +95,11 @@ priv fn options() -> Option<Options> needs { std.sys.Env } {
         match arg {
             "--widescreen" => o.enh.widescreen_16_9 = true
             "--crt" => o.crt = true
+            "--no-aniso" => o.aniso = 1u32
+            "--aniso" => {
+                o.aniso = parse_aniso(std.sys.Env.arg(at) ?? "") ?? { return .None }
+                at = at + 1u64
+            }
             "--cpu-render" => o.cpu_render = true
             "--interpret" => o.interpret = true
             "--scale" => {
@@ -141,6 +147,7 @@ enum Msg {
     SetScale(u8)
     SetWidescreen(bool)
     SetCrt(bool)
+    SetAniso(u32)
     Reset
     ToggleMute
     QuickSave
@@ -156,7 +163,7 @@ struct Player {
     running: bool = true
     scanout: Scanout = Scanout {}
     crt: bool
-    raster: Raster = Raster {}
+    display: MetalDisplay
     muted: bool = false
     metal: bool
     hz: u64
@@ -173,7 +180,7 @@ priv fn draw(mut v: ui.View<Msg>, p: Player) {
         if !p.image.is_none() { v.image("frame", fit, p.image) }
     }
     pad_control(mut v)
-    playback_shortcuts(mut v, p.size.inset != 0u32, p.crt, p.speed)
+    playback_shortcuts(mut v, p.size.inset != 0u32, p.crt, p.display.aniso, p.speed)
 }
 
 priv fn flush_card(mut m: bc_runtime.DreamcastMachine, paths: Paths) -> bool needs { std.sys.Fs, std.sys.Stdio } {
@@ -207,13 +214,13 @@ priv fn present(mut p: Player, mut w: ui.Window, m: bc_runtime.DreamcastMachine,
     let size = bc_runtime.frame_size(m.enhancements)
     p.size = size
     p.revision = .Some(m.video_revision())
-    if p.metal && p.scanout.bind(mut w, mut p.image, gpu, m, p.raster) { return }
-    if p.metal { p.metal = gpu.present(m, mut p.pixels, p.raster) }
+    if p.metal && p.scanout.bind(mut w, mut p.image, gpu, m, p.display) { return }
+    if p.metal { p.metal = gpu.present(m, mut p.pixels, p.display) }
     if !p.metal {
-        p.raster = Raster {}
+        p.display.crt = Raster {}
         m.render_parallel_into(mut p.pixels)
     }
-    let out = if p.raster.is_empty() { Raster { w: size.width, h: size.height } } else { p.raster }
+    let out = if p.display.crt.is_empty() { Raster { w: size.width, h: size.height } } else { p.display.crt }
     p.scanout.upload(mut w, mut p.image, p.pixels, out.w, out.h)
 }
 
@@ -259,7 +266,7 @@ priv fn play(mut m: bc_runtime.DreamcastMachine, o: Options, binary: bc_core.Bin
     let pace = Pace {}
     let menu_ready = false
     let size = bc_runtime.frame_size(m.enhancements)
-    let p = Player { crt: o.crt, metal: gpu.is_live(), hz: m.frame_hz(), size }
+    let p = Player { crt: o.crt, display: MetalDisplay { aniso: o.aniso }, metal: gpu.is_live(), hz: m.frame_hz(), size }
     let focus_screen = true
     while runner.next(mut p,
         { p, mut shell =>
@@ -302,6 +309,10 @@ priv fn play(mut m: bc_runtime.DreamcastMachine, o: Options, binary: bc_core.Bin
                     p.crt = on
                     p.revision = .None
                 }
+                .SetAniso(level) => {
+                    p.display.aniso = level
+                    p.revision = .None
+                }
                 .Reset => if flush_card(mut m, paths) {
                     player.clear()
                     pace = Pace {}
@@ -338,19 +349,19 @@ priv fn play(mut m: bc_runtime.DreamcastMachine, o: Options, binary: bc_core.Bin
                 raster = picture_raster(info.w, info.h, info.scale, bc_runtime.frame_size(m.enhancements))
             }
         }
-        if p.revision != .Some(m.video_revision()) || p.raster != raster {
-            p.raster = raster
+        if p.revision != .Some(m.video_revision()) || p.display.crt != raster {
+            p.display.crt = raster
             runner.with_window(ui.app.MAIN, { mut w => present(mut p, mut w, m, gpu) })
             runner.invalidate(ui.app.MAIN)
         }
     }
 }
 
-priv fn snapshot(mut m: bc_runtime.DreamcastMachine, interpret: bool, crt: bool, frames: u64, out: str, gpu: MetalRenderer) -> u8
+priv fn snapshot(mut m: bc_runtime.DreamcastMachine, o: Options, frames: u64, out: str, gpu: MetalRenderer) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, MetalHost }
 {
     for _ in 0u64..frames {
-        let .Ok(exit) = try run_frame(mut m, interpret) else {
+        let .Ok(exit) = try run_frame(mut m, o.interpret) else {
             std.sys.Stdio.eprintln("Guest fault at ${m.cpu.pc}")
             return 1u8
         }
@@ -365,8 +376,8 @@ priv fn snapshot(mut m: bc_runtime.DreamcastMachine, interpret: bool, crt: bool,
     std.sys.Stdio.eprintln("${m.cpu.cycles} cycles, ${m.bios_calls} BIOS calls, ${m.sectors_read} sectors")
     let pixels: Vec<u8> = []
     let size = bc_runtime.frame_size(m.enhancements)
-    let raster = if crt { Raster { w: size.width, h: size.height } } else { Raster {} }
-    if !gpu.present(m, mut pixels, raster) { m.render_parallel_into(mut pixels) }
+    let crt = if o.crt { Raster { w: size.width, h: size.height } } else { Raster {} }
+    if !gpu.present(m, mut pixels, MetalDisplay { crt, aniso: o.aniso }) { m.render_parallel_into(mut pixels) }
     let .Ok(png) = try bc_runtime.encode_png(move pixels, m.enhancements) else {
         std.sys.Stdio.eprintln("PNG encoding failed")
         return 1u8
@@ -413,7 +424,7 @@ pub fn main() -> u8 {
         }
         let gpu = MetalRenderer.open(o.cpu_render)
         defer gpu.close()
-        let status = if o.shot is .Some(pair) { snapshot(mut m, o.interpret, o.crt, pair.0, pair.1, gpu) }
+        let status = if o.shot is .Some(pair) { snapshot(mut m, o, pair.0, pair.1, gpu) }
             else { play(mut m, o, binary, paths, gpu); 0u8 }
         if !flush_card(mut m, paths) { return 1u8 }
         return status
@@ -561,6 +572,7 @@ Return presses Start.
 | ⌘1, ⌘2, ⌘4 | Change resolution to 1×, 2× or 4× |
 | ⌘9 | Switch between 4:3 and 16:9 |
 | ⌘T | Toggle CRT scanlines (Metal only) |
+| ⌘Y | Toggle 16× anisotropic filtering (Metal only) |
 | ⌘] | Cycle 1×, 2× and 4× speed. Fast-forward silences audio. |
 | ⌘M | Mute or unmute |
 | ⌘S or F5 | Quicksave |
@@ -573,6 +585,8 @@ The app saves `@NS@.vmu` and `@NS@.bcss` in
 `./saves/`. Loading an older state preserves the current card.
 
 - Choose `--widescreen`, `--scale 1|2|4`, `--crt` or `--fps 60|120` for playback.
+- Metal uses 16× anisotropic filtering by default. Use `--no-aniso` or
+  `--aniso 1` to turn it off and `--aniso 16` to turn it on, including for snapshots.
 - Use `--cpu-render` for software rendering or `--interpret` for SH-4 interpretation.
 - The lifted sources in `src/` hold the recovered SH-4 code.
 - `src/guest.blood` and `guest.bin` hold the original segments.

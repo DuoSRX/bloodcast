@@ -84,6 +84,10 @@ priv fn player_settings(mut v: ui.View<Msg>, s: StudioState) {
             segment(mut v, "${scale}×", e.res_scale == scale, Msg.SetScale(scale))
         }
     })
+    control(mut v, "aniso", if s.metal { "Aniso · ⌘Y" } else { "Aniso · Metal" }, { mut v =>
+        segment(mut v, "Off", s.aniso == 1u32, Msg.SetAniso(1u32))
+        segment(mut v, "16×", s.aniso == 16u32, Msg.SetAniso(16u32))
+    })
     control(mut v, "speed", if s.speed > 1u8 { "Speed · silent" } else { "Speed · ⌘]" }, { mut v =>
         for speed in [1u8, 2u8, 4u8] {
             segment(mut v, "${speed}×", s.speed == speed, Msg.SetSpeed(speed))
@@ -175,7 +179,8 @@ fn theater_view(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
         player_title(mut v, s, at.stage_w)
     }
     display(mut v, s, at.stage_w, at.stage_h)
-    v.row("bar", ui.Box { style: bar, h: fixed(THEATER_BAR_H), align: .Center, gap: 14.0f32, pad: ui.Insets.xy(16.0f32, 0.0f32) }) { mut v =>
+    let gap = if at.inner_w < 1380.0f32 { 8.0f32 } else { 14.0f32 }
+    v.row("bar", ui.Box { style: bar, h: fixed(THEATER_BAR_H), align: .Center, gap, pad: ui.Insets.xy(16.0f32, 0.0f32) }) { mut v =>
         // A label over the transport puts every key in the bar on one line.
         v.col("playback", ui.Box { w: fixed(368.0f32), gap: 3.0f32 }) { mut v =>
             write(mut v, "label", "Playback · ⌘Return", MUTED, sans(PT_SMALL))

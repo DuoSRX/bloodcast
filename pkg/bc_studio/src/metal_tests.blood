@@ -26,13 +26,14 @@ priv fn MetalRenderer.live(g: MetalRenderer) -> bool needs { std.test.Asserts, M
     g.is_live()
 }
 
-priv fn check_pixels(m: bc_runtime.DreamcastMachine, gpu: MetalRenderer, mut pixels: Vec<u8>)
+priv fn check_pixels(m: bc_runtime.DreamcastMachine, gpu: MetalRenderer, mut pixels: Vec<u8>,
+    display: MetalDisplay = MetalDisplay {})
     needs { std.test.Asserts, MetalHost, bc_core.Pvr } fails { bc_core.GuestTrap }
 {
     bc_core.Pvr.reg_write(bc_runtime.PVR_STARTRENDER, 1u32)?
     let scene = m.extract_gpu_scene()
     assert scene.direct_fb.is_none() && !scene.calls.is_empty()
-    assert gpu.present(m, mut pixels)
+    assert gpu.present(m, mut pixels, display)
     let reference = m.framebuffer_rgba()
     assert pixels.len() == reference.len()
     for i in 0u64..pixels.len() {
@@ -303,7 +304,7 @@ test "CRT follows guest rows, keeps scanout opaque and turns off without changin
             let stride = scene.width.to_u64() * 4u64
             let center = stride * (scene.height.to_u64() / 2u64) + 318u64 * scale.to_u64() * 4u64
             assert std.bytes.load_u32_le(original, center) == 0xFF80_8080u32
-            assert gpu.render(scene, mut pixels, 0.0f32, full)
+            assert gpu.render(scene, mut pixels, MetalDisplay { crt: full })
             let peak = if scale == 4u32 { center + stride } else { center }
             let trough = peak + (if scale == 4u32 { 2u64 } else { 1u64 }) * stride
             let period = std.num.max(scale, 2u32).to_u64() * stride
@@ -315,7 +316,7 @@ test "CRT follows guest rows, keeps scanout opaque and turns off without changin
             assert original == pixels
             // A direct framebuffer bypasses the triangle pass but still uses CRT.
             scene.direct_fb = .Some(move original)
-            assert gpu.render(scene, mut pixels, 0.0f32, full)
+            assert gpu.render(scene, mut pixels, MetalDisplay { crt: full })
             assert pixels[peak] > pixels[trough]
         }
     }
@@ -335,7 +336,7 @@ test "CRT scanlines stay even at the picture's pixel size, whatever the guest sc
             // A minimum window, the default at 1x and 2x, and larger players.
             for out in [(176u32, 132u32), (365u32, 274u32), (731u32, 548u32), (960u32, 720u32), (1920u32, 1440u32), (2400u32, 1800u32)] {
                 let raster = Raster { w: out.0, h: out.1 }
-                assert gpu.render(scene, mut pixels, 0.0f32, raster)
+                assert gpu.render(scene, mut pixels, MetalDisplay { crt: raster })
                 assert pixels.len() == out.0.to_u64() * out.1.to_u64() * 4u64
                 let stride = out.0.to_u64() * 4u64
                 let period = std.num.max((out.1.to_u64() + 240u64) / 480u64, 2u64)
@@ -367,11 +368,11 @@ test "changing the output size frees every idle Metal target of the old size" {
             width: 2560u32, height: 1920u32, logical_w: 640.0f32, logical_h: 480.0f32,
             x_offset: 0.0f32, wireframe: false, bg_rgba: 0u32
         }
-        for slot in 1u32..5u32 { assert gpu.render(scene, mut pixels, 0.0f32, Raster {}, slot) }
+        for slot in 1u32..5u32 { assert gpu.render(scene, mut pixels, MetalDisplay {}, slot) }
         assert MetalHost.view_texture(gpu.handle, 4u32) != 0u64
         scene.width = 640u32
         scene.height = 480u32
-        assert gpu.render(scene, mut pixels, 0.0f32, Raster {}, 1u32)
+        assert gpu.render(scene, mut pixels, MetalDisplay {}, 1u32)
         assert MetalHost.view_texture(gpu.handle, 1u32) != 0u64
         for slot in 2u32..5u32 { assert MetalHost.view_texture(gpu.handle, slot) == 0u64 }
     }
@@ -621,13 +622,15 @@ test "Metal picks one mip level and weighs both trilinear passes like the CPU" {
                 if side == 1u32 { bc_core.Pvr.vram_write32(4u32, color << 16u32)? }
                 else { for i in 0u32..side * side / 2u32 { bc_core.Pvr.vram_write32((first + i * 2u32) * 2u32, color | (color << 16u32))? } }
             }
+            // The CPU reference implements the guest's explicit mip levels.
+            let original = MetalDisplay { aniso: 1u32 }
             // The surface spans 128 pixels, so D is half the adjustment.
             for adjust in [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 9u32, 15u32] {
                 for filter in 0u32..4u32 {
                     let tsp = 0x0080_0028u32 | (filter << 13u32) | (adjust << 8u32)
                     for list in [0u32, 0x0400_0000u32] {
                         surface(list | 8u32, 0xE000_0000u32, tsp, 0u32, 1.0f32, 1.0f32, [0u32; 3], 0x8800_0000u32)?
-                        check_pixels(m, gpu, mut pixels)?
+                        check_pixels(m, gpu, mut pixels, original)?
                     }
                 }
                 // The guest adds pass B to pass A, here in perspective.
@@ -635,8 +638,189 @@ test "Metal picks one mip level and weighs both trilinear passes like the CPU" {
                     surface(0x0200_0008u32, 0xC000_0000u32, 0x2480_0028u32 | (filter << 13u32) | (adjust << 8u32),
                         0u32, 1.0f32, 5.0f32, [0u32; 3], 0x8800_0000u32)?
                 }
-                check_pixels(m, gpu, mut pixels)?
+                check_pixels(m, gpu, mut pixels, original)?
                 assert gpu.sorted()
+            }
+        }
+    }
+}
+
+// An orthographic projection of a striped plane. Red varies along U, green
+// along V. Each mip is the box average of the previous one. Blue stays flat
+// to measure the gain of individual trilinear passes.
+priv fn stripe_plane(step_v: f32) -> bc_runtime.GpuScene {
+    let tex = bc_runtime.GpuTexture { id: 1u64, width: 64u32, height: 64u32, rgba: [] }
+    for level in 0u32..7u32 {
+        let side = 64u32 >> level
+        let rgba: Vec<u8> = []
+        for y in 0u32..side {
+            for x in 0u32..side {
+                let r = if level >= 3u32 { 128u8 } else if ((x << level) & 4u32) == 0u32 { 0u8 } else { 255u8 }
+                let g = if level >= 3u32 { 128u8 } else if ((y << level) & 4u32) == 0u32 { 0u8 } else { 255u8 }
+                rgba.append_copy([r, g, 160u8, 255u8])
+            }
+        }
+        if level == 0u32 { tex.rgba = move rgba } else { tex.mip_levels.push(move rgba) }
+    }
+    let scene = bc_runtime.GpuScene {
+        width: 64u32, height: 64u32, logical_w: 64.0f32, logical_h: 64.0f32, x_offset: 0.0f32, wireframe: false
+    }
+    scene.textures.push(move tex)
+    scene.calls.push(bc_runtime.GpuDrawCall {
+        first_vertex: 0u32, vertex_count: 3u32, list_type: 0u8, isp: 0xE000_0000u32, tsp: 0x0080_2000u32,
+        tcw: 0u32, tex_index: 0i32, clip_x0: 0u32, clip_y0: 0u32, clip_x1: 0u32, clip_y1: 0u32,
+        has_clip: false, pt_alpha_ref: 0u8
+    })
+    for (x, y) in [(0.0f32, 0.0f32), (128.0f32, 0.0f32), (0.0f32, 128.0f32)] {
+        scene.vertices.push(bc_runtime.GpuVertex {
+            x, y, inv_w: 1.0f32, u: x / 64.0f32, v: (y * step_v + 2.0f32) / 64.0f32,
+            r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32, or: 0.0f32, og: 0.0f32, ob: 0.0f32
+        })
+    }
+    scene
+}
+
+test "Metal AF resolves stripes across a 16 to 1 footprint while averaging along it" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let scene = stripe_plane(16.0f32)
+        let off: Vec<u8> = []
+        let on: Vec<u8> = []
+        assert gpu.render(scene, mut off, MetalDisplay { aniso: 1u32 })
+        assert gpu.render(scene, mut on) && gpu.uploads() == 0u32
+        // A forced base-level sample would also sharpen red, but would
+        // alias the green stripes to black instead of averaging them.
+        let contrast = 0.0f32
+        for i in 0u64..4096u64 {
+            let at = i * 4u64
+            assert off[at] == 128u8
+            contrast = contrast + std.f32.abs(on[at].to_f32() - on[at ^ 16u64].to_f32())
+            assert on[at + 1u64] > 100u8 && on[at + 1u64] < 156u8
+        }
+        assert contrast / 4096.0f32 > 180.0f32
+        // D adjustment scales both axes. A zero footprint reads level 0.
+        scene.calls[0].mip_d_adjust = 0u8
+        assert gpu.render(scene, mut on) && on[1] == 0u8
+    }
+}
+
+priv fn check_af_bypass(gpu: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels: Vec<u8>)
+    needs { MetalHost, std.test.Asserts }
+{
+    let off: Vec<u8> = []
+    assert gpu.render(scene, mut off, MetalDisplay { aniso: 1u32 })
+    assert gpu.render(scene, mut pixels) && off == pixels
+}
+
+test "Metal AF keeps point HUDs, single-level textures and bump angles byte identical" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let pixels: Vec<u8> = []
+        let point = stripe_plane(16.0f32)
+        point.calls[0].tsp = 0x0080_0000u32
+        check_af_bypass(gpu, point, mut pixels)
+        // Magnified point sprite, sampled between texel centres.
+        for v in mut point.vertices { v.u = v.u * 0.5f32; v.v = v.y / 128.0f32 }
+        check_af_bypass(gpu, point, mut pixels)
+        assert pixels[28] == 0u8 && pixels[32] == 255u8
+
+        // Source alpha exposes the bump intensity from the red angle.
+        let bump = stripe_plane(16.0f32)
+        bump.textures[0].is_bump = true
+        bump.calls[0].list_type = 2u8
+        bump.calls[0].tsp = 0x9490_2000u32
+        for v in mut bump.vertices { v.or = 1.0f32 }
+        check_af_bypass(gpu, bump, mut pixels)
+        assert pixels[0] > 170u8 && pixels[0] < 190u8
+
+        let single = stripe_plane(16.0f32)
+        single.textures[0].mip_levels.clear()
+        check_af_bypass(gpu, single, mut pixels)
+    }
+}
+
+test "Metal AF has no mip seams across repeat, mirror and clamp boundaries" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let scene = stripe_plane(1.0f32)
+        // Both tile edges bisect derivative quads. Wrapping before taking
+        // derivatives would turn a unit step into 63 texels at these pixels.
+        for v in mut scene.vertices {
+            v.u = (v.x - 33.0f32) / 64.0f32
+            v.v = (v.y - 17.0f32) / 64.0f32
+        }
+        let off: Vec<u8> = []
+        let on: Vec<u8> = []
+        for address in [0u32, 0x40000u32, 0x20000u32, 0x60000u32, 0x78000u32] {
+            scene.calls[0].tsp = 0x0080_2000u32 | address
+            assert gpu.render(scene, mut off, MetalDisplay { aniso: 1u32 })
+            assert gpu.render(scene, mut on) && off == on
+            assert on[32u64 * 4u64] == (if (address & 0x40000u32) == 0u32 { 255u8 } else { 0u8 })
+            assert on[16u64 * 256u64 + 1u64] == (if (address & 0x20000u32) == 0u32 { 255u8 } else { 0u8 })
+        }
+    }
+}
+
+test "Metal AF redraws the paused PVR2 draw prefix without advancing the guest" {
+    provide { MetalHost, std.sys.MemFs } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = StudioState.demo(mut m)?
+        provide { bc_runtime.Pvr.Live(m.rt) } {
+            // Black 128×128 base, red 64×64 mip. D = 1.5 falls between them.
+            let first = 3u32 + (64u32 * 64u32 - 1u32) / 3u32
+            for i in 0u32..2048u32 { bc_core.Pvr.vram_write32(first * 2u32 + i * 4u32, 0xF800_F800u32)? }
+            surface(8u32, 0xE000_0000u32, 0x0080_2624u32, 0u32, 1.0f32, 1.0f32, [0u32; 3], 0x8800_0000u32)?
+            surface(0u32, 0xE000_0000u32, 0x0080_0000u32, 0xFFFF_FFFFu32)?
+            bc_core.Pvr.reg_write(bc_runtime.PVR_STARTRENDER, 1u32)?
+        }
+        update(mut s, mut m, Msg.SetMetal(true))
+        update(mut s, mut m, Msg.SetDebug(true))
+        update(mut s, mut m, Msg.Scrub(.Some(1u32)))
+        s.finish_metal(m, gpu)
+        let red = s.viewport.rgba[0]
+        assert red > 0u8 && red < 255u8 && s.viewport.rgba[1] == 0u8
+        for level in [1u32, 16u32] {
+            update(mut s, mut m, Msg.SetAniso(level))
+            assert s.viewport.pending && s.debug.max_calls == .Some(1u32)
+            s.finish_metal(m, gpu)
+            assert s.metal && !s.playing && s.frame == 0u64 && gpu.uploads() == 0u32
+            assert s.viewport.rgba[0] == (if level == 1u32 { 0u8 } else { red })
+        }
+    }
+}
+
+test "Metal AF trilinear A and B preserve their weights and sum to one filtered pass" {
+    provide { MetalHost } {
+        let gpu = MetalRenderer.open()
+        defer gpu.close()
+        if !gpu.live() { return }
+        let scene = stripe_plane(10.0f32)
+        let single: Vec<u8> = []
+        let pixels: Vec<u8> = []
+        assert gpu.render(scene, mut single)
+        // D = 10 gives weights 3/4 and 1/4. Add the two guest passes.
+        let a = bc_runtime.GpuDrawCall { list_type: 2u8, tsp: 0x2480_4000u32, ..scene.calls[0] }
+        let b = bc_runtime.GpuDrawCall { tsp: 0x2480_6000u32, ..a }
+        scene.calls[0] = a
+        assert gpu.render(scene, mut pixels) && pixels[2] == 120u8
+        scene.calls[0] = b
+        assert gpu.render(scene, mut pixels) && pixels[2] == 40u8
+        scene.calls = [a, b]
+        for sorted in [true, false] {
+            scene.translucent_autosort = sorted
+            assert gpu.render(scene, mut pixels) && gpu.sorted() == sorted
+            for i in 0u64..pixels.len() {
+                assert std.f32.abs(pixels[i].to_f32() - single[i].to_f32()) <= 1.0f32
             }
         }
     }

@@ -37,6 +37,7 @@ struct MetalDraw {
     y1: u32
     bump: u32
     mip_adjust: u32
+    aniso: u32
 }
 
 linear struct MetalRenderer {
@@ -72,10 +73,25 @@ struct Raster {
 
 fn Raster.is_empty(r: Raster) -> bool { r.w == 0u32 || r.h == 0u32 }
 
+// These preferences belong to the player, outside guest snapshots.
+@derive(Copy)
+struct MetalDisplay {
+    crt: Raster = Raster {}
+    aniso: u32 = 16u32
+}
+
+fn parse_aniso(value: str) -> Option<u32> {
+    match value {
+        "1" | "1x" | "off" => .Some(1u32)
+        "16" | "16x" => .Some(16u32)
+        _ => .None
+    }
+}
+
 // The small-polygon threshold is a live PVR register outside GpuScene.
 // Resolve it only for mode 1. Metal handles the two winding modes directly.
 fn MetalRenderer.present(g: MetalRenderer, m: bc_runtime.DreamcastMachine, mut pixels: Vec<u8>,
-    crt: Raster = Raster {}, slot: u32 = 0u32, max_calls: Option<u32> = .None) -> bool needs { MetalHost } {
+    display: MetalDisplay = MetalDisplay {}, slot: u32 = 0u32, max_calls: Option<u32> = .None) -> bool needs { MetalHost } {
     if !g.is_live() { return false }
     let scene = if max_calls is .Some(n) { m.extract_gpu_scene_limited(n) } else { m.extract_gpu_scene() }
     let threshold = 0.0f32
@@ -87,15 +103,16 @@ fn MetalRenderer.present(g: MetalRenderer, m: bc_runtime.DreamcastMachine, mut p
             break
         }
     }
-    g.render(scene, mut pixels, threshold, crt, slot)
+    g.render(scene, mut pixels, display, slot, threshold)
 }
 
-fn MetalRenderer.render(g: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels: Vec<u8>, threshold: f32 = 0.0f32,
-    crt: Raster = Raster {}, slot: u32 = 0u32)
+fn MetalRenderer.render(g: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels: Vec<u8>,
+    display: MetalDisplay = MetalDisplay {}, slot: u32 = 0u32, threshold: f32 = 0.0f32)
     -> bool needs { MetalHost }
 {
     if !g.is_live() { return false }
     MetalHost.begin(g.handle)
+    let crt = display.crt
     if crt.is_empty() && slot == 0u32 && scene.direct_fb is .Some(fb) {
         pixels.clear()
         pixels.push_bytes(fb)
@@ -143,7 +160,11 @@ fn MetalRenderer.render(g: MetalRenderer, scene: bc_runtime.GpuScene, mut pixels
         }
         if c.tex_index >= 0i32 && c.tex_index.to_u64() >= scene.textures.len() { return false }
         let bump = c.tex_index >= 0i32 && scene.textures[c.tex_index.to_u64()].is_bump
+        // Select both the sampler and shader path with the same draw flag.
+        let filtered = display.aniso == 16u32 && c.tex_index >= 0i32 && !bump &&
+            (c.tsp & 0x6000u32) != 0u32 && !scene.textures[c.tex_index.to_u64()].mip_levels.is_empty()
         calls.push(MetalDraw {
+            aniso: if filtered { 16u32 } else { 1u32 },
             bump: if bump { 1u32 } else { 0u32 }, mip_adjust: c.mip_d_adjust.to_u32(),
             first: c.first_vertex, count: c.vertex_count, list: c.list_type.to_u32(),
             isp: c.isp, tsp: c.tsp, pcw: if c.has_clip { c.pcw } else { c.pcw & 0xFFFC_FFFFu32 },
@@ -171,7 +192,7 @@ struct Scanout {
 }
 
 fn Scanout.bind(mut out: Scanout, mut w: ui.Window, mut image: ui.ImageId, gpu: MetalRenderer,
-    m: bc_runtime.DreamcastMachine, crt: Raster, max_calls: Option<u32> = .None) -> bool needs { ui.WindowHost, ui.MacUnsafeHost, MetalHost }
+    m: bc_runtime.DreamcastMachine, display: MetalDisplay, max_calls: Option<u32> = .None) -> bool needs { ui.WindowHost, ui.MacUnsafeHost, MetalHost }
 {
     if !gpu.is_live() || !w.has_cap(ui.CAP_EXTERNAL_TEX) { return false }
     let .Some(slot) = ui.ExternalSlot.new(1u32) else { return false }
@@ -182,7 +203,7 @@ fn Scanout.bind(mut out: Scanout, mut w: ui.Window, mut image: ui.ImageId, gpu: 
         if token != 0u64 && ui.WindowHost.gpu_fence(host, token) != 0u64 { continue }
         let index = i.to_u32() + 1u32
         let empty: Vec<u8> = []
-        if !gpu.present(m, mut empty, crt, index, max_calls) { return false }
+        if !gpu.present(m, mut empty, display, index, max_calls) { return false }
         let texture = MetalHost.view_texture(gpu.handle, index)
         if texture == 0u64 || !w.bind_external(slot, .MetalTexture, texture, false) { return false }
         if !image.is_none() && !image.is_external() { w.release_image(image) }
