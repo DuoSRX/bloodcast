@@ -485,10 +485,20 @@ pub const WEB_PAGE: str = r#"<!doctype html>
   const status = document.getElementById('status');
   const serial = document.getElementById('serial');
   const context = screen.getContext('2d');
-  const keys = { ArrowUp: 4, ArrowDown: 5, ArrowLeft: 6, ArrowRight: 7, Enter: 3, z: 2, x: 1, a: 10, s: 9 };
+  const keys = { ArrowUp: 4, ArrowDown: 5, ArrowLeft: 6, ArrowRight: 7, Enter: 3, z: 2, x: 1, a: 10, s: 9, i: 4, k: 5, j: 6, l: 7 };
   let buttons = 0xffff;
-  screen.addEventListener('keydown', e => { if (e.key in keys) { buttons &= ~(1 << keys[e.key]); e.preventDefault(); } });
-  screen.addEventListener('keyup', e => { if (e.key in keys) buttons |= 1 << keys[e.key]; });
+  // Shift and Caps Lock change the letter, not the button.
+  const bit = e => keys[e.key.length === 1 ? e.key.toLowerCase() : e.key];
+  screen.addEventListener('keydown', e => {
+    if (e.metaKey || e.ctrlKey || e.altKey || bit(e) === undefined) return;
+    buttons &= ~(1 << bit(e));
+    e.preventDefault();
+  });
+  screen.addEventListener('keyup', e => {
+    // macOS browsers drop the key-up of anything released under Command.
+    if (e.key === 'Meta') buttons = 0xffff;
+    else if (bit(e) !== undefined) buttons |= 1 << bit(e);
+  });
   screen.addEventListener('blur', () => { buttons = 0xffff; });
 
   let wasm;
@@ -517,7 +527,7 @@ pub const WEB_PAGE: str = r#"<!doctype html>
     const at = wasm.blood_alloc(guest.length, 16) >>> 0;
     if (at === 0) throw new Error('Out of memory');
     view(at, guest.length).set(guest);
-    status.textContent = 'Arrows move, Z is A, X is B, Enter is Start';
+    status.textContent = 'Arrows or I/J/K/L move, Z/X/A/S are A/B/X/Y, Enter is Start';
     screen.focus();
     const interpret = new URLSearchParams(location.search).has('interpret') ? 1 : 0;
     const code_ = await WebAssembly.promising(wasm.bc_run)(at, guest.length, interpret);

@@ -192,7 +192,7 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
         },
         { _id, state, mut v => studio_view(mut v, state) },
         { mut state, move msg, mut cmds =>
-            if (initial_focus && msg is .Tick) || msg is .ToggleTheater | .OpenPath | .Browse | .GoTo(_) | .Select(_) {
+            if (initial_focus && msg is .Tick) || returns_to_pad(msg) {
                 cmds.focus(ui.key("root"))
                 initial_focus = false
             }
@@ -204,6 +204,7 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
                 }
                 .ToggleFullscreen => MenuHost.toggle_fullscreen()
                 .Browse => {
+                    update(mut state, mut m, Msg.Browse)
                     browse(mut state, mut m)
                     pace = Pace {}
                 }

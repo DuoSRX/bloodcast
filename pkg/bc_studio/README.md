@@ -27,7 +27,7 @@ blood build bc_studio.main --release -o /tmp/bc_studio
 | ⌘ 9 | Switch between 4:3 and 16:9 |
 | ⌘ T | Toggle the Metal CRT effect |
 | ⌘ R | Reset the guest |
-| ⇧ ⌘ 1–5 | Select a save slot |
+| ⌥ ⌘ 1–5 | Select a save slot. ⇧ ⌘ 1–5 also works, except where macOS keeps ⇧ ⌘ 3–5 for screenshots |
 | ⌘ S or F5 | Save to the selected slot |
 | ⌘ L or F9 | Load from the selected slot |
 | ⌘ M | Mute or unmute. Minimize moves to ⇧ ⌘ M |
@@ -36,7 +36,7 @@ blood build bc_studio.main --release -o /tmp/bc_studio
 | ⌘ E | Export the native project |
 
 The keyboard controls port A everywhere except the path and function filter
-fields. Arrows or I/J/K/L move both the D-pad and analog stick. Return presses
+fields. Return or Escape leaves a field. Arrows or I/J/K/L move both the D-pad and analog stick. Return presses
 Start, Z/X/A/S press A/B/X/Y, and Q/E hold the left and right triggers.
 
 Choose **Expand** in the viewport header to hide the workbench. Theater keeps

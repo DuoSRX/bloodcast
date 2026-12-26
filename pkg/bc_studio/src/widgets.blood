@@ -45,7 +45,7 @@ pub fn action_button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, w: 
 /// A recessed track holding mutually exclusive keys.
 pub fn segmented(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
     let track = v.style(well_style(7.0f32))
-    v.row(key, ui.Box { style: track, h: fixed(SEGMENT_H + 4.0f32), gap: 2.0f32, pad: ui.Insets.all(2.0f32) }) { mut v => body(mut v) }
+    v.row(key, ui.Box { style: track, h: fixed(TRACK_H), gap: 2.0f32, pad: ui.Insets.all(2.0f32) }) { mut v => body(mut v) }
 }
 
 pub fn segment(mut v: ui.View<Msg>, label: str, active: bool, move msg: Msg) {

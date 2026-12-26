@@ -54,10 +54,17 @@ pub enum Msg {
     TriggerDown(u8)
     TriggerUp(u8)
     PadRelease
+    FocusPad
     DismissNotice
     ScrollFunctions(f32)
     ScrollCode(f32)
     Resized(f32, f32)
+}
+
+// Messages after which the keyboard belongs to the guest again. Their sender
+// is a finished text field or a node that this message removes.
+fn returns_to_pad(msg: Msg) -> bool {
+    msg is .FocusPad | .ToggleTheater | .OpenPath | .Browse | .GoTo(_) | .Select(_)
 }
 
 pub struct CpuSnapshot {
@@ -413,6 +420,12 @@ pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, 
     s.notify(.Success, "Opened ${s.program.image.name}, ${count} functions recovered")
 }
 
+fn StudioState.release_pad(mut s: StudioState) {
+    s.buttons = 0xFFFFu16
+    s.l_trigger = 0u8
+    s.r_trigger = 0u8
+}
+
 fn neighbor(selected: u64, by: i64, count: u64) -> u64 {
     if by < 0i64 { return if selected == 0u64 { 0u64 } else { selected - 1u64 } }
     std.num.min(selected + 1u64, count - 1u64)
@@ -486,18 +499,16 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
             let path = s.path.clone()
             s.open(mut m, path)
         }
-        .Browse => {}
+        // The file panel swallows the release of any key held under it.
+        .Browse => s.release_pad()
+        .FocusPad => {} // The window shell moves the focus.
         .Export(target) => s.export(m, target)
         .Hover(addr) => s.hover = addr
         .PadDown(bit) => s.buttons = s.buttons & (0xFFFFu16 ^ (1u16 << bit.to_u16()))
         .PadUp(bit) => s.buttons = s.buttons | (1u16 << bit.to_u16())
         .TriggerDown(side) => if side == 0u8 { s.l_trigger = 255u8 } else if side == 1u8 { s.r_trigger = 255u8 }
         .TriggerUp(side) => if side == 0u8 { s.l_trigger = 0u8 } else if side == 1u8 { s.r_trigger = 0u8 }
-        .PadRelease => {
-            s.buttons = 0xFFFFu16
-            s.l_trigger = 0u8
-            s.r_trigger = 0u8
-        }
+        .PadRelease => s.release_pad()
         .DismissNotice => s.notice = .None
         .ScrollFunctions(offset) => s.functions.scroll = offset
         .ScrollCode(offset) => s.code_scroll = offset

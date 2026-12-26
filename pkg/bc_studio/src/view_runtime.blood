@@ -5,7 +5,11 @@ namespace bc_studio
 priv const CONSOLE_LINE: f32 = 16.0f32
 
 priv fn display(mut v: ui.View<Msg>, s: StudioState, width: f32, height: f32) {
-    let bezel = v.style(ui.Style { bg: .Some(ink(0x00_0000u32)), border: .Some(ink(EDGE_WARM)), border_w: 1.0f32, radius: 8.0f32, clip_children: true })
+    // Theater runs edge to edge, where rounded corners would leave notches.
+    let bezel = v.style(ui.Style {
+        bg: .Some(ink(0x00_0000u32)), border: .Some(ink(if s.theater { HAIRLINE } else { EDGE_WARM })), border_w: 1.0f32,
+        radius: if s.theater { 0.0f32 } else { 8.0f32 }, clip_children: true
+    })
     // The bezel's border takes a point on every side.
     let size = fit_picture(width - 2.0f32, height - 2.0f32, bc_runtime.frame_size(s.enhancements))
     let at = if s.viewport.image.is_none() { ui.Box { align: .Center, justify: .Center } }
@@ -21,19 +25,23 @@ priv fn player_title(mut v: ui.View<Msg>, s: StudioState, width: f32) {
     v.row("title", ui.Box { h: fixed(CONTROL_H), align: .Center, gap: 8.0f32 }) { mut v =>
         write(mut v, "name", if s.theater { s.program.image.name } else { "PVR2 viewport" }, TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
         gap(mut v, "space")
-        let rate = if s.playing && s.measured_fps > 0u64 { "${s.measured_fps} guest fps" } else { "${s.enhancements.fps_cap} fps cap" }
+        // The narrowest card would wrap the badge once it also shows the speed.
+        let wide = width >= 480.0f32
+        let rate = if s.playing && s.measured_fps > 0u64 { "${s.measured_fps} ${if wide { "guest fps" } else { "fps" }}" } else { "${s.enhancements.fps_cap} fps cap" }
         let renderer = if s.metal { "Metal" } else { "CPU" }
-        let size = if width >= 480.0f32 { "${s.viewport.w} × ${s.viewport.h}  ·  " } else { "" }
+        let size = if wide { "${s.viewport.w} × ${s.viewport.h}  ·  " } else { "" }
         let speed = if s.speed > 1u8 { "${s.speed}×  ·  " } else { "" }
-        write(mut v, "badge", "$renderer  ·  $size$speed$rate", if s.speed > 1u8 { TEXT } else { MUTED }, sans(PT_BODY))
+        // Theater has no status bar, so a stopped guest says why up here.
+        if s.theater && s.fault is .Some(reason) { write(mut v, "badge", reason, AMBER, sans(PT_BODY)) }
+        else { write(mut v, "badge", "$renderer  ·  $size$speed$rate", if s.speed > 1u8 { TEXT } else { MUTED }, sans(PT_BODY)) }
         action_button(mut v, "theater", if s.theater { "sidebar.left" } else { "arrow.up.left.and.arrow.down.right" },
             if s.theater { "Studio  ⌘\\" } else { "Expand  ⌘\\" }, 108.0f32, .Quiet, Msg.ToggleTheater)
     }
 }
 
-priv fn transport(mut v: ui.View<Msg>, s: StudioState, width: f32) {
+priv fn transport(mut v: ui.View<Msg>, s: StudioState, width: f32, height: f32 = CONTROL_H) {
     let unit = (width - 24.0f32) / 344.0f32
-    v.row("transport", ui.Box { w: fixed(width), h: fixed(CONTROL_H), gap: 8.0f32, align: .Center }) { mut v =>
+    v.row("transport", ui.Box { w: fixed(width), h: fixed(height), gap: 8.0f32, align: .Center }) { mut v =>
         action_button(mut v, "play", if s.playing { "pause.fill" } else { "play.fill" }, if s.playing { "Pause" } else { "Play" }, 88.0f32 * unit, .Primary, Msg.TogglePlay)
         action_button(mut v, "step", "forward.frame.fill", "Step Frame", 104.0f32 * unit, .Quiet, Msg.StepFrame)
         action_button(mut v, "reset", "arrow.counterclockwise", "Reset", 74.0f32 * unit, .Quiet, Msg.Reset)
@@ -66,7 +74,7 @@ priv fn player_settings(mut v: ui.View<Msg>, s: StudioState) {
     })
     control(mut v, "scale", "Resolution", { mut v =>
         for scale in [1u8, 2u8, 4u8] {
-            segment(mut v, "${scale}x", e.res_scale == scale, Msg.SetScale(scale))
+            segment(mut v, "${scale}×", e.res_scale == scale, Msg.SetScale(scale))
         }
     })
     control(mut v, "speed", if s.speed > 1u8 { "Speed · silent" } else { "Speed · ⌘]" }, { mut v =>
@@ -83,18 +91,29 @@ priv fn crt_control(mut v: ui.View<Msg>, s: StudioState) {
     })
 }
 
+// The digit stays centred. A lamp in the corner marks a slot that holds a state.
+priv fn slot_key(mut v: ui.View<Msg>, slot: u8, active: bool, occupied: bool) {
+    v.stack("$slot", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.button_box("action", "$slot", .Fill, .Fill, v.style(segment_style(active)), Msg.SetSlot(slot))
+        v.describe_switch(active)
+        v.describe(0u8, if occupied { "Saved" } else { "Empty" })
+        pad_control(mut v)
+        if !occupied { return }
+        v.row("overlay", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { top: 4.0f32, right: 3.0f32 } }) { mut v =>
+            v.decorative()
+            let lamp = v.style(ui.Style { bg: .Some(ink(if active { 0xFF_FFFFu32 } else { AMBER })), radius: 2.0f32 })
+            v.rect("lamp", ui.Box { style: lamp, w: fixed(4.0f32), h: fixed(4.0f32) })
+        }
+    }
+}
+
 priv fn save_controls(mut v: ui.View<Msg>, s: StudioState, button_w: f32) {
-    v.col("state", ui.Box { gap: 2.0f32 }) { mut v =>
-        write(mut v, "label", "Save states · ⇧⌘1–5", MUTED, sans(PT_SMALL))
-        v.row("actions", ui.Box { gap: 6.0f32, align: .Center }) { mut v =>
+    v.col("state", ui.Box { gap: 3.0f32 }) { mut v =>
+        write(mut v, "label", "Save states · ⌥⌘1–5", MUTED, sans(PT_SMALL))
+        v.row("actions", ui.Box { h: fixed(TRACK_H), gap: 6.0f32, align: .Center }) { mut v =>
             segmented(mut v, "slots", { mut v =>
                 for slot in 1u8..6u8 {
-                    let occupied = s.slot_exists[slot.to_u64() - 1u64]
-                    let label = if occupied { "$slot•" } else { "$slot" }
-                    let active = s.save_slot == slot
-                    v.button_box("$slot", label, .Fill, .Fill, v.style(segment_style(active)), Msg.SetSlot(slot))
-                    v.describe_switch(active)
-                    pad_control(mut v)
+                    slot_key(mut v, slot, s.save_slot == slot, s.slot_exists[slot.to_u64() - 1u64])
                 }
             })
             action_button(mut v, "save", "square.and.arrow.down", "Save", button_w, .Quiet, Msg.QuickSave)
@@ -138,7 +157,11 @@ fn theater_view(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
     }
     display(mut v, s, at.stage_w, at.stage_h)
     v.row("bar", ui.Box { style: bar, h: fixed(THEATER_BAR_H), align: .Center, gap: 14.0f32, pad: ui.Insets.xy(16.0f32, 0.0f32) }) { mut v =>
-        transport(mut v, s, 368.0f32)
+        // A label over the transport puts every key in the bar on one line.
+        v.col("playback", ui.Box { w: fixed(368.0f32), gap: 3.0f32 }) { mut v =>
+            write(mut v, "label", "Playback · ⌘Return", MUTED, sans(PT_SMALL))
+            transport(mut v, s, 368.0f32, TRACK_H)
+        }
         vertical_rule(mut v, "transport-rule", 42.0f32)
         player_settings(mut v, s)
         crt_control(mut v, s)
