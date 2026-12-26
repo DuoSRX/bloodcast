@@ -673,3 +673,10 @@ test "a disc tick finishes three periods and refreshes the viewport once" {
         assert s.frame == 5u64 && s.cpu.cycles >= 16_666_670u64
     }
 }
+
+test "keyboard arrows drive digital and analog input together and release to neutral" {
+    assert studio_pad(0xFFFFu16) == bc_core.PadState {}
+    assert studio_pad(0xFF6Bu16) == bc_core.PadState { buttons: 0xFF6Bu16, joy_x: 255u8, joy_y: 0u8 }
+    assert studio_pad(0xFF9Fu16) == bc_core.PadState { buttons: 0xFF9Fu16, joy_x: 0u8, joy_y: 255u8 }
+    assert studio_pad(0xFF0Fu16) == bc_core.PadState { buttons: 0xFF0Fu16 }
+}

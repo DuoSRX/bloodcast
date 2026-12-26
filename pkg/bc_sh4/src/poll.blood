@@ -12,28 +12,44 @@ priv fn poll_safe(cpu: bc_core.CpuState, inst: Inst) -> bool {
 }
 
 // Probe a short interpreter loop on a copy of the CPU. An identical state at
-// the same PC proves it will repeat until an external event. Never speculate
-// through a device read, a store, a trap, or a change to the register banks.
+// the same PC proves it will repeat until an external event. A caller may
+// supply one side-effect-free physical register whose value is guaranteed
+// constant up to the deadline. Never issue speculative device reads.
 @overflow(wrap)
-pub fn poll_period(cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> u64 {
+pub fn poll_period(cpu: bc_core.CpuState, mut ram: bc_core.GuestRam,
+    snapshot: Option<(u32, u32)> = .None) -> u64
+{
     let probe = cpu.clone()
     provide { bc_core.StubHw } {
         for _ in 0u64..32u64 {
             if !(bc_core.classify_addr(probe.pc) is .MainRam { .. }) { return 0u64 }
             let raw = ram.read_ram_u16(probe.pc) ?? { return 0u64 }
             let inst = decode(raw, probe.fpscr)
-            match inst {
-                .Bt { .. } | .Bf { .. } => {}
-                .Jsr { .. } | .Rts | .Bra { .. } => {
+            let cached = false
+            if snapshot is .Some(pair) && inst is .Load { addr: .Indirect(m), width: .Long, n } {
+                let (phys, value) = pair
+                let ptr = probe.r[m.to_u64()]
+                if ptr < 0xE000_0000u32 && (ptr & 0x1FFF_FFFFu32) == phys && (ptr & 3u32) == 0u32 {
+                    probe.r[n.to_u64()] = value
                     probe.pc = probe.pc + 2u32
-                    if !(bc_core.classify_addr(probe.pc) is .MainRam { .. }) { return 0u64 }
-                    let slot = ram.read_ram_u16(probe.pc) ?? { return 0u64 }
-                    if !poll_safe(probe, decode(slot, probe.fpscr)) { return 0u64 }
-                    probe.pc = probe.pc - 2u32
+                    probe.cycles = probe.cycles + 1u64
+                    cached = true
                 }
-                _ => if !poll_safe(probe, inst) { return 0u64 }
             }
-            let _ = step(mut probe, mut ram) ?? { return 0u64 }
+            if !cached {
+                match inst {
+                    .Bt { .. } | .Bf { .. } => {}
+                    .Jsr { .. } | .Rts | .Bra { .. } => {
+                        probe.pc = probe.pc + 2u32
+                        if !(bc_core.classify_addr(probe.pc) is .MainRam { .. }) { return 0u64 }
+                        let slot = ram.read_ram_u16(probe.pc) ?? { return 0u64 }
+                        if !poll_safe(probe, decode(slot, probe.fpscr)) { return 0u64 }
+                        probe.pc = probe.pc - 2u32
+                    }
+                    _ => if !poll_safe(probe, inst) { return 0u64 }
+                }
+                let _ = step(mut probe, mut ram) ?? { return 0u64 }
+            }
             if probe.pc == cpu.pc {
                 let period = probe.cycles - cpu.cycles
                 probe.cycles = cpu.cycles

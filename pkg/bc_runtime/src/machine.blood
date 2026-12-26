@@ -189,7 +189,9 @@ priv fn DreamcastMachine.step_using(mut m: DreamcastMachine, budget: u64,
             // Leave the final step of the budget to the interpreter.
             if mode is .Disc && m.cpu.cycles - start >= next_probe && outcome is .Branch { target } && target == m.cpu.pc {
                 let elapsed = m.cpu.cycles - start
-                let period = bc_sh4.poll_period(m.cpu, mut m.ram)
+                // SPG_STATUS cannot change before the next scanline.
+                let period = bc_sh4.poll_period(m.cpu, mut m.ram,
+                    .Some((bc_core.HOLLY_PVR_START + PVR_SPG_STATUS, schedule.spg)))
                 if period != 0u64 && elapsed < budget {
                     let limit = std.num.min(schedule.deadline - 1u64, budget - elapsed - 1u64)
                     let skip = limit / period * period

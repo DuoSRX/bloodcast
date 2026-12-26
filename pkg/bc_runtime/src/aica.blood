@@ -18,6 +18,7 @@ priv struct Voice {
 
 pub struct Aica {
     pub ram: Vec<u8>
+    driver: SoundDriver = SoundDriver {}
     regs: Vec<u32>
     voices: Vec<Voice>
 }
@@ -34,6 +35,9 @@ fn Aica.write(mut a: Aica, offset: u32, val: u32) {
     let word = ((offset & 65535u32) >> 2u32).to_u64()
     let shift = (offset & 3u32) * 8u32
     let low = (1u32 << shift) - 1u32
+    if word == 0xB00u64 && shift == 0u32 && ((a.regs[word] ^ val) & 1u32) != 0u32 {
+        a.arm_reset((val & 1u32) != 0u32)
+    }
     a.regs[word] = (a.regs[word] & low) | (val << shift)
     // KYONEX latches KYONB on *all* 64 slots in one write.
     if word >= 2048u64 || word % 32u64 != 0u64 || (a.regs[word] & 0x8000u32) == 0u32 { return }

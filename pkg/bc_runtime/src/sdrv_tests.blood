@@ -1,0 +1,87 @@
+namespace bc_runtime
+
+// A synthetic directory and two tiny PCM banks. No executable ARM code or
+// external samples are needed to exercise the shared-memory interface.
+priv fn start_driver(mut a: Aica) {
+    a.write(0x2C00u32, 1u32)
+    a.ram.put_u32_le(0x24u64, 0x204D_4720u32)
+    a.ram.put_u32_le(0xC4u64, 0x13600u32)
+    a.ram.put_u32_le(0xC8u64, 0x13400u32)
+    a.ram.put_u32_le(0xCCu64, 0x14000u32)
+    a.ram.put_u32_le(0xD0u64, 0x13200u32)
+    a.write(0x2C00u32, 0u32)
+    for i in 0u64..2u64 {
+        a.ram.put_u32_le(0x14180u64 + i * 8u64, 0x18000u32 + 64u32 * i.to_u32())
+        a.ram.put_u32_le(0x14184u64 + i * 8u64, 64u32)
+    }
+}
+
+test "AICA reset leaves unknown ARM code alone and starts a fresh GM workspace" {
+    let a = Aica.new()
+    a.ram.put_u32_le(0x24u64, 0x204D_4720u32)
+    a.ram.put_u32_le(0x13400u64, 0xFFFFFFFFu32)
+    a.ram.put_u32_le(0x13A18u64, 0x4147_4553u32)
+    a.ram[0x18000] = 99u8
+    a.write(0x2C00u32, 1u32)
+    a.write(0x2C00u32, 0u32)
+    a.driver.advance(mut a.ram, 200000u64)
+    assert std.bytes.load_u32_le(a.ram, 0x13400u64) == 0xFFFFFFFFu32
+    start_driver(mut a)
+    assert std.bytes.load_u32_le(a.ram, 0x13A18u64) == 0u32
+    assert std.bytes.load_u32_le(a.ram, 0x13408u64) == 0x18000u32 && a.ram[0x18000] == 99u8
+    a.write(0x2C00u32, 1u32)
+    a.ram[0x13400] = 1u8
+    a.driver.advance(mut a.ram, 200000u64)
+    assert a.ram[0x13400] == 1u8
+}
+
+test "guest time consumes the sound mailbox and advances both stream reports without mixing" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.rt.access({ mut s => start_driver(mut s.aica) })
+    provide { Audio.Live(m.rt) } {
+        // Stereo stream one, 16-bit PCM at half rate, in the last queue slot.
+        bc_core.Audio.ram_write32(0x133F0u32, 0x0081_0021u32)?
+        bc_core.Audio.ram_write32(0x133F4u32, 0x7800u32)?
+        bc_core.Audio.ram_write32(0x133F8u32, 1u32)?
+        bc_core.Audio.ram_write32(0x13400u32, 0x401u32)?
+        let _ = m.rt.tick(m.ram, 199000u32)
+        assert bc_core.Audio.ram_read32(0x13400u32)? == 0x401u32
+        let _ = m.rt.tick(m.ram, 1000u32)
+        assert bc_core.Audio.ram_read32(0x13400u32)? == 0x400u32
+        assert bc_core.Audio.ram_read32(0x133F0u32)? == 0x0081_0000u32
+        assert bc_core.Audio.ram_read32(0x13A40u32)? == 1u32
+        assert bc_core.Audio.ram_read32(0x13A58u32)? == 22u32
+        let _ = m.rt.tick(m.ram, 200000u32)
+        for report in [0x13A40u32, 0x13A60u32] {
+            assert bc_core.Audio.ram_read32(report + 12u32)? == 1u32
+            assert bc_core.Audio.ram_read32(report + 20u32)? == 44u32
+            assert bc_core.Audio.ram_read32(report + 24u32)? == 12u32
+        }
+        bc_core.Audio.ram_write32(0x13200u32, 0x0001_0022u32)?
+        bc_core.Audio.ram_write32(0x13400u32, 1u32)?
+        let _ = m.rt.tick(m.ram, 200000u32)
+        assert bc_core.Audio.ram_read32(0x13A40u32)? == 0u32
+        assert bc_core.Audio.ram_read32(0x13A60u32)? == 0u32
+    }
+}
+
+test "fractional GM stream timing is independent of CPU slice boundaries" {
+    let a = Aica.new()
+    verify.property(verify.TrialOptions { seed: 0xA1CA7u64, trials: 128u64 }, { mut t =>
+        start_driver(mut a)
+        let cycles = 200000u64 + t.pick(10000000u64)
+        let split = t.pick(cycles)
+        let fns = t.pick(1024u64)
+        a.ram[0x13200] = 0x21u8
+        a.ram.put_u16_le(0x13204u64, 0x7800u16 | fns.to_u16())
+        a.ram[0x13400] = 1u8
+        a.driver.advance(mut a.ram, split)
+        a.driver.advance(mut a.ram, cycles - split)
+        let ticks = cycles * 44100u64 / (CPU_HZ * 44u64)
+        let total = (ticks * 44u64 * (1024u64 + fns) / 2048u64).to_u32()
+        std.bytes.load_u32_le(a.ram, 0x13A14u64) == total &&
+            std.bytes.load_u32_le(a.ram, 0x13A18u64) == total % 32u32 &&
+            std.bytes.load_u32_le(a.ram, 0x13A0Cu64) == total / 32u32
+    })
+}

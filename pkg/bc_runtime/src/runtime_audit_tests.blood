@@ -246,6 +246,163 @@ test "audit_raster_fill_limit_bounds_giant_triangles" {
     assert at(out, 300u32, 300u32) == FULL && at(out, 2u32, 2u32) == 0xFF00_FF00u32
 }
 
+// Use a small triangle so tests exercise the TA packet decoder and depth
+// buffer without rasterizing a full screen for each combination.
+priv fn RuntimeState.layer_triangle(mut s: RuntimeState, header: [u32; 8], z: f32, color: u32, offset: u32 = 0u32) {
+    s.submit(header)
+    for i in 0u64..3u64 {
+        let v = point(if i == 1u64 { 96.0f32 } else { 0.0f32 },
+            if i == 2u64 { 96.0f32 } else { 0.0f32 }, bits(z), color, i == 2u64)
+        v[7] = offset
+        s.submit(v)
+    }
+    s.submit(END)
+}
+
+test "translucent autosort puts the background behind a transparent foreground texel" {
+    for mode in 0u32..4u32 {
+        let s = RuntimeState.new()
+        if mode < 2u32 { s.pvr.set(0x98u32, mode) }
+        else {
+            s.pvr.set(0x7Cu32, 0x20_0000u32)
+            s.pvr.set(0x2Cu32, 32u32)
+            s.pvr.vram.put_u32_le(32u64, (mode & 1u32) << 29u32)
+        }
+        let h = flat(2u32)
+        h[1] = 0xC000_0000u32
+        h[2] = 0x9410_0000u32
+        s.layer_triangle(h, 2.0f32, 0x00FF_FFFFu32)
+        s.layer_triangle(h, 1.0f32, BLUE)
+        let pixel = at(frame(mut s), 2u32, 2u32)
+        if (mode & 1u32) == 0u32 { assert pixel == RED } else { assert pixel == NONE }
+    }
+}
+
+test "translucent source and destination select preserve separate accumulation color and alpha" {
+    let s = RuntimeState.new()
+    let h = flat(2u32)
+    h[2] = 0x2110_0000u32 // replace the secondary buffer with half-alpha red
+    s.layer_triangle(h, 1.0f32, 0x80FF_0000u32)
+    h[2] = 0x2000_0000u32
+    s.layer_triangle(h, 1.0f32, RED)
+    h[2] = 0x9600_0000u32 // secondary over primary with source alpha
+    s.layer_triangle(h, 1.0f32, FULL)
+    assert at(frame(mut s), 2u32, 2u32) == 0xFF7F_0080u32
+}
+
+test "all source and destination blend factors match integer channel arithmetic" {
+    verify.property(verify.TrialOptions { seed: 0xB1E0u64, trials: 64u64 }, { mut t =>
+        let src = argb(t.draw<u32>())
+        let dst = t.draw<u32>()
+        let packed = rgba(src)
+        let sa = packed >> 24u32
+        let da = dst >> 24u32
+        let valid = true
+        for a in 0u32..8u32 {
+            for b in 0u32..8u32 {
+                let result = rgba(blend(src, dst, (a << 29u32) | (b << 26u32)))
+                for shift in [0u32, 8u32, 16u32, 24u32] {
+                    let x = (packed >> shift) & 255u32
+                    let y = (dst >> shift) & 255u32
+                    let sf = [0u32, 255u32, y, 255u32 - y, sa, 255u32 - sa, da, 255u32 - da]
+                    let df = [0u32, 255u32, x, 255u32 - x, sa, 255u32 - sa, da, 255u32 - da]
+                    let expected = std.num.min(255u32, (x * sf[a.to_u64()] + y * df[b.to_u64()] + 127u32) / 255u32)
+                    valid = valid && ((result >> shift) & 255u32) == expected
+                }
+            }
+        }
+        valid
+    })
+}
+
+test "textured TA packets apply shading, independent alpha overrides and RGB offset" {
+    let s = RuntimeState.new()
+    s.pvr.vram.put_u16_le(0u64, 0x8F00u16)
+    let h = flat(0u32)
+    h[0] = h[0] | 12u32
+    h[3] = 0x1400_0000u32
+    let expected = [0x8800_00FFu32, 0x4400_0080u32, 0x8000_77C4u32, 0x4400_0080u32]
+    for mode in 0u32..4u32 {
+        h[2] = 0x10_0000u32 | (mode << 6u32)
+        s.layer_triangle(h, 1.0f32, 0x8080_FF00u32)
+        assert at(frame(mut s), 2u32, 2u32) == expected[mode.to_u64()]
+    }
+    h[2] = 0x18_00C0u32 // ignore texture alpha
+    s.layer_triangle(h, 1.0f32, 0x8080_FF00u32, 0xFF00_0020u32)
+    assert at(frame(mut s), 2u32, 2u32) == 0x8020_0080u32
+    h[2] = 0xC0u32 // ignore vertex alpha
+    s.layer_triangle(h, 1.0f32, 0x0080_FF00u32)
+    assert at(frame(mut s), 2u32, 2u32) == 0x8800_0080u32
+}
+
+test "punch-through accepts equality and rejected fragments do not occlude later layers" {
+    for alpha in [95u32, 96u32, 97u32] {
+        for disable in [0u32, 0x0400_0000u32] {
+            let s = RuntimeState.new()
+            s.pvr_write(PVR_PT_ALPHA_REF, 96u32)
+            let h = flat(4u32)
+            h[1] = h[1] | disable
+            h[2] = 0x10_0000u32
+            s.layer_triangle(h, 2.0f32, (alpha << 24u32) | 0xFF_0000u32)
+            h = flat(2u32)
+            h[1] = 0xC000_0000u32
+            h[2] = 0x2000_0000u32
+            s.layer_triangle(h, 1.0f32, RED)
+            let pixel = at(frame(mut s), 2u32, 2u32)
+            if alpha < 96u32 || disable != 0u32 { assert pixel == BLUE } else { assert pixel == RED }
+        }
+    }
+}
+
+test "ISP depth comparisons distinguish lower, equal and higher reciprocal depth" {
+    // ISP bits 29, 30 and 31 enable less, equal and greater respectively.
+    let s = RuntimeState.new()
+    for mode in 0u32..8u32 {
+        let h = flat(0u32)
+        h[1] = mode << 29u32
+        let incoming = [0.5f32, 1.0f32, 2.0f32]
+        let passes = 0u32
+        for i in 0u32..3u32 {
+            s.layer_triangle(flat(0u32), 1.0f32, BLUE)
+            s.layer_triangle(h, incoming[i.to_u64()], FULL)
+            if at(frame(mut s), 2u32, 2u32) == FULL { passes = passes | (1u32 << i) }
+        }
+        assert passes == mode
+    }
+}
+
+test "only inside and outside user tile clip modes restrict coverage" {
+    for mode in 0u32..4u32 {
+        let s = RuntimeState.new()
+        s.submit([0x2000_0000u32, 0u32, 0u32, 0u32, 1u32, 0u32, 1u32, 0u32])
+        let h = flat(0u32)
+        h[0] = h[0] | (mode << 16u32)
+        s.layer_triangle(h, 1.0f32, FULL)
+        let out = frame(mut s)
+        assert (at(out, 31u32, 2u32) == FULL) == (mode != 2u32)
+        assert (at(out, 32u32, 2u32) == FULL) == (mode != 3u32)
+        assert (at(out, 64u32, 2u32) == FULL) == (mode != 2u32)
+    }
+}
+
+test "ARGB1555 and paletted ARGB4444 and ARGB8888 retain texture alpha" {
+    let p = PvrState.new()
+    for pixel in [0x7FFFu16, 0xFFFFu16] {
+        p.vram.put_u16_le(0u64, pixel)
+        let c = rgba(sample_texture(p, Material {}, 0.0f32, 0.0f32))
+        assert (c >> 24u32) == (pixel.to_u32() >> 15u32) * 255u32
+    }
+    p.vram[0] = 3u8
+    for tcw in [0x2800_0000u32, 0x3000_0000u32] {
+        p.set(0x108u32, 2u32)
+        p.set(0x100Cu32, 0x400Fu32)
+        assert rgba(sample_texture(p, Material { tcw }, 0.0f32, 0.0f32)) == 0x44FF_0000u32
+        p.set(0x108u32, 3u32)
+        p.set(0x100Cu32, 0x3900_00FFu32)
+        assert rgba(sample_texture(p, Material { tcw }, 0.0f32, 0.0f32)) == 0x39FF_0000u32
+    }
+}
+
 // ---- Textures ----
 
 test "audit_texture_mirroring_reflects_whole_texels" {

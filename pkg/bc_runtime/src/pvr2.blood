@@ -4,15 +4,19 @@ namespace bc_runtime
 pub const PVR_ID: u32 = 0u32
 pub const PVR_REVISION: u32 = 4u32
 pub const PVR_STARTRENDER: u32 = 0x14u32
+priv const PVR_REGION_BASE: u32 = 0x2Cu32
 pub const PVR_BKG_COLOR: u32 = 0x40u32
 pub const PVR_FB_R_CTRL: u32 = 0x44u32
 pub const PVR_FB_W_CTRL: u32 = 0x48u32
 pub const PVR_FB_R_SOF1: u32 = 0x50u32
 pub const PVR_FB_R_SIZE: u32 = 0x5Cu32
+priv const PVR_FPU_PARAM_CFG: u32 = 0x7Cu32
+priv const PVR_ISP_FEED_CFG: u32 = 0x98u32
 pub const PVR_SPG_VBLANK_INT: u32 = 0xCCu32
 pub const PVR_SPG_LOAD: u32 = 0xD8u32
 pub const PVR_SPG_VBLANK: u32 = 0xDCu32
 pub const PVR_SPG_STATUS: u32 = 0x10Cu32
+pub const PVR_PT_ALPHA_REF: u32 = 0x11Cu32
 pub const PVR_TA_LIST_INIT: u32 = 0x144u32
 
 @derive(Copy)
@@ -71,6 +75,8 @@ pub struct PvrState {
     line: u32 = 0u32
     ta: TileAccelerator = TileAccelerator {}
     scene: Vec<Triangle> = []
+    translucent: Vec<u64> = []
+    accumulation: bool = false
     rendered: bool = false
 }
 
@@ -82,7 +88,7 @@ pub fn PvrState.new() -> PvrState {
     p.set(PVR_SPG_LOAD, (524u32 << 16u32) | 857u32)
     p.set(PVR_SPG_VBLANK, 480u32)
     p.set(PVR_SPG_VBLANK_INT, 480u32)
-    p.set(0x11Cu32, 128u32) // punch-through alpha reference
+    p.set(PVR_PT_ALPHA_REF, 128u32) // punch-through alpha reference
     p
 }
 
@@ -92,6 +98,27 @@ fn PvrState.changed(mut p: PvrState) { p.revision = p.revision.wrapping_add(1u64
 
 fn PvrState.set(mut p: PvrState, offset: u32, val: u32) { p.regs[((offset & 8191u32) >> 2u32).to_u64()] = val }
 fn PvrState.reg(p: PvrState, offset: u32) -> u32 { p.regs[((offset & 8191u32) >> 2u32).to_u64()] }
+
+// Sort once per scene, before handing immutable triangles to the workers.
+// The software renderer uses the first region's mode and the farthest
+// vertex as a depth key. This is exact for flat layers, approximate for
+// intersecting surfaces. The low word preserves submission order at ties.
+priv fn PvrState.prepare_translucent(mut p: PvrState) {
+    let presort = if (p.reg(PVR_FPU_PARAM_CFG) & 0x0020_0000u32) != 0u32 {
+        let base = (p.reg(PVR_REGION_BASE) & 0x7F_FFFCu32).to_u64()
+        (std.bytes.load_u32_le(p.vram, base) & 0x2000_0000u32) != 0u32
+    } else { (p.reg(PVR_ISP_FEED_CFG) & 1u32) != 0u32 }
+    p.translucent.clear()
+    p.accumulation = false
+    for i in 0u64..p.scene.len() {
+        let t: view Triangle = p.scene[i]
+        if t.mat.list != 2u32 { continue }
+        if (t.mat.tsp & 0x0300_0000u32) != 0u32 { p.accumulation = true }
+        let z = std.f32.max(0.0f32, std.f32.min(t.a.z, std.f32.min(t.b.z, t.c.z)))
+        p.translucent.push((std.f32.to_bits(z).to_u64() << 32u64) | i)
+    }
+    if !presort { p.translucent.sort_u64() }
+}
 
 fn RuntimeState.pvr_write(mut s: RuntimeState, offset: u32, val: u32) {
     s.log("pw", offset, val)
@@ -109,6 +136,7 @@ fn RuntimeState.pvr_write(mut s: RuntimeState, offset: u32, val: u32) {
     if key == PVR_STARTRENDER {
         std.mem.swap(mut s.pvr.scene, mut s.pvr.ta.triangles)
         s.pvr.ta.triangles.clear()
+        s.pvr.prepare_translucent()
         s.pvr.rendered = true
         s.pvr.changed()
         s.presented = true
@@ -128,11 +156,15 @@ fn RuntimeState.pvr_write(mut s: RuntimeState, offset: u32, val: u32) {
     }
 }
 
+fn RuntimeState.spg_status(s: RuntimeState) -> u32 {
+    s.pvr.line | if s.vblank { 0x2000u32 } else { 0u32 }
+}
+
 pub layer Pvr.Live(rt: view Runtime): bc_core.Pvr {
     fn reg_read(offset: u32) -> u32 {
         rt.access({ mut s =>
             let value = if (offset & 0x1FFCu32) == PVR_SPG_STATUS {
-                s.pvr.line | if s.vblank { 0x2000u32 } else { 0u32 }
+                s.spg_status()
             } else { s.pvr.reg(offset) }
             s.log("pr", offset, value)
             value

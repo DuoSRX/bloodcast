@@ -15,7 +15,7 @@ const TSTR: u32 = 0xFFD8_0004u32
 priv const TCOR0: u32 = 0xFFD8_0008u32
 // Deterministic initial RTC value, in seconds since 1950.
 const RTC_EPOCH: u32 = 1577836800u32
-priv const CPU_HZ: u64 = 200_000_000u64
+const CPU_HZ: u64 = 200_000_000u64
 // The TA FIFO area repeats every 32 MB: polygons, YUV converter, then a direct path to texture memory.
 priv const TA_YUV: u32 = 0x0080_0000u32
 priv const TA_TEXTURE: u32 = 0x0100_0000u32
@@ -352,6 +352,7 @@ priv fn RuntimeState.advance(mut s: RuntimeState, cycles: u64) {
         s.rtc_cycles = s.rtc_cycles % CPU_HZ
     }
     s.timers(cycles)
+    s.aica.driver.advance(mut s.aica.ram, cycles)
     let lines = ((s.pvr.reg(PVR_SPG_LOAD) >> 16u32) & 1023u32) + 1u32
     let interrupt = s.pvr.reg(PVR_SPG_VBLANK_INT)
     let blank = s.pvr.reg(PVR_SPG_VBLANK)
@@ -415,6 +416,7 @@ pub fn Runtime.tick(rt: Runtime, ram: bc_core.GuestRam, cycles: u32) -> bool {
 
 @derive(Copy)
 struct Schedule {
+    spg: u32 = 0u32
     presented: bool = false
     asleep: bool
     // Start conservatively. The caller may have changed SR between frames.
@@ -445,7 +447,7 @@ fn Runtime.retire(rt: Runtime, mut ram: bc_core.GuestRam, cycles: u32, mut cpu: 
             outcome = .Continue
         }
         let remaining = if dirty || cycles.to_u64() >= deadline { s.next_event() } else { deadline - cycles.to_u64() }
-        Schedule { presented: std.mem.replace(mut s.presented, false), asleep: s.asleep, deadline: remaining }
+        Schedule { spg: s.spg_status(), presented: std.mem.replace(mut s.presented, false), asleep: s.asleep, deadline: remaining }
     })
 }
 

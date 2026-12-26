@@ -174,3 +174,45 @@ test "fast dispatch agrees with step on every 16-bit encoding" {
         assert observe_slice(c, true) == observe_slice(c, false)
     }
 }
+
+test "paired queue FMOV, MAC pushes and LDC SR agree with the interpreter" {
+    verify.compare(
+        verify.TrialOptions { seed: 0x5A16u64, trials: 1024u64 },
+        { mut t =>
+            let c = stream(mut t)
+            c.queues_to_ram = true
+            c.state[1] = 0xE000_0800u32 + t.pick(16u64).to_u32() * 4u32
+            c.state[2] = 0x8C00_0880u32
+            c.state[50] = bc_core.SR_MD
+            c.state[51] = bc_core.FPSCR_SZ
+            c.state[52] = 0u32
+            c.words = [
+                0x345Du16, 0x4202u16, 0x4212u16, // DMULS.L followed by both STS.L forms
+                0xF10Au16, 0xF127u16, 0xF13Bu16, 0x0183u16, // DR, indexed, XD predecrement, PREF
+                0x430Eu16, 0x7401u16, // LDC may switch register banks
+            ]
+            c.budget = c.words.len()
+            c
+        },
+        { c => observe_slice(c, true) },
+        { c => observe_slice(c, false) },
+    )
+}
+
+test "sequential runs observe code stores and retire at SR changes and BIOS entry" {
+    let base = 0x8C00_0200u32
+    let cpu = bc_core.CpuState.new(base)
+    let ram = bc_core.GuestRam { data: std.Vec.filled(4096u64, 0u8) }
+    cpu.set_sr(bc_core.SR_MD | bc_core.SR_BL)
+    cpu.r[1] = base + 2u32
+    cpu.r[2] = 0xE307u32
+    cpu.r[4] = bc_core.SR_MD
+    let words = [0x2121u16, 0xE309u16, 0x440Eu16, 0x7301u16, 0x7301u16]
+    for i in 0u64..words.len() { ram.write_ram_u16(base + i.to_u32() * 2u32, words[i])? }
+    provide { bc_core.StubHw } {
+        let _ = run_fast_slice(mut cpu, mut ram, 12u64, base + 8u32)?
+        assert cpu.r[3] == 7u32 && cpu.pc == base + 6u32 && cpu.sr == bc_core.SR_MD
+        let _ = run_fast_slice(mut cpu, mut ram, 12u64, base + 8u32)?
+        assert cpu.r[3] == 8u32 && cpu.pc == base + 8u32
+    }
+}

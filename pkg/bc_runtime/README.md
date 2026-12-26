@@ -128,10 +128,20 @@ bindings and submission. Hosts can also upload the CPU framebuffer directly.
 
 This is an instruction-clocked runtime. It models the two VRAM
 aliases with the common offset supplied by `bc_core`. TA output goes to the
-host framebuffer. It supports single-volume shadows and submission-order
-translucency. Textures may be twiddled, linear, VQ, paletted or mipmapped, and
+host framebuffer. It supports single-volume shadows and two accumulation
+buffers for translucent blending. The first region selects submission order
+or back-to-front sorting for the frame. Sorting by the farthest vertex is
+exact for flat layers and approximate for intersecting surfaces.
+Textures may be twiddled, linear, VQ, paletted or mipmapped, and
 always sample the top mip level. The YUV converter writes planar 4:2:0 input
 to linear UYVY textures. Linear textures support programmable row stride.
+
+When the guest releases ARM reset with a recognized Katana GM driver directory
+in wave RAM, the runtime initializes its mailbox and tracks PCM stream commands
+and positions on the guest clock. This lets guests refill buffers and detect
+stream completion even without a host audio callback. It does not synthesize
+the driver's music or speech.
+
 The runtime does not implement bump maps, render-to-texture,
 dual-volume shading, order-independent transparency, the AICA ARM processor or
 its effects DSP.

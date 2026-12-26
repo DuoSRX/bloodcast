@@ -1,0 +1,113 @@
+namespace bc_runtime
+
+// Katana GM sound driver shared-memory protocol. The SH-4 supplies decoded
+// samples in circular buffers. Its refill and end-of-stream decisions depend
+// on the ARM's reports, even on hosts which never request an audio buffer.
+priv const COMMANDS: u64 = 0x13200u64
+priv const MAILBOX: u64 = 0x13400u64
+priv const STREAM_REPORTS: u64 = 0x13A00u64
+priv const STREAM_BANKS: u64 = 0x14180u64
+priv const SAMPLE_HZ: u64 = 44100u64
+priv const TICK_SAMPLES: u64 = 44u64 // TIMA reload 0xD4
+
+@derive(Copy)
+priv struct StreamCursor {
+    length: u32 = 0u32
+    position: u32 = 0u32
+    loops: u32 = 0u32
+    rate: u64 = 0u64
+    fraction: u64 = 0u64
+}
+
+struct SoundDriver {
+    active: bool = false
+    phase: u64 = 0u64
+    streams: [StreamCursor; 16] = [StreamCursor {}; 16]
+}
+
+// Only take ownership of this workspace when the uploaded driver advertises
+// the corresponding ABI. Arbitrary ARM programs and raw sample data must not
+// have writes to these addresses interpreted as commands.
+fn Aica.arm_reset(mut a: Aica, asserted: bool) {
+    a.driver = SoundDriver {}
+    if asserted || std.bytes.load_u32_le(a.ram, 0x24u64) != 0x204D_4720u32 ||
+        std.bytes.load_u32_le(a.ram, 0xC4u64) != 0x13600u32 ||
+        std.bytes.load_u32_le(a.ram, 0xC8u64) != MAILBOX.to_u32() ||
+        std.bytes.load_u32_le(a.ram, 0xCCu64) != 0x14000u32 ||
+        std.bytes.load_u32_le(a.ram, 0xD0u64) != COMMANDS.to_u32() { return }
+    a.driver.active = true
+    for i in 0x13000u64..0x18000u64 { a.ram[i] = 0u8 }
+    a.ram[MAILBOX + 0x74u64] = 255u8
+    a.ram[MAILBOX + 0x24u64] = 15u8
+    a.ram.put_u32_le(MAILBOX + 8u64, 0x18000u32)
+}
+
+priv fn stream_cursor(ram: [u8], bank: u8, format: u8, pitch: u32) -> StreamCursor {
+    if bank >= 16u8 { return StreamCursor {} }
+    let entry = STREAM_BANKS + bank.to_u64() * 8u64
+    let base = std.bytes.load_u32_le(ram, entry)
+    let bytes = std.bytes.load_u32_le(ram, entry + 4u64)
+    if base == 0u32 || base.to_u64() + bytes.to_u64() > ram.len() { return StreamCursor {} }
+    let length = match format {
+        0u8 => std.num.min(bytes, 0x1F000u32) / 2u32
+        1u8 => std.num.min(bytes, 0xF000u32)
+        _ => std.num.min(bytes, 0x7000u32) * 2u32
+    }
+    // Q18 samples per 44.1 kHz tick, including signed OCT and 10-bit FNS.
+    let shift = ((pitch >> 11u32) & 15u32) ^ 8u32
+    StreamCursor { length, rate: (1024u64 + (pitch & 1023u32).to_u64()) << shift.to_u64() }
+}
+
+priv fn SoundDriver.commands(mut d: SoundDriver, mut ram: Vec<u8>) {
+    for i in 0u64..32u64 {
+        let at = COMMANDS + i * 16u64
+        let op = ram[at]
+        if op == 0u8 { continue }
+        let flags = ram[at + 2u64]
+        let left = (flags & 7u8).to_u64() * 2u64
+        if op == 0x21u8 || op == 0x22u8 {
+            d.streams[left] = StreamCursor {}
+            d.streams[left + 1u64] = StreamCursor {}
+            if op == 0x21u8 {
+                let pitch = std.bytes.load_u16_le(ram, at + 4u64).to_u32()
+                let format = (flags >> 4u8) & 3u8
+                d.streams[left] = stream_cursor(ram, ram[at + 7u64], format, pitch)
+                if (flags & 128u8) != 0u8 {
+                    d.streams[left + 1u64] = stream_cursor(ram, ram[at + 8u64], format, pitch)
+                }
+            }
+        }
+        // Acknowledge the entire batch, including non-stream commands. Only
+        // the opcode byte is consumed. The SH-4 reuses the remaining fields.
+        ram[at] = 0u8
+    }
+    ram[MAILBOX] = 0u8
+}
+
+fn SoundDriver.advance(mut d: SoundDriver, mut ram: Vec<u8>, cycles: u64) {
+    if !d.active { return }
+    d.phase = d.phase + cycles * SAMPLE_HZ
+    let period = CPU_HZ * TICK_SAMPLES
+    if d.phase < period { return }
+    let samples = (d.phase / period) * TICK_SAMPLES
+    d.phase = d.phase % period
+    if ram[MAILBOX] != 0u8 { d.commands(mut ram) }
+    for i in 0u64..16u64 {
+        let report = STREAM_REPORTS + i * 32u64
+        let c = d.streams[i]
+        if c.length == 0u32 {
+            ram[report] = 0u8
+            continue
+        }
+        c.fraction = c.fraction + samples * c.rate
+        let pos = c.position.to_u64() + (c.fraction >> 18u64)
+        c.fraction = c.fraction & 0x3FFFFu64
+        c.loops = c.loops.wrapping_add((pos / c.length.to_u64()).to_u32())
+        c.position = (pos % c.length.to_u64()).to_u32()
+        d.streams[i] = c
+        ram[report] = 1u8
+        ram.put_u32_le(report + 12u64, c.loops)
+        ram.put_u32_le(report + 20u64, c.loops.wrapping_mul(c.length).wrapping_add(c.position))
+        ram.put_u32_le(report + 24u64, c.position)
+    }
+}

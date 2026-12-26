@@ -358,3 +358,25 @@ test "disc bootstrap preserves mesh pointers across a bank-zero scratch routine"
         assert !m.cpu.rb_flag() && !m.cpu.bl_flag()
     }
 }
+
+test "SPG status polls observe the same scanline transition as single stepping" {
+    provide { std.sys.MemFs } {
+        let reference = bc_core.CpuState.new(bc_core.DC_DEFAULT_ENTRY_PC)
+        for fast in [false, true] {
+            let m = DreamcastMachine.new()
+            defer m.release()
+            // MOV.L @R4,R2 / TST R5,R2 / BF -4 / SLEEP
+            m.load_bytes("scanline.bin", [0x42u8, 0x62u8, 0x58u8, 0x22u8, 0xFCu8, 0x8Bu8, 0x1Bu8, 0u8])?
+            m.cpu.r[4] = 0xA05F_810Cu32
+            m.cpu.r[5] = 1u32
+            m.cpu.r[2] = 1u32
+            m.cpu.set_t(false)
+            let _ = m.rt.tick(m.ram, 6400u32)
+            assert bc_sh4.poll_period(m.cpu, mut m.ram) == 0u64
+            assert bc_sh4.poll_period(m.cpu, mut m.ram, .Some((0x005F_810Cu32, 1u32))) == 3u64
+            let exit = if fast { m.step_disc_frame(7000u64)? } else { m.step_frame(7000u64)? }
+            assert exit is .Halt && m.cpu.r[2] == 2u32
+            if fast { assert m.cpu == reference } else { reference = m.cpu.clone() }
+        }
+    }
+}

@@ -24,8 +24,9 @@ blood build bc_studio.main --release -o /tmp/bc_studio
 | ⌘ O | Open a file |
 | ⌘ E | Export the native project |
 
-Click the viewport to send keys to the pad in port A: arrows for the D-pad, Return
-for Start, and Z, X, A, S for the A, B, X, Y buttons.
+Click the viewport to send keys to the pad in port A. The arrows drive both the
+D-pad and the analog stick. Return presses Start, and Z, X, A, S press the
+A, B, X, Y buttons.
 
 ## Playing a GDI disc
 

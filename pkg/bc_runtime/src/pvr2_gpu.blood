@@ -168,11 +168,11 @@ priv fn shade(t: Triangle, p: PvrState, texture: Sampler, u: f32, v: f32, w: f32
                 base = mix3(tex, base, Color {}, tex.a, 1.0f32 - tex.a, 0.0f32)
                 base.a = alpha
             }
-            mode => {
+            _ => {
                 base.r = base.r * tex.r
                 base.g = base.g * tex.g
                 base.b = base.b * tex.b
-                base.a = if mode == 1u32 { tex.a } else { base.a * tex.a }
+                base.a = base.a * tex.a
             }
         }
     }
@@ -189,7 +189,7 @@ priv fn factor(code: u32, other: f32, src_a: f32, dst_a: f32) -> f32 {
     }
 }
 
-priv fn blend(src: Color, dst: u32, tsp: u32) -> Color {
+fn blend(src: Color, dst: u32, tsp: u32) -> Color {
     let sa = tsp >> 29u32
     let da = (tsp >> 26u32) & 7u32
     // Only these factors reduce to replacement for alpha one. Additive
@@ -202,13 +202,13 @@ priv fn blend(src: Color, dst: u32, tsp: u32) -> Color {
     if sa == 4u32 && da == 5u32 {
         let inv = 1.0f32 - src.a
         return Color { r: src.r * src.a + r * inv, g: src.g * src.a + g * inv,
-            b: src.b * src.a + b * inv, a: src.a + a * inv }
+            b: src.b * src.a + b * inv, a: src.a * src.a + a * inv }
     }
     Color {
         r: src.r * factor(sa, r, src.a, a) + r * factor(da, src.r, src.a, a),
         g: src.g * factor(sa, g, src.a, a) + g * factor(da, src.g, src.a, a),
         b: src.b * factor(sa, b, src.a, a) + b * factor(da, src.b, src.a, a),
-        a: src.a + a * (1.0f32 - src.a)
+        a: src.a * factor(sa, a, src.a, a) + a * factor(da, src.a, src.a, a)
     }
 }
 
@@ -289,7 +289,7 @@ priv fn unit_sprite(t: Triangle, tex: Sampler, scale: u32, grid: bool) -> bool {
 }
 
 priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
-    mut depth: [f32], mut pixels: [u8], mut shadows: [u8], mut fill: u64, first: u32, end: u32)
+    mut depth: [f32], mut pixels: [u8], mut shadows: [u8], mut accum: [u32], mut fill: u64, first: u32, end: u32)
 {
     let a = t.a
     let b = t.b
@@ -317,11 +317,14 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
     y0 = std.num.max(first, y0)
     y1 = std.num.min(end, y1)
     if y0 >= y1 || x0 >= x1 { return }
-    let reference = byte_unit(p.reg(0x11Cu32))
+    let reference = byte_unit(p.reg(PVR_PT_ALPHA_REF))
     let inv_area = sign / area
     let tex = sampler(p, t.mat)
     let flat = t.mat.list == 0u32 && (t.mat.pcw & 10u32) == 0u32
     let solid = if flat { rgba(shade(t, p, tex, 0.0f32, 0.0f32, 1.0f32)) } else { 0u32 }
+    let constant_z = a.z == b.z && b.z == c.z
+    let src_select = t.mat.list == 2u32 && (t.mat.tsp & 0x0200_0000u32) != 0u32
+    let dst_select = t.mat.list == 2u32 && (t.mat.tsp & 0x0100_0000u32) != 0u32
     let grid = on_grid(a) && on_grid(b) && on_grid(c)
     let sprite = unit_sprite(t, tex, size.scale, grid)
     let left = min3(a.x, b.x, c.x)
@@ -353,8 +356,11 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
             let u = da * inv_area * a.z
             let v = db * inv_area * b.z
             let w = dc * inv_area * c.z
-            let z = u + v + w
-            if !std.f32.is_finite(z) || z <= 0.0f32 { continue }
+            // Preserve exact depth ties on flat layers. Attribute weights
+            // still need normalization by their actual floating-point sum.
+            let sum = u + v + w
+            if !std.f32.is_finite(sum) || sum <= 0.0f32 { continue }
+            let z = if constant_z { a.z } else { sum }
             if (t.mat.list & 1u32) != 0u32 {
                 // A volume crossing in front of a shadow receiver changes
                 // parity. Back faces behind the receiver leave it alone.
@@ -368,10 +374,16 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
                 let pos = tex.column(p, (x - left).to_i32()) + tex.row(p, (y - top).to_i32())
                 pixel = opaque16(tex16(p.vram, tex.base + pos * 2u32), 1u32)
             } else if !flat {
-                let color = shade(t, p, tex, u / z, v / z, w / z)
+                let color = shade(t, p, tex, u / sum, v / sum, w / sum)
                 if t.mat.list == 4u32 && color.a < reference { continue }
                 if t.mat.list == 2u32 {
-                    color = blend(color, std.bytes.load_u32_le(pixels, at), t.mat.tsp)
+                    if src_select {
+                        let src = accum[index]
+                        color = Color { r: byte_unit(src), g: byte_unit(src >> 8u32),
+                            b: byte_unit(src >> 16u32), a: byte_unit(src >> 24u32) }
+                    }
+                    let dst = if dst_select { accum[index] } else { std.bytes.load_u32_le(pixels, at) }
+                    color = blend(color, dst, t.mat.tsp)
                 }
                 pixel = rgba(color)
             }
@@ -380,7 +392,8 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
             if wireframe && (da <= ea.thickness || db <= eb.thickness || dc <= ec.thickness) {
                 pixel = if area > 0.0f32 { 0xFF3C_14DCu32 } else { 0xFFFF_FF00u32 }
             }
-            std.bytes.store_u32_le_slice(mut pixels, at, pixel)
+            if dst_select { accum[index] = pixel }
+            else { std.bytes.store_u32_le_slice(mut pixels, at, pixel) }
         }
     }
 }
@@ -400,7 +413,9 @@ fn render_limited(pvr: PvrState, enh: bc_core.Enhancements, mut rgba_out: Vec<u8
 // Each worker owns disjoint RGBA rows and private depth and stencil storage.
 // All bands see the same immutable scene, draw order and top-left edges.
 fn render_parallel(pvr: PvrState, enh: bc_core.Enhancements, mut pixels: Vec<u8>) needs { std.tasks.Tasks } {
-    if !pvr.rendered || pvr.scene.len() < 8u64 {
+    // A full-screen video can be just two textured triangles. Their fill
+    // cost still warrants splitting the frame between workers.
+    if !pvr.rendered || pvr.scene.len() < 2u64 {
         render_scene(pvr, enh, mut pixels)
         return
     }
@@ -421,15 +436,24 @@ priv fn draw_rows(pvr: PvrState, size: FrameSize, wireframe: bool, mut pixels: [
     for i in 0u64..count { std.bytes.store_u32_le_slice(mut pixels, i * 4u64, clear) }
     if !pvr.rendered { return }
     let depth = std.Vec.filled(count, 0.0f32)
+    let accum: Vec<u32> = []
+    if pvr.accumulation { accum = std.Vec.filled(count, 0u32) }
     let shadows: Vec<u8> = []
     // In single-volume mode FPU_SHAD_SCALE controls the attenuation.
     if (pvr.reg(0x74u32) & 256u32) != 0u32 { shadows.resize_u8(count, 0u8) }
     for list in [0u32, 4u32, 1u32, 2u32, 3u32] {
         let modifier = (list & 1u32) != 0u32
         if modifier && shadows.len() == 0u64 { continue }
+        if list == 2u32 {
+            for key in pvr.translucent {
+                let t: view Triangle = pvr.scene[key & 0xFFFF_FFFFu64]
+                rasterize(t, pvr, size, wireframe, mut depth, mut pixels, mut shadows, mut accum, mut fill, first, end)
+            }
+            continue
+        }
         for t in pvr.scene {
             if t.mat.list == list {
-                rasterize(t, pvr, size, wireframe, mut depth, mut pixels, mut shadows, mut fill, first, end)
+                rasterize(t, pvr, size, wireframe, mut depth, mut pixels, mut shadows, mut accum, mut fill, first, end)
             }
         }
         if modifier {
@@ -444,5 +468,9 @@ priv fn draw_rows(pvr: PvrState, size: FrameSize, wireframe: bool, mut pixels: [
                 shadows[i] = 0u8
             }
         }
+    }
+    // Accumulation alpha participates in later blends, but scanout is opaque.
+    if pvr.translucent.len() != 0u64 {
+        for i in 0u64..count { pixels[i * 4u64 + 3u64] = 255u8 }
     }
 }
