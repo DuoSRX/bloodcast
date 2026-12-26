@@ -16,7 +16,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 // Runs in the page. Every accessor call detaches the previous memory views,
 // exactly like an allocation inside the guest that grows its memory.
 function harness(D) {
-  const memory = new WebAssembly.Memory({initial: 2});
+  const memory = new WebAssembly.Memory({initial: 64});
   const bits = value => new Uint32Array(new Float32Array([value]).buffer)[0];
   function abi({w = 640, h = 480, inset = 0, bg = 0xff000000, wire = 0, shadow = 0, threshold = 0, autosort = 0, calls, textures = [],
                 fogRam = 0, fogVert = 0, clampMin = 0, clampMax = 0, density = 0, fogTable = {}}) {
@@ -299,6 +299,19 @@ try {
       v:quad(0,0,640,480,z,mode===1?[1,0,0,.5]:[0,1,0,.5])}))),
     {list:3,isp:0x20000000,v:quad(0,0,640,480,2,${B})},
     {list:3,isp:0x40000000,v:quad(0,0,320,480,2,${B})}]}`, [[5,5],[500,5]], [[192,0,0],[128,64,0]]);
+  for (const [name, calls] of [
+    ['unknown stencil mode', '[{mode:3}]'], ['modifier with a stencil mode', '[{mode:1},{mode:2},{mode:1,list:1}]'],
+    ['inside half without its outside half', '[{mode:1},{mode:2},{mode:2}]'], ['leading inside half', '[{mode:2}]'],
+    ['pathological replays', `[...Array.from({length:800},()=>[{mode:1},{mode:2}]).flat(),
+      ...Array.from({length:60},()=>({list:1,isp:0x20000000}))]`],
+  ]) {
+    await scene(name + ' uses software', `{calls:${calls}.map(c=>({...c,v:quad(0,0,32,32,1,${R})}))}`, [[5, 5]], null);
+  }
+  await scene('many pairs stay on the GPU and leave ordinary draws alone', `{shadow:0x180,calls:[
+    ...Array.from({length:300},(_,i)=>[1,2].map(mode=>({mode,pcw:192,v:quad(i,0,i+1,480,1,mode===1?${R}:${G})}))).flat(),
+    {v:quad(300,0,400,480,1,${B})}, {pcw:128,v:quad(400,0,640,480,1,[1,1,1,1])},
+    ...Array.from({length:30},(_,i)=>({list:1,isp:0x20000000,v:quad(i*20,0,i*20+10,480,2,${R})}))]}`,
+    [[5,5],[15,5],[285,5],[295,5],[305,5],[405,5],[415,5]], [green,red,green,red,blue,[128,128,128],[255,255,255]]);
   await scene('secondary accumulation', `{bg: 0xff0000ff, calls: [
     {list: 2, tsp: tsp(1,0,0x1000000), v: quad(0,0,640,480,1,[0,1,0,.5])},
     {list: 2, tsp: tsp(4,5,0x2000000), v: quad(0,0,320,480,1,[0,0,0,1])}]}`, [[5, 5], [500, 5]], [[127, 128, 0], red]);
