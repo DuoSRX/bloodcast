@@ -210,11 +210,15 @@ priv fn StateIo.triangles(mut io: StateIo, mut items: Vec<Triangle>) {
 
 priv fn StateIo.pvr(mut io: StateIo, mut p: PvrState) {
     io.raw(mut p.vram)
-    // Hosts compare revisions to skip unchanged frames. The count belongs to
-    // the running session, so load_state advances it instead.
-    let revision = 0u64
-    io.wide(mut revision)
+    // Reuse the reserved revision slot so v1 saves keep their layout.
+    // Older saves wrote zero and can reconstruct the mode from the regs.
+    let order = if p.translucent_autosort == p.autosort_enabled() { 0u64 }
+        else if p.translucent_autosort { 1u64 } else { 2u64 }
+    io.wide(mut order)
     io.words(mut p.regs)
+    if io.reading {
+        p.translucent_autosort = if order == 0u64 { p.autosort_enabled() } else { order == 1u64 }
+    }
     io.word(mut p.line)
     io.material(mut p.ta.mat)
     io.color(mut p.ta.face)

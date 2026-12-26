@@ -24,6 +24,10 @@ pub struct GpuTexture {
     pub width: u32
     pub height: u32
     pub rgba: Vec<u8>
+    // Bump texels carry (S, R, 0, 255). K1/K2/K3/Q are in oa/or/og/ob.
+    pub is_bump: bool = false
+    // Level 0 stays in rgba. Each additional RGBA8 level halves the side.
+    pub mip_levels: Vec<Vec<u8>> = []
 }
 
 /// Triangle list. Clip bounds are half-open, in guest pixels before inset.
@@ -49,6 +53,8 @@ pub struct GpuDrawCall {
     pub has_clip: bool
     pub pt_alpha_ref: u8
     pub pcw: u32 = 0u32
+    // Raw TSP bits 11:8. Multiply the texel footprint by this value / 4.
+    pub mip_d_adjust: u8 = 4u8
 }
 
 /// Draw calls are in ISP order. For direct display modes direct_fb contains
@@ -74,12 +80,14 @@ pub struct GpuScene {
     pub fog_clamp_max: u32 = 0u32
     pub fog_density: f32 = 0.0f32
     pub fog_table: [u32; 128] = [0u32; 128]
+    // Only autosorted translucent lists may be reordered per pixel.
+    pub translucent_autosort: bool = true
 }
 
-priv fn gpu_vertex(v: Vertex, color: Vertex) -> GpuVertex {
+priv fn gpu_vertex(v: Vertex, color: Color, offset: Color) -> GpuVertex {
     GpuVertex { x: v.x, y: v.y, inv_w: v.z, u: v.u, v: v.v,
-        r: color.color.r, g: color.color.g, b: color.color.b, a: color.color.a,
-        or: color.offset.r, og: color.offset.g, ob: color.offset.b, oa: color.offset.a }
+        r: color.r, g: color.g, b: color.b, a: color.a,
+        or: offset.r, og: offset.g, ob: offset.b, oa: offset.a }
 }
 
 // Hash only the memory backing this sampler, including wrapping, pitch,
@@ -132,7 +140,7 @@ fn video_pair(pair: u32) -> u64 {
     first.to_u64() | (second.to_u64() << 32u64)
 }
 
-priv fn Sampler.decode(tex: Sampler, p: PvrState, id: u64) -> GpuTexture {
+priv fn Sampler.decode_level(tex: Sampler, p: PvrState) -> Vec<u8> {
     let pixels = std.Vec.with_capacity_u8((tex.width * tex.height * 4u32).to_u64())
     if tex.format == 3u32 && tex.pitch != 0u32 && !tex.vq {
         for y in 0u32..tex.height {
@@ -142,7 +150,7 @@ priv fn Sampler.decode(tex: Sampler, p: PvrState, id: u64) -> GpuTexture {
                 pixels.push_u64_le(video_pair(std.bytes.load_u32_le(p.vram, at)))
             }
         }
-        return GpuTexture { id, width: tex.width, height: tex.height, rgba: move pixels }
+        return pixels
     }
     let cols = [0u32; 1024]
     for x in 0u32..tex.width { cols[x.to_u64()] = tex.column(p, x.to_i32()) }
@@ -152,7 +160,24 @@ priv fn Sampler.decode(tex: Sampler, p: PvrState, id: u64) -> GpuTexture {
             pixels.push_u32_le(rgba(tex.tap(p, cols[x.to_u64()], row)))
         }
     }
-    GpuTexture { id, width: tex.width, height: tex.height, rgba: move pixels }
+    pixels
+}
+
+priv fn Sampler.decode(tex: Sampler, p: PvrState, id: u64) -> GpuTexture {
+    let data = GpuTexture { id, width: tex.width, height: tex.height, rgba: tex.decode_level(p),
+        is_bump: tex.format == 4u32 }
+    for mip in 1u32..(tex.max_mip + 1u32) {
+        data.mip_levels.push(tex.at_mip(mip).decode_level(p))
+    }
+    data
+}
+
+// Sum the square levels without VRAM padding or compression. Charge
+// exactly the same amount on a cache hit as on a fresh decode.
+fn Sampler.rgba_bytes(tex: Sampler) -> u64 {
+    let span = tex.width * tex.height
+    let smaller = if tex.max_mip == 0u32 { 0u32 } else { (span - 1u32) / 3u32 }
+    ((span + smaller) * 4u32).to_u64()
 }
 
 priv struct DrawBuilder {
@@ -170,7 +195,7 @@ priv fn DrawBuilder.texture(mut b: DrawBuilder, mut frame: GpuScene, s: RuntimeS
     let key = mat.tcw.to_u64() | ((mat.tsp & 63u32).to_u64() << 32u64)
     if b.indices.lookup(key) is .Some(index) { return index }
     let tex = sampler(s.pvr, mat)
-    let size = (tex.width * tex.height * 4u32).to_u64()
+    let size = tex.rgba_bytes()
     if size > b.remaining {
         b.overflowed = true
         return -1i32
@@ -185,49 +210,54 @@ priv fn DrawBuilder.texture(mut b: DrawBuilder, mut frame: GpuScene, s: RuntimeS
     index
 }
 
-priv fn DrawBuilder.add(mut b: DrawBuilder, mut frame: GpuScene, s: RuntimeState, t: Triangle) {
-    if b.overflowed { return }
+priv fn DrawBuilder.add(mut b: DrawBuilder, mut frame: GpuScene, s: RuntimeState, t: Triangle, new_call: bool) {
     let m = t.mat
-    let index = b.texture(mut frame, s, m)
     let first = frame.vertices.len().to_u32()
     let smooth = (m.pcw & 2u32) != 0u32
     if t.projected_area(s.pvr) == 0.0f32 {
         // Preserve the host's vertex indices and modifier volume boundaries
         // without letting an invisible triangle set the scene's depth range.
-        let empty = gpu_vertex(Vertex {}, Vertex {})
+        let empty = gpu_vertex(Vertex {}, Color {}, Color {})
         for _ in 0u32..3u32 { frame.vertices.push(empty) }
     } else {
-        frame.vertices.push(gpu_vertex(t.a, if smooth { t.a } else { t.c }))
-        frame.vertices.push(gpu_vertex(t.b, if smooth { t.b } else { t.c }))
-        frame.vertices.push(gpu_vertex(t.c, t.c))
+        // Bump light parameters come from the provoking vertex even when
+        // the base color uses Gouraud shading.
+        let smooth_offset = smooth && !m.bump()
+        for v in [t.a, t.b, t.c] {
+            frame.vertices.push(gpu_vertex(v, if smooth { v.color } else { t.c.color },
+                if smooth_offset { v.offset } else { t.c.offset }))
+        }
     }
-    let call = GpuDrawCall {
+    if !new_call {
+        let last = frame.calls.len() - 1u64
+        frame.calls[last].vertex_count = frame.calls[last].vertex_count + 3u32
+        return
+    }
+    let index = b.texture(mut frame, s, m)
+    frame.calls.push(GpuDrawCall {
         first_vertex: first, vertex_count: 3u32, list_type: m.list.to_u8(),
         pcw: m.pcw, isp: m.isp, tsp: m.tsp, tcw: m.tcw, tex_index: index,
         clip_x0: m.clip[0] * 32u32, clip_y0: m.clip[1] * 32u32,
         clip_x1: (m.clip[2] + 1u32) * 32u32, clip_y1: (m.clip[3] + 1u32) * 32u32,
-        has_clip: (m.pcw & 0x20000u32) != 0u32, pt_alpha_ref: s.pvr.reg(PVR_PT_ALPHA_REF).to_u8()
-    }
-    let n = frame.calls.len()
-    if n > 0u64 {
-        let prev = frame.calls[n - 1u64]
-        if prev.pcw == call.pcw && prev.isp == call.isp && prev.tsp == call.tsp && prev.tcw == call.tcw &&
-            prev.list_type == call.list_type && prev.clip_x0 == call.clip_x0 && prev.clip_y0 == call.clip_y0 &&
-            prev.clip_x1 == call.clip_x1 && prev.clip_y1 == call.clip_y1 {
-            frame.calls[n - 1u64].vertex_count = prev.vertex_count + 3u32
-            return
-        }
-    }
-    frame.calls.push(call)
+        has_clip: (m.pcw & 0x20000u32) != 0u32, pt_alpha_ref: s.pvr.reg(PVR_PT_ALPHA_REF).to_u8(),
+        mip_d_adjust: m.d_adjust().to_u8()
+    })
 }
 
 pub fn DreamcastMachine.extract_gpu_scene(m: DreamcastMachine) -> GpuScene {
+    m.extract_gpu_scene_limited(ALL_CALLS)
+}
+
+/// Return the first max_calls merged calls in ISP order, including only
+/// their vertices and textures. Direct scanout has no calls to truncate.
+pub fn DreamcastMachine.extract_gpu_scene_limited(m: DreamcastMachine, max_calls: u32) -> GpuScene {
     let size = frame_size(m.enhancements)
     let frame = GpuScene { width: size.width, height: size.height,
         logical_w: (size.width / size.scale).to_f32(), logical_h: 480.0f32,
         x_offset: size.inset.to_f32(), wireframe: m.enhancements.wireframe }
     m.rt.access({ mut s =>
         frame.bg_rgba = background(s.pvr)
+        frame.translucent_autosort = if s.pvr.rendered { s.pvr.translucent_autosort } else { s.pvr.autosort_enabled() }
         frame.shadow_scale = s.pvr.reg(0x74u32)
         frame.fog_col_ram = s.pvr.reg(PVR_FOG_COL_RAM)
         frame.fog_col_vert = s.pvr.reg(PVR_FOG_COL_VERT)
@@ -239,12 +269,14 @@ pub fn DreamcastMachine.extract_gpu_scene(m: DreamcastMachine) -> GpuScene {
         if !direct {
             let builder = DrawBuilder {}
             std.mem.swap(mut s.textures, mut builder.previous)
-            frame.vertices.reserve(s.pvr.scene.len() * 3u64)
-            for list in [0u32, 4u32, 1u32, 2u32, 3u32] {
-                if list == 2u32 {
-                    for key in s.pvr.translucent { builder.add(mut frame, s, s.pvr.scene[key & 0xFFFF_FFFFu64]) }
-                } else {
-                    for t in s.pvr.scene { if t.mat.list == list { builder.add(mut frame, s, t) } }
+            frame.vertices.reserve(std.num.min(s.pvr.scene.len(), max_calls.to_u64()) * 3u64)
+            let remaining = max_calls
+            for list in ISP_ORDER {
+                if remaining == 0u32 || builder.overflowed { break }
+                let draws = DrawList { list }
+                while !builder.overflowed {
+                    let .Some((i, new_call)) = draws.next(s.pvr, mut remaining) else { break }
+                    builder.add(mut frame, s, s.pvr.scene[i], new_call)
                 }
             }
             if builder.overflowed {
@@ -258,9 +290,15 @@ pub fn DreamcastMachine.extract_gpu_scene(m: DreamcastMachine) -> GpuScene {
         }
         if direct {
             let pixels: Vec<u8> = []
-            render_scene(s.pvr, m.enhancements, mut pixels)
+            render_calls(s.pvr, m.enhancements, max_calls, mut pixels)
             frame.direct_fb = .Some(move pixels)
         }
     })
     frame
+}
+
+/// Software equivalent of extract_gpu_scene_limited. Zero draws just the
+/// background in TA mode. A limit above the call count draws the whole frame.
+pub fn DreamcastMachine.render_calls_into(m: DreamcastMachine, max_calls: u32, mut pixels: Vec<u8>) {
+    m.rt.access({ mut s => render_calls(s.pvr, m.enhancements, max_calls, mut pixels) })
 }

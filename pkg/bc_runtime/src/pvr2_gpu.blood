@@ -166,13 +166,54 @@ fn PvrState.fog_factor(p: PvrState, scaled: f32) -> f32 {
     first + (byte_unit(word) - first) * fraction
 }
 
-priv fn shade(t: Triangle, p: PvrState, texture: Sampler, u: f32, v: f32, w: f32, scaled_z: f32) -> Color {
+// The affine planes are U/W, V/W and 1/W. Fold texel size, D adjust
+// and the distance between output pixels into their derivatives once.
+@derive(Copy)
+priv struct MipAxis {
+    du: f32 = 0.0f32
+    dv: f32 = 0.0f32
+    dz: f32 = 0.0f32
+}
+
+priv fn mip_axis(t: Triangle, db: f32, dc: f32) -> MipAxis {
+    let au = t.a.u * t.a.z
+    let av = t.a.v * t.a.z
+    MipAxis {
+        du: (t.b.u * t.b.z - au) * db + (t.c.u * t.c.z - au) * dc,
+        dv: (t.b.v * t.b.z - av) * db + (t.c.v * t.c.z - av) * dc,
+        dz: (t.b.z - t.a.z) * db + (t.c.z - t.a.z) * dc
+    }
+}
+
+priv fn MipAxis.squared(d: MipAxis, u: f32, v: f32) -> f32 {
+    let x = d.du - u * d.dz
+    let y = d.dv - v * d.dz
+    x * x + y * y
+}
+
+@derive(Copy)
+priv struct MipGradient {
+    x: MipAxis = MipAxis {}
+    y: MipAxis = MipAxis {}
+    varies: bool = false
+}
+
+priv fn MipGradient.lod(g: MipGradient, u: f32, v: f32, z: f32) -> u32 {
+    // Quotient rule, then D = max(length(dUV/dx), length(dUV/dy)).
+    // The exponent of D² gives floor(log2(D)) without sqrt or log.
+    let d2 = std.f32.max(g.x.squared(u, v), g.y.squared(u, v)) / (z * z)
+    if !(d2 >= 4.0f32) { return 0u32 }
+    ((std.f32.to_bits(d2) >> 23u32) - 127u32) >> 1u32
+}
+
+priv fn shade(t: Triangle, p: PvrState, texture: Sampler, grad: MipGradient,
+    u: f32, v: f32, w: f32, z: f32, scaled_z: f32) -> Color {
     let base = t.c.color
     let offset = t.c.offset
     let mat = t.mat
     if (mat.pcw & 2u32) != 0u32 {
         base = mix3(t.a.color, t.b.color, t.c.color, u, v, w)
-        if (mat.pcw & 4u32) != 0u32 { offset = mix3(t.a.offset, t.b.offset, t.c.offset, u, v, w) }
+        if (mat.pcw & 4u32) != 0u32 && !mat.bump() { offset = mix3(t.a.offset, t.b.offset, t.c.offset, u, v, w) }
     }
     if (mat.tsp & 0x100000u32) == 0u32 { base.a = 1.0f32 }
     let fog = (mat.tsp >> 22u32) & 3u32
@@ -182,8 +223,15 @@ priv fn shade(t: Triangle, p: PvrState, texture: Sampler, u: f32, v: f32, w: f32
         base.a = p.fog_factor(scaled_z)
     }
     if (mat.pcw & 8u32) != 0u32 {
-        let tex = texture.sample(p, t.a.u * u + t.b.u * v + t.c.u * w, t.a.v * u + t.b.v * v + t.c.v * w)
-        if (mat.tsp & 0x80000u32) != 0u32 { tex.a = 1.0f32 }
+        let tu = t.a.u * u + t.b.u * v + t.c.u * w
+        let tv = t.a.v * u + t.b.v * v + t.c.v * w
+        let level = if grad.varies { texture.at_mip(grad.lod(tu, tv, z)) } else { texture }
+        let tex = level.sample(p, tu, tv)
+        if texture.format == 4u32 {
+            tex = bump_color(tex, offset)
+            // K1/K2/K3/Q replace both specular RGB and vertex fog alpha.
+            offset = Color { a: 0.0f32 }
+        } else if (mat.tsp & 0x80000u32) != 0u32 { tex.a = 1.0f32 }
         match (mat.tsp >> 6u32) & 3u32 {
             0u32 => base = tex
             2u32 => {
@@ -377,11 +425,19 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
     let inv_area = sign / area
     let tex = sampler(p, t.mat)
     let constant_z = a.z == b.z && b.z == c.z
+    let grad = MipGradient {}
+    if tex.max_mip != 0u32 && (t.mat.pcw & 8u32) != 0u32 && t.mat.d_adjust() != 0u32 {
+        let k = inv_area * tex.width.to_f32() * t.mat.d_adjust().to_f32() / (4.0f32 * scale)
+        grad.x = mip_axis(t, -eb.dy * k, -ec.dy * k)
+        grad.y = mip_axis(t, eb.dx * k, ec.dx * k)
+        grad.varies = !constant_z
+        if constant_z { tex = tex.at_mip(grad.lod(0.0f32, 0.0f32, a.z)) }
+    }
     let fog = (t.mat.tsp >> 22u32) & 3u32
     let table = fog == 0u32 || fog == 3u32
     let density = if table { p.fog_density() } else { 0.0f32 }
     let flat = t.mat.list == 0u32 && (t.mat.pcw & 10u32) == 0u32 && (!table || constant_z || density == 0.0f32)
-    let solid = if flat { rgba(shade(t, p, tex, 0.0f32, 0.0f32, 1.0f32, a.z * density)) } else { 0u32 }
+    let solid = if flat { rgba(shade(t, p, tex, grad, 0.0f32, 0.0f32, 1.0f32, a.z, a.z * density)) } else { 0u32 }
     let src_select = t.mat.list == 2u32 && (t.mat.tsp & 0x0200_0000u32) != 0u32
     let dst_select = t.mat.list == 2u32 && (t.mat.tsp & 0x0100_0000u32) != 0u32
     let grid = on_grid(a) && on_grid(b) && on_grid(c)
@@ -438,7 +494,7 @@ priv fn rasterize(t: Triangle, p: PvrState, size: FrameSize, wireframe: bool,
                 let pos = tex.column(p, (x - left).to_i32()) + tex.row(p, (y - top).to_i32())
                 pixel = opaque16(tex16(p.vram, tex.base + pos * 2u32), 1u32)
             } else if !flat {
-                let color = shade(t, p, tex, u / sum, v / sum, w / sum, z * density)
+                let color = shade(t, p, tex, grad, u / sum, v / sum, w / sum, z, z * density)
                 if t.mat.list == 4u32 {
                     // Texels which pass the test become fully opaque.
                     if color.a < reference { continue }
@@ -470,11 +526,15 @@ pub fn render_scene(pvr: PvrState, enh: bc_core.Enhancements, mut rgba_out: Vec<
     render_limited(pvr, enh, mut rgba_out, SCENE_FILL)
 }
 
-fn render_limited(pvr: PvrState, enh: bc_core.Enhancements, mut rgba_out: Vec<u8>, limit: u64) {
+fn render_calls(pvr: PvrState, enh: bc_core.Enhancements, max_calls: u32, mut pixels: Vec<u8>) {
+    render_limited(pvr, enh, mut pixels, SCENE_FILL, max_calls)
+}
+
+fn render_limited(pvr: PvrState, enh: bc_core.Enhancements, mut rgba_out: Vec<u8>, limit: u64, max_calls: u32 = ALL_CALLS) {
     let size = frame_size(enh)
     let count = size.width.to_u64() * size.height.to_u64()
     rgba_out.resize_u8(count * 4u64, 0u8)
-    draw_rows(pvr, size, enh.wireframe, mut rgba_out, limit, 0u32)
+    draw_rows(pvr, size, enh.wireframe, mut rgba_out, limit, 0u32, max_calls)
     if !pvr.rendered { scanout(pvr, size, mut rgba_out) }
 }
 
@@ -510,13 +570,14 @@ priv fn finish_volume(mut shadows: [u8], mut touched: Vec<u32>, mode: u32) {
     touched.clear()
 }
 
-priv fn draw_rows(pvr: PvrState, size: FrameSize, wireframe: bool, mut pixels: [u8], limit: u64, first: u32) {
+priv fn draw_rows(pvr: PvrState, size: FrameSize, wireframe: bool, mut pixels: [u8], limit: u64, first: u32,
+    max_calls: u32 = ALL_CALLS) {
     let fill = limit
     let count = pixels.len() / 4u64
     let end = first + count.to_u32() / size.width
     let clear = background(pvr)
     for i in 0u64..count { std.bytes.store_u32_le_slice(mut pixels, i * 4u64, clear) }
-    if !pvr.rendered { return }
+    if !pvr.rendered || max_calls == 0u32 { return }
     let depth = std.Vec.filled(count, 0.0f32)
     let accum: Vec<u32> = []
     if pvr.accumulation { accum = std.Vec.filled(count, 0u32) }
@@ -524,32 +585,31 @@ priv fn draw_rows(pvr: PvrState, size: FrameSize, wireframe: bool, mut pixels: [
     let touched: Vec<u32> = []
     // In single-volume mode FPU_SHAD_SCALE controls the attenuation.
     if (pvr.reg(0x74u32) & 256u32) != 0u32 { shadows.resize_u8(count, 0u8) }
-    for list in [0u32, 4u32, 1u32, 2u32, 3u32] {
+    let remaining = max_calls
+    let translucent = false
+    for list in ISP_ORDER {
+        if remaining == 0u32 { break }
         let modifier = (list & 1u32) != 0u32
-        if modifier && shadows.len() == 0u64 { continue }
-        if list == 2u32 {
-            for key in pvr.translucent {
-                let t: view Triangle = pvr.scene[key & 0xFFFF_FFFFu64]
-                rasterize(t, pvr, size, wireframe, mut depth, mut pixels, mut shadows, mut touched, mut accum, mut fill, first, end)
-            }
-            continue
-        }
+        if modifier && shadows.len() == 0u64 && max_calls == ALL_CALLS { continue }
+        let draws = DrawList { list }
         let mode = 0u32
         let volume = 0u32
-        for t in pvr.scene {
-            if t.mat.list == list {
-                if modifier {
-                    let next = t.mat.isp >> 29u32
-                    if mode != 0u32 && (mode != next || volume != t.mat.tcw) {
-                        finish_volume(mut shadows, mut touched, mode)
-                    }
-                    mode = next
-                    volume = t.mat.tcw
+        loop {
+            let .Some((i, _)) = draws.next(pvr, mut remaining) else { break }
+            let t: view Triangle = pvr.scene[i]
+            if list == 2u32 { translucent = true }
+            if modifier {
+                if shadows.len() == 0u64 { continue }
+                let next = t.mat.isp >> 29u32
+                if mode != 0u32 && (mode != next || volume != t.mat.tcw) {
+                    finish_volume(mut shadows, mut touched, mode)
                 }
-                rasterize(t, pvr, size, wireframe, mut depth, mut pixels, mut shadows, mut touched, mut accum, mut fill, first, end)
+                mode = next
+                volume = t.mat.tcw
             }
+            rasterize(t, pvr, size, wireframe, mut depth, mut pixels, mut shadows, mut touched, mut accum, mut fill, first, end)
         }
-        if modifier {
+        if modifier && shadows.len() != 0u64 {
             finish_volume(mut shadows, mut touched, mode)
             let scale = pvr.reg(0x74u32) & 255u32
             for i in 0u64..count {
@@ -564,7 +624,7 @@ priv fn draw_rows(pvr: PvrState, size: FrameSize, wireframe: bool, mut pixels: [
         }
     }
     // Accumulation alpha participates in later blends, but scanout is opaque.
-    if pvr.translucent.len() != 0u64 {
+    if translucent {
         for i in 0u64..count { pixels[i * 4u64 + 3u64] = 255u8 }
     }
 }
