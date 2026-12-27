@@ -75,7 +75,9 @@ if [ -z "${CHROME:-}" ]; then
         if command -v "$candidate" >/dev/null; then CHROME="$candidate"; break; fi
     done
 fi
-if [ -n "${CHROME:-}" ]; then
+if [ -n "${BC_SKIP_CHROME:-}" ]; then
+    echo 'BC_SKIP_CHROME set, skipping headless Chrome WebGPU pixel tests' >&2
+elif [ -n "${CHROME:-}" ]; then
     CHROME="$CHROME" node pkg/bc_cli/verify_web.mjs "$tmp/wasm/web"
 else
     echo 'Chrome not found, skipping WebGPU pixel tests (set CHROME to enable)' >&2
