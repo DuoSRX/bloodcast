@@ -1,0 +1,243 @@
+namespace bc_runtime
+
+// Expected values come from KallistiOS (maple.h, purupuru.h, biosfont.c)
+// and Flycast (maple_devs.cpp, maple_if.cpp, spg.cpp), not from our sources.
+priv const FONT_BASE: u32 = 0xA010_0020u32
+
+priv fn glyph(m: DreamcastMachine, offset: u32, size: u32) -> Vec<u8> fails { bc_core.GuestTrap } {
+    let out: Vec<u8> = []
+    provide { Bus.Live(m.rt) } {
+        for i in 0u32..size { out.push(bc_core.Bus.read8(FONT_BASE + offset + i)?) }
+    }
+    out
+}
+
+test "audit_maple_keyboard_and_gun_function_codes_match_the_wire" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.set_port_device(1u8, .Keyboard)
+    m.set_port_device(2u8, .Lightgun)
+    assert maple_command(mut m, 1u32, 32u32, 1u32, [])?.to_u8() == 5u8
+    assert get(m.ram, 0x2004u32) == 0x4000_0000u32 && get(m.ram, 0x2008u32) == 0x8000_0502u32
+    assert maple_command(mut m, 1u32, 32u32, 9u32, [0x4000_0000u32])? == 0x0360_4008u32
+    assert get(m.ram, 0x2004u32) == 0x4000_0000u32
+    assert maple_command(mut m, 1u32, 32u32, 9u32, [0x40u32])?.to_u8() == 254u8
+    assert maple_command(mut m, 2u32, 32u32, 1u32, [])?.to_u8() == 5u8
+    // Two functions. Their descriptors follow from the highest bit down.
+    assert get(m.ram, 0x2004u32) == 0x8100_0000u32
+    assert get(m.ram, 0x2008u32) == 0u32 && get(m.ram, 0x200Cu32) == 0xFE00_0000u32
+    assert maple_command(mut m, 2u32, 32u32, 9u32, [0x0100_0000u32])?.to_u8() == 8u8
+    assert maple_command(mut m, 2u32, 32u32, 9u32, [0x80u32])?.to_u8() == 254u8
+}
+
+test "audit_maple_host_keys_leave_the_guest_leds_lit" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.set_port_device(1u8, .Keyboard)
+    let kb = 0x4000_0000u32
+    let _ = maple_command(mut m, 1u32, 32u32, 14u32, [kb, 5u32])?
+    m.set_keyboard(1u8, bc_core.KeyboardState { modifiers: 2u8, keys: [4u8, 0u8, 0u8, 0u8, 0u8, 0u8] })
+    let _ = maple_command(mut m, 1u32, 32u32, 9u32, [kb])?
+    assert get(m.ram, 0x2008u32) == 0x0004_0502u32
+}
+
+test "audit_maple_vibration_block_read_returns_the_whole_register" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    assert maple_command(mut m, 0u32, 2u32, 11u32, [FT8_VIBRATION, 0u32])? == 0x0302_0008u32
+    assert get(m.ram, 0x2008u32) == 0u32 && get(m.ram, 0x200Cu32) == 0x0013_0002u32
+    // Write back the block with only its auto-stop byte changed.
+    let _ = maple_command(mut m, 0u32, 2u32, 12u32, [FT8_VIBRATION, 0u32, 0x0007_0002u32])?
+    let _ = maple_command(mut m, 0u32, 2u32, 11u32, [FT8_VIBRATION, 0u32])?
+    assert get(m.ram, 0x200Cu32) == 0x0007_0002u32
+}
+
+test "audit_rumble_keeps_wall_clock_time_at_120_hz" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    put(mut m.ram, m.cpu.pc, 0x0009_AFFEu32)
+    for cap in [60u16, 120u16] {
+        m.enhancements.fps_cap = cap
+        let _ = m.step_frame(1u64)?
+        // One second at 4 Hz with a four-cycle ramp down.
+        let _ = maple_command(mut m, 0u32, 2u32, 14u32, [FT8_VIBRATION, 0x0104_C010u32])?
+        let start = m.cpu.cycles
+        while m.cpu.cycles - start < 180_000_000u64 { let _ = m.step_frame()? }
+        assert m.rumble(0u8).active && m.rumble(0u8).intensity < 64u8
+        while m.cpu.cycles - start < 210_000_000u64 { let _ = m.step_frame()? }
+        assert !m.rumble(0u8).active
+    }
+    // Halving the frame rate part way must neither trap nor write a state
+    // which this same machine then refuses.
+    let _ = maple_command(mut m, 0u32, 2u32, 14u32, [FT8_VIBRATION, 0x0804_C010u32])?
+    m.enhancements.fps_cap = 60u16
+    for _ in 0u32..3u32 { let _ = m.step_frame()? }
+    let motor = m.rumble(0u8)
+    assert motor.active
+    m.load_state(m.save_state())?
+    assert m.rumble(0u8) == motor
+    let _ = m.step_frame()?
+}
+
+priv fn occupy(mut m: DreamcastMachine, port: u32) -> [u32; 2] fails { bc_core.GuestTrap } {
+    // KallistiOS appends the SDCKB permission word to the polling chain.
+    put(mut m.ram, 0x1000u32, 0x8000_0200u32 | (port << 16u32))
+    provide { Input.Live(m.rt) } { bc_core.Input.maple_dma(mut m.ram, 0x0C00_1000u32)? }
+    let pos = m.rt.access({ mut s => s.pvr.reg(PVR_SPG_TRIGGER_POS) })
+    [pos & 1023u32, pos >> 16u32]
+}
+
+test "audit_lightgun_latches_on_sdckb_occupy_in_raster_units" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.set_port_device(1u8, .Lightgun)
+    provide { Pvr.Live(m.rt) } {
+        bc_core.Pvr.reg_write(PVR_SPG_HBLANK, 0x007E_0345u32)?
+        bc_core.Pvr.reg_write(PVR_SPG_VBLANK, 0x0012_0102u32)?
+        bc_core.Pvr.reg_write(PVR_SPG_VBLANK_INT, 0x0015_0104u32)?
+    }
+    // The trigger can be back up when the flash frame reads the position.
+    m.set_lightgun(1u8, bc_core.LightgunState { x: 320u16, y: 200u16 })
+    assert occupy(mut m, 0u32)? == [0u32, 0u32]
+    assert occupy(mut m, 1u32)? == [606u32, 221u32]
+    // A register that keeps its value means "no light seen" to the guest, so
+    // a gun held still must differ in the low bit, whatever the host did.
+    assert occupy(mut m, 1u32)? == [607u32, 221u32]
+    m.set_lightgun(1u8, bc_core.LightgunState { buttons: 0xFFFBu16, x: 320u16, y: 200u16 })
+    let _ = maple_command(mut m, 1u32, 32u32, 9u32, [FT0_CONTROLLER])?
+    assert occupy(mut m, 1u32)? == [606u32, 221u32]
+    for (x, y, off) in [(640u16, 0u16, false), (0u16, 480u16, false), (0xFFFFu16, 0xFFFFu16, false), (9u16, 9u16, true)] {
+        m.set_lightgun(1u8, bc_core.LightgunState { buttons: 0xFFFBu16, x, y, offscreen: off })
+        assert occupy(mut m, 1u32)? == [606u32, 221u32]
+    }
+    m.set_lightgun(1u8, bc_core.LightgunState { x: 639u16, y: 479u16 })
+    assert occupy(mut m, 1u32)? == [925u32, 500u32]
+    // An interlaced field only has half of the framebuffer's lines.
+    provide { Pvr.Live(m.rt) } { bc_core.Pvr.reg_write(PVR_SPG_CONTROL, 0x150u32)? }
+    m.set_lightgun(1u8, bc_core.LightgunState { x: 0u16, y: 479u16 })
+    assert occupy(mut m, 1u32)? == [286u32, 260u32]
+}
+
+test "audit_lightgun_position_register_is_read_only" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    provide { Pvr.Live(m.rt) } {
+        bc_core.Pvr.reg_write(PVR_SPG_TRIGGER_POS, 0x0123_0123u32)?
+        assert bc_core.Pvr.reg_read(PVR_SPG_TRIGGER_POS)? == 0u32
+    }
+}
+
+test "audit_romfont_layout_matches_kallistios_offsets" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    let blank = std.Vec.filled(72u64, 0u8)
+    // bfont_find_char maps a space and every unknown code to index 288.
+    // That is the ideographic space heading the wide bank.
+    assert glyph(m, 288u32 * 36u32, 72u32)? == blank
+    let space = 96u32 * 36u32
+    assert glyph(m, space, 36u32)? == blank[..36]
+    // Index 0 is the overbar, 95 the yen sign, 96 onwards ISO 8859-1.
+    let macron = glyph(m, (0xAFu32 - 64u32) * 36u32, 36u32)?
+    assert macron != blank[..36] && glyph(m, 0u32, 36u32)? == macron
+    assert glyph(m, 95u32 * 36u32, 36u32)? == glyph(m, (0xA5u32 - 64u32) * 36u32, 36u32)?
+    for ch in 0xA1u32..0x100u32 {
+        let latin = glyph(m, (ch - 64u32) * 36u32, 36u32)?
+        assert latin != blank[..36]
+        // Half-width kana live at 32 + code and nowhere else.
+        if ch < 0xE0u32 { assert latin != glyph(m, (32u32 + ch) * 36u32, 36u32)? }
+    }
+    // An accented capital keeps its base letter below the accent.
+    for (ch, base) in [(0xC9u32, 0x45u32), (0xD1u32, 0x4Eu32), (0xDCu32, 0x55u32)] {
+        let accented = glyph(m, (ch - 64u32) * 36u32, 36u32)?
+        let plain = glyph(m, (base - 32u32) * 36u32, 36u32)?
+        assert accented != plain && accented[6..] == plain[6..]
+    }
+}
+
+test "audit_legacy_state_keeps_the_host_rumble_switch" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    let legacy = m.save_state()
+    assert std.bytes.load_u32_le(legacy, 4u64) == 3u32
+    m.set_rumble_enabled(0u8, false)
+    m.load_state(legacy)?
+    let _ = maple_command(mut m, 0u32, 2u32, 14u32, [FT8_VIBRATION, 0x0000_0711u32])?
+    assert !m.rumble(0u8).active
+    m.set_rumble_enabled(0u8, true)
+    assert m.rumble(0u8).active
+}
+
+test "audit_bootrom_edges_slots_literals_and_writes" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    let rom = synthetic_rom()
+    let flash = std.Vec.filled(131072u64, 0u8)
+    // BRA over the last ROM halfword: the slot is the first flash halfword.
+    rom.put_u16_le(0x1F_FFFEu64, 0xA001u16)
+    flash.put_u16_le(0u64, 0xE321u16) // MOV #33,R3 in the slot
+    flash.put_u16_le(4u64, 0xE422u16) // MOV #34,R4 at the target
+    // MOV.L and MOV.W literals on both sides of the ROM and flash seam.
+    rom.put_u16_le(0x1F_FFE0u64, 0xD106u16)
+    rom.put_u16_le(0x1F_FFE2u64, 0xD207u16)
+    rom.put_u16_le(0x1F_FFE4u64, 0x950Bu16)
+    rom.put_u16_le(0x1F_FFE6u64, 0x960Bu16)
+    rom.put_u32_le(0x1F_FFFCu64, 0xA001_BEEFu32)
+    // Stores at the end of ROM, then a jump to an absent expansion area.
+    rom.put_u16_le(0x1000u64, 0x2122u16)
+    rom.put_u16_le(0x1002u64, 0x2121u16)
+    rom.put_u16_le(0x1004u64, 0x2120u16)
+    assert m.load_bios_bytes(rom).is_ok() && m.load_flash_bytes(flash).is_ok()
+    for base in [0u32, 0x8000_0000u32, 0xA000_0000u32] {
+        assert m.boot_bios().is_ok()
+        m.cpu.pc = base + 0x1F_FFFEu32
+        let _ = m.step_frame(3u64)?
+        assert m.cpu.r[3] == 33u32 && m.cpu.r[4] == 34u32 && m.cpu.pc == base + 0x20_0006u32
+        m.cpu.pc = base + 0x1F_FFE0u32
+        let _ = m.step_frame(4u64)?
+        assert m.cpu.r[1] == 0xA001_BEEFu32 && m.cpu.r[2] == 0x0000_E321u32
+        assert m.cpu.r[5] == 0xFFFF_A001u32 && m.cpu.r[6] == 0xFFFF_E321u32
+        m.cpu.pc = base + 0x1000u32
+        m.cpu.r[1] = base + 0x1F_FFFCu32
+        m.cpu.r[2] = 0xFFFF_FFFFu32
+        let _ = m.step_frame(3u64)?
+        assert m.cpu.pc == base + 0x1006u32
+        provide { Bus.Live(m.rt) } { bc_core.Bus.sq_burst(base + 0x10_0020u32, [0xFFFF_FFFFu32; 8])? }
+        assert m.rt.access({ mut s => s.rom == rom && s.flash == flash })
+        // Running off the end of flash names the fetch and keeps the PC.
+        m.cpu.pc = base + 0x24_0000u32
+        let trap = try { let _ = m.step_frame(1u64)?; false } catch { bc_core.GuestTrap.UnmappedRead { addr, size } => addr == base + 0x24_0000u32 && size == 2u8, _ => ? }
+        assert trap && m.cpu.pc == base + 0x24_0000u32
+    }
+}
+
+test "audit_v5_device_section_mutations_never_trap" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    put(mut m.ram, m.cpu.pc, 0x0009_AFFEu32)
+    m.set_port_device(1u8, .Keyboard)
+    m.set_port_device(2u8, .Lightgun)
+    let _ = maple_command(mut m, 0u32, 2u32, 14u32, [FT8_VIBRATION, 0x0804_C010u32])?
+    let good = payload(m.save_state())
+    let first = good.len() - 102u64
+    for cut in [1u64, 50u64, 101u64, 102u64] {
+        assert verdict(mut m, versioned(good[..good.len() - cut], 5u32)) == .Some(.Corrupt)
+    }
+    let rng = std.rand.seeded(0x51ED_0005u64)
+    let kept = 0u32
+    for _ in 0u32..40u32 {
+        let raw = good.clone()
+        for _ in 0u64..(1u64 + rng.below(3u64)) { raw[first + rng.below(102u64)] = rng.below(256u64).to_u8() }
+        let cpu = m.cpu.clone()
+        if verdict(mut m, versioned(raw, 5u32)) is .Some(_) { assert m.cpu == cpu; continue }
+        kept = kept + 1u32
+        for _ in 0u32..2u32 { let _ = m.step_frame()? }
+        for port in 0u32..4u32 {
+            for unit in [2u32, 32u32] {
+                let _ = maple_command(mut m, port, unit, 9u32, [FT0_CONTROLLER])?
+            }
+            let _ = m.rumble(port.to_u8())
+        }
+        assert verdict(mut m, m.save_state()).is_none()
+    }
+    assert kept > 0u32
+}

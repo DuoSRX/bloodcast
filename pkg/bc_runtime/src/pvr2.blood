@@ -24,6 +24,7 @@ pub const PVR_FOG_CLAMP_MAX: u32 = 0xBCu32
 pub const PVR_FOG_CLAMP_MIN: u32 = 0xC0u32
 pub const PVR_FOG_TABLE: u32 = 0x200u32
 pub const PVR_SPG_TRIGGER_POS: u32 = 0xC4u32
+pub const PVR_SPG_CONTROL: u32 = 0xD0u32
 pub const PVR_SPG_HBLANK: u32 = 0xD4u32
 pub const PVR_SPG_HBLANK_INT: u32 = 0xC8u32
 pub const PVR_SPG_VBLANK_INT: u32 = 0xCCu32
@@ -257,7 +258,8 @@ fn RuntimeState.pvr_write(mut s: RuntimeState, offset: u32, val: u32) {
         s.pvr.set(YUV_COUNT, 0u32)
         s.yuv_used = 0u64
     }
-    if key == YUV_COUNT || key == PVR_ID || key == PVR_REVISION || key == PVR_SPG_STATUS { return }
+    if key == YUV_COUNT || key == PVR_ID || key == PVR_REVISION || key == PVR_SPG_STATUS ||
+        key == PVR_SPG_TRIGGER_POS { return }
     if key == PVR_TA_LIST_INIT || (key == 8u32 && (val & 1u32) != 0u32) {
         s.pvr.ta = TileAccelerator {}
         s.pvr.set(key, 0u32)

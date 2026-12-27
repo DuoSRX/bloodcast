@@ -10,8 +10,8 @@ fn maple_text(mut ram: bc_core.GuestRam, addr: u32, size: u32, value: [u8]) {
     }
 }
 
-pub const FT6_KEYBOARD: u32 = 0x0000_0040u32
-pub const FT7_LIGHTGUN: u32 = 0x0000_0080u32
+pub const FT6_KEYBOARD: u32 = 0x4000_0000u32
+pub const FT7_LIGHTGUN: u32 = 0x8000_0000u32
 pub const FT8_VIBRATION: u32 = 0x0001_0000u32
 
 @derive(Copy, Eq)
@@ -26,8 +26,9 @@ struct MaplePort {
 
 // Each direction has three power bits. The fourth bit selects an
 // increasing or decreasing envelope. The pack's watchdog counts
-// quarter-seconds, even for continuous effects.
-fn rumble_command(raw: u32, auto_stop: u8) -> bc_core.RumbleState {
+// quarter-seconds, even for continuous effects. Durations count display
+// frames, which last half as long in the 120 Hz mode.
+fn rumble_command(raw: u32, auto_stop: u8, fps: u32) -> bc_core.RumbleState {
     let a = (raw >> 8u32) & 7u32
     let b = (raw >> 12u32) & 7u32
     let strength = std.num.min(a + b, 7u32)
@@ -35,10 +36,10 @@ fn rumble_command(raw: u32, auto_stop: u8) -> bc_core.RumbleState {
     let inc = raw >> 24u32
     let continuous = (raw & 1u32) != 0u32
     let period = if (raw & 0x8800u32) != 0u32 { inc } else { 0u32 }
-    let frames = (auto_stop.to_u32() + 1u32) * 15u32
+    let frames = (auto_stop.to_u32() + 1u32) * fps / 4u32
     if freq != 0u32 && (!continuous || period != 0u32) {
         let waves = std.num.max(1u32, period * std.num.max(a, b))
-        frames = std.num.min(frames, (60u32 * waves + freq - 1u32) / freq)
+        frames = std.num.min(frames, (fps * waves + freq - 1u32) / freq)
     }
     bc_core.RumbleState { active: strength != 0u32, intensity: (strength * 255u32 / 7u32).to_u8(),
         frequency: freq.to_u8(), incline: inc.to_u8(), continuous, raw_config: raw,
@@ -46,6 +47,7 @@ fn rumble_command(raw: u32, auto_stop: u8) -> bc_core.RumbleState {
 }
 
 fn RuntimeState.tick_rumble(mut s: RuntimeState) {
+    let fps = s.fps.to_u32()
     for port in mut s.ports {
         if !port.motor.active { continue }
         let remaining = port.motor.duration_frames - 1u16
@@ -55,23 +57,37 @@ fn RuntimeState.tick_rumble(mut s: RuntimeState) {
             port.motor.active = false
             port.motor.intensity = 0u8
         } else if (raw & 0x8800u32) != 0u32 && port.motor.incline != 0u8 {
-            let start = rumble_command(raw, port.auto_stop)
+            let start = rumble_command(raw, port.auto_stop, fps)
             let end = if (raw & 0x8000u32) != 0u32 { 0u32 } else { 255u32 }
-            let total = start.duration_frames.to_u32()
             let left = remaining.to_u32()
+            // The host can lower the frame rate while an effect plays.
+            let total = std.num.max(start.duration_frames.to_u32(), left)
             port.motor.intensity = std.num.max(1u32, (start.intensity.to_u32() * left + end * (total - left)) / total).to_u8()
         }
     }
 }
 
-priv fn RuntimeState.gun_latch(mut s: RuntimeState, gun: bc_core.LightgunState) {
-    if gun.offscreen || (gun.buttons & 4u16) != 0u16 || gun.x >= 640u16 || gun.y >= 480u16 { return }
-    // HBLANK and VBLANK high halves mark the start of active video.
-    // The latch captures raster coordinates without changing video timing.
-    let x = (s.pvr.reg(PVR_SPG_HBLANK) >> 16u32) + gun.x.to_u32()
-    let y = (s.pvr.reg(PVR_SPG_VBLANK) >> 16u32) + gun.y.to_u32()
-    s.pvr.set(PVR_SPG_TRIGGER_POS, ((y & 1023u32) << 16u32) | (x & 1023u32))
+// Dot clocks from the start of a line until the light of its first pixel
+// has passed through the gun and the Maple bus into the latch.
+priv const GUN_DELAY: u32 = 286u32
+
+// The latch captures raster coordinates without changing video timing. A
+// miss leaves the register alone, and guests take an unchanged value for a
+// shot off the screen. Vary the low bit whenever the gun has been polled at
+// the same spot. Lines count from the VBlank-out interrupt and number half
+// as many in an interlaced field.
+priv fn RuntimeState.gun_latch(mut s: RuntimeState, gun: bc_core.LightgunState, polled: bool) {
+    if gun.offscreen || gun.x >= 640u16 || gun.y >= 480u16 { return }
+    let interlaced = (s.pvr.reg(PVR_SPG_CONTROL) >> 4u32) & 1u32
+    let x = GUN_DELAY + gun.x.to_u32()
+    let y = ((s.pvr.reg(PVR_SPG_VBLANK_INT) >> 16u32) & 1023u32) + (gun.y.to_u32() >> interlaced)
+    let next = ((y & 1023u32) << 16u32) | (x & 1023u32)
+    let old = s.pvr.reg(PVR_SPG_TRIGGER_POS)
+    if (old ^ next) <= 1u32 { next = if polled { old ^ 1u32 } else { old } }
+    s.pvr.set(PVR_SPG_TRIGGER_POS, next)
 }
+
+priv fn trigger_held(gun: bc_core.LightgunState) -> bool { (gun.buttons & 4u16) == 0u16 }
 
 priv fn maple_info(mut ram: bc_core.GuestRam, dst: u32, address: u32, function: u32) {
     let gun = function == FT7_LIGHTGUN
@@ -133,8 +149,7 @@ priv fn RuntimeState.maple_reply(mut s: RuntimeState, mut ram: bc_core.GuestRam,
         put(mut ram, dst, address | 253u32)
         return
     }
-    if function != device && !(kind is .Lightgun && (function == FT0_CONTROLLER || function == 0x8000_0000u32)) &&
-        !(kind is .Keyboard && function == 0x4000_0000u32) {
+    if function != device && !(kind is .Lightgun && function == FT0_CONTROLLER) {
         put(mut ram, dst, address | 254u32)
         return
     }
@@ -149,7 +164,7 @@ priv fn RuntimeState.maple_reply(mut s: RuntimeState, mut ram: bc_core.GuestRam,
             s.ports[port].auto_stop = ram.read_ram_u8(src + 6u32)
             s.ports[port].motor = bc_core.RumbleState {}
         } else if pack {
-            let motor = rumble_command(value, s.ports[port].auto_stop)
+            let motor = rumble_command(value, s.ports[port].auto_stop, s.fps.to_u32())
             s.ports[port].motor = motor
         } else {
             s.ports[port].keyboard.leds = value.to_u8()
@@ -163,7 +178,7 @@ priv fn RuntimeState.maple_reply(mut s: RuntimeState, mut ram: bc_core.GuestRam,
     if pack {
         if cmd == 11u32 {
             put(mut ram, dst + 8u32, 0u32)
-            put(mut ram, dst + 12u32, s.ports[port].auto_stop.to_u32() << 16u32)
+            put(mut ram, dst + 12u32, (s.ports[port].auto_stop.to_u32() << 16u32) | 2u32)
         } else {
             put(mut ram, dst + 8u32, if cmd == 10u32 { 0x3B07_E010u32 } else { s.ports[port].motor.raw_config })
         }
@@ -177,7 +192,7 @@ priv fn RuntimeState.maple_reply(mut s: RuntimeState, mut ram: bc_core.GuestRam,
         if kind is .Lightgun {
             let gun = s.ports[port].gun
             pad = bc_core.PadState { buttons: gun.buttons }
-            s.gun_latch(gun)
+            if trigger_held(gun) { s.gun_latch(gun, false) }
         }
         put(mut ram, dst + 8u32, pad.buttons.to_u32() | (pad.r_trigger.to_u32() << 16u32) | (pad.l_trigger.to_u32() << 24u32))
         put(mut ram, dst + 12u32, 0x8080_0000u32 | pad.joy_x.to_u32() | (pad.joy_y.to_u32() << 8u32))
@@ -187,7 +202,7 @@ priv fn RuntimeState.maple_reply(mut s: RuntimeState, mut ram: bc_core.GuestRam,
 fn main_ram(addr: u32) -> bool { (addr & 0x1C00_0000u32) == 0x0C00_0000u32 }
 
 // Each normal descriptor includes a receive address, frame header and N
-// payload words. Control descriptors (NOP/reset) consist of the tag alone.
+// payload words. Control descriptors (NOP, reset, light gun) are a lone tag.
 // Report false for an address outside main RAM, before writing through it.
 priv fn RuntimeState.maple_chain(mut s: RuntimeState, mut ram: bc_core.GuestRam, dma_addr: u32) -> bool
     fails { bc_core.GuestTrap }
@@ -210,6 +225,10 @@ priv fn RuntimeState.maple_chain(mut s: RuntimeState, mut ram: bc_core.GuestRam,
                 s.vmu.reply(mut ram, rx, req, pos + 12u32, len, func, s.rtc)
             } else { s.maple_reply(mut ram, rx, req, func, port.to_u64(), pos + 12u32, len) }
             pos = pos + 8u32 + len * 4u32
+        } else if (tag & 0x700u32) == 0x200u32 {
+            // SDCKB occupancy hands the bus to a gun for the coming field.
+            let port = s.ports[((tag >> 16u32) & 3u32).to_u64()]
+            if port.kind is .Lightgun { s.gun_latch(port.gun, true) }
         }
         if (tag & 0x8000_0000u32) != 0u32 { return true }
     }
@@ -288,15 +307,21 @@ pub fn Runtime.rumble(rt: Runtime, port: u8) -> bc_core.RumbleState {
     })
 }
 
+/// The guest owns the LEDs through SETCONDITION. Ignore the host's copy.
 pub fn Runtime.set_keyboard(rt: Runtime, port: u8, state: bc_core.KeyboardState) {
-    if port < 4u8 { rt.access({ mut s => s.ports[port.to_u64()].keyboard = state }) }
+    if port >= 4u8 { return }
+    rt.access({ mut s =>
+        let leds = s.ports[port.to_u64()].keyboard.leds
+        s.ports[port.to_u64()].keyboard = state
+        s.ports[port.to_u64()].keyboard.leds = leds
+    })
 }
 
 pub fn Runtime.set_lightgun(rt: Runtime, port: u8, state: bc_core.LightgunState) {
     if port >= 4u8 { return }
     rt.access({ mut s =>
         s.ports[port.to_u64()].gun = state
-        if s.ports[port.to_u64()].kind is .Lightgun { s.gun_latch(state) }
+        if s.ports[port.to_u64()].kind is .Lightgun && trigger_held(state) { s.gun_latch(state, false) }
     })
 }
 

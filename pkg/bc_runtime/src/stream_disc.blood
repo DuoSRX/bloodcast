@@ -23,7 +23,7 @@ struct SectorCache {
     limit: u64 = BOOT_CACHE
 }
 
-priv fn SectorCache.insert(mut c: SectorCache, fad: u32, data: [u8]) {
+fn SectorCache.insert(mut c: SectorCache, fad: u32, data: [u8]) {
     if !c.pages.contains(fad) {
         if c.order.len() >= c.limit {
             let _ = c.pages.remove(c.order[c.head])

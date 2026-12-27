@@ -88,10 +88,10 @@ test "Maple keyboard rollover, LEDs, gun raster latch and peripheral BCSS round 
     assert get(m.ram, 0x2004u32) == (FT7_LIGHTGUN | FT0_CONTROLLER)
     let gun = bc_core.LightgunState { buttons: 0xFFEBu16, x: 320u16, y: 240u16 }
     provide { Pvr.Live(m.rt) } {
-        bc_core.Pvr.reg_write(PVR_SPG_HBLANK, 10u32 << 16u32)?
+        bc_core.Pvr.reg_write(PVR_SPG_VBLANK_INT, 21u32 << 16u32)?
         m.set_lightgun(2u8, gun)
         let latch = bc_core.Pvr.reg_read(PVR_SPG_TRIGGER_POS)?
-        assert latch == ((240u32 << 16u32) | 330u32)
+        assert latch == ((261u32 << 16u32) | 606u32)
         m.set_lightgun(2u8, bc_core.LightgunState { buttons: 0xFFFBu16, offscreen: true })
         assert bc_core.Pvr.reg_read(PVR_SPG_TRIGGER_POS)? == latch
         m.set_lightgun(2u8, gun)

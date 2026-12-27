@@ -1,18 +1,15 @@
 namespace bc_runtime
 
-test "ROMFONT legible packed ASCII, compact and BIOS kana, wide replacement" {
+test "ROMFONT legible packed ASCII, BIOS kana, wide replacement" {
     let m = DreamcastMachine.new()
     defer m.release()
     let base = 0xA010_0020u32
     provide { Bus.Live(m.rt) } {
-        for i in 0u32..159u32 {
+        for i in 0u32..288u32 {
             let bits = 0u8
-            for j in 0u32..36u32 {
-                let v = bc_core.Bus.read8(base + i * 36u32 + j)?
-                bits = bits | v
-                if i >= 96u32 { assert v == bc_core.Bus.read8(base + (i + 97u32) * 36u32 + j)? }
-            }
-            assert (bits == 0u8) == (i == 0u32)
+            for j in 0u32..36u32 { bits = bits | bc_core.Bus.read8(base + i * 36u32 + j)? }
+            // The no-break space, and the codes around the kana.
+            assert (bits == 0u8) == (i == 96u32 || i == 192u32 || i >= 256u32)
         }
         // The capital A starts with three doubled central pixels. Its
         // crossbar and stems fill ten and four pixels respectively.
@@ -22,7 +19,7 @@ test "ROMFONT legible packed ASCII, compact and BIOS kana, wide replacement" {
             let pair = bc_core.Bus.read8(at)?.to_u32() * 256u32 + bc_core.Bus.read8(at + 1u32)?.to_u32()
             assert ((pair >> (if row % 2u32 == 0u32 { 4u32 } else { 0u32 })) & 4095u32) == mask
         }
-        for index in [0u32, 7077u32] {
+        for index in [1u32, 7077u32] {
             let at = base + 288u32 * 36u32 + index * 72u32
             assert bc_core.Bus.read8(at + 3u32)? == 127u8 && bc_core.Bus.read8(at + 5u32)? == 254u8
         }

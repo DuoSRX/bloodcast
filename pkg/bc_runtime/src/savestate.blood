@@ -574,7 +574,8 @@ priv fn StateIo.devices(mut io: StateIo, mut s: RuntimeState, mut real: bool, mu
         io.half(mut p.motor.duration_frames)
         io.byte(mut p.motor.intensity)
         if io.reading {
-            let motor = rumble_command(p.motor.raw_config, p.auto_stop)
+            // An effect started in the 120 Hz mode keeps its longer count.
+            let motor = rumble_command(p.motor.raw_config, p.auto_stop, 120u32)
             if p.motor.duration_frames > motor.duration_frames ||
                 (p.motor.duration_frames == 0u16) != (p.motor.intensity == 0u8) ||
                 (!(p.kind is .Controller) && p.motor.raw_config != 0u32) { io.bad = true }
@@ -708,6 +709,9 @@ pub fn DreamcastMachine.load_state(mut m: DreamcastMachine, bytes: [u8]) fails {
             // Keep the existing media-mismatch variant for exhaustive clients.
             fail .DiscMismatch
         }
+    } else {
+        // Older states predate the host's rumble switch.
+        m.rt.access({ mut s => for i in 0u64..4u64 { restored.ports[i].enabled = s.ports[i].enabled } })
     }
     if io.bad || io.pos != io.bytes.len() { fail .Corrupt }
     restored.pvr.ta.adopt_strip()

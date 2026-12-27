@@ -4,7 +4,7 @@ namespace bc_runtime
 // bottom, with bit 4 at the left edge. Groups start at the hex code
 // in the margin (ASCII, then JIS X 0201 punctuation and katakana).
 priv const LATIN: [u64; 96] = [
-    0x00000000000000u64, 0x04040404040004u64, 0x0A0A0A00000000u64, 0x0A0A1F0A1F0A0Au64, 0x040F140E051E04u64, 0x18190204081303u64, 0x0C12140815120Du64, 0x04040800000000u64, // 20
+    0x1F000000000000u64, 0x04040404040004u64, 0x0A0A0A00000000u64, 0x0A0A1F0A1F0A0Au64, 0x040F140E051E04u64, 0x18190204081303u64, 0x0C12140815120Du64, 0x04040800000000u64, // 20
     0x02040808080402u64, 0x08040202020408u64, 0x0004150E150400u64, 0x0004041F040400u64, 0x00000000040408u64, 0x0000001F000000u64, 0x00000000000606u64, 0x01010204081010u64, // 28
     0x0E11131519110Eu64, 0x040C040404040Eu64, 0x0E11010204081Fu64, 0x1E01010E01011Eu64, 0x02060A121F0202u64, 0x1F10101E01011Eu64, 0x0608101E11110Eu64, 0x1F010204080808u64, // 30
     0x0E11110E11110Eu64, 0x0E11110F01020Cu64, 0x00060600060600u64, 0x00060600040408u64, 0x01020408040201u64, 0x00001F001F0000u64, 0x10080402040810u64, 0x0E110102040004u64, // 38
@@ -15,8 +15,24 @@ priv const LATIN: [u64; 96] = [
     0x08040200000000u64, 0x00000E010F110Fu64, 0x10101E1111111Eu64, 0x00000F1010100Fu64, 0x01010F1111110Fu64, 0x00000E111F100Eu64, 0x0609081C080808u64, 0x00000F110F010Eu64, // 60
     0x10101E11111111u64, 0x04000C0404040Eu64, 0x0200060202120Cu64, 0x10101214181412u64, 0x0C04040404040Eu64, 0x00001A15151515u64, 0x00001E11111111u64, 0x00000E1111110Eu64, // 68
     0x00001E11111E10u64, 0x00000F11110F01u64, 0x00001619101010u64, 0x00000F100E011Eu64, 0x08081C08080906u64, 0x0000111111110Fu64, 0x00001111110A04u64, 0x0000111115150Au64, // 70
-    0x0000110A040A11u64, 0x000011110F010Eu64, 0x00001F0204081Fu64, 0x02040408040402u64, 0x04040404040404u64, 0x08040402040408u64, 0x00000815020000u64, 0x1F11151115111Fu64, // 78
+    0x0000110A040A11u64, 0x000011110F010Eu64, 0x00001F0204081Fu64, 0x02040408040402u64, 0x04040404040404u64, 0x08040402040408u64, 0x00000815020000u64, 0x110A1F041F0404u64, // 78
 ]
+// ISO 8859-1. Letters combine a LATIN glyph with an accent in the margin.
+priv const SYMBOLS: [u64; 32] = [
+    0x00000000000000u64, 0x04000404040404u64, 0x040F1414140F04u64, 0x0609081C08081Fu64, 0x00110E0A0E1100u64, 0x110A1F041F0404u64, 0x04040400040404u64, 0x0F100E110E011Eu64, // a0
+    0x0A000000000000u64, 0x0E17191919170Eu64, 0x0E010F110F001Fu64, 0x00050A140A0500u64, 0x00001F01010000u64, 0x0000000E000000u64, 0x0E1D1B1D1B110Eu64, 0x1F000000000000u64, // a8
+    0x0E0A0E00000000u64, 0x04041F0404001Fu64, 0x0C02040E000000u64, 0x0E06020E000000u64, 0x02040000000000u64, 0x00001111131D10u64, 0x0F1D1D0D050505u64, 0x00000004000000u64, // b0
+    0x0000000000040Cu64, 0x040C040E000000u64, 0x0E110E001F0000u64, 0x00140A050A1400u64, 0x1012140A160F02u64, 0x1012140A110207u64, 0x18091A040B1701u64, 0x0400040810110Eu64, // b8
+]
+// Letters which are not an accented base.
+priv const LETTERS: [(u8, u64); 11] = [
+    (0xC6u8, 0x0F14141E141417u64), (0xD0u8, 0x1E11111D11111Eu64), (0xD7u8, 0x00110A040A1100u64), (0xD8u8, 0x0E13131519190Eu64),
+    (0xDEu8, 0x101E11111E1010u64), (0xDFu8, 0x0C12121C12121Cu64), (0xE6u8, 0x00001A050F140Fu64), (0xF0u8, 0x0A040A0F11110Eu64),
+    (0xF7u8, 0x0004001F000400u64), (0xF8u8, 0x00000E1315190Eu64), (0xFEu8, 0x10101E11111E10u64),
+]
+// Base and accent of C0..DF. The lower case follows in the same order.
+priv const BASES: [u8] = b"AAAAAA.CEEEEIIII.NOOOOO..UUUUY.."
+priv const ACCENTS: [u8] = b"`'^~:o.,`'^:`'^:.~`'^~:..`'^:'.."
 priv const KANA: [u64; 63] = [
     0x000000000E0A0Eu64, 0x0F080808000000u64, 0x0000000202021Eu64, 0x00000000100804u64, 0x00000004000000u64, 0x001F011F01020Cu64, 0x00000F01050204u64, 0x00000102060404u64, // a1
     0x0000040F090106u64, 0x0000000E04040Fu64, 0x0000020F02060Au64, 0x0000040F050204u64, 0x0000000E02020Fu64, 0x00000F0107010Fu64, 0x00000015050106u64, 0x0000001F000000u64, // a9
@@ -46,15 +62,56 @@ priv fn draw_letter(mut dst: [u8], letter: u64, wide: bool) {
     }
 }
 
-fn new_font() -> Vec<u8> {
-    // Store the thin bank, a shared wide replacement and JIS row 3.
-    let font = std.Vec.filled(NARROW + 95u64 * 72u64, 0u8)
-    for i in 0u64..96u64 { draw_letter(mut font[i * 36u64..], LATIN[i], false) }
-    for i in 0u64..63u64 {
-        // Compact tables follow ASCII immediately. BIOS callers also
-        // address kana as 32 + the original single-byte code.
-        for base in [96u64, 193u64] { draw_letter(mut font[(base + i) * 36u64..], KANA[i], false) }
+// Three thin scanlines, clear of capitals above and of descenders below.
+priv fn draw_accent(mut dst: [u8], accent: u8, top: u64) {
+    let rows = match accent {
+        '`' => [8u64, 4u64, 0u64]
+        '^' => [4u64, 10u64, 0u64]
+        '~' => [9u64, 21u64, 18u64]
+        ':' => [10u64, 10u64, 0u64]
+        'o' => [4u64, 10u64, 4u64]
+        ',' => [4u64, 2u64, 12u64]
+        _ => [2u64, 4u64, 0u64]
     }
+    for y in 0u64..3u64 {
+        for x in 0u64..10u64 {
+            if (rows[y] & (16u64 >> (x / 2u64))) == 0u64 { continue }
+            let bit = (top + y) * 12u64 + x + 1u64
+            dst[bit / 8u64] = dst[bit / 8u64] | (128u8 >> (bit % 8u64).to_u8())
+        }
+    }
+}
+
+priv fn draw_latin1(mut dst: [u8], code: u8) {
+    if code < 0xC0u8 {
+        draw_letter(mut dst, SYMBOLS[(code - 0xA0u8).to_u64()], false)
+        return
+    }
+    for (special, letter) in LETTERS {
+        if special == code { draw_letter(mut dst, letter, false); return }
+    }
+    let lower = code >= 0xE0u8
+    // Y with a diaeresis takes the place which sharp s has among capitals.
+    let last = code == 255u8
+    let i = if last { 29u64 } else { (code & 31u8).to_u64() }
+    let accent = if last { ':' } else { ACCENTS[i] }
+    let letter = LATIN[BASES[i].to_u64() - if lower { 0u64 } else { 32u64 }]
+    // An accent replaces the dot of the i.
+    if lower { letter = letter & 0xFF_FFFF_FFFFu64 }
+    draw_letter(mut dst, letter, false)
+    draw_accent(mut dst, accent, if accent == ',' { 21u64 } else if lower { 4u64 } else { 0u64 })
+}
+
+// The thin bank holds an overbar, ASCII 21..7E, a yen sign, ISO 8859-1
+// A0..FF and JIS X 0201, with the kana at 32 + their single-byte code.
+fn new_font() -> Vec<u8> {
+    // Follow it with a shared wide replacement, JIS row 3 and one blank.
+    let font = std.Vec.filled(NARROW + 96u64 * 72u64, 0u8)
+    for i in 0u64..96u64 {
+        draw_letter(mut font[i * 36u64..], LATIN[i], false)
+        draw_latin1(mut font[(96u64 + i) * 36u64..], i.to_u8() + 0xA0u8)
+    }
+    for i in 0u64..63u64 { draw_letter(mut font[(193u64 + i) * 36u64..], KANA[i], false) }
     draw_letter(mut font[NARROW..], LATIN[31], true)
     for y in 1u64..23u64 {
         let at = NARROW + y * 3u64
@@ -76,7 +133,8 @@ fn font_word(font: [u8], addr: u32) -> u32 {
     if at >= NARROW + 7078u64 * 72u64 { return 0u32 }
     if at >= NARROW {
         let index = (at - NARROW) / 72u64
-        let glyph = if index >= 188u64 && index < 282u64 { index - 187u64 } else { 0u64 }
+        // KallistiOS draws spaces and unknown codes with the first wide glyph.
+        let glyph = if index == 0u64 { 95u64 } else if index >= 188u64 && index < 282u64 { index - 187u64 } else { 0u64 }
         at = NARROW + glyph * 72u64 + (at - NARROW) % 72u64
     }
     std.bytes.load_u32_le(font, at)

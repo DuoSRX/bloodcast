@@ -1,0 +1,91 @@
+namespace bc_loader
+
+// The host hands over whatever a file or a web server contains. Only
+// LoadError may escape, and nothing may be requested outside the file.
+test "audit_chd_stream_corrupt_headers_maps_metadata_and_hunks_never_trap" {
+    let rng = std.rand.seeded(0x57EEAu64)
+    let plain = test_chd(28u64)
+    test_metadata(mut plain, "CHT2", ["TRACK:1 TYPE:AUDIO FRAMES:3 PREGAP:1 PGTYPE:VAUDIO", "TRACK:2 TYPE:MODE1_RAW FRAMES:23"])
+    let packed = packed_test_chd()
+    let parsed = 0u64
+    for k in 0u64..3000u64 {
+        let bytes = if k % 2u64 == 0u64 { plain.clone() } else { packed.clone() }
+        match k % 5u64 {
+            0u64 => scramble_bytes(mut bytes, mut rng, 16u64, 64u64)
+            1u64 => scramble_bytes(mut bytes, mut rng, 124u64, 260u64)
+            2u64 => scramble_bytes(mut bytes, mut rng, 1024u64, 1052u64)
+            3u64 => scramble_bytes(mut bytes, mut rng, 2048u64, 2068u64)
+            _ => bytes.truncate(124u64 + rng.below(bytes.len() - 124u64))
+        }
+        let size = bytes.len()
+        let result: Option<ChdStreamMeta> = try parse_chd_stream_header(bytes[..124], size, { pos, n =>
+            assert pos <= size && n <= size - pos
+            std.slice.to_vec(bytes[pos..pos + n])
+        })
+        let .Some(meta) = result else { continue }
+        parsed = parsed + 1u64
+        for i in 0u64..std.num.min(meta.file.entries.len(), 8u64) {
+            let (at, n, _) = meta.chd_hunk_location(i)?
+            assert at + n.to_u64() <= size && n.to_u64() <= meta.file.hunk
+            let hunk: Option<Vec<u8>> = try meta.decode_chd_hunk(i, bytes[at..at + n.to_u64()])
+            if hunk is .Some(data) { assert data.len() == meta.file.hunk }
+        }
+        let blank = std.Vec.filled(meta.file.hunk, 0u8)
+        for t in 0u64..meta.tracks().len() {
+            let first = meta.tracks()[t].start_fad()
+            for fad in [first.saturating_sub(1u32), first, meta.total_sectors() + 149u32, meta.total_sectors() + 150u32, std.u32.MAX] {
+                let index: Option<u64> = try meta.chd_sector_hunk(fad)
+                let data: Option<Vec<u8>> = try meta.chd_sector(fad, blank)
+                assert index.is_some() == data.is_some()
+                if index is .Some(i) { assert i < meta.file.entries.len() }
+            }
+        }
+        meta.place_session(blank)
+    }
+    assert parsed > 600u64
+}
+
+test "audit_chd_stream_rejects_memory_bombs_before_reading_them" {
+    let head = packed_test_chd()
+    let asks = 0u64
+    // 2^48 bytes of file, the largest legal disc and one-frame hunks.
+    head.put_u64_be(32u64, 700000u64 * CHD_UNIT)
+    head.put_u32_be(56u64, CHD_UNIT.to_u32())
+    for length in [0xFFFF_FFFFu32, 5600033u32] {
+        let bomb: Option<ChdStreamMeta> = try parse_chd_stream_header(head[..124], 0xFFFF_FFFF_FFFFu64, { _pos, n =>
+            asks = asks + 1u64
+            assert n == 16u64
+            let map = std.Vec.filled(16u64, 0u8)
+            map.put_u32_be(0u64, length)
+            map
+        })
+        assert bomb.is_none()
+    }
+    assert asks == 2u64
+    for logical in [0u64, 700001u64 * CHD_UNIT, CHD_UNIT + 1u64, std.u64.MAX] {
+        head.put_u64_be(32u64, logical)
+        let bad: Option<ChdStreamMeta> = try parse_chd_stream_header(head[..124], 0xFFFF_FFFF_FFFFu64, { _pos, _n => assert false })
+        assert bad.is_none()
+    }
+}
+
+test "audit_gdi_text_accepts_crlf_and_rejects_hostile_rows" {
+    let ok = parse_gdi_text(b"2\r\n1 0 4 2352 \"a  b.bin\" 0\r\n\r\n2 45000 0 2352 c.raw 9223372036854775\r\n")?
+    assert ok.tracks.len() == 2u64 && ok.tracks[0].filename == "a  b.bin" && ok.tracks[1].start_fad() == 45150u32
+    assert ok.tracks[1].sector_offset(45151u32)? == 9223372036854775u64 + 2352u64
+    for fad in [0u32, 45149u32, 0x0100_0000u32, std.u32.MAX] {
+        let bad: Option<u64> = try ok.tracks[1].sector_offset(fad)
+        assert bad.is_none()
+    }
+    let long = "100\n"
+    for i in 1u32..101u32 { long.push("$i $i 4 2048 t.bin 0\n") }
+    for text in ["", "\r\n", "0\n", "4294967295\n1 0 4 2048 a 0", "99999999999\n", "-1\n", "2\n1 0 4 2048 a 0\n",
+        "1\n1 -5 4 2048 a 0", "1\n1 4294967295 4 2048 a 0", "1\n1 4294967296 4 2048 a 0", "1\n1 0 4 2048 \"\" 0",
+        "1\n1 0 4 2048 a", "1\n1 0 4 2336 a 0", "1\n1 0 4 0 a 0", "1\n1 0 4 2048 a -1", "1\n1 0 4 2048 a 18446744073709551615",
+        "1\n1 0 4 2048 ../a 0", "1\n1 0 4 2048 b/../../a 0", "1\n1 0 4 2048 /a 0", "2\n1 9 4 2048 a 0\n2 9 4 2048 b 0", long] {
+        let bad: Option<GdiDisc> = try parse_gdi_text(text)
+        assert bad.is_none()
+    }
+    let binary: Option<GdiDisc> = try parse_gdi_text([0x31u8, 10u8, 0xFFu8, 0xFEu8])
+    assert binary.is_none()
+}
