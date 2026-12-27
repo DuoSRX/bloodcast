@@ -63,7 +63,7 @@ test "every BCSS version restores a held and a released ROMFONT mutex" {
     }
 }
 
-test "the whole ROM font reads as blank read-only memory at every width and alias" {
+test "the whole ROM font reads consistently at every width and alias" {
     let m = DreamcastMachine.new()
     defer m.release()
     m.load_bytes("font.bin", [9u8, 0u8])?
@@ -72,19 +72,22 @@ test "the whole ROM font reads as blank read-only memory at every width and alia
     provide { Bus.Live(m.rt), Pvr.Live(m.rt), Audio.Live(m.rt), Input.Live(m.rt) } {
         let addr = FONT_START
         while addr < end {
-            assert bc_core.mem_read_u32(m.ram, addr)? == 0u32
+            let value = bc_core.mem_read_u32(m.ram, addr)?
+            assert bc_core.mem_read_u32(m.ram, addr & 0x1FFF_FFFFu32)? == value
+            assert bc_core.mem_read_u32(m.ram, addr & 0x9FFF_FFFFu32)? == value
             addr = addr + 4u32
         }
         // The 2 MB ROM ends where flash begins.
         for base in [0u32, 0x8000_0000u32, 0xA000_0000u32] {
             for at in [0u32, 0x0010_0020u32, 0x0014_5FFCu32, 0x0018_2FCCu32, 0x001F_FFFCu32] {
                 let p = base + at
+                let expected = bc_core.mem_read_u32(m.ram, p)?
                 bc_core.mem_write_u32(mut m.ram, p, 0xFFFF_FFFFu32)?
                 bc_core.mem_write_u16(mut m.ram, p + 2u32, 0xFFFFu16)?
                 bc_core.mem_write_u8(mut m.ram, p + 3u32, 255u8)?
-                assert bc_core.mem_read_u32(m.ram, p)? == 0u32
-                assert bc_core.mem_read_u16(m.ram, p + 2u32)? == 0u16
-                for i in 0u32..4u32 { assert bc_core.mem_read_u8(m.ram, p + i)? == 0u8 }
+                assert bc_core.mem_read_u32(m.ram, p)? == expected
+                assert bc_core.mem_read_u16(m.ram, p + 2u32)? == (expected >> 16u32).to_u16()
+                for i in 0u32..4u32 { assert bc_core.mem_read_u8(m.ram, p + i)? == (expected >> (8u32 * i)).to_u8() }
             }
         }
     }

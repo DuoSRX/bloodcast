@@ -13,11 +13,19 @@ pub fn GdiReader.tracks(disc: GdiReader) -> [GdiTrack] from { disc } { disc.trac
 pub fn open_gdi(path: str) -> GdiReader needs { std.sys.Fs } fails { LoadError, std.sys.IoError } {
     if std.sys.Fs.stat(path)?.len > 1048576u64 { fail .MalformedGdi }
     let listing = std.sys.Fs.read(path)?
-    let disc = parse_gdi(std.bytes.to_str(listing) ?? fail .MalformedGdi)?
-    if disc.tracks.len() > 99u64 { fail .MalformedGdi }
+    let disc = parse_gdi_text(listing)?
     let parent = std.path.parent(path) ?? "."
+    for track in mut disc.tracks { track.filename = std.path.join(parent, std.path.normalize(track.filename)) }
+    GdiReader { tracks: move disc.tracks }
+}
+
+/// Validate a host-provided manifest without resolving or opening paths.
+pub fn parse_gdi_text(text: [u8]) -> GdiDisc fails { LoadError } {
+    if text.len() > 1048576u64 { fail .MalformedGdi }
+    let disc = parse_gdi(std.bytes.to_str(text) ?? fail .MalformedGdi)?
+    if disc.tracks.len() > 99u64 { fail .MalformedGdi }
     let next = 0u32
-    for track in mut disc.tracks {
+    for track in disc.tracks {
         let name = std.path.normalize(track.filename)
         if std.path.is_abs(name) || name == ".." || name.starts_with("../") ||
             track.lba < next || track.lba > 0xFFFF00u32 || track.offset > 0x7FFF_FF00_0000_0000u64 {
@@ -26,10 +34,24 @@ pub fn open_gdi(path: str) -> GdiReader needs { std.sys.Fs } fails { LoadError, 
         if track.sector_size != 2048u32 && track.sector_size != 2352u32 {
             fail .UnsupportedSectorSize { size: track.sector_size }
         }
-        track.filename = std.path.join(parent, name)
         next = track.lba + 1u32
     }
-    GdiReader { tracks: move disc.tracks }
+    disc
+}
+
+pub fn GdiTrack.start_fad(track: GdiTrack) -> u32 { track.lba.saturating_add(150u32) }
+
+/// Position in the selected track file, including the GDI byte offset.
+pub fn GdiTrack.sector_offset(track: GdiTrack, fad: u32) -> u64 fails { LoadError } {
+    if fad < track.start_fad() || fad > 0xFFFFFFu32 { fail .MalformedGdi }
+    let delta = (fad - track.start_fad()).to_u64() * track.sector_size.to_u64()
+    if delta > std.u64.MAX - track.offset { fail .MalformedGdi }
+    track.offset + delta
+}
+
+pub fn data_sector(data: [u8]) -> [u8] from { data } fails { LoadError } {
+    if data.len() != 2352u64 && data.len() != BLOCK_SIZE { fail .TooShort }
+    iso_block(data, data.len(), 0u64)?
 }
 
 /// Read logical blocks starting at an absolute disc LBA. A short read
@@ -94,9 +116,37 @@ fn disc_bytes(fd: std.os.Fd, size: u64, offset: u64, len: u64) -> Vec<u8>
 pub struct DiscStream {
     reader: GdiReader
     cd: bool = false
+    external: bool = false
     files: Vec<ChdFile> = []
     layout: Vec<ChdTrack> = []
     cache: Vec<CachedHunk> = []
+}
+
+/// TOC for a caller-backed disc. Never resolve its filenames in the
+/// native path readers, even if a caller mixes the two APIs.
+pub fn external_disc(tracks: [GdiTrack], cd: bool = false) -> DiscStream fails { LoadError } {
+    if tracks.is_empty() || tracks.len() > 99u64 { fail .MalformedGdi }
+    for i in 0u64..tracks.len() {
+        let t: view GdiTrack = tracks[i]
+        if t.track_num != i.to_u32() + 1u32 || t.lba > 0xFFFF00u32 ||
+            (i != 0u64 && t.lba <= tracks[i - 1u64].lba) || (t.ctrl != 0u32 && t.ctrl != 4u32) ||
+            (t.sector_size != 2352u32 && (t.ctrl == 0u32 || t.sector_size != 2048u32)) { fail .MalformedGdi }
+    }
+    DiscStream { reader: GdiReader { tracks: std.slice.to_vec(tracks) }, cd, external: true }
+}
+
+pub fn DiscStream.boot_fad(d: DiscStream) -> u32 fails { LoadError } { boot_lba(d.reader.tracks, d.cd)? + 150u32 }
+
+/// Reuse the native ISO and Katana/WinCE bootstrap for exact FAD reads.
+pub fn DiscStream.boot_from_sectors(d: DiscStream, scrambled: bool,
+    read: |u32, u32| -> Vec<u8> fails E) -> bc_core.BinaryImage fails { LoadError, E }
+{
+    disc_boot(boot_lba(d.reader.tracks, d.cd)?, scrambled, d.cd, { lba, count =>
+        if lba > 0xFFFF00u64 || count > bc_core.RAM_SIZE / BLOCK_SIZE { fail LoadError.InvalidSegment }
+        let data = read(lba.to_u32() + 150u32, count.to_u32())?
+        if data.len() != count * BLOCK_SIZE { fail LoadError.TooShort }
+        data
+    })?
 }
 
 pub fn open_disc(path: str) -> DiscStream needs { std.sys.Fs } fails { LoadError, std.sys.IoError } {
@@ -120,7 +170,7 @@ pub fn DiscStream.is_cd(d: DiscStream) -> bool { d.cd }
 pub fn DiscStream.track_length(d: DiscStream, index: u64) -> u64
     needs { std.sys.Fs } fails { LoadError, std.sys.IoError }
 {
-    if index >= d.reader.tracks.len() { fail .MalformedGdi }
+    if d.external || index >= d.reader.tracks.len() { fail .MalformedGdi }
     if d.files.len() != 0u64 { return d.layout[index].length }
     let t: view GdiTrack = d.reader.tracks[index]
     let size = std.sys.Fs.stat(t.filename)?.len
@@ -131,6 +181,7 @@ pub fn DiscStream.track_length(d: DiscStream, index: u64) -> u64
 pub fn DiscStream.read_blocks(mut d: DiscStream, lba: u64, count: u64) -> Vec<u8>
     needs { std.sys.Fs } fails { LoadError, std.sys.IoError }
 {
+    if d.external { fail .MalformedGdi }
     if d.files.len() != 0u64 { return d.chd_read(lba, count, false)? }
     d.reader.read_blocks(lba, count)?
 }
@@ -139,6 +190,7 @@ pub fn DiscStream.read_blocks(mut d: DiscStream, lba: u64, count: u64) -> Vec<u8
 pub fn DiscStream.read_audio(mut d: DiscStream, lba: u64, count: u64) -> Vec<u8>
     needs { std.sys.Fs } fails { LoadError, std.sys.IoError }
 {
+    if d.external { fail .MalformedGdi }
     if d.files.len() != 0u64 { return d.chd_read(lba, count, true)? }
     if count > bc_core.RAM_SIZE / 2352u64 || lba > 0xFFFFFFu64 { fail .InvalidSegment }
     let index = 0u64

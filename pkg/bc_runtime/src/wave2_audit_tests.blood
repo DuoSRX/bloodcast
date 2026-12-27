@@ -99,7 +99,8 @@ test "snapshots keep the projection of the scene on screen and v2 follows the pa
     assert verdict(mut m, versioned(raw[..raw.len() - 1u64], 3u32)) == .Some(.Corrupt)
     assert verdict(mut m, versioned(raw, 0u32)) == .Some(.UnsupportedVersion)
     assert verdict(mut m, versioned(raw, 4u32)) == .Some(.Corrupt)
-    assert verdict(mut m, versioned(raw, 5u32)) == .Some(.UnsupportedVersion)
+    assert verdict(mut m, versioned(raw, 5u32)) == .Some(.Corrupt)
+    assert verdict(mut m, versioned(raw, 6u32)) == .Some(.UnsupportedVersion)
 }
 
 test "a state from another executable does not disable the widescreen profile for good" {

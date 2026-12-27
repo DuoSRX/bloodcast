@@ -1,0 +1,207 @@
+namespace bc_runtime
+
+/// A contiguous run beginning at the first missing FAD. Supply individual
+/// sectors in any order. count is a prefetch hint, never a byte length.
+@derive(Copy, Eq)
+pub struct StreamSectorRequest {
+    pub fad: u32
+    pub count: u32
+    pub audio: bool = false
+}
+
+// Enough for the maximum ISO directory walk plus one RAM-sized executable
+// and IP.BIN. Allocate only on demand. During playback retain a single
+// maximum unaligned transfer and a small window of recently used sectors.
+priv const BOOT_CACHE: u64 = 16400u64
+priv const PLAY_CACHE: u64 = 8448u64
+
+struct SectorCache {
+    pages: std.Map<u32, Vec<u8>> = std.Map.new()
+    order: Vec<u32> = []
+    head: u64 = 0u64
+    pending: Option<StreamSectorRequest> = .None
+    limit: u64 = BOOT_CACHE
+}
+
+priv fn SectorCache.insert(mut c: SectorCache, fad: u32, data: [u8]) {
+    if !c.pages.contains(fad) {
+        if c.order.len() >= c.limit {
+            let _ = c.pages.remove(c.order[c.head])
+            c.order[c.head] = fad
+            c.head = (c.head + 1u64) % c.order.len()
+        } else { c.order.push(fad) }
+    }
+    c.pages.insert(fad, std.slice.to_vec(data))
+    if c.pending is .Some(req) && fad == req.fad {
+        let next = fad + 1u32
+        let end = fad + req.count
+        while next < end && c.pages.contains(next) { next = next + 1u32 }
+        c.pending = if next == end { .None } else { .Some(StreamSectorRequest { fad: next, count: end - next, audio: req.audio }) }
+    }
+}
+
+fn SectorCache.ready(mut c: SectorCache, fad: u32, count: u32, audio: bool) -> bool {
+    for at in fad..(fad + count) {
+        if !c.pages.contains(at) {
+            let end = at + 1u32
+            while end < fad + count && !c.pages.contains(end) { end = end + 1u32 }
+            c.pending = .Some(StreamSectorRequest { fad: at, count: end - at, audio })
+            return false
+        }
+    }
+    true
+}
+
+// Hosts can only satisfy requests for sectors belonging to the right
+// kind of track. Reject gaps before track one and ranges crossing audio
+// before publishing any pending request.
+priv fn data_range(disc: bc_loader.DiscStream, fad: u32, count: u32, leadout: u32) -> bool {
+    if count > 8193u32 || fad.to_u64() + count.to_u64() > leadout.to_u64() { return false }
+    let tracks = disc.tracks()
+    if fad < tracks[0].start_fad() { return false }
+    for i in 0u64..tracks.len() {
+        if tracks[i].start_fad() >= fad + count { break }
+        if i + 1u64 < tracks.len() && tracks[i + 1u64].start_fad() <= fad { continue }
+        if tracks[i].ctrl == 0u32 { return false }
+    }
+    true
+}
+
+fn SectorCache.blocks(c: SectorCache, fad: u32, count: u32, leadout: u32) -> Vec<u8> fails { bc_loader.LoadError } {
+    if fad < 150u32 || count > 8193u32 || fad.to_u64() + count.to_u64() > leadout.to_u64() { fail .TooShort }
+    let bytes = std.Vec.with_capacity_u8(count.to_u64() * 2048u64)
+    for i in 0u32..count {
+        let .Some(page) = c.pages.get_view(fad + i) else { fail .TooShort }
+        if page.len() != 2048u64 { fail .MalformedGdi }
+        bytes.push_bytes(page[..])
+    }
+    bytes
+}
+
+/// total_sectors is the exclusive end LBA (lead-out FAD minus 150),
+/// including session gaps. An invalid TOC leaves the old medium intact.
+pub fn DreamcastMachine.attach_stream_disc(mut m: DreamcastMachine, toc_tracks: [bc_loader.GdiTrack],
+    total_sectors: u32, cd: bool = false) fails { bc_loader.LoadError }
+{
+    let disc = bc_loader.external_disc(toc_tracks, cd)?
+    if total_sectors > 0xFFFFFFu32 - 150u32 || total_sectors <= toc_tracks[toc_tracks.len() - 1u64].lba { fail .MalformedGdi }
+    let leadout = total_sectors + 150u32
+    let low = leadout
+    if !cd {
+        for t in toc_tracks {
+            if t.lba >= 45000u32 { low = t.start_fad(); break }
+        }
+    }
+    m.attach_disc(.Some(GdromDisc { disc: move disc, leadout, cd_leadout: low,
+        audio_ends: std.Vec.filled(toc_tracks.len(), 0u32), paged: true }))
+}
+
+pub fn DreamcastMachine.pending_stream_request(m: DreamcastMachine) -> Option<StreamSectorRequest> {
+    if m.disc is .Some(d) { d.cache.pending } else { .None }
+}
+
+/// Accept raw Mode 1/2 frames, cooked data, or little-endian CD-DA.
+pub fn DreamcastMachine.provide_stream_sector(mut m: DreamcastMachine, fad: u32, data: [u8]) fails { bc_loader.LoadError } {
+    let .Some(d) = m.disc else { fail .MalformedGdi }
+    if !d.paged || fad < d.disc.tracks()[0].start_fad() || fad >= d.leadout { fail .TooShort }
+    let track: view bc_loader.GdiTrack = d.disc.tracks()[d.track_at(fad).to_u64() - 1u64]
+    let audio = track.ctrl == 0u32
+    if audio && data.len() != 2352u64 { fail .TooShort }
+    let page = if audio { data } else { bc_loader.data_sector(data)? }
+    let .Some(disc) = m.disc.take() else { fail .MalformedGdi }
+    disc.cache.insert(fad, page)
+    m.disc = .Some(move disc)
+}
+
+priv fn stream_boot(disc: bc_loader.DiscStream, mut cache: SectorCache, end: u32, scrambled: bool)
+    -> bc_core.BinaryImage fails { bc_loader.LoadError }
+{
+    cache.pending = .None
+    cache.limit = BOOT_CACHE
+    disc.boot_from_sectors(scrambled, { fad, count =>
+        if !data_range(disc, fad, count, end) || !cache.ready(fad, count, false) { fail bc_loader.LoadError.TooShort }
+        cache.blocks(fad, count, end)?
+    })?
+}
+
+/// False means the host should supply pending_stream_request and retry.
+/// Invalid disc structures fail normally. No machine reset occurs on a miss.
+pub fn DreamcastMachine.boot_stream_disc(mut m: DreamcastMachine, scrambled: bool = false) -> bool
+    fails { bc_loader.LoadError, bc_core.GuestTrap }
+{
+    let .Some(d) = m.disc.take() else { fail .MalformedGdi }
+    if !d.paged { m.disc = .Some(move d); fail .MalformedGdi }
+    let end = d.leadout
+    let image = try {
+        stream_boot(d.disc, mut d.cache, end, scrambled)?
+    } catch {
+        bc_loader.LoadError.TooShort if d.cache.pending.is_some() => { m.disc = .Some(move d); return false }
+        err => { m.disc = .Some(move d); fail err }
+    }
+    let start = d.disc.boot_fad()?
+    let sector = d.cache.pages.lookup(start) ?? []
+    let descriptor = d.cache.pages.lookup(start + 16u32) ?? []
+    d.identify(sector, descriptor)
+    if d.cache.order.len() > PLAY_CACHE { d.cache = SectorCache {} }
+    d.cache.limit = PLAY_CACHE
+    m.disc = .Some(move d)
+    m.load_binary(image)?
+    true
+}
+
+// Check the complete transfer before retiring the BIOS stub, mutating
+// command state, taking a DMA interrupt or dispatching a PIO callback.
+// On a miss the next step retries the same instruction with its original
+// arguments. Guest address faults and invalid ranges follow the usual
+// drive error path and must never leave an impossible host request.
+fn DreamcastMachine.await_sectors(mut m: DreamcastMachine, op: u32, handle: u32, args: [u32; 4]) -> bool {
+    let .Some(d) = m.disc else { return false }
+    if !d.paged || m.gdc.changed { return false }
+    let size = 0u32
+    let g: view Gdc = m.gdc
+    if op == 2u32 && g.status == BUSY && (g.cmd == 16u32 || g.cmd == 17u32) {
+        if g.args[1] > 8192u32 { return false }
+        size = g.args[1] * 2048u32
+        if !guest_range(g.args[2], size) { return false }
+    } else if g.status == STREAMING {
+        if op == 2u32 { size = g.pio_pending[1] }
+        else if (op == 6u32 || op == 12u32) && handle == g.id && g.pio_pending[1] == 0u32 {
+            if op == 12u32 && m.ram.mmu.enabled() && g.pio_callback[0] != 0u32 { return false }
+            size = args[1]
+            if !guest_range(args[0], size) { return false }
+        }
+        if size > g.remaining { return false }
+    }
+    if size == 0u32 || size.to_u64() > bc_core.RAM_SIZE { return false }
+    let fad = (g.args[0] & 0xFFFFFFu32) + g.bytes / 2048u32
+    let count = (g.bytes % 2048u32 + size + 2047u32) / 2048u32
+    if !data_range(d.disc, fad, count, d.leadout) { return false }
+    let .Some(disc) = m.disc.take() else { return false }
+    let waiting = !disc.cache.ready(fad, count, false)
+    m.disc = .Some(move disc)
+    waiting
+}
+
+fn stream_audio(mut disc: Option<GdromDisc>, fad: u32, count: u32,
+    native_read: |mut Option<GdromDisc>, u32, u32| -> Option<Vec<u8>>) -> Option<Vec<u8>>
+{
+    if disc is .Some(mounted) && mounted.paged {
+        if count == 0u32 || fad < mounted.disc.tracks()[0].start_fad() || fad >= mounted.leadout ||
+            mounted.disc.tracks()[mounted.track_at(fad).to_u64() - 1u64].ctrl != 0u32 { return .None }
+        let .Some(d) = disc.take() else { return .None }
+        // Empty means waiting for the host. Keep the playhead and try
+        // the same sample again when the sector becomes available.
+        let data: Option<Vec<u8>> = if d.cache.ready(fad, 1u32, true) { d.cache.pages.lookup(fad) } else { .Some([]) }
+        disc = .Some(move d)
+        return move data
+    }
+    native_read(mut disc, fad, count)
+}
+
+fn DreamcastMachine.clear_stream_request(mut m: DreamcastMachine) {
+    if m.disc is .Some(mounted) && mounted.paged {
+        let .Some(d) = m.disc.take() else { return }
+        d.cache.pending = .None
+        m.disc = .Some(move d)
+    }
+}

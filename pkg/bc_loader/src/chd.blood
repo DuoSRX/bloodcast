@@ -61,13 +61,31 @@ priv fn chd_file(path: str, parent_id: [u8]) -> (ChdFile, Vec<u8>)
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let head = disc_bytes(fd, size, 0u64, 124u64)?
+    let file = read_chd_map(path, head, size, parent_id, { offset, len => disc_bytes(fd, size, offset, len)? })?
+    (move file, std.slice.to_vec(head[84..104]))
+}
+
+// Both the file reader and the host-supplied chunk reader must return
+// exactly the requested range before the parser can index into it.
+priv fn chd_range(size: u64, read: |u64, u64| -> Vec<u8> fails E, offset: u64, len: u64)
+    -> Vec<u8> fails { LoadError, E }
+{
+    if offset > size || len > size - offset { fail .TooShort }
+    let data = read(offset, len)?
+    if data.len() != len { fail .TooShort }
+    data
+}
+
+fn read_chd_map(path: str, head: [u8], size: u64, parent_id: [u8], read: |u64, u64| -> Vec<u8> fails E)
+    -> ChdFile fails { LoadError, E }
+{
     let file = chd_header(path, head, size)?
     if !std.bytes.eq(head[104..124], parent_id) { fail .MalformedHeader }
     let map = std.bytes.load_u64_be(head, 40u64)
     if map < 124u64 || map > size { fail .MalformedHeader }
     let count = (file.frames * CHD_UNIT + file.hunk - 1u64) / file.hunk
     if file.codecs[0] == 0u32 {
-        let table = disc_bytes(fd, size, map, count * 4u64)?
+        let table = chd_range(size, read, map, count * 4u64)?
         let has_parent = !std.bytes.eq(parent_id, [0u8; 20])
         for i in 0u64..count {
             let offset = std.bytes.load_u32_be(table, i * 4u64).to_u64() * file.hunk
@@ -79,17 +97,17 @@ priv fn chd_file(path: str, parent_id: [u8]) -> (ChdFile, Vec<u8>)
             }
         }
     } else {
-        let header = disc_bytes(fd, size, map, 16u64)?
+        let header = chd_range(size, read, map, 16u64)?
         let n = std.bytes.load_u32_be(header, 0u64).to_u64()
         if n > count * 8u64 + 32u64 { fail .MalformedHeader }
-        let packed = disc_bytes(fd, size, map + 16u64, n)?
+        let packed = chd_range(size, read, map + 16u64, n)?
         file.entries = chd_map(header, packed, count, file.hunk, size)?
         for e in file.entries {
             if e.kind < 4u64 && file.codecs[e.kind] == 0u32 { fail .MalformedHeader }
             if e.kind == 6u64 && std.bytes.eq(parent_id, [0u8; 20]) { fail .MalformedHeader }
         }
     }
-    (move file, std.slice.to_vec(head[84..104]))
+    file
 }
 
 priv struct TrackFields {
@@ -121,11 +139,9 @@ priv fn track_info(bytes: [u8]) -> TrackFields fails { LoadError } {
     t
 }
 
-priv fn chd_tracks(file: ChdFile) -> (GdiReader, Vec<ChdTrack>, bool)
-    needs { std.sys.Fs } fails { LoadError, std.sys.IoError }
+fn chd_tracks(file: ChdFile, read: |u64, u64| -> Vec<u8> fails E) -> (GdiReader, Vec<ChdTrack>, bool)
+    fails { LoadError, E }
 {
-    let fd = std.sys.Fs.open(file.path, .Read)?
-    defer std.sys.Fs.close_quiet(move fd)
     let tracks: Vec<GdiTrack> = []
     let layout: Vec<ChdTrack> = []
     let pos = file.meta
@@ -137,7 +153,7 @@ priv fn chd_tracks(file: ChdFile) -> (GdiReader, Vec<ChdTrack>, bool)
         if pos < 124u64 || visited.len() >= 256u64 { fail .MalformedHeader }
         for v in visited { if v == pos { fail .MalformedHeader } }
         visited.push(pos)
-        let hdr = disc_bytes(fd, file.size, pos, 16u64)?
+        let hdr = chd_range(file.size, read, pos, 16u64)?
         let len = std.bytes.load_u24_be(hdr, 5u64).to_u64()
         let start = pos + 16u64
         if start + len > file.size { fail .TooShort }
@@ -147,7 +163,7 @@ priv fn chd_tracks(file: ChdFile) -> (GdiReader, Vec<ChdTrack>, bool)
         if tracks.len() != 0u64 && cd == gd { fail .MalformedHeader }
         cd = !gd
         if len == 0u64 || len > 1024u64 || tracks.len() >= 99u64 { fail .MalformedHeader }
-        let t = track_info(disc_bytes(fd, file.size, start, len)?)?
+        let t = track_info(chd_range(file.size, read, start, len)?)?
         // FRAMES includes PAD and any *stored* index-0 pregap. Virtual
         // pregaps and postgaps advance only the disc clock. The extra CHD
         // alignment frames advance only the storage cursor.
@@ -198,7 +214,9 @@ pub fn open_chd_stream(path: str, parent_path: str = "") -> DiscStream
             }
         }
     }
-    let (reader, layout, cd) = chd_tracks(file)?
+    let fd = std.sys.Fs.open(file.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let (reader, layout, cd) = chd_tracks(file, { offset, len => disc_bytes(fd, file.size, offset, len)? })?
     files.push(move file)
     let d = DiscStream { reader, files: move files, layout, cd }
     if cd { d.place_session() }
@@ -214,13 +232,20 @@ priv fn DiscStream.place_session(mut d: DiscStream) needs { std.sys.Fs } {
     if last == 0u64 || d.reader.tracks[last].ctrl == 0u32 { return }
     let sector: Option<Vec<u8>> = try d.chd_read(lba + 16u64, 1u64, false)
     let .Some(pvd) = sector else { return }
-    if pvd[0] != 1u8 || !std.bytes.eq(pvd[1..6], b"CD001") { return }
+    place_cd_session(mut d.reader, d.layout, pvd)
+}
+
+fn place_cd_session(mut reader: GdiReader, layout: [ChdTrack], pvd: [u8]) {
+    let last = reader.tracks.len() - 1u64
+    if last == 0u64 || reader.tracks[last].ctrl == 0u32 || pvd.len() < BLOCK_SIZE ||
+        pvd[0] != 1u8 || !std.bytes.eq(pvd[1..6], b"CD001") { return }
+    let lba = reader.tracks[last].lba.to_u64()
     let root = std.bytes.load_u32_le(pvd, 158u64).to_u64()
-    let length = d.layout[last].length
+    let length = layout[last].length
     // A pregap in the metadata already covers part of the distance.
-    let gap = SESSION_GAP - std.num.min(d.layout[last].pregap, 150u64)
+    let gap = SESSION_GAP - std.num.min(layout[last].pregap, 150u64)
     if root >= lba + length && root >= lba + gap && root < lba + gap + length {
-        d.reader.tracks[last].lba = (lba + gap).to_u32()
+        reader.tracks[last].lba = (lba + gap).to_u32()
     }
 }
 
@@ -231,6 +256,12 @@ priv fn ChdFile.unpack(file: ChdFile, entry: ChdEntry) -> Vec<u8>
     let fd = std.sys.Fs.open(file.path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let data = disc_bytes(fd, file.size, entry.offset, entry.length)?
+    file.decode_entry(entry, move data)?
+}
+
+fn ChdFile.decode_entry(file: ChdFile, entry: ChdEntry, move data: Vec<u8>) -> Vec<u8> fails { LoadError } {
+    if entry.offset == 0u64 { return std.Vec.filled(file.hunk, 0u8) }
+    if entry.kind > 4u64 || data.len() != entry.length { fail .MalformedHeader }
     let bytes = if entry.kind == 4u64 { move data }
         else { decode_chd(file.codecs[entry.kind], data, file.hunk)? }
     if file.codecs[0] != 0u32 && chd_crc(bytes) != entry.crc { fail .MalformedHeader }
@@ -295,25 +326,30 @@ fn DiscStream.chd_read(mut d: DiscStream, lba: u64, count: u64, audio: bool) -> 
             let frame = layout.first + cursor - start
             fetch_hunk(d.files, mut d.cache, frame / per)?
             let at = frame % per * CHD_UNIT
-            // chdman labels every raw GDI data track MODE1_RAW. As in the GDI
-            // reader, the mode byte of each sector locates its user data.
-            let header = if layout.header == 0u64 { 0u64 } else {
-                match d.cache[0].bytes[at + 15u64] {
-                    1u8 => 16u64
-                    2u8 => 24u64
-                    _ => layout.header
-                }
-            }
-            let data = d.cache[0].bytes[at + header..at + header + stride]
-            if audio {
-                // All CHGD/CHT2 CD-DA frames are big-endian in the CHD,
-                // independent of which codec was best for this hunk.
-                for j in 0u64..1176u64 { result.push_u16_le(std.bytes.load_u16_be(data, j * 2u64)) }
-            } else { result.push_bytes(data) }
+            append_frame(mut result, d.cache[0].bytes, at, layout, audio)
             cursor = cursor + 1u64
         }
         if cursor == lba + count { break }
     }
     if cursor != lba + count { fail .TooShort }
     result
+}
+
+fn append_frame(mut result: Vec<u8>, bytes: [u8], at: u64, layout: ChdTrack, audio: bool) {
+    let stride = if audio { 2352u64 } else { BLOCK_SIZE }
+    // chdman labels every raw GDI data track MODE1_RAW. As in the GDI
+    // reader, the mode byte of each sector locates its user data.
+    let header = if layout.header == 0u64 { 0u64 } else {
+        match bytes[at + 15u64] {
+            1u8 => 16u64
+            2u8 => 24u64
+            _ => layout.header
+        }
+    }
+    let data = bytes[at + header..at + header + stride]
+    if audio {
+        // All CHGD/CHT2 CD-DA frames are big-endian in the CHD,
+        // independent of which codec was best for this hunk.
+        for j in 0u64..1176u64 { result.push_u16_le(std.bytes.load_u16_be(data, j * 2u64)) }
+    } else { result.push_bytes(data) }
 }

@@ -1,0 +1,120 @@
+namespace bc_runtime
+
+test "ROMFONT legible packed ASCII, compact and BIOS kana, wide replacement" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    let base = 0xA010_0020u32
+    provide { Bus.Live(m.rt) } {
+        for i in 0u32..159u32 {
+            let bits = 0u8
+            for j in 0u32..36u32 {
+                let v = bc_core.Bus.read8(base + i * 36u32 + j)?
+                bits = bits | v
+                if i >= 96u32 { assert v == bc_core.Bus.read8(base + (i + 97u32) * 36u32 + j)? }
+            }
+            assert (bits == 0u8) == (i == 0u32)
+        }
+        // The capital A starts with three doubled central pixels. Its
+        // crossbar and stems fill ten and four pixels respectively.
+        let a = base + 33u32 * 36u32
+        for (row, mask) in [(3u32, 0x1F8u32), (7u32, 0x606u32), (14u32, 0x7FEu32)] {
+            let at = a + row * 12u32 / 8u32
+            let pair = bc_core.Bus.read8(at)?.to_u32() * 256u32 + bc_core.Bus.read8(at + 1u32)?.to_u32()
+            assert ((pair >> (if row % 2u32 == 0u32 { 4u32 } else { 0u32 })) & 4095u32) == mask
+        }
+        for index in [0u32, 7077u32] {
+            let at = base + 288u32 * 36u32 + index * 72u32
+            assert bc_core.Bus.read8(at + 3u32)? == 127u8 && bc_core.Bus.read8(at + 5u32)? == 254u8
+        }
+    }
+}
+
+priv fn synthetic_rom() -> Vec<u8> {
+    let rom = std.Vec.filled(2097152u64, 0u8)
+    let code = [
+        0xD10Fu16, 0x6212u16, // MOV.L literal,R1 / MOV.L @R1,R2 (font)
+        0xD10Fu16, 0x6312u16, // flash
+        0xD10Fu16, 0x6412u16, // PVR ID
+        0xD50Fu16, 0xD610u16, 0x2562u16, // install a two-instruction program in RAM
+        0xD110u16, 0x2122u16, 0x6812u16, // AICA RAM
+        0xD10Fu16, 0x2122u16, 0x6912u16, // Maple DMA address
+        0xD10Fu16, 0x2122u16, 0x6A12u16, // G1 DMA address
+        0x452Bu16, 0xE755u16 // JMP @R5 / MOV #85,R7 in ROM delay slot
+    ]
+    let literals = [0xA010_0020u32, 0xA020_0000u32, 0xA05F_8000u32, 0x8C01_0000u32,
+        0x001B_E02Au32, 0xA080_0000u32, 0xA05F_6C04u32, 0xA05F_7404u32]
+    for i in 0u64..code.len() { rom.put_u16_le(i * 2u64, code[i]) }
+    for i in 0u64..literals.len() { rom.put_u32_le(64u64 + i * 4u64, literals[i]) }
+    rom.put_u32_le(0x100020u64, 0x1234_5678u32)
+    rom.put_u16_le(0x1FFFFEu64, 0xE035u16)
+    rom
+}
+
+test "firmware reset executes BootRom aliases, MMIO, ROM slot and RAM handoff" {
+    let m = DreamcastMachine.new()
+    defer m.release()
+    m.load_bytes("old.bin", [9u8, 0u8])?
+    assert !m.has_real_bios() && m.boot_bios().is_err()
+    let rom = synthetic_rom()
+    let flash = std.Vec.filled(131072u64, 0x57u8)
+    assert m.load_bios_bytes(rom).is_ok() && m.has_real_bios()
+    assert m.load_flash_bytes(flash).is_ok()
+    assert m.load_bios_bytes(rom[1..]).is_err() && m.load_flash_bytes(rom).is_err()
+    rom[0] = 0u8
+    flash[0] = 0u8
+    for base in [0xA000_0000u32, 0x8000_0000u32, 0u32] {
+        assert m.boot_bios().is_ok()
+        assert m.cpu.pc == 0xA000_0000u32 && m.cpu.sr == 0x7000_00F0u32 && m.cpu.vbr == 0u32
+        assert get(m.ram, 0xB4u32) == 0u32
+        provide { Bus.Live(m.rt) } {
+            bc_core.Bus.write32(base, 0u32)?
+            assert bc_core.Bus.read16(base)? == 0xD10Fu16
+            assert bc_core.Bus.read8(base + 0x100021u32)? == 0x56u8
+            assert bc_core.Bus.read32(base + 0x23FFFCu32)? == 0x5757_5757u32
+        }
+        m.cpu.pc = base
+        assert m.step_frame(30u64)? is .Halt
+        assert m.cpu.r[0] == 42u32 && m.cpu.r[7] == 85u32 && m.bios_calls == 0u64
+        assert m.cpu.r[2] == 0x1234_5678u32 && m.cpu.r[3] == 0x5757_5757u32 && m.cpu.r[4] == 0x17FD_11DBu32
+        for i in 8u64..11u64 { assert m.cpu.r[i] == m.cpu.r[2] }
+        assert get(m.ram, 0x8C01_0000u32) == 0x001B_E02Au32
+        m.cpu.pc = base + 0x1F_FFFEu32
+        let _ = m.step_frame(1u64)?
+        assert m.cpu.r[0] == 53u32
+        m.cpu.pc = BIOS_STUB
+        put(mut m.ram, BIOS_STUB, 0x000B_C3B0u32)
+        assert m.step_frame(1u64)? is .Trap { code: 0xB0u8 }
+        assert m.bios_calls == 0u64
+    }
+}
+
+test "firmware paths, BCSS BIOS digest mismatch and legacy HLE restore" {
+    provide { std.sys.MemFs } {
+        let m = DreamcastMachine.new()
+        defer m.release()
+        m.load_bytes("hle.bin", [9u8, 0u8])?
+        let legacy = m.save_state()
+        assert m.load_bios_path("/missing").is_err()
+        std.sys.Fs.write("/flash", [0u8])?
+        assert m.load_flash_path("/flash").is_err()
+        let rom = synthetic_rom()
+        std.sys.Fs.write("/bios", rom)?
+        std.sys.Fs.write("/flash", std.Vec.filled(131072u64, 0x57u8))?
+        assert m.load_bios_path("/bios").is_ok() && m.load_flash_path("/flash").is_ok()
+        assert m.boot_bios().is_ok()
+        let _ = m.step_frame(2u64)?
+        let state = m.save_state()
+        assert std.bytes.load_u32_le(state, 4u64) == 5u32
+        m.load_state(legacy)?
+        assert m.bios && !m.real_bios && m.has_real_bios()
+        provide { Bus.Live(m.rt) } { assert bc_core.Bus.read32(0xA010_0020u32)? == 0u32 }
+        rom[0] = 1u8
+        assert m.load_bios_bytes(rom).is_ok()
+        let pc = m.cpu.pc
+        assert verdict(mut m, state) == .Some(.DiscMismatch) && m.cpu.pc == pc
+        assert m.load_bios_path("/bios").is_ok()
+        m.load_state(state)?
+        assert !m.bios && m.real_bios && m.cpu.pc == 0xA000_0004u32
+        assert m.step_frame(30u64)? is .Halt && m.cpu.r[3] == 0x5757_5757u32
+    }
+}

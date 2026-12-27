@@ -156,6 +156,15 @@ fn execute(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, inst: Inst, raw
     .Continue
 }
 
+// Branch slots use the same translated bus as the branch itself. Keep
+// coherent RAM direct and let Bus.Live serve ROM and its cached aliases.
+@inline(always)
+priv fn fetch_word(ram: bc_core.GuestRam, addr: u32) -> u16
+    needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio } fails { bc_core.GuestTrap }
+{
+    if bc_core.is_main_ram(addr) { ram.read_ram_u16(addr)? } else { bc_core.mem_read_u16(ram, addr)? }
+}
+
 @overflow(wrap)
 fn run_slot(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, target: u32, rte: bool) -> bc_core.StepExit
     needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio, bc_core.Input }
@@ -170,7 +179,7 @@ fn run_slot(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, target: u32, r
     }
     // RTE prefetches its slot in kernel mode, then executes with restored SR.
     let fetch = ram.mmu.translate(cpu.pc, 2u32, .Fetch, rte || cpu.md_flag())?
-    let raw = bc_core.mem_read_u16(ram, fetch)?
+    let raw = fetch_word(ram, fetch)?
     let inst = decode(raw, cpu.fpscr)
     if inst.is_illegal_in_delay_slot() || (!cpu.md_flag() && privileged(inst)) {
         fail bc_core.GuestTrap.DelaySlotIllegal { pc: cpu.pc, raw }
@@ -250,7 +259,7 @@ priv fn restartable_step(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -
         cpu.cycles = cycles
     }
     let fetch = ram.mmu.translate(pc, 2u32, .Fetch, cpu.md_flag())?
-    let raw = if bc_core.is_main_ram(fetch) { ram.read_ram_u16(fetch)? } else { bc_core.mem_read_u16(ram, fetch)? }
+    let raw = fetch_word(ram, fetch)?
     // Streaming MMIO is dominated by the two indirect MOV.L encodings.
     // Avoid building a decoded instruction for each word of a long upload.
     let op = raw & 0xF00Fu16

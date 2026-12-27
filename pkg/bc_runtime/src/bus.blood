@@ -32,11 +32,15 @@ pub struct RuntimeState {
     rtc: u32 = RTC_EPOCH
     rtc_cycles: u64 = 0u64
     flash: Vec<u8>
+    rom: Vec<u8> = []
+    rom_mapped: bool = false
+    font: Vec<u8> = []
     pub pvr: PvrState
     pub aica: Aica
     vmu: Vmu
     // Host-only decoded texture cache, rebuilt after reset or state load.
     textures: std.Map<u64, GpuTexture> = std.Map.new()
+    ports: [MaplePort; 4] = [MaplePort {}; 4]
     pads: [bc_core.PadState; 4] = [bc_core.PadState {}; 4]
     // Dense register windows share storage between MMIO and the scheduler.
     // Only the remaining sparse, cold registers need a map.
@@ -65,7 +69,7 @@ pub struct RuntimeState {
 }
 
 fn RuntimeState.new() -> RuntimeState {
-    let s = RuntimeState { vmu: Vmu.new(), flash: new_flash(), pvr: PvrState.new(), aica: Aica.new(), registers: std.Map.new() }
+    let s = RuntimeState { font: new_font(), vmu: Vmu.new(), flash: new_flash(), pvr: PvrState.new(), aica: Aica.new(), registers: std.Map.new() }
     for i in 0u32..3u32 {
         s.store(TCOR0 + i * 12u32, 0xFFFF_FFFFu32)
         s.store(TCOR0 + i * 12u32 + 4u32, 0xFFFF_FFFFu32)
@@ -239,6 +243,10 @@ fn RuntimeState.read(s: RuntimeState, addr: u32) -> u32 {
     if key == SB_TFREM { return 8u32 >> ((addr & 3u32) * 8u32) }
     if key == 0x0071_0000u32 { return s.rtc >> 16u32 }
     if key == 0x0071_0004u32 { return s.rtc & 65535u32 }
+    if key < 0x0020_0000u32 && addr < 0xE000_0000u32 {
+        let word = if s.rom_mapped { std.bytes.load_u32_le(s.rom, key.to_u64()) } else { font_word(s.font, key) }
+        return word >> ((addr & 3u32) * 8u32)
+    }
     if key >= 0x0020_0000u32 && key < 0x0024_0000u32 {
         return std.bytes.load_u32_le(s.flash, (key & 0x1FFFFu32).to_u64()) >> ((addr & 3u32) * 8u32)
     }
@@ -482,6 +490,7 @@ priv fn RuntimeState.advance(mut s: RuntimeState, cycles: u64, read_audio: |u32,
         let line = (s.pvr.line + 1u32) % lines
         s.pvr.line = line
         if line == (blank & 1023u32) % lines {
+            s.tick_rumble()
             s.vblank = true
             s.pvr.rtt_fill = 0u64
             s.presented = true
@@ -529,7 +538,7 @@ priv fn RuntimeState.channel2(mut s: RuntimeState, ram: bc_core.GuestRam) {
 }
 
 fn Runtime.skip_cycles(rt: Runtime, cycles: u64, mut disc: Option<GdromDisc>, read_audio: |mut Option<GdromDisc>, u32, u32| -> Option<Vec<u8>>) {
-    rt.access({ mut s => s.advance(cycles, { fad, count => read_audio(mut disc, fad, count) }) })
+    rt.access({ mut s => s.advance(cycles, { fad, count => stream_audio(mut disc, fad, count, read_audio) }) })
 }
 
 pub fn Runtime.tick(rt: Runtime, ram: bc_core.GuestRam, cycles: u32) -> bool {
@@ -565,7 +574,7 @@ fn Runtime.retire(rt: Runtime, mut ram: bc_core.GuestRam, cycles: u32, mut cpu: 
         if queued is .Some(addr) { s.submit(ram.sq_words(addr)) }
         s.channel2(ram)
         if s.dma_pending { s.drain_dma(mut ram) }
-        s.advance(cycles.to_u64(), { fad, count => read_audio(mut disc, fad, count) })
+        s.advance(cycles.to_u64(), { fad, count => stream_audio(mut disc, fad, count, read_audio) })
         if s.dma_pending { s.drain_dma(mut ram) }
         let halted = outcome is .Halt
         if s.interrupt(mut cpu) {

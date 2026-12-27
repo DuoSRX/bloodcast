@@ -1,0 +1,75 @@
+namespace bc_loader
+
+/// A standalone v5 index. No paths, open handles or hunk payloads are
+/// required. Sector addresses are FADs, including the 150-frame lead-in.
+pub struct ChdStreamMeta {
+    file: ChdFile
+    reader: GdiReader
+    layout: Vec<ChdTrack>
+    cd: bool
+}
+
+/// Supply the first 124 bytes and an exact range reader over the host's
+/// map and linked metadata buffers. A missing range can fail with the
+/// caller's own error so an asynchronous host can fetch it and retry.
+/// The compressed map header and its packed payload are separate reads.
+pub fn parse_chd_stream_header(head: [u8], size: u64, read: |u64, u64| -> Vec<u8> fails E)
+    -> ChdStreamMeta fails { LoadError, E }
+{
+    let file = read_chd_map("", head, size, [0u8; 20], read)?
+    let (reader, layout, cd) = chd_tracks(file, read)?
+    ChdStreamMeta { file: move file, reader: move reader, layout: move layout, cd }
+}
+
+pub fn ChdStreamMeta.tracks(meta: ChdStreamMeta) -> [GdiTrack] from { meta } { meta.reader.tracks }
+pub fn ChdStreamMeta.is_cd(meta: ChdStreamMeta) -> bool { meta.cd }
+pub fn ChdStreamMeta.total_sectors(meta: ChdStreamMeta) -> u32 {
+    let last = meta.layout.len() - 1u64
+    meta.reader.tracks[last].lba + meta.layout[last].length.to_u32()
+}
+
+/// For multisession CDs, supply block 16 of the final data track before
+/// attaching its TOC. Some MIL-CDs omit a session gap in the CHD tags.
+pub fn ChdStreamMeta.place_session(mut meta: ChdStreamMeta, pvd: [u8]) {
+    if meta.cd { place_cd_session(mut meta.reader, meta.layout, pvd) }
+}
+
+/// Map entries 0..3 address the header's codec slots. 4 means stored.
+/// Self references resolve to the physical source. (0, 0, 4) is sparse.
+pub fn ChdStreamMeta.chd_hunk_location(meta: ChdStreamMeta, index: u64) -> (u64, u32, u8) fails { LoadError } {
+    if index >= meta.file.entries.len() { fail .TooShort }
+    let entry = meta.file.entries[index]
+    (entry.offset, if entry.offset == 0u64 { 0u32 } else { entry.length.to_u32() }, entry.kind.to_u8())
+}
+
+/// Decode and CRC-check a single hunk, retaining its interleaved subcode.
+pub fn ChdStreamMeta.decode_chd_hunk(meta: ChdStreamMeta, index: u64, raw: [u8]) -> Vec<u8> fails { LoadError } {
+    let (_, length, _) = meta.chd_hunk_location(index)?
+    if raw.len() != length.to_u64() { fail .TooShort }
+    meta.file.decode_entry(meta.file.entries[index], std.slice.to_vec(raw))?
+}
+
+priv fn ChdStreamMeta.frame(meta: ChdStreamMeta, fad: u32) -> (u64, u64) fails { LoadError } {
+    for i in 0u64..meta.layout.len() {
+        let start = meta.reader.tracks[i].start_fad()
+        if fad < start { break }
+        let delta = (fad - start).to_u64()
+        if delta < meta.layout[i].length { return (i, meta.layout[i].first + delta) }
+    }
+    fail .TooShort
+}
+
+pub fn ChdStreamMeta.chd_sector_hunk(meta: ChdStreamMeta, fad: u32) -> u64 fails { LoadError } {
+    let (_, frame) = meta.frame(fad)?
+    frame * CHD_UNIT / meta.file.hunk
+}
+
+/// Extract one logical data block or a little-endian 2352-byte CD-DA
+/// sector from the decoded hunk identified by chd_sector_hunk.
+pub fn ChdStreamMeta.chd_sector(meta: ChdStreamMeta, fad: u32, decoded: [u8]) -> Vec<u8> fails { LoadError } {
+    if decoded.len() != meta.file.hunk { fail .TooShort }
+    let (i, frame) = meta.frame(fad)?
+    let result: Vec<u8> = []
+    append_frame(mut result, decoded, frame * CHD_UNIT % meta.file.hunk, meta.layout[i], meta.reader.tracks[i].ctrl == 0u32)
+    result
+}

@@ -6,6 +6,7 @@ pub enum SavestateError { BadMagic, UnsupportedVersion, Corrupt, DiscMismatch }
 // Keep writing byte-compatible v3 for machines without extended state.
 const STATE_VERSION: u32 = 3u32
 priv const EXTENDED_VERSION: u32 = 4u32
+priv const DEVICE_VERSION: u32 = 5u32
 // Two TA lists of 262144 triangles plus fixed hardware memory and logs.
 priv const MAX_STATE: u64 = 144u64 * 1024u64 * 1024u64
 // Three secondary UV/color pairs and two TSP/TCW words per triangle.
@@ -542,6 +543,49 @@ priv fn StateIo.extension(mut io: StateIo, mut p: PvrState, mut g: Gdc, mut fps6
     io.secondary(mut p.scene, mut p.inside, p.accumulation)
 }
 
+// v5 appends device state after the complete v4 payload. Firmware stays
+// host-owned. Compare the digest before touching any live machine fields.
+priv fn StateIo.devices(mut io: StateIo, mut s: RuntimeState, mut real: bool, mut digest: [u8; 32]) {
+    io.flag(mut real)
+    io.flag(mut s.rom_mapped)
+    if s.rom_mapped { io.raw(mut digest) }
+    for p in mut s.ports {
+        let tag = match p.kind { .None => 0u8, .Controller => 1u8, .Keyboard => 2u8, .Lightgun => 3u8 }
+        io.byte(mut tag)
+        if io.reading {
+            p.kind = match tag {
+                0u8 => .None
+                1u8 => .Controller
+                2u8 => .Keyboard
+                3u8 => .Lightgun
+                _ => { io.bad = true; .None }
+            }
+        }
+        io.byte(mut p.keyboard.modifiers)
+        io.byte(mut p.keyboard.leds)
+        io.raw(mut p.keyboard.keys)
+        io.half(mut p.gun.buttons)
+        io.half(mut p.gun.x)
+        io.half(mut p.gun.y)
+        io.flag(mut p.gun.offscreen)
+        io.flag(mut p.enabled)
+        io.byte(mut p.auto_stop)
+        io.word(mut p.motor.raw_config)
+        io.half(mut p.motor.duration_frames)
+        io.byte(mut p.motor.intensity)
+        if io.reading {
+            let motor = rumble_command(p.motor.raw_config, p.auto_stop)
+            if p.motor.duration_frames > motor.duration_frames ||
+                (p.motor.duration_frames == 0u16) != (p.motor.intensity == 0u8) ||
+                (!(p.kind is .Controller) && p.motor.raw_config != 0u32) { io.bad = true }
+            motor.active = p.motor.duration_frames != 0u16
+            motor.duration_frames = p.motor.duration_frames
+            motor.intensity = p.motor.intensity
+            p.motor = motor
+        }
+    }
+}
+
 // The timing words are a pair. As in check_timing, once either has changed
 // the guest owns both. Projection words stand on their own.
 priv fn StateIo.originals(mut io: StateIo, start: u64, ram: bc_core.GuestRam, patch: WidePatch, paired: bool) {
@@ -579,10 +623,16 @@ pub fn DreamcastMachine.save_state(m: DreamcastMachine) -> Vec<u8> {
     let fps60 = m.fps60_enabled
     let version = m.rt.access({ mut s =>
         io.flag(mut s.pvr.anamorphic)
-        if fps60 || f.gdc.changed || s.pvr.rtt_count != 0u64 || s.pvr.ta.has_secondary ||
+        let devices = s.rom_mapped || s.ports != [MaplePort {}; 4]
+        if devices || fps60 || f.gdc.changed || s.pvr.rtt_count != 0u64 || s.pvr.ta.has_secondary ||
             !s.pvr.inside.is_empty() || background(s.pvr) != live_background(s.pvr) {
             io.extension(mut s.pvr, mut f.gdc, mut fps60)
-            EXTENDED_VERSION
+            if devices {
+                let real = m.real_bios
+                let digest = if s.rom_mapped { std.crypto.sha256(s.rom) } else { [0u8; 32] }
+                io.devices(mut s, mut real, mut digest)
+                DEVICE_VERSION
+            } else { EXTENDED_VERSION }
         } else { STATE_VERSION }
     })
     let out: Vec<u8> = []
@@ -613,14 +663,14 @@ priv fn StateIo.header(mut io: StateIo, m: DreamcastMachine, mut f: MachineField
 pub fn DreamcastMachine.load_state(mut m: DreamcastMachine, bytes: [u8]) fails { SavestateError } {
     if bytes.len() < 8u64 || !std.bytes.eq(bytes[..4], b"BCSS") { fail .BadMagic }
     let version = std.bytes.load_u32_le(bytes, 4u64)
-    if version == 0u32 || version > EXTENDED_VERSION { fail .UnsupportedVersion }
+    if version == 0u32 || version > DEVICE_VERSION { fail .UnsupportedVersion }
     let start: Vec<u8> = []
     let _ = std.compress.deflate.inflate_zlib_prefix_into(bytes[8..],
         std.compress.deflate.Options { max_out: HEADER_SIZE, size_hint: HEADER_SIZE }, mut start) ?? fail .Corrupt
     let head = StateIo { bytes: move start, reading: true }
     head.header(m, mut MachineFields {})?
     let raw = std.compress.deflate.inflate_zlib(bytes[8..],
-        std.compress.deflate.Options { max_out: if version == EXTENDED_VERSION { MAX_EXTENDED } else { MAX_STATE }, size_hint: bc_core.RAM_SIZE }) ?? fail .Corrupt
+        std.compress.deflate.Options { max_out: if version >= EXTENDED_VERSION { MAX_EXTENDED } else { MAX_STATE }, size_hint: bc_core.RAM_SIZE }) ?? fail .Corrupt
     let io = StateIo { bytes: move raw, reading: true }
     let f = MachineFields {}
     io.header(m, mut f)?
@@ -643,11 +693,21 @@ pub fn DreamcastMachine.load_state(mut m: DreamcastMachine, bytes: [u8]) fails {
     if version >= 3u32 { io.flag(mut restored.pvr.anamorphic) }
     let fps60 = false
     if restored.pvr.rendered { restored.pvr.display_clear = .Some(live_background(restored.pvr)) }
-    if version == EXTENDED_VERSION {
+    if version >= EXTENDED_VERSION {
         io.extension(mut restored.pvr, mut f.gdc, mut fps60)
         if f.gdc.tray_open && (!f.gdc.changed || m.disc.is_some()) { fail .Corrupt }
         if f.gdc.changed && (f.gdc.tray_open != m.disc.is_none() || f.gdc.status == STREAMING ||
             restored.aica.cdda.status != CD_IDLE) { fail .Corrupt }
+    }
+    let real = false
+    if version == DEVICE_VERSION {
+        let digest = [0u8; 32]
+        io.devices(mut restored, mut real, mut digest)
+        if io.bad || (real && (f.bios || !restored.rom_mapped)) { fail .Corrupt }
+        if restored.rom_mapped && !m.rt.access({ mut s => !s.rom.is_empty() && std.crypto.sha256(s.rom) == digest }) {
+            // Keep the existing media-mismatch variant for exhaustive clients.
+            fail .DiscMismatch
+        }
     }
     if io.bad || io.pos != io.bytes.len() { fail .Corrupt }
     restored.pvr.ta.adopt_strip()
@@ -680,6 +740,8 @@ pub fn DreamcastMachine.load_state(mut m: DreamcastMachine, bytes: [u8]) fails {
     m.sectors_read = f.sectors
     m.bios_calls = f.calls
     m.bios = f.bios
+    m.real_bios = real
+    m.clear_stream_request()
     m.enhancements = f.enh
     m.cpu = move f.cpu
     m.gdc = move f.gdc
@@ -690,6 +752,7 @@ pub fn DreamcastMachine.load_state(mut m: DreamcastMachine, bytes: [u8]) fails {
         // Dirty means the card differs from the host's file. Rolling back to
         // an older card must not leave the two silently out of step.
         if s.vmu.dirty || !std.bytes.eq(s.vmu.data, restored.vmu.data) { restored.vmu.dirty = true }
+        std.mem.swap(mut restored.rom, mut s.rom)
         std.mem.swap(mut s, mut restored)
     })
     m.sync_widescreen()

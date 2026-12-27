@@ -12,6 +12,39 @@ pub struct PadState {
     pub joy_y: u8 = 128u8
 }
 
+@derive(Copy, Eq)
+pub enum MapleDeviceKind { None, Controller, Keyboard, Lightgun }
+
+/// Motor strength is normalized to 0..255. The other fields retain the
+/// Maple command units, except for the remaining time in video frames.
+@derive(Copy, Eq)
+pub struct RumbleState {
+    pub active: bool = false
+    pub intensity: u8 = 0u8
+    pub frequency: u8 = 0u8
+    pub incline: u8 = 0u8
+    pub continuous: bool = false
+    pub duration_frames: u16 = 0u16
+    pub raw_config: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct KeyboardState {
+    pub modifiers: u8 = 0u8
+    pub leds: u8 = 0u8
+    pub keys: [u8; 6] = [0u8; 6]
+}
+
+/// Active-low Maple buttons. A (bit 2) is the trigger. Positions are
+/// screen pixels relative to the start of the visible raster.
+@derive(Copy, Eq)
+pub struct LightgunState {
+    pub buttons: u16 = 0xFFFFu16
+    pub x: u16 = 0u16
+    pub y: u16 = 0u16
+    pub offscreen: bool = false
+}
+
 /// Live visual & timing enhancement switches shared between runtime and Recompiler Studio.
 @derive(Copy, Eq)
 pub struct Enhancements {

@@ -1,0 +1,52 @@
+namespace bc_runtime
+
+priv const BIOS_BYTES: u64 = 2097152u64
+priv const FLASH_BYTES: u64 = 131072u64
+
+/// Loading an image makes it readable immediately. Only boot_bios resets
+/// the machine and turns off the HLE vector intercepts.
+pub fn DreamcastMachine.load_bios_bytes(mut m: DreamcastMachine, bytes: [u8]) -> Result<(), str> {
+    if bytes.len() != BIOS_BYTES { return .Err { error: "dc_boot.bin must be exactly 2097152 bytes" } }
+    m.rt.access({ mut s =>
+        s.rom = std.slice.to_vec(bytes)
+        s.rom_mapped = true
+    })
+    .Ok { value: () }
+}
+
+pub fn DreamcastMachine.load_flash_bytes(mut m: DreamcastMachine, bytes: [u8]) -> Result<(), str> {
+    if bytes.len() != FLASH_BYTES { return .Err { error: "dc_flash.bin must be exactly 131072 bytes" } }
+    m.rt.access({ mut s => s.flash = std.slice.to_vec(bytes) })
+    .Ok { value: () }
+}
+
+priv fn DreamcastMachine.firmware_path(mut m: DreamcastMachine, path: str, flash: bool) -> Result<(), str>
+    needs { std.sys.Fs }
+{
+    let size = if flash { FLASH_BYTES } else { BIOS_BYTES }
+    let stat = std.sys.Fs.stat(path) ?? { return .Err { error: "Cannot stat ${path}" } }
+    if stat.len != size { return .Err { error: "Expected ${size} bytes in ${path}" } }
+    let data = std.sys.Fs.read(path) ?? { return .Err { error: "Cannot read ${path}" } }
+    if flash { m.load_flash_bytes(data) } else { m.load_bios_bytes(data) }
+}
+
+pub fn DreamcastMachine.load_bios_path(mut m: DreamcastMachine, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    m.firmware_path(path, false)
+}
+
+pub fn DreamcastMachine.load_flash_path(mut m: DreamcastMachine, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    m.firmware_path(path, true)
+}
+
+pub fn DreamcastMachine.has_real_bios(m: DreamcastMachine) -> bool {
+    m.rt.access({ mut s => s.rom.len() == BIOS_BYTES })
+}
+
+pub fn DreamcastMachine.boot_bios(mut m: DreamcastMachine) -> Result<(), str> {
+    if !m.has_real_bios() { return .Err { error: "Load dc_boot.bin before booting firmware" } }
+    let ram = bc_core.GuestRam.new()
+    m.reset_hardware(mut ram, true)
+    m.cpu = bc_core.CpuState { pc: 0xA000_0000u32, sr: 0x7000_00F0u32, vbr: 0u32 }
+    m.ram = move ram
+    .Ok { value: () }
+}

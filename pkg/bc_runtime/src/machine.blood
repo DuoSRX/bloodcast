@@ -15,6 +15,7 @@ pub linear struct DreamcastMachine {
     fps60: WidePatch = WidePatch {}
     fps60_enabled: bool = false
     bios: bool = false
+    real_bios: bool = false
     pub cpu: bc_core.CpuState
     pub ram: bc_core.GuestRam
     pub rt: Runtime
@@ -37,12 +38,6 @@ pub fn DreamcastMachine.load_binary(mut m: DreamcastMachine, binary: bc_core.Bin
     let ram = bc_core.GuestRam.new()
     bc_core.load_image_into_ram(binary, mut ram)?
     m.cpu = bc_core.CpuState.new(binary.entry_pc)
-    m.bios_calls = 0u64
-    m.sectors_read = 0u64
-    m.presented = false
-    // The media stays in the drive over a reset, and so does an open lid.
-    let open = m.gdc.tray_open
-    m.gdc = Gdc { tray_open: open, changed: open }
     m.bios = binary.entry_pc >= bc_core.DC_DEFAULT_ENTRY_PC
     let bootstrap = false
     for seg in binary.segments {
@@ -51,7 +46,6 @@ pub fn DreamcastMachine.load_binary(mut m: DreamcastMachine, binary: bc_core.Bin
             bootstrap = true
         } else if (seg.vaddr & bc_core.RAM_MASK) < 65536u32 { m.bios = false }
     }
-    let bios = m.bios
     if m.bios {
         m.cpu.vbr = 0x8C00_0000u32
         m.cpu.gbr = 0x8C00_0000u32
@@ -75,9 +69,36 @@ pub fn DreamcastMachine.load_binary(mut m: DreamcastMachine, binary: bc_core.Bin
             m.cpu.set_sr(bc_core.SR_MD | bc_core.SR_RB | bc_core.SR_BL | bc_core.SR_IMASK)
         }
     }
+    m.reset_hardware(mut ram, false)
+    m.ram = move ram
+    m.boot_crc = if binary.format is .GdiDisc && binary.segments.len() == 1u64 {
+        std.hash.crc32(binary.segments[0].data)
+    } else { 0u32 }
+    m.select_patch()
+}
+
+fn DreamcastMachine.reset_hardware(mut m: DreamcastMachine, mut ram: bc_core.GuestRam, real: bool) {
+    if real { m.bios = false }
+    let bios = m.bios
+    m.real_bios = real
+    m.clear_stream_request()
+    m.boot_crc = 0u32
+    m.bios_calls = 0u64
+    m.sectors_read = 0u64
+    m.presented = false
+    // The media stays in the drive over a reset, and so does an open lid.
+    let open = m.gdc.tray_open
+    m.gdc = Gdc { tray_open: open, changed: open }
     m.rt.access({ mut s =>
         let pads = s.pads
         let fresh = RuntimeState.new()
+        std.mem.swap(mut fresh.rom, mut s.rom)
+        std.mem.swap(mut fresh.flash, mut s.flash)
+        for i in 0u64..4u64 {
+            fresh.ports[i] = MaplePort { kind: s.ports[i].kind, enabled: s.ports[i].enabled,
+                keyboard: s.ports[i].keyboard, gun: s.ports[i].gun }
+        }
+        fresh.rom_mapped = real
         std.mem.swap(mut fresh.vmu.data, mut s.vmu.data)
         fresh.vmu.dirty = s.vmu.dirty
         fresh.vmu.lcd_rev = s.vmu.lcd_rev.wrapping_add(1u64)
@@ -89,11 +110,6 @@ pub fn DreamcastMachine.load_binary(mut m: DreamcastMachine, binary: bc_core.Bin
     })
     m.patch = WidePatch {}
     m.fps60 = WidePatch {}
-    m.ram = move ram
-    m.boot_crc = if binary.format is .GdiDisc && binary.segments.len() == 1u64 {
-        std.hash.crc32(binary.segments[0].data)
-    } else { 0u32 }
-    m.select_patch()
 }
 
 pub fn DreamcastMachine.load_bytes(mut m: DreamcastMachine, name: str, bytes: [u8])
@@ -219,10 +235,12 @@ priv fn DreamcastMachine.step_using(mut m: DreamcastMachine, budget: u64,
     m.presented = false
     let start = m.cpu.cycles
     let outcome = bc_core.StepExit.Continue
-    let polling = mode is .Disc | .DiscCustom | .Lifted
+    let paged = m.disc is .Some(d) && d.paged
+    let polling = paged || mode is .Disc | .DiscCustom | .Lifted
     let next_probe = if polling { 256u64 } else { 0xFFFF_FFFF_FFFF_FFFFu64 }
     provide { Bus.Live(m.rt), Pvr.Live(m.rt), Audio.Live(m.rt), Input.Live(m.rt) } {
         while m.cpu.cycles - start < budget {
+            if paged && m.pending_stream_request().is_some() { break }
             let before = m.cpu.cycles
             let queued: Option<u32> = .None
             if schedule.asleep {
@@ -231,11 +249,13 @@ priv fn DreamcastMachine.step_using(mut m: DreamcastMachine, budget: u64,
                 m.ram.read_ram_u16(m.cpu.pc)? == (0xC300u32 | VECTORS[((m.cpu.pc - BIOS_STUB) / 8u32).to_u64()]).to_u16() {
                 let code = VECTORS[((m.cpu.pc - BIOS_STUB) / 8u32).to_u64()]
                 outcome = m.bios_call(code, read)
+                if paged && m.pending_stream_request().is_some() { break }
                 if outcome is .Halt {
                     m.cpu.cycles = before + 1u64
                     break
                 }
-            } else if (mode is .Custom | .DiscCustom) && !m.ram.mmu.enabled() {
+            } else if (mode is .Custom | .DiscCustom) && !m.ram.mmu.enabled() &&
+                (!m.real_bios || bc_core.is_main_ram(m.cpu.pc)) {
                 outcome = dispatch(mut m.cpu, mut m.ram, m.rt, 1u64, 0u64)?
                 if outcome is .FallbackInterp { pc } {
                     m.cpu.pc = pc
@@ -244,10 +264,11 @@ priv fn DreamcastMachine.step_using(mut m: DreamcastMachine, budget: u64,
             } else {
                 let limit = std.num.min(schedule.deadline, budget - (before - start))
                 let probe = next_probe.saturating_sub(before - start)
-                let fallback = !(mode is .Lifted) || (!allow_mmu && m.ram.mmu.enabled()) ||
+                let fallback = !(mode is .Lifted) || (m.real_bios && !bc_core.is_main_ram(m.cpu.pc)) || (!allow_mmu && m.ram.mmu.enabled()) ||
                     m.cpu.in_delay_slot || m.cpu.delay_target != 0u32 || m.cpu.pc - BIOS_STUB < 48u32
                 if !fallback {
-                    while m.cpu.cycles - before < limit && m.cpu.pc - BIOS_STUB >= 48u32 {
+                    while m.cpu.cycles - before < limit && m.cpu.pc - BIOS_STUB >= 48u32 &&
+                        (!m.real_bios || bc_core.is_main_ram(m.cpu.pc)) {
                         let used = m.cpu.cycles - before
                         outcome = dispatch(mut m.cpu, mut m.ram, m.rt, limit - used, probe.saturating_sub(used))?
                         if outcome is .FallbackInterp { pc: resume } {

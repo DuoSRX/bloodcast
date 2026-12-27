@@ -10,44 +10,177 @@ fn maple_text(mut ram: bc_core.GuestRam, addr: u32, size: u32, value: [u8]) {
     }
 }
 
-priv fn maple_reply(mut ram: bc_core.GuestRam, dst: u32, request: u32, function: u32, pad: bc_core.PadState, port: u32)
-    fails { bc_core.GuestTrap }
+pub const FT6_KEYBOARD: u32 = 0x0000_0040u32
+pub const FT7_LIGHTGUN: u32 = 0x0000_0080u32
+pub const FT8_VIBRATION: u32 = 0x0001_0000u32
+
+@derive(Copy, Eq)
+struct MaplePort {
+    kind: bc_core.MapleDeviceKind = .Controller
+    keyboard: bc_core.KeyboardState = bc_core.KeyboardState {}
+    gun: bc_core.LightgunState = bc_core.LightgunState {}
+    enabled: bool = true
+    motor: bc_core.RumbleState = bc_core.RumbleState {}
+    auto_stop: u8 = 19u8
+}
+
+// Each direction has three power bits. The fourth bit selects an
+// increasing or decreasing envelope. The pack's watchdog counts
+// quarter-seconds, even for continuous effects.
+fn rumble_command(raw: u32, auto_stop: u8) -> bc_core.RumbleState {
+    let a = (raw >> 8u32) & 7u32
+    let b = (raw >> 12u32) & 7u32
+    let strength = std.num.min(a + b, 7u32)
+    let freq = (raw >> 16u32) & 255u32
+    let inc = raw >> 24u32
+    let continuous = (raw & 1u32) != 0u32
+    let period = if (raw & 0x8800u32) != 0u32 { inc } else { 0u32 }
+    let frames = (auto_stop.to_u32() + 1u32) * 15u32
+    if freq != 0u32 && (!continuous || period != 0u32) {
+        let waves = std.num.max(1u32, period * std.num.max(a, b))
+        frames = std.num.min(frames, (60u32 * waves + freq - 1u32) / freq)
+    }
+    bc_core.RumbleState { active: strength != 0u32, intensity: (strength * 255u32 / 7u32).to_u8(),
+        frequency: freq.to_u8(), incline: inc.to_u8(), continuous, raw_config: raw,
+        duration_frames: if strength == 0u32 { 0u16 } else { frames.to_u16() } }
+}
+
+fn RuntimeState.tick_rumble(mut s: RuntimeState) {
+    for port in mut s.ports {
+        if !port.motor.active { continue }
+        let remaining = port.motor.duration_frames - 1u16
+        port.motor.duration_frames = remaining
+        let raw = port.motor.raw_config
+        if remaining == 0u16 {
+            port.motor.active = false
+            port.motor.intensity = 0u8
+        } else if (raw & 0x8800u32) != 0u32 && port.motor.incline != 0u8 {
+            let start = rumble_command(raw, port.auto_stop)
+            let end = if (raw & 0x8000u32) != 0u32 { 0u32 } else { 255u32 }
+            let total = start.duration_frames.to_u32()
+            let left = remaining.to_u32()
+            port.motor.intensity = std.num.max(1u32, (start.intensity.to_u32() * left + end * (total - left)) / total).to_u8()
+        }
+    }
+}
+
+priv fn RuntimeState.gun_latch(mut s: RuntimeState, gun: bc_core.LightgunState) {
+    if gun.offscreen || (gun.buttons & 4u16) != 0u16 || gun.x >= 640u16 || gun.y >= 480u16 { return }
+    // HBLANK and VBLANK high halves mark the start of active video.
+    // The latch captures raster coordinates without changing video timing.
+    let x = (s.pvr.reg(PVR_SPG_HBLANK) >> 16u32) + gun.x.to_u32()
+    let y = (s.pvr.reg(PVR_SPG_VBLANK) >> 16u32) + gun.y.to_u32()
+    s.pvr.set(PVR_SPG_TRIGGER_POS, ((y & 1023u32) << 16u32) | (x & 1023u32))
+}
+
+priv fn maple_info(mut ram: bc_core.GuestRam, dst: u32, address: u32, function: u32) {
+    let gun = function == FT7_LIGHTGUN
+    let caps = match function {
+        FT0_CONTROLLER => 0xFE06_0F00u32
+        FT8_VIBRATION => 0x0000_0101u32
+        FT6_KEYBOARD => 0x8000_0502u32 // US 104-key layout
+        _ => 0u32
+    }
+    put(mut ram, dst, address | 0x1C00_0005u32)
+    put(mut ram, dst + 4u32, if gun { function | FT0_CONTROLLER } else { function })
+    put(mut ram, dst + 8u32, caps)
+    put(mut ram, dst + 12u32, if gun { 0xFE00_0000u32 } else { 0u32 })
+    put(mut ram, dst + 16u32, 0u32)
+    put(mut ram, dst + 20u32, 255u32)
+    let name = match function {
+        FT0_CONTROLLER => "Dreamcast Controller"
+        FT8_VIBRATION => "Puru Puru Pack"
+        FT6_KEYBOARD => "Dreamcast Keyboard"
+        _ => "Dreamcast Gun"
+    }
+    maple_text(mut ram, dst + 22u32, 30u32, name)
+    maple_text(mut ram, dst + 52u32, 60u32, b"Produced By or Under License From SEGA ENTERPRISES,LTD.")
+    put(mut ram, dst + 112u32, 0xF401_AE01u32)
+}
+
+priv fn RuntimeState.maple_reply(mut s: RuntimeState, mut ram: bc_core.GuestRam, dst: u32, request: u32,
+    function: u32, port: u64, src: u32, len: u32)
 {
-    let address = ((request & 0xFF00u32) << 8u32) | ((request >> 8u32) & 0xFF00u32)
-    if port == 0u32 { address = address | 0x0001_0000u32 }
-    if (request & 0x3F00u32) != 0x2000u32 {
-        ram.write_ram_u32(dst, 0xFFFF_FFFFu32)?
+    let unit = (request >> 8u32) & 63u32
+    let kind = s.ports[port].kind
+    let pack = unit == 2u32 && kind is .Controller
+    if kind is .None || (unit != 32u32 && !pack) {
+        put(mut ram, dst, 0xFFFF_FFFFu32)
         return
     }
-    match request & 255u32 {
-        1u32 => {
-            ram.write_ram_u32(dst, address | 0x1C00_0005u32)?
-            ram.write_ram_u32(dst + 4u32, FT0_CONTROLLER)?
-            // Capability bits 0x000F06FE are big-endian on the wire.
-            ram.write_ram_u32(dst + 8u32, 0xFE06_0F00u32)?
-            ram.write_ram_u32(dst + 12u32, 0u32)?
-            ram.write_ram_u32(dst + 16u32, 0u32)?
-            ram.write_ram_u16(dst + 20u32, 0x00FFu16)?
-            maple_text(mut ram, dst + 22u32, 30u32, b"Dreamcast Controller")
-            maple_text(mut ram, dst + 52u32, 60u32, b"Produced By or Under License From SEGA ENTERPRISES,LTD.")
-            ram.write_ram_u32(dst + 112u32, 0xF401_AE01u32)?
+    let address = ((request & 0xFF00u32) << 8u32) | ((request >> 8u32) & 0xFF00u32)
+    let device = if pack { FT8_VIBRATION } else {
+        match kind {
+            .Keyboard => FT6_KEYBOARD
+            .Lightgun => FT7_LIGHTGUN
+            _ => FT0_CONTROLLER
         }
-        3u32 | 4u32 => ram.write_ram_u32(dst, address | 7u32)? // reset, shutdown
-        9u32 => {
-            if function != FT0_CONTROLLER {
-                ram.write_ram_u32(dst, address | 254u32)?
-                return
-            }
-            ram.write_ram_u32(dst, address | 0x0300_0008u32)?
-            ram.write_ram_u32(dst + 4u32, FT0_CONTROLLER)?
-            ram.write_ram_u16(dst + 8u32, pad.buttons)?
-            ram.write_ram_u8(dst + 10u32, pad.r_trigger)
-            ram.write_ram_u8(dst + 11u32, pad.l_trigger)
-            ram.write_ram_u8(dst + 12u32, pad.joy_x)
-            ram.write_ram_u8(dst + 13u32, pad.joy_y)
-            ram.write_ram_u16(dst + 14u32, 0x8080u16)?
+    }
+    if device == FT0_CONTROLLER {
+        address = address | if port == 0u64 { 0x0003_0000u32 } else { 0x0002_0000u32 }
+    }
+    let cmd = request & 255u32
+    if cmd == 1u32 { maple_info(mut ram, dst, address, device); return }
+    if cmd == 3u32 || cmd == 4u32 {
+        s.ports[port].motor = bc_core.RumbleState {}
+        s.ports[port].auto_stop = 19u8
+        s.ports[port].keyboard.leds = 0u8
+        put(mut ram, dst, address | 7u32)
+        return
+    }
+    if cmd != 9u32 && !(pack && (cmd == 10u32 || cmd == 11u32 || cmd == 12u32 || cmd == 14u32)) &&
+        !(kind is .Keyboard && cmd == 14u32) {
+        put(mut ram, dst, address | 253u32)
+        return
+    }
+    if function != device && !(kind is .Lightgun && (function == FT0_CONTROLLER || function == 0x8000_0000u32)) &&
+        !(kind is .Keyboard && function == 0x4000_0000u32) {
+        put(mut ram, dst, address | 254u32)
+        return
+    }
+    if cmd == 14u32 || cmd == 12u32 {
+        let required = if cmd == 12u32 { 3u32 } else { 2u32 }
+        if len < required || (request >> 24u32) < required {
+            put(mut ram, dst, address | 252u32)
+            return
         }
-        _ => ram.write_ram_u32(dst, address | 253u32)?
+        let value = get(ram, src)
+        if cmd == 12u32 {
+            s.ports[port].auto_stop = ram.read_ram_u8(src + 6u32)
+            s.ports[port].motor = bc_core.RumbleState {}
+        } else if pack {
+            let motor = rumble_command(value, s.ports[port].auto_stop)
+            s.ports[port].motor = motor
+        } else {
+            s.ports[port].keyboard.leds = value.to_u8()
+        }
+        put(mut ram, dst, address | 7u32)
+        return
+    }
+    let size = if pack && cmd != 11u32 { 2u32 } else { 3u32 }
+    put(mut ram, dst, address | (size << 24u32) | 8u32)
+    put(mut ram, dst + 4u32, function)
+    if pack {
+        if cmd == 11u32 {
+            put(mut ram, dst + 8u32, 0u32)
+            put(mut ram, dst + 12u32, s.ports[port].auto_stop.to_u32() << 16u32)
+        } else {
+            put(mut ram, dst + 8u32, if cmd == 10u32 { 0x3B07_E010u32 } else { s.ports[port].motor.raw_config })
+        }
+    } else if kind is .Keyboard {
+        let kb = s.ports[port].keyboard
+        ram.write_ram_u8(dst + 8u32, kb.modifiers)
+        ram.write_ram_u8(dst + 9u32, kb.leds)
+        for i in 0u32..6u32 { ram.write_ram_u8(dst + 10u32 + i, kb.keys[i.to_u64()]) }
+    } else {
+        let pad = s.pads[port]
+        if kind is .Lightgun {
+            let gun = s.ports[port].gun
+            pad = bc_core.PadState { buttons: gun.buttons }
+            s.gun_latch(gun)
+        }
+        put(mut ram, dst + 8u32, pad.buttons.to_u32() | (pad.r_trigger.to_u32() << 16u32) | (pad.l_trigger.to_u32() << 24u32))
+        put(mut ram, dst + 12u32, 0x8080_0000u32 | pad.joy_x.to_u32() | (pad.joy_y.to_u32() << 8u32))
     }
 }
 
@@ -73,9 +206,9 @@ priv fn RuntimeState.maple_chain(mut s: RuntimeState, mut ram: bc_core.GuestRam,
             let func = if len > 0u32 { ram.read_ram_u32(pos + 8u32)? } else { 0u32 }
             let port = (tag >> 16u32) & 3u32
             let rx = dst & 0x00FF_FFE0u32
-            if port == 0u32 && (req & 0xC100u32) == 0x0100u32 {
+            if port == 0u32 && s.ports[0].kind is .Controller && (req & 0xFF00u32) == 0x0100u32 {
                 s.vmu.reply(mut ram, rx, req, pos + 12u32, len, func, s.rtc)
-            } else { maple_reply(mut ram, rx, req, func, s.pads[port.to_u64()], port)? }
+            } else { s.maple_reply(mut ram, rx, req, func, port.to_u64(), pos + 12u32, len) }
             pos = pos + 8u32 + len * 4u32
         }
         if (tag & 0x8000_0000u32) != 0u32 { return true }
@@ -115,7 +248,7 @@ fn RuntimeState.maple_dma(mut s: RuntimeState, mut ram: bc_core.GuestRam, addr: 
 pub layer Input.Live(rt: view Runtime): bc_core.Input {
     fn poll_pad(port: u8) -> bc_core.PadState {
         if port >= 4u8 { return bc_core.PadState {} }
-        rt.access({ mut s => s.pads[port.to_u64()] })
+        rt.access({ mut s => if s.ports[port.to_u64()].kind is .Controller { s.pads[port.to_u64()] } else { bc_core.PadState {} } })
     }
 
     fn maple_dma(mut ram: bc_core.GuestRam, dma_addr: u32) fails { bc_core.GuestTrap } {
@@ -128,4 +261,59 @@ pub layer Input.Live(rt: view Runtime): bc_core.Input {
 
 pub fn Runtime.set_pad(rt: Runtime, port: u8, pad: bc_core.PadState) {
     if port < 4u8 { rt.access({ mut s => s.pads[port.to_u64()] = pad }) }
+}
+
+pub fn Runtime.set_port_device(rt: Runtime, port: u8, kind: bc_core.MapleDeviceKind) {
+    if port >= 4u8 { return }
+    rt.access({ mut s =>
+        let i = port.to_u64()
+        if s.ports[i].kind != kind {
+            let enabled = s.ports[i].enabled
+            s.ports[i] = MaplePort { kind, enabled }
+            s.pads[i] = bc_core.PadState {}
+            if i == 0u64 { s.vmu.next_phase = 0u32 }
+        }
+    })
+}
+
+pub fn Runtime.set_rumble_enabled(rt: Runtime, port: u8, enabled: bool) {
+    if port < 4u8 { rt.access({ mut s => s.ports[port.to_u64()].enabled = enabled }) }
+}
+
+pub fn Runtime.rumble(rt: Runtime, port: u8) -> bc_core.RumbleState {
+    if port >= 4u8 { return bc_core.RumbleState {} }
+    rt.access({ mut s =>
+        let p = s.ports[port.to_u64()]
+        if p.enabled { p.motor } else { bc_core.RumbleState {} }
+    })
+}
+
+pub fn Runtime.set_keyboard(rt: Runtime, port: u8, state: bc_core.KeyboardState) {
+    if port < 4u8 { rt.access({ mut s => s.ports[port.to_u64()].keyboard = state }) }
+}
+
+pub fn Runtime.set_lightgun(rt: Runtime, port: u8, state: bc_core.LightgunState) {
+    if port >= 4u8 { return }
+    rt.access({ mut s =>
+        s.ports[port.to_u64()].gun = state
+        if s.ports[port.to_u64()].kind is .Lightgun { s.gun_latch(state) }
+    })
+}
+
+pub fn DreamcastMachine.set_port_device(m: DreamcastMachine, port: u8, kind: bc_core.MapleDeviceKind) {
+    m.rt.set_port_device(port, kind)
+}
+
+pub fn DreamcastMachine.set_rumble_enabled(m: DreamcastMachine, port: u8, enabled: bool) {
+    m.rt.set_rumble_enabled(port, enabled)
+}
+
+pub fn DreamcastMachine.rumble(m: DreamcastMachine, port: u8) -> bc_core.RumbleState { m.rt.rumble(port) }
+
+pub fn DreamcastMachine.set_keyboard(m: DreamcastMachine, port: u8, state: bc_core.KeyboardState) {
+    m.rt.set_keyboard(port, state)
+}
+
+pub fn DreamcastMachine.set_lightgun(m: DreamcastMachine, port: u8, state: bc_core.LightgunState) {
+    m.rt.set_lightgun(port, state)
 }

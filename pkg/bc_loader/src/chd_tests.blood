@@ -229,27 +229,76 @@ test "CHD FLAC fixed and LPC predictors, Rice residuals and left-side channel" {
     assert std.bytes.load_i16_be(decoded, 380u64) == 1259i16
 }
 
+priv fn packed_test_chd() -> Vec<u8> {
+    let bytes = test_chd(8u64)
+    test_metadata(mut bytes, "CHTR", ["TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:8"])
+    bytes.put_u32_be(16u64, CHD_ZLIB)
+    let hunk = std.Vec.filled(9792u64, 0xBAu8)
+    let compressed = std.compress.deflate.deflate(hunk)
+    let len = compressed.len()
+    let raw = std.Vec.filled(24u64, 0u8)
+    raw.put_u24_be(1u64, len.to_u32())
+    raw.put_u32_be(6u64, 2048u32)
+    raw.put_u16_be(10u64, chd_crc(hunk))
+    raw[12] = 5u8
+    bytes.put_u32_be(1024u64, 6u32)
+    bytes.put_u32_be(1030u64, 2048u32)
+    bytes.put_u16_be(1034u64, chd_crc(raw))
+    bytes[1036] = 12u8
+    // RLE lengths 4 x 16, then slots 0 and 5, 12-bit length, CRC.
+    bytes.put_u32_be(1040u64, 0x14D0_5000u32 | len.to_u32())
+    bytes.put_u16_be(1044u64, chd_crc(hunk))
+    bytes.copy_from_slice(2048u64, compressed, 0u64, len)
+    bytes
+}
+
+test "CHD stream range reader bounds, compressed CRC and SELF locations" {
+    let bytes = packed_test_chd()
+    let meta = parse_chd_stream_header(bytes[..124], bytes.len(), { pos, n =>
+        assert pos + n <= 1046u64 && pos >= 124u64
+        std.slice.to_vec(bytes[pos..pos + n])
+    })?
+    let (at, len, codec) = meta.chd_hunk_location(0u64)?
+    assert at == 2048u64 && codec == 0u8 && meta.chd_hunk_location(1u64)? == (at, len, codec)
+    assert meta.chd_sector_hunk(154u32)? == 1u64 && meta.is_cd()
+    let raw = bytes[at..at + len.to_u64()]
+    let hunk = meta.decode_chd_hunk(1u64, raw)?
+    assert meta.chd_sector(154u32, hunk)? == std.Vec.filled(2048u64, 0xBAu8)
+    let short: Option<Vec<u8>> = try meta.decode_chd_hunk(0u64, raw[1..])
+    let outside: Option<u64> = try meta.chd_sector_hunk(158u32)
+    let missing: Option<ChdStreamMeta> = try parse_chd_stream_header(bytes[..124], bytes.len(), { _pos, _n => [] })
+    assert short.is_none() && outside.is_none() && missing.is_none()
+    bytes[2048] = 255u8
+    let corrupt: Option<Vec<u8>> = try meta.decode_chd_hunk(1u64, bytes[at..at + len.to_u64()])
+    assert corrupt.is_none()
+    bytes[104] = 1u8
+    let parent: Option<ChdStreamMeta> = try parse_chd_stream_header(bytes[..124], bytes.len(), { _pos, _n => [] })
+    assert parent.is_none()
+}
+
+test "CHD stream sparse, mixed mode headers, audio and alignment padding" {
+    let bytes = test_chd(12u64)
+    test_metadata(mut bytes, "CHGD", ["TRACK:1 TYPE:MODE1_RAW FRAMES:3 PAD:1", "TRACK:2 TYPE:AUDIO FRAMES:4",
+        "TRACK:3 TYPE:MODE1 FRAMES:4"])
+    bytes[4u64 * CHD_UNIT + 15u64] = 2u8
+    bytes[4u64 * CHD_UNIT + 24u64] = 0x42u8
+    bytes.put_u16_be(8u64 * CHD_UNIT, 0xABCDu16)
+    bytes.put_u32_be(1032u64, 0u32)
+    let meta = parse_chd_stream_header(bytes[..124], bytes.len(), { pos, n => std.slice.to_vec(bytes[pos..pos + n]) })?
+    assert meta.total_sectors() == 45004u32 && !meta.is_cd()
+    let data = meta.chd_sector(150u32, meta.decode_chd_hunk(0u64, bytes[9792..19584])?)?
+    assert data.len() == 2048u64 && data[0] == 0x42u8
+    let gap: Option<u64> = try meta.chd_sector_hunk(152u32)
+    assert gap.is_none() && meta.chd_sector_hunk(153u32)? == 1u64
+    let audio = meta.chd_sector(153u32, meta.decode_chd_hunk(1u64, bytes[19584..29376])?)?
+    assert audio.len() == 2352u64 && std.bytes.load_u16_le(audio, 0u64) == 0xABCDu16
+    assert meta.chd_hunk_location(2u64)? == (0u64, 0u32, 4u8)
+    assert meta.chd_sector(45150u32, meta.decode_chd_hunk(2u64, [])?)? == std.Vec.filled(2048u64, 0u8)
+}
+
 test "CHD compressed map reads zlib, aliases SELF and rejects corrupt hunk or map" {
     provide { std.sys.MemFs } {
-        let bytes = test_chd(8u64)
-        test_metadata(mut bytes, "CHTR", ["TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:8"])
-        bytes.put_u32_be(16u64, CHD_ZLIB)
-        let hunk = std.Vec.filled(9792u64, 0xBAu8)
-        let compressed = std.compress.deflate.deflate(hunk)
-        let len = compressed.len()
-        let raw = std.Vec.filled(24u64, 0u8)
-        raw.put_u24_be(1u64, len.to_u32())
-        raw.put_u32_be(6u64, 2048u32)
-        raw.put_u16_be(10u64, chd_crc(hunk))
-        raw[12] = 5u8
-        bytes.put_u32_be(1024u64, 6u32)
-        bytes.put_u32_be(1030u64, 2048u32)
-        bytes.put_u16_be(1034u64, chd_crc(raw))
-        bytes[1036] = 12u8
-        // RLE lengths 4 x 16, then slots 0 and 5, 12-bit length, CRC.
-        bytes.put_u32_be(1040u64, 0x14D0_5000u32 | len.to_u32())
-        bytes.put_u16_be(1044u64, chd_crc(hunk))
-        bytes.copy_from_slice(2048u64, compressed, 0u64, len)
+        let bytes = packed_test_chd()
         std.sys.Fs.write("/packed.chd", bytes)?
         let d = open_disc("/packed.chd")?
         assert d.read_blocks(3u64, 2u64)?[2048] == 0xBAu8 && d.cache.len() == 1u64
@@ -263,4 +312,19 @@ test "CHD compressed map reads zlib, aliases SELF and rejects corrupt hunk or ma
         let rejected: Option<DiscStream> = try open_disc("/packed.chd")
         assert rejected.is_none()
     }
+}
+
+test "CHD stream MIL-CD uses the host-supplied final session descriptor" {
+    let bytes = test_chd(28u64)
+    test_metadata(mut bytes, "CHT2", ["TRACK:1 TYPE:AUDIO FRAMES:4", "TRACK:2 TYPE:MODE1 FRAMES:23 PREGAP:150"])
+    let iso = sample_track(2048u64, 0u64, 11404u32)
+    bytes.copy_from_slice(24u64 * CHD_UNIT, iso, 16u64 * 2048u64, 2048u64)
+    let meta = parse_chd_stream_header(bytes[..124], bytes.len(), { pos, n => std.slice.to_vec(bytes[pos..pos + n]) })?
+    let fad = meta.tracks()[1].start_fad() + 16u32
+    let index = meta.chd_sector_hunk(fad)?
+    let (at, len, _) = meta.chd_hunk_location(index)?
+    let pvd = meta.chd_sector(fad, meta.decode_chd_hunk(index, bytes[at..at + len.to_u64()])?)?
+    meta.place_session(pvd)
+    assert meta.tracks()[1].lba == 11404u32 && meta.total_sectors() == 11427u32
+    assert meta.chd_sector_hunk(11570u32)? == index
 }

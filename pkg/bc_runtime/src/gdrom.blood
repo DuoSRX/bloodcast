@@ -9,6 +9,8 @@ pub struct GdromDisc {
     // Header-only key which earlier builds gave a set with a missing or
     // impossible disc number. Accepted on restore, never written.
     old_volume: Option<u32> = .None
+    paged: bool = false
+    cache: SectorCache = SectorCache {}
     disc: bc_loader.DiscStream
     cd_leadout: u32
     audio_ends: Vec<u32>
@@ -53,38 +55,43 @@ pub fn GdromDisc.from_stream(move disc: bc_loader.DiscStream) -> GdromDisc needs
     }
     // Same session selection as DiscStream.boot_image, including MIL-CD.
     // Raw audio and diagnostic mounts need not contain a bootstrap sector.
-    let start: Option<u32> = .None
-    for t in tracks {
-        if (t.ctrl & 4u32) == 0u32 { continue }
-        if disc.is_cd() || start.is_none() || t.lba >= 45000u32 { start = .Some(t.lba) }
-        if !disc.is_cd() && t.lba >= 45000u32 { break }
-    }
+    let start: Option<u32> = try disc.boot_fad()
     let d = GdromDisc { disc: move disc, cd_leadout, leadout: end, audio_ends: move audio_ends }
-    if start is .Some(lba) {
+    if start is .Some(fad) {
+        let lba = fad - 150u32
         let sector = d.disc.read_blocks(lba.to_u64(), 1u64) ?? []
-        let ip: Option<bc_loader.IpBinInfo> = try bc_loader.parse_ip_bin(sector)
-        if ip is .Some(info) {
-            d.product = info.product_number.clone()
-            d.version = info.version.clone()
-            d.title = info.title.clone()
-            // Keep the existing BCSS keys for "xxxx GD-ROM2/3" sets and
-            // the layout-only format for explicitly single-disc games.
-            let set = std.bytes.eq(sector[37..43], b"GD-ROM") && sector[44] == '/' && sector[45] > '1' && sector[45] <= '9'
-            if set && sector[43] >= '1' && sector[43] <= sector[45] {
-                d.volume = .Some(std.hash.crc32(sector[..256]))
-            } else if !std.bytes.eq(sector[37..46], b"GD-ROM1/1") {
-                // Unnumbered pressings can share the fixed IP fields and
-                // track lengths. Include the rest of the boot sector and
-                // the ISO volume descriptor when available. Hash logical
-                // blocks so repacking the same image does not change it.
-                if set { d.old_volume = .Some(std.hash.crc32(sector[..256])) }
-                let descriptor = d.disc.read_blocks(lba.to_u64() + 16u64, 1u64) ?? []
-                sector.push_bytes(descriptor)
-                d.volume = .Some(std.hash.crc32(sector))
-            }
-        }
+        let descriptor = if needs_descriptor(sector) { d.disc.read_blocks(lba.to_u64() + 16u64, 1u64) ?? [] } else { [] }
+        d.identify(sector, descriptor)
     }
     d
+}
+
+priv fn needs_descriptor(sector: [u8]) -> bool {
+    sector.len() >= 256u64 && std.bytes.eq(sector[..15], b"SEGA SEGAKATANA") && !std.bytes.eq(sector[37..46], b"GD-ROM1/1")
+}
+
+fn GdromDisc.identify(mut d: GdromDisc, sector: [u8], descriptor: [u8]) {
+    let ip: Option<bc_loader.IpBinInfo> = try bc_loader.parse_ip_bin(sector)
+    if ip is .Some(info) {
+        d.product = info.product_number.clone()
+        d.version = info.version.clone()
+        d.title = info.title.clone()
+        // Keep the existing BCSS keys for "xxxx GD-ROM2/3" sets and
+        // the layout-only format for explicitly single-disc games.
+        let set = std.bytes.eq(sector[37..43], b"GD-ROM") && sector[44] == '/' && sector[45] > '1' && sector[45] <= '9'
+        if set && sector[43] >= '1' && sector[43] <= sector[45] {
+            d.volume = .Some(std.hash.crc32(sector[..256]))
+        } else if !std.bytes.eq(sector[37..46], b"GD-ROM1/1") {
+            // Unnumbered pressings can share the fixed IP fields and
+            // track lengths. Include the rest of the boot sector and
+            // the ISO volume descriptor when available. Hash logical
+            // blocks so repacking the same image does not change it.
+            if set { d.old_volume = .Some(std.hash.crc32(sector[..256])) }
+            let combined = std.slice.to_vec(sector)
+            combined.push_bytes(descriptor)
+            d.volume = .Some(std.hash.crc32(combined))
+        }
+    }
 }
 
 pub fn GdromDisc.read(mut d: GdromDisc, fad: u32, count: u32) -> Vec<u8>
@@ -204,7 +211,7 @@ priv fn GdromDisc.toc(d: GdromDisc, mut ram: bc_core.GuestRam, area: u32, dst: u
     found
 }
 
-priv fn GdromDisc.track_at(d: GdromDisc, fad: u32) -> u32 {
+fn GdromDisc.track_at(d: GdromDisc, fad: u32) -> u32 {
     let number = 1u32
     for t in d.disc.tracks() {
         if fad < t.lba + 150u32 { break }
@@ -372,7 +379,10 @@ priv fn DreamcastMachine.transfer(mut m: DreamcastMachine, dst: u32, size: u32, 
     let count = (skip + size + 2047u32) / 2048u32
     let fad = (m.gdc.args[0] & 0xFFFFFFu32) + m.gdc.bytes / 2048u32
     let .Some(disc) = m.disc.take() else { return false }
-    let data = read(mut disc, fad, count)
+    let data: Option<Vec<u8>> = if disc.paged {
+        let end = disc.leadout
+        try disc.cache.blocks(fad, count, end)
+    } else { read(mut disc, fad, count) }
     m.disc = .Some(move disc)
     let .Some(bytes) = data else { return false }
     m.ram.data.copy_from_slice((dst & bc_core.RAM_MASK).to_u64(), bytes, skip.to_u64(), size.to_u64())
@@ -676,6 +686,7 @@ fn Cdda.sample(mut c: Cdda, mut regs: [u32], read: |u32, u32| -> Option<Vec<u8>>
             regs[EXTS + 1u64] = 0u32
             return
         }
+        if data.is_empty() { return }
         c.pcm = move data
         c.pos = 0u64
     }

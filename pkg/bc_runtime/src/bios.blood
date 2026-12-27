@@ -197,8 +197,11 @@ fn DreamcastMachine.bios_call(mut m: DreamcastMachine, code: u32,
     let pio = drive && op == 2u32 && m.gdc.pio_pending[1] != 0u32
     try {
         if m.ram.mmu.enabled() { m.bios_args(code, op, mut a, mut b, n)? }
-        if pio { m.pio_server(read)? }
-        else if drive { args = m.command_args(op, a, b)? }
+        if drive {
+            if !pio { args = m.command_args(op, a, b)? }
+            if m.await_sectors(op, a, args) { return .Continue }
+            if pio { m.pio_server(read)? }
+        }
     } catch {
         bc_core.MmuFault { addr, event } => return bc_sh4.mmu_exception(mut m.cpu, mut m.ram, addr, event)
     }
