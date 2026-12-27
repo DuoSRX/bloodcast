@@ -1,0 +1,153 @@
+namespace bc_lift
+
+// Bits 0..15 name the active GPR bank. Bit 16 names only SR.T. No
+// instruction that can observe or replace the bank is in this whitelist.
+priv const T_BIT: u32 = 65536u32
+
+priv fn gpr(n: u8) -> u32 { 1u32 << n.to_u32() }
+
+priv fn address_inputs(addr: bc_sh4.Address) -> u32 {
+    match addr {
+        .Indirect(r) | .PostInc(r) | .PreDec(r) | .Disp { base: r, .. } => gpr(r)
+        .Indexed(r) => gpr(r) | 1u32
+        _ => 0u32
+    }
+}
+
+// Read and write masks for instructions lowered entirely through local
+// operands. None is a hard barrier, including every CPU-taking helper.
+priv fn operands(inst: bc_sh4.Inst) -> Option<(u32, u32)> {
+    .Some(match inst {
+        .MovImm { n, .. } => (0u32, gpr(n))
+        .Mova { .. } => (0u32, 1u32)
+        .AddImm { n, .. } => (gpr(n), gpr(n))
+        .CmpEqImm { .. } | .LogicImm { op: .Tst, memory: false, .. } => (1u32, T_BIT)
+        .LogicImm { memory: false, .. } => (1u32, 1u32)
+        .Clrt | .Sett => (0u32, T_BIT)
+        .Nop => (0u32, 0u32)
+        .Load { n, addr, .. } => (address_inputs(addr), gpr(n) | if addr is .PostInc(m) { gpr(m) } else { 0u32 })
+        .Store { m, addr, .. } => (gpr(m) | address_inputs(addr), if addr is .PreDec(n) { gpr(n) } else { 0u32 })
+        .Alu { op, m, n } => match op {
+            .Add | .Sub | .And | .Or | .Xor => (gpr(n) | gpr(m), gpr(n))
+            .Mov | .Neg | .Not | .ExtsB | .ExtsW | .ExtuB | .ExtuW | .SwapB | .SwapW => (gpr(m), gpr(n))
+            .Addc | .Subc => (gpr(n) | gpr(m) | T_BIT, gpr(n) | T_BIT)
+            .Negc => (gpr(m) | T_BIT, gpr(n) | T_BIT)
+            .CmpEq | .CmpGe | .CmpGt | .CmpHi | .CmpHs | .Tst => (gpr(m) | gpr(n), T_BIT)
+            .MulL => (gpr(m) | gpr(n), 0u32)
+            _ => return .None
+        }
+        .Unary { op, n } => match op {
+            .Movt => (T_BIT, gpr(n))
+            .Dt | .Shal | .Shll | .Shlr | .Shar => (gpr(n), gpr(n) | T_BIT)
+            .Rotcl | .Rotcr => (gpr(n) | T_BIT, gpr(n) | T_BIT)
+            .Shll2 | .Shll8 | .Shll16 | .Shlr2 | .Shlr8 | .Shlr16 => (gpr(n), gpr(n))
+            .CmpPl | .CmpPz => (gpr(n), T_BIT)
+            _ => return .None
+        }
+        .Bf { .. } | .Bt { .. } | .BfS { .. } | .BtS { .. } => (T_BIT, 0u32)
+        .Jsr { m } | .Bsrf { m } | .Jmp { m } | .Braf { m } => (gpr(m), 0u32)
+        _ => return .None
+    })
+}
+
+@derive(Copy)
+struct Registers {
+    end: u64 = 0u64
+    first: u64 = 0u64
+    defined: u32 = 0u32
+    mask: u32 = 0u32
+    dirty: u32 = 0u32
+}
+
+fn Registers.reg(r: Registers, n: u8) -> str {
+    if (r.mask & gpr(n)) != 0u32 { "r${n}_${r.first}" } else { "cpu.r[$n]" }
+}
+
+// The first write to a dead-in register declares it. Subsequent writes
+// reuse that local, even across a guard that has committed the prefix.
+fn Registers.dst(r: Registers, n: u8) -> str {
+    if (r.mask & gpr(n)) != 0u32 && (r.defined & gpr(n)) == 0u32 { "let ${r.reg(n)}" } else { r.reg(n) }
+}
+
+fn Registers.flag(r: Registers) -> str {
+    if (r.mask & T_BIT) != 0u32 { "t_${r.first}" } else { "cpu.t_flag()" }
+}
+
+fn Registers.carry(r: Registers) -> str {
+    if (r.mask & T_BIT) != 0u32 { "(if ${r.flag()} { 1u32 } else { 0u32 })" } else { "(cpu.sr & 1u32)" }
+}
+
+fn Registers.set_flag(r: Registers, expr: str) -> str {
+    if (r.mask & T_BIT) == 0u32 { return "cpu.set_t($expr)" }
+    let prefix = if (r.defined & T_BIT) == 0u32 { "let " } else { "" }
+    "$prefix${r.flag()} = $expr"
+}
+
+// Cap each scan and the lifetime of locals even in long unrolled blocks.
+// A read-modify-write alone does not justify allocating a local. A first
+// definition needs no architectural load, even on a refusing load (its
+// destination becomes dirty only on the successful path).
+priv fn begin_registers(mut out: FunctionSource, slots: [bc_core.InsnSlot], first: u64) {
+    let regs = Registers { first, end: first }
+    let (seen, written, live) = (0u32, 0u32, 0u32)
+    for i in first..std.num.min(first + 16u64, slots.len()) {
+        let inst = decode_static(slots[i].raw)
+        let .Some((reads, writes)) = operands(inst) else { break }
+        regs.mask = regs.mask | (seen & (reads | writes))
+        live = live | (reads & (written ^ 0xFFFF_FFFFu32))
+        written = written | writes
+        seen = seen | reads | writes
+        regs.end = i + 1u64
+        if inst.is_branch_or_jump() { break }
+    }
+    regs.defined = live & regs.mask
+    out.regs = regs
+    if regs.defined == 0u32 { return }
+    for n in 0u8..16u8 {
+        if (regs.defined & gpr(n)) != 0u32 { line(mut out, "let ${regs.reg(n)} = cpu.r[$n]") }
+    }
+    if (regs.defined & T_BIT) != 0u32 { line(mut out, "let ${regs.flag()} = cpu.t_flag()") }
+}
+
+fn write_registers(mut out: FunctionSource, indent: str = "") {
+    let regs = out.regs
+    if regs.dirty == 0u32 { return }
+    for n in 0u8..16u8 {
+        if (regs.dirty & gpr(n)) != 0u32 { line(mut out, "${indent}cpu.r[$n] = ${regs.reg(n)}") }
+    }
+    if (regs.dirty & T_BIT) != 0u32 { line(mut out, "${indent}cpu.set_t(${regs.flag()})") }
+}
+
+// PC and cycles can be folded only between compact guards. A guard,
+// memory access, or helper may refuse before retiring its instruction.
+fn commit_prefix(mut out: FunctionSource, next_edge: bool = false) {
+    write_registers(mut out)
+    out.regs.dirty = 0u32
+    if out.pending != 0u64 {
+        line(mut out, "cpu.cycles = cpu.cycles + ${out.pending}u64")
+        if !next_edge { line(mut out, "cpu.pc = ${literal(out.next_pc)}") }
+        out.pending = 0u64
+    }
+}
+
+fn prepare_registers(mut out: FunctionSource, slots: [bc_core.InsnSlot], i: u64,
+    inst: bc_sh4.Inst, guard: bool)
+{
+    let fresh = i >= out.regs.end
+    if fresh || guard || inst.is_branch_or_jump() || inst is .Load { .. } | .Store { .. } {
+        commit_prefix(mut out)
+    }
+    if fresh { begin_registers(mut out, slots, i) }
+}
+
+fn finish_registers(mut out: FunctionSource, next_edge: bool = false) {
+    commit_prefix(mut out, next_edge)
+    out.regs = Registers {}
+}
+
+fn mark_written(mut out: FunctionSource, inst: bc_sh4.Inst) {
+    if out.regs.mask != 0u32 && operands(inst) is .Some((_, writes)) {
+        out.regs.defined = out.regs.defined | writes
+        out.regs.dirty = out.regs.dirty | (out.regs.mask & writes)
+    }
+}

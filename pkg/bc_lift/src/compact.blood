@@ -52,26 +52,49 @@ fn compact_needed(prog: bc_core.ProgramGraph) -> bool {
     false
 }
 
+// The per-activation slot stores a noncapturing Blood function. The
+// destination group always checks the exact virtual PC and live opcodes.
+priv fn group_type(counted: bool) -> str {
+    let counter = if counted { ", mut u64" } else { "" }
+    "fn(mut bc_core.CpuState, mut bc_core.GuestRam, u64, u64$counter, u32) -> bc_core.StepExit"
+}
+
 // Emit balanced range tests, with an exact match in each leaf. Gaps and
 // addresses below the lowest entry always reach the same fallback.
 fn route(mut out: std.text.Builder, groups: [Group], indent: str, counted: bool) {
+    route_node(mut out, groups, indent, counted, false, 0u64)
+}
+
+priv fn route_node(mut out: std.text.Builder, groups: [Group], indent: str, counted: bool, lookup: bool, level: u64) {
     if groups.len() == 1u64 {
+        if lookup {
+            let suffix = if level == 0u64 { "" } else { "(pc)" }
+            out.push_line("$indent${groups[0].name}$suffix")
+            return
+        }
         let counter = if counted { ", mut entries" } else { "" }
         out.push_line("$indent${groups[0].name}(mut cpu, mut ram, budget, probe$counter)")
         return
     }
     let mid = groups.len() / 2u64
-    out.push_line("${indent}if cpu.pc < ${literal(groups[mid].pc)} {")
-    route(mut out, groups[..mid], "$indent    ", counted)
+    let pc = if lookup { "pc" } else { "cpu.pc" }
+    out.push_line("${indent}if $pc < ${literal(groups[mid].pc)} {")
+    route_node(mut out, groups[..mid], "$indent    ", counted, lookup, level)
     out.push_line("$indent} else {")
-    route(mut out, groups[mid..], "$indent    ", counted)
+    route_node(mut out, groups[mid..], "$indent    ", counted, lookup, level)
     out.push_line("$indent}")
 }
 
 fn emit_routes(mut out: std.text.Builder, groups: [Group], name: str, counted: bool, level: u64 = 0u64) {
+    build_routes(mut out, groups, name, counted, false, level)
+}
+
+priv fn build_routes(mut out: std.text.Builder, groups: [Group], name: str, counted: bool, lookup: bool = false, level: u64 = 0u64) {
     if groups.len() <= CHUNK {
-        slice_signature(mut out, name, counted)
+        if lookup { out.push_line("fn ${name}(pc: u32) -> ${group_type(counted)} {") }
+        else { slice_signature(mut out, name, counted) }
         if groups.is_empty() { out.push_line("    .FallbackInterp { pc: cpu.pc }") }
+        else if lookup { route_node(mut out, groups, "    ", counted, true, level) }
         else { route(mut out, groups, "    ", counted) }
         out.push_line("}\n")
         return
@@ -81,11 +104,11 @@ fn emit_routes(mut out: std.text.Builder, groups: [Group], name: str, counted: b
     while i < groups.len() {
         let end = std.num.min(i + CHUNK, groups.len())
         let sub = "${name}_${level}_${hex_pc(groups[i].pc)}"
-        emit_routes(mut out, groups[i..end], sub, counted)
+        build_routes(mut out, groups[i..end], sub, counted, lookup, level)
         upper.push(Group { pc: groups[i].pc, name: sub })
         i = end
     }
-    emit_routes(mut out, upper, name, counted, level + 1u64)
+    build_routes(mut out, upper, name, counted, lookup, level + 1u64)
 }
 
 // P1/P2 main RAM has the same physical backing during boot and with
@@ -174,9 +197,41 @@ priv fn guard_run(mut out: FunctionSource, block: bc_core.BasicBlock, first: u64
     first + count
 }
 
+priv fn group_call(name: str, counted: bool) -> str {
+    let counter = if counted { ", mut entries" } else { "" }
+    "${name}(mut cpu, mut ram, budget.saturating_sub(elapsed), probe.saturating_sub(elapsed)$counter, _depth + 1u32)"
+}
+
 // All native edges consume one depth level, even if the backend cannot
 // tail-call them. A callee may spend only the caller's remaining clocks.
-// A matched return resumes the caller with the same absolute deadlines.
+priv fn deadline(mut out: FunctionSource, exit: str, indent: str) {
+    line(mut out, "${indent}let elapsed = cpu.cycles.wrapping_sub(start)")
+    line(mut out, "${indent}if _depth >= 32u32 || elapsed >= budget || elapsed >= probe { $exit }")
+}
+
+// A matched RTS can resume the caller with the same absolute deadlines.
+// Share this tail across every way of an indirect call. A continuation
+// split into a different group must still consume a native depth level.
+priv fn invoke(mut out: FunctionSource, links: Links, call: str, resume: Option<u32>, indent: str) {
+    let .Some(pc) = resume else { line(mut out, "${indent}return $call"); return }
+    let .Some(next) = links.groups.lookup(pc) else { line(mut out, "${indent}return $call"); return }
+    line(mut out, "${indent}let result = $call")
+    line(mut out, "${indent}if result is .Return { target } && target == ${literal(pc)} && _hops < 63u32 {")
+    if out.local.contains(pc) {
+        if out.mmu { line(mut out, "${indent}    _vpage = 1u32") }
+        line(mut out, "${indent}    limit = std.num.min(budget, probe)")
+        line(mut out, "${indent}    if cpu.cycles.wrapping_sub(start) < limit { continue(_hops + 1u32) }")
+    } else {
+        line(mut out, "${indent}    let spent = cpu.cycles.wrapping_sub(start)")
+        let counter = if links.counted { ", mut entries" } else { "" }
+        line(mut out, "${indent}    if spent < budget && spent < probe {")
+        line(mut out, "${indent}        return ${next}(mut cpu, mut ram, budget - spent, probe - spent$counter, _depth + 1u32)")
+        line(mut out, "${indent}    }")
+    }
+    line(mut out, "$indent}")
+    line(mut out, "${indent}return result")
+}
+
 priv fn chain(mut out: FunctionSource, links: Links, dest: u32, exit: str,
     resume: Option<u32> = .None, indent: str = "")
 {
@@ -184,21 +239,52 @@ priv fn chain(mut out: FunctionSource, links: Links, dest: u32, exit: str,
         line(mut out, "$indent$exit")
         return
     }
-    let counter = if links.counted { ", mut entries" } else { "" }
-    line(mut out, "${indent}let elapsed = cpu.cycles.wrapping_sub(start)")
-    line(mut out, "${indent}if _depth >= 32u32 || elapsed >= budget || elapsed >= probe { $exit }")
-    let call = "${name}(mut cpu, mut ram, budget.saturating_sub(elapsed), probe.saturating_sub(elapsed)$counter, _depth + 1u32)"
-    if resume is .Some(pc) && out.local.contains(pc) {
-        line(mut out, "${indent}let result = $call")
-        line(mut out, "${indent}if result is .Return { target } && target == ${literal(pc)} && _hops < 63u32 {")
-        if out.mmu { line(mut out, "${indent}    _vpage = 1u32") }
-        line(mut out, "${indent}    limit = std.num.min(budget, probe)")
-        line(mut out, "${indent}    if cpu.cycles.wrapping_sub(start) < limit { continue(_hops + 1u32) }")
-        line(mut out, "$indent}")
-        line(mut out, "${indent}return result")
-    } else {
-        line(mut out, "${indent}return $call")
+    deadline(mut out, exit, indent)
+    invoke(mut out, links, group_call(name, links.counted), resume, indent)
+}
+
+// Calls have function-wide hints, jumps have site-specific switch data.
+// Neither is authoritative. A mismatch preserves the original transfer
+// and lets the host route the live destination through balanced dispatch.
+priv fn indirect(mut out: FunctionSource, links: Links, hints: [u32], resume: Option<u32>) {
+    let exit = if resume is .Some(pc) { "return .IndirectCall { target: dest, ret_pc: ${literal(pc)} }" }
+        else { "return .IndirectJump { target: dest }" }
+    line(mut out, "cpu.pc = dest")
+    let targets = std.Set.new<u32>()
+    if resume is .None || hints.len() <= 4u64 {
+        for pc in hints {
+            if links.groups.contains(pc) { let _ = targets.insert(pc) }
+            if targets.len() == 4u64 { break }
+        }
     }
+    if targets.is_empty() {
+        // Without site hints, cache a live target only where RTS can
+        // re-enter this activation. No guest state or mapping is cached.
+        if resume is .Some(pc) && out.local.contains(pc) && !links.groups.is_empty() {
+            out.dynamic_calls = true
+            deadline(mut out, exit, "")
+            line(mut out, "if dest != _last_pc {")
+            line(mut out, "    _last_entry = resolve_group(dest)")
+            line(mut out, "    _last_pc = dest")
+            line(mut out, "}")
+            invoke(mut out, links, group_call("_last_entry", links.counted), resume, "")
+        } else { line(mut out, exit) }
+        return
+    }
+    if targets.len() == 1u64 {
+        let pc = targets.items_view()[0]
+        line(mut out, "if dest != ${literal(pc)} { $exit }")
+        chain(mut out, links, pc, exit, resume)
+        return
+    }
+    deadline(mut out, exit, "")
+    let arms = std.text.Builder.new()
+    for pc in targets.items_view() {
+        let .Some(name) = links.groups.lookup(pc) else { continue }
+        arms.push_str("if dest == ${literal(pc)} { ${group_call(name, links.counted)} } else ")
+    }
+    arms.push_str("{ $exit }")
+    invoke(mut out, links, arms.finish(), resume, "")
 }
 
 priv fn follow(mut out: FunctionSource, links: Links, target: u32, taken: bool,
@@ -222,15 +308,36 @@ priv fn entered(mut out: FunctionSource, links: Links, first: bool) {
     if links.counted && first { line(mut out, "entries = entries.wrapping_add(1u64)") }
 }
 
+// Only allocate a data tag when another stack transfer can reuse it.
+// Each access still tests the live address, including postincrement,
+// predecrement, page crossings and arbitrary changes to R15.
+fn stack_address(addr: bc_sh4.Address) -> bool {
+    addr is .Indirect(15u8) | .PostInc(15u8) | .PreDec(15u8) | .Disp { base: 15u8, .. }
+}
+
+priv fn repeated_stack(slots: [bc_core.InsnSlot]) -> bool {
+    let seen = false
+    for slot in slots {
+        let stack = match decode_static(slot.raw) {
+            .Load { addr, .. } | .Store { addr, .. } => stack_address(addr)
+            .Sts { reg: .Pr, n: 15u8, memory: true } | .Lds { reg: .Pr, m: 15u8, memory: true } => true
+            _ => false
+        }
+        if stack && seen { return true }
+        seen = seen || stack
+    }
+    false
+}
+
 // A separately emitted slice has no other compiled groups to call.
 fn emit_slice(mut out: FunctionSource, block: bc_core.BasicBlock, at: Leader) {
     let links = Links { groups: std.Map.new<u32, str>(), counted: false }
-    emit_linked_slice(mut out, block, at, links, .None)
+    emit_linked_slice(mut out, block, at, links, [])
 }
 
 @overflow(wrap)
 priv fn emit_linked_slice(mut out: FunctionSource, block: bc_core.BasicBlock, at: Leader,
-    links: Links, hint: Option<u32>)
+    links: Links, hints: [u32])
 {
     // Near a deadline the fast interpreter handles partial blocks and the
     // one-cycle overrun allowed for a taken transfer and its slot.
@@ -240,6 +347,9 @@ priv fn emit_linked_slice(mut out: FunctionSource, block: bc_core.BasicBlock, at
     let (limit, late) = if links.groups.is_empty() { ("budget", REFUSE) }
         else { ("limit", "return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } }") }
     line(mut out, "if ${limit}.saturating_sub(cpu.cycles.wrapping_sub(start)) < ${at.end - at.first}u64 { $late }")
+    out.regs = Registers {}
+    out.stack_page = out.mmu && repeated_stack(block.insns[at.first..at.end])
+    if out.stack_page { line(mut out, "let _stack = bc_lift.rt.StackPage {}") }
     let guarded = at.first
     for i in at.first..at.end {
         let slot = block.insns[i]
@@ -250,11 +360,13 @@ priv fn emit_linked_slice(mut out: FunctionSource, block: bc_core.BasicBlock, at
         if (out.mmu && (slot.pc & 1u32) != 0u32) || slot.pc.wrapping_sub(0x8C00_1000u32) < 48u32 || interpreted(block, i, out.mmu) ||
             (out.mmu && inst is .Ldc { reg: .Sr, .. } | .Rte | .Ldtlb) ||
             (inst.has_delay_slot() && i + 1u64 >= at.end) {
+            finish_registers(mut out)
             line(mut out, REFUSE)
             return
         }
         let fresh = out.mmu && (i == at.first || (slot.pc & 1023u32) == 0u32)
         let crossing = out.mmu && inst.has_delay_slot() && (slot.pc & 1023u32) == 1022u32
+        prepare_registers(mut out, block.insns[..at.end], i, inst, i == guarded || fresh)
         if fresh { fetch_page(mut out, slot.pc, crossing) }
         if i == guarded { guarded = guard_run(mut out, block, i, at.end) }
         if !inst.is_branch_or_jump() {
@@ -264,20 +376,22 @@ priv fn emit_linked_slice(mut out: FunctionSource, block: bc_core.BasicBlock, at
             continue
         }
         // Snapshot T, PR or the source register before the slot can change it.
+        let regs = out.regs
+        finish_registers(mut out)
         let ret_pc = slot.pc + 4u32
         let link = literal(ret_pc)
         let call = inst is .Bsr { .. } | .Jsr { .. } | .Bsrf { .. }
         match inst {
             .Bt { .. } | .Bf { .. } | .BtS { .. } | .BfS { .. } => {
-                let condition = if inst is .Bt { .. } | .BtS { .. } { "cpu.t_flag()" } else { "!cpu.t_flag()" }
+                let condition = if inst is .Bt { .. } | .BtS { .. } { regs.flag() } else { "!${regs.flag()}" }
                 line(mut out, "let taken = $condition")
             }
             .Braf { m } | .Bsrf { m } => {
                 // A statically refused slot can end emission before retire().
                 out.wraps = true
-                line(mut out, "let dest = $link + cpu.r[$m]")
+                line(mut out, "let dest = $link + ${regs.reg(m)}")
             }
-            .Jmp { m } | .Jsr { m } => line(mut out, "let dest = cpu.r[$m]")
+            .Jmp { m } | .Jsr { m } => line(mut out, "let dest = ${regs.reg(m)}")
             .Rts => line(mut out, "let dest = cpu.pr")
             .Bra { .. } | .Bsr { .. } => {}
             _ => { line(mut out, REFUSE); return }
@@ -304,9 +418,9 @@ priv fn emit_linked_slice(mut out: FunctionSource, block: bc_core.BasicBlock, at
             if call && !(decode_static(delay.raw) is .Lds { reg: .Pr, .. }) {
                 line(mut out, "cpu.pr = $link")
             }
-            retire(mut out)
-        }
-        retire(mut out)
+            out.wraps = true
+            line(mut out, "cpu.cycles = cpu.cycles + 2u64")
+        } else { retire(mut out) }
         if fresh { commit_page(mut out, slot.pc) }
         if crossing { commit_page(mut out, slot.pc + 2u32) }
         entered(mut out, links, i == at.first)
@@ -317,20 +431,15 @@ priv fn emit_linked_slice(mut out: FunctionSource, block: bc_core.BasicBlock, at
                 line(mut out, "cpu.pc = $pc")
                 chain(mut out, links, target, "return .Call { target: $pc, ret_pc: $link }", .Some(ret_pc))
             }
-            .Bsrf { .. } | .Jsr { .. } => {
-                line(mut out, "cpu.pc = dest")
-                let exit = "return .IndirectCall { target: dest, ret_pc: $link }"
-                // Recovery provides function-wide hints, never proof. Keep
-                // the fast path small and guard it with the live destination.
-                if hint is .Some(target) && links.groups.contains(target) {
-                    line(mut out, "if dest != ${literal(target)} { $exit }")
-                    chain(mut out, links, target, exit, .Some(ret_pc))
-                } else { line(mut out, exit) }
+            .Bsrf { .. } | .Jsr { .. } => indirect(mut out, links, hints, .Some(ret_pc))
+            .Braf { .. } | .Jmp { .. } => {
+                if block.term is .IndirectJump { table: .Some(table), .. } {
+                    indirect(mut out, links, table.targets, .None)
+                } else { indirect(mut out, links, [], .None) }
             }
-            .Rts | .Braf { .. } | .Jmp { .. } => {
+            .Rts => {
                 line(mut out, "cpu.pc = dest")
-                let kind = if inst is .Rts { "Return" } else { "IndirectJump" }
-                line(mut out, "return .${kind} { target: dest }")
+                line(mut out, "return .Return { target: dest }")
             }
             .Bra { disp } | .Bt { disp } | .Bf { disp } | .BtS { disp } | .BfS { disp } => {
                 if !(inst is .Bra { .. }) && !(out.mmu && inst.has_delay_slot()) {
@@ -345,6 +454,7 @@ priv fn emit_linked_slice(mut out: FunctionSource, block: bc_core.BasicBlock, at
         }
         return
     }
+    finish_registers(mut out, true)
     follow(mut out, links, at.pc + (at.end - at.first).to_u32() * 2u32, false)
 }
 
@@ -458,37 +568,51 @@ priv fn emit_slices(prog: bc_core.ProgramGraph, module_name: str, mode: Dispatch
         i = end
     }
     i = 0u64
+    let resolve = false
     for group in groups {
         let end = group.end
         let chunk = FunctionSource { body: std.text.Builder.new(), sliced: true, mmu, local: std.Set.new<u32>() }
         for at in leaders[i..end] { let _ = chunk.local.insert(at.pc) }
-        write_signature(mut chunk.body, group.name, counted, true)
-        if mmu {
-            chunk.body.push_line("    if cpu.in_delay_slot || cpu.delay_target != 0u32 { $REFUSE }")
-            chunk.body.push_line("    let _mode = bc_lift.rt.slice_mode(cpu, ram)")
-            chunk.body.push_line("    let _vpage = 1u32")
-            chunk.body.push_line("    let _base = 0u64")
-        }
-        chunk.body.push_line("    let start = cpu.cycles")
-        // At top level the runtime probes on backward branches. Within a
-        // native chain, even forward blocks must fit before the probe.
-        chunk.body.push_line("    let limit = if _depth == 0u32 { budget } else { std.num.min(budget, probe) }")
-        chunk.body.push_line("    loop (_hops: u32 = 0u32) {")
-        chunk.body.push_line("        match cpu.pc {")
         for at in leaders[i..end] {
             chunk.body.push_line("            ${literal(at.pc)} => {")
             let func: view bc_core.FunctionIr = prog.functions[at.func]
-            let hint: Option<u32> = if func.calls.len() == 1u64 { .Some(func.calls[0]) } else { .None }
-            emit_linked_slice(mut chunk, func.blocks[at.block], at, links, hint)
+            emit_linked_slice(mut chunk, func.blocks[at.block], at, links, func.calls)
             chunk.body.push_line("            }")
         }
         i = end
         if chunk.wraps { out.push_line("@overflow(wrap)") }
+        write_signature(mut out, group.name, counted, true)
+        if mmu {
+            out.push_line("    if cpu.in_delay_slot || cpu.delay_target != 0u32 { $REFUSE }")
+            out.push_line("    let _mode = bc_lift.rt.slice_mode(cpu, ram)")
+            out.push_line("    let _vpage = 1u32")
+            out.push_line("    let _base = 0u64")
+        }
+        if chunk.dynamic_calls {
+            resolve = true
+            out.push_line("    let _last_pc = 1u32")
+            out.push_line("    let _last_entry: ${group_type(counted)} = cold_entry")
+        }
+        out.push_line("    let start = cpu.cycles")
+        // At top level the runtime probes on backward branches. Within a
+        // native chain, even forward blocks must fit before the probe.
+        out.push_line("    let limit = if _depth == 0u32 { budget } else { std.num.min(budget, probe) }")
+        out.push_line("    loop (_hops: u32 = 0u32) {")
+        out.push_line("        match cpu.pc {")
         out.push_str(chunk.body.finish())
         out.push_line("            _ => $REFUSE")
         out.push_line("        }")
         out.push_line("    }")
         out.push_line("}\n")
+    }
+    if resolve {
+        // No valid instruction starts at the odd sentinel. Blood 0.0.25
+        // also rejects a function used as its own callback initializer.
+        let counter = if counted { ", mut _entries: u64" } else { "" }
+        out.push_line("fn cold_entry(mut cpu: bc_core.CpuState, mut _ram: bc_core.GuestRam, _budget: u64, _probe: u64$counter, _depth: u32) -> bc_core.StepExit {")
+        out.push_line("    .FallbackInterp { pc: cpu.pc }")
+        out.push_line("}\n")
+        build_routes(mut out, groups, "resolve_group", counted, true)
     }
     if mode is .Disc | .CountedDisc {
         if mmu {
