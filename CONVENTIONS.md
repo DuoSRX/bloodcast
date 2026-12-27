@@ -1,6 +1,6 @@
-# Bloodcast Conventions & Verified Blood 0.0.23 Reference
+# Bloodcast Conventions & Verified Blood 0.0.25 Reference
 
-All code in this repository targets **Blood `0.0.23`** (`~/.blood/bin/blood`).
+All code in this repository targets **Blood `0.0.25`** (`~/.blood/bin/blood`).
 Do **not** write Rust, Zig, C, or imagined Blood syntax. When in doubt, run `blood guide <topic>` or grep `~/.blood/default/share/skill/{std,pkg}.sig`.
 
 ## Toolchain & Verification Commands
@@ -9,6 +9,7 @@ Do **not** write Rust, Zig, C, or imagined Blood syntax. When in doubt, run `blo
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
+blood pkg fetch                 # Fetch and verify the dependencies in package.lock
 blood check                     # Typecheck & ownership check entire workspace
 blood test                      # Run all workspace tests
 blood test pkg/bc_sh4           # Run tests for one package
@@ -21,7 +22,7 @@ blood build bc_cli.main --target wasm32-unknown-unknown -o ./bloodcast.wasm
 
 Every delegated task **must** pass `blood check` and `blood test` (and `blood lint` with zero errors) before reporting done.
 
-## Core Blood 0.0.23 Language Laws (Avoid Hallucinations)
+## Core Blood 0.0.25 Language Laws (Avoid Hallucinations)
 
 1. **No imports & dot paths only:**
    - Never write `use`, `import`, or `::`. Always write dot paths: `std.f32.from_bits(x)`, `bc_core.CpuState`, `Option.Some(v)`, or contextual `.Some(v)` / `.None`.

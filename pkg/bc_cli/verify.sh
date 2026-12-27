@@ -23,7 +23,7 @@ grep 'fsca' "$tmp/scene.txt"
 "$cli" export-wasm "$elf" -o "$tmp/wasm"
 cmp "$tmp/guest.blood" "$tmp/native/src/lifted.blood"
 cmp "$tmp/guest.blood" "$tmp/wasm/src/lifted.blood"
-(cd "$tmp/native" && blood check && blood build game.main -o game)
+(cd "$tmp/native" && blood check && blood lint && blood build game.main -o game)
 file "$tmp/native/game"
 "$cli" run "$elf" --interp --png "$tmp/reference.png"
 "$cli" run "$elf" --lifted --png "$tmp/lifted.png"
@@ -50,7 +50,7 @@ clock() {
 clock '\033\000' > "$tmp/clock.bin"
 test "$("$cli" run "$tmp/clock.bin")" = 07
 "$cli" export-native "$tmp/clock.bin" --trace-frames 1 -o "$tmp/clock"
-(cd "$tmp/clock" && blood build game.main -o game)
+(cd "$tmp/clock" && blood check && blood lint && blood build game.main -o game)
 test "$("$tmp/clock/game")" = 07
 # End in TRAPA #42 instead, on a disc whose path was edited by hand. The
 # host must still open it, and report the serial log before the trap.
@@ -59,14 +59,14 @@ dd if=/dev/zero of="$tmp/track.bin" bs=2048 count=20 2> /dev/null
 printf '1\n1 0 4 2048 track.bin 0\n' > "$tmp/a \"\$b\" c.gdi"
 "$cli" export-native "$tmp/trap.bin" --gdi "$tmp/a \"\$b\" c.gdi" -o "$tmp/disc"
 echo >> "$tmp/disc/disc.path"
-sh "$tmp/disc/build.sh"
+(cd "$tmp/disc" && blood check && blood lint && sh build.sh)
 for engine in --lifted --interp --interpret; do
     if (cd "$tmp/disc" && ./game "$engine" > "$tmp/serial" 2> "$tmp/log"); then exit 1; else test $? = 2; fi
     test "$(cat "$tmp/serial")" = 07
     grep -x 'Guest trap 42' "$tmp/log"
     grep '1 frames, ' "$tmp/log"
 done
-(cd "$tmp/wasm" && blood check && blood build game --target wasm32-unknown-unknown --emit cdylib -o web/game.wasm)
+(cd "$tmp/wasm" && blood check && blood lint && blood build game --target wasm32-unknown-unknown --emit cdylib -o web/game.wasm)
 for script in "$tmp"/wasm/web/*.js; do node --check "$script"; done
 node pkg/bc_cli/verify.mjs "$tmp/wasm/web/game.wasm"
 # Compile and render WGSL on a real device when Chrome is installed.

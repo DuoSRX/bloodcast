@@ -28,11 +28,11 @@ priv const TOOLKIT: [str; 5] = ["bc_core", "bc_sh4", "bc_loader", "bc_lift", "bc
 
 // Words the compiler refuses as a namespace, then packages a project vendors
 // or depends on. `Loop.elf` must not export a project that cannot compile.
-priv const RESERVED: [str; 44] = [
+priv const RESERVED: [str; 45] = [
     "break", "const", "continue", "else", "enum", "false", "fn", "for", "if", "let", "loop", "match", "move", "mut",
     "namespace", "priv", "provide", "recur", "region", "return", "self", "std", "struct", "test", "true", "try", "while",
     "abi", "audio", "bc_cli", "bc_core", "bc_lift", "bc_loader", "bc_runtime", "bc_sh4", "bc_studio", "blood", "color",
-    "gpu", "image", "main", "shader", "ui", "verify"
+    "gpu", "image", "main", "motion", "shader", "ui", "verify"
 ]
 
 /// A valid Blood namespace for `name`: `Sonic 2.elf` becomes `sonic_2`.
@@ -192,8 +192,9 @@ priv fn project_lock(toolkit: str, native: bool) -> str needs { std.sys.Fs } fai
         if trimmed.starts_with("name: ") {
             keep = match trimmed {
                 "name: \"audio\"" | "name: \"color\"" | "name: \"gpu\"" | "name: \"image\"" | "name: \"shader\"" | "name: \"verify\"" => true
+                "name: \"abi\"" | "name: \"motion\"" => native
                 "name: \"ui.desktop\"" => false
-                _ => native && (trimmed == "name: \"abi\"" || trimmed.starts_with("name: \"ui"))
+                _ => native && trimmed.starts_with("name: \"ui")
             }
         }
         if trimmed == "}" {

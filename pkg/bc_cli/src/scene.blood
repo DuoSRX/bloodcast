@@ -88,11 +88,21 @@ fn backdrop() -> Vec<[u32; 8]> {
 fn crystal(mut p: Vec<[u32; 8]>) {
     let enamel = [0xDE0746u32, 0xFF384Cu32, 0xA80444u32, 0x620F44u32,
         0xFF2839u32, 0xF60944u32, 0xEC1743u32, 0x91083Au32]
+    // Original (sin, cos) pairs at the start, middle and end of each 45° facet.
+    // The demo rounded each end independently. Keep these directions fixed so
+    // changes to std.f32.sin_cos cannot change the bytes of the demo ELF.
+    let facets = [
+        ((0.0f32, 1.0f32), (0.38268346f32, 0.9238795f32), (0.7071068f32, 0.70710677f32)),
+        ((0.7071068f32, 0.70710677f32), (0.9238795f32, 0.38268346f32), (1.0f32, -4.371139e-8f32)),
+        ((1.0f32, -4.371139e-8f32), (0.9238795f32, -0.3826835f32), (0.7071068f32, -0.7071067f32)),
+        ((0.7071068f32, -0.7071067f32), (0.3826835f32, -0.9238795f32), (-8.742278e-8f32, -1.0f32)),
+        ((-8.742278e-8f32, -1.0f32), (-0.38268346f32, -0.9238795f32), (-0.7071069f32, -0.70710665f32)),
+        ((-0.7071069f32, -0.70710665f32), (-0.9238796f32, -0.38268313f32), (-1.0f32, 1.1924868e-8f32)),
+        ((-1.0f32, 1.1924868e-8f32), (-0.92387944f32, 0.38268358f32), (-0.7071069f32, 0.70710665f32)),
+        ((-0.70710653f32, 0.707107f32), (-0.38268298f32, 0.92387974f32), (1.7484555e-7f32, 1.0f32)),
+    ]
     for i in 0u64..8u64 {
-        let t = i.to_f32() * 0.78539816f32
-        let (s, c) = std.f32.sin_cos(t)
-        let (sn, cn) = std.f32.sin_cos(t + 0.78539816f32)
-        let (sm, cm) = std.f32.sin_cos(t + 0.39269908f32)
+        let ((s, c), (sm, cm), (sn, cn)) = facets[i]
         let x = c * 110.0f32
         let z = s * 110.0f32
         let nx = cn * 110.0f32

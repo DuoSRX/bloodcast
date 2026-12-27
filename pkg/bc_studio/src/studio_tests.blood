@@ -476,7 +476,7 @@ test "export writes a complete project for each target" {
             std.sys.Fs.write_atomic("/kit/pkg/$name/src/a_tests.blood", "namespace $name")?
         }
         player_kit("/kit/pkg")?
-        std.sys.write_text("/kit/package.lock", "Lock { deps: [] }")?
+        std.sys.write_text("/kit/package.lock", "Lock {\n  deps: [\n    LockedDep {\n      name: \"motion\"\n    }\n  ]\n}\n")?
         std.sys.Fs.make_dir_all("/kit/deep/er")?
         assert find_toolkit("/kit/deep/er") == .Some("/kit/pkg")
         assert find_toolkit("/") is .None
@@ -484,6 +484,8 @@ test "export writes a complete project for each target" {
         let lifted = bc_lift.emit_program(s.program.graph, m.ram, "bloodcast_demo.lifted")
         for target in [ExportTarget.Native, ExportTarget.Wasm] {
             let done = export_project(s.program, m.ram, target, "/out", "/kit/pkg")?
+            let lock = std.sys.Fs.read_text("${done.dir}/package.lock")?
+            assert lock.contains("name: \"motion\"") == (target == ExportTarget.Native)
             let source = std.sys.Fs.read_text("${done.dir}/src/lifted.blood")?
             assert source.contains("pub fn dispatch(")
             if target == ExportTarget.Native {
@@ -566,6 +568,7 @@ test "export names are valid and quoting is safe" {
     assert namespace_for("1ST_READ.BIN") == "guest_1st_read"
     assert namespace_for("***") == "guest"
     assert namespace_for("Loop.elf") == "guest_loop" && namespace_for("bc_core.elf") == "guest_bc_core"
+    assert namespace_for("Motion.elf") == "guest_motion"
     assert namespace_for("Loops.elf") == "loops"
     assert plain_title(r#"a"b$c\d<e>"#) == "a_b_c_d_e_"
 }
