@@ -18,6 +18,13 @@ priv fn say(text: str) needs { std.sys.Stdio } {
 priv fn initial_guest(o: Options, mut m: bc_runtime.DreamcastMachine, fixture: str) -> StudioState
     needs { std.sys.Fs } fails { OpenError }
 {
+    if m.has_real_bios() {
+        // Keep firmware sessions independent of the demo's saves and symbols.
+        let entry = 0xA000_0000u32
+        let image = bc_core.BinaryImage { name: "Dreamcast BIOS", format: .RawBin, entry_pc: entry }
+        let program = Program.index(move image, bc_core.ProgramGraph { entry_pc: entry })
+        return StudioState { program: move program, enhancements: m.enhancements, width: o.width, height: o.height }
+    }
     if !fixture.is_empty() && o.binary.is_none() && !o.demo {
         if (try std.sys.Fs.read_regular_bounded_nofollow(fixture, 1048576u64)) is .Ok(bytes) {
             if (try bc_loader.load_elf32("kos_demo.elf", bytes.view_of())) is .Ok(image) {
@@ -38,14 +45,23 @@ fn start(o: Options, mut m: bc_runtime.DreamcastMachine, fixture: str = "") -> O
         widescreen_16_9: o.widescreen, wireframe: o.wireframe, fps_cap: o.fps,
         res_scale: o.scale ?? if o.out is .Some(_) { 2u8 } else { 1u8 }
     })
+    let firmware = Firmware { bios: o.bios.clone(), flash: o.flash.clone(), boot_with_disc: o.boot_bios }
+    if firmware.load(mut m) is .Some(reason) { complain(reason); return .None }
     let state = initial_guest(o, mut m, fixture) catch { err => {
         complain("the built-in demo guest failed to load: ${err.text()}")
         return .None
     } }
+    state.firmware = move firmware
+    if m.has_real_bios() {
+        if m.boot_bios() is .Err { error } { complain(error); return .None }
+        state.bios_boot = true
+        state.filter_functions()
+        state.refresh(m)
+    }
     // The window stays on the demo when the requested guest does not open, so
     // the demo always needs its own card. Its first write replaces the file.
     mount_vmu(mut m, state.program.image.name) catch { std.sys.IoError { .. } => {
-        complain("Could not read the demo VMU")
+        complain("Could not read the VMU for ${state.program.image.name}")
         return .None
     } }
     state.program.load_symbols()
@@ -54,6 +70,13 @@ fn start(o: Options, mut m: bc_runtime.DreamcastMachine, fixture: str = "") -> O
         state.select(state.selected, m)
     }
     state.keymap = KeyMap.load()
+    for i in 0u64..4u64 {
+        if o.ports[i] is .Some(kind) { state.keymap.ports[i] = kind }
+    }
+    if o.rumble is .Some(on) { state.keymap.rumble = on }
+    if o.p2_keyboard { state.keymap.p2_keyboard = true }
+    state.capture = state.has_device(.Keyboard)
+    state.configure_inputs(m)
     state.refresh_slots()
     state.hd.enabled = o.hd_textures
     if o.binary is .Some(path) {
@@ -81,21 +104,6 @@ fn start(o: Options, mut m: bc_runtime.DreamcastMachine, fixture: str = "") -> O
         state.select(index, m)
     }
     .Some(move state)
-}
-
-priv fn warm_up(o: Options, mut s: StudioState, mut m: bc_runtime.DreamcastMachine) needs { std.sys.Fs } {
-    s.playing = true
-    s.notice = .None
-    for at in o.press_start {
-        if at >= o.frames || !s.playing || s.fault.is_some() { break }
-        if at > s.frame { s.advance(mut m, at - s.frame) }
-        if !s.playing { break }
-        update(mut s, mut m, Msg.PadDown(3u8))
-        let end = std.num.min(at + 4u64, o.frames)
-        if s.fault is .None && end > s.frame { s.advance(mut m, end - s.frame) }
-        update(mut s, mut m, Msg.PadUp(3u8))
-    }
-    if s.playing && s.fault is .None && o.frames > s.frame { s.advance(mut m, o.frames - s.frame) }
 }
 
 // Include the guest CPU, GD-ROM, mixer, extraction, uploads and GPU wait.
@@ -223,8 +231,9 @@ fn AudioPlayer.follow(mut p: AudioPlayer, s: StudioState) needs { AudioHost } {
     }
 }
 
-priv fn tick(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, mut pace: Pace, player: AudioPlayer)
-    needs { std.sys.Fs, std.tasks.Tasks, AudioHost }
+priv fn tick(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, mut pace: Pace, player: AudioPlayer,
+    pad: GamepadPoller, focused: bool)
+    needs { std.sys.Fs, std.tasks.Tasks, AudioHost, GamepadHost, MenuHost }
 {
     if !s.playing || s.rewind.held() { return }
     let now = std.perf.now_ns()
@@ -233,7 +242,21 @@ priv fn tick(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, mut pace: P
     if count == 0u64 { return }
     let frame = s.frame
     let period = 1000000000u64 / hz
-    s.tick_guest(mut m, count, now + period)
+    // The shell already sampled the first frame, even if paused, for
+    // remapping and rewind. Sample again for each catch-up frame.
+    s.sound.samples.clear()
+    let presented = false
+    for i in 0u64..count {
+        if i != 0u64 {
+            if std.perf.now_ns() >= now + period { break }
+            s.poll_inputs(mut m, pad)
+            if s.rewind.held() { return }
+        }
+        if s.live_frame(mut m) { presented = true }
+        pad.follow_motors(m, focused && s.motors_enabled())
+        if !s.playing { break }
+    }
+    s.present_tick(m, presented)
     player.push_buffer(s.sound)
     let completed = s.frame - frame
     // Return to the event loop between expensive whole frames. Keep any
@@ -263,8 +286,8 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
     defer player.close()
     let pad = GamepadPoller.open()
     defer pad.close()
-    s.gamepad_count = pad.count()
-    s.hw_pad = pad.poll(0u8)
+    let focused = true
+    s.poll_inputs(mut m, pad)
     // Loading the guest already counted as a cut. Without this the first tick
     // would be cleared and a boot chime would lose its attack.
     player.follow(s)
@@ -297,19 +320,23 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
             let executing = (msg is .Tick && state.playing) || msg is .StepFrame
             if editing || msg is .Hex(.Pick(_)) { initial_focus = false }
             focus_editor(msg, mut cmds)
-            if (initial_focus && msg is .Tick) || returns_to_pad(msg) {
+            if (initial_focus && msg is .Tick) || returns_to_pad(msg) || state.capturing() {
                 cmds.focus(ui.key("root"))
                 initial_focus = false
             }
             let was_rewinding = state.rewind.held()
             let was_editing = editing || state.renaming.is_some()
             if msg is .Tick | .RewindTick | .StepFrame {
-                state.gamepad_count = pad.count()
-                state.poll_pad(mut m, pad.poll(0u8))
+                state.poll_inputs(mut m, pad)
+            }
+            // Stop before opening a modal panel, restoring a snapshot, or
+            // doing work that can block the event loop for several seconds.
+            if msg is .Reset | .QuickLoad | .Browse | .SwapDisc | .OpenPath | .Export(_) | .Relift | .Rewind(_, true) {
+                pad.follow_motors(m, false)
             }
             let swap = msg is .SwapDisc
             match msg {
-                .Tick => tick(mut state, mut m, mut pace, player)
+                .Tick => tick(mut state, mut m, mut pace, player, pad, focused)
                 .ToggleFullscreen => MenuHost.toggle_fullscreen()
                 .Browse | .SwapDisc => if !state.controls.open {
                     update(mut state, mut m, Msg.Browse)
@@ -329,11 +356,13 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
                 cmds.focus(ui.key("root"))
             }
             if was_rewinding != state.rewind.held() { pace = Pace {} }
+            if !state.motors_enabled() || !focused { pad.follow_motors(m, false) }
             player.follow(state)
         })
     {
         // Like Browse, leave the guest alone while editing its controls.
         if !s.controls.open && opened_document() is .Some(path) {
+            pad.follow_motors(m, false)
             s.release_pad()
             s.open(mut m, path)
             player.follow(s)
@@ -342,7 +371,9 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
         }
         if !menu_ready { menu_ready = MenuHost.free_command_m() != 0u32 }
         if runner.window(ui.app.MAIN) is .Some(info) {
-            if !info.focused {
+            focused = info.focused
+            if !focused {
+                pad.follow_motors(m, false)
                 if s.rewind.held() { pace = Pace {} }
                 update(mut s, mut m, Msg.PadRelease)
             }

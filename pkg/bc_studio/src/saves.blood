@@ -153,6 +153,8 @@ fn StudioState.quick_load(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
 }
 
 fn StudioState.restore_frame(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, card: [u8], frame: u64, display: bc_core.Enhancements) {
+    s.configure_inputs(m)
+    s.route_inputs(m)
     apply_display(mut m, display)
     m.set_fps60_patch(s.fps60_patch)
     if m.vmu_dirty() || !std.bytes.eq(m.vmu_bytes(), card) { let _ = m.set_vmu_bytes(card) }

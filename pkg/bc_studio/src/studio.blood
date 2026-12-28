@@ -6,10 +6,12 @@ priv const COMMAND: ui.Mods = ui.Mods { cmd: true }
 
 priv fn shortcuts(mut v: ui.View<Msg>, s: StudioState) {
     v.key(.Char { ch: 107u32 }, COMMAND, Msg.ToggleControls)
+    if s.has_device(.Keyboard) { v.key(.F { n: 12u8 }, ui.Mods {}, Msg.ToggleCapture) }
     if s.controls.open {
         v.key(.Escape, ui.Mods {}, Msg.EscapeControls)
         return
     }
+    if s.capturing() { return }
     playback_shortcuts(mut v, s.enhancements.widescreen_16_9, s.crt, s.aniso, s.speed, s.fps60_patch)
     v.key(.Char { ch: 92u32 }, COMMAND, Msg.ToggleTheater)
     // macOS keeps Shift-Command-3, 4 and 5 for screenshots, so the advertised
@@ -89,6 +91,12 @@ priv fn status_bar(mut v: ui.View<Msg>, s: StudioState) {
             write(mut v, "pad", "Pad: ${plural(s.gamepad_count.to_u64(), "controller", "controllers")}", STEEL_LIGHT, sans(PT_SMALL, ui.FACE_MEDIUM))
         }
         gap(mut v, "space")
+        if s.has_device(.Keyboard) {
+            capture_button(mut v, s)
+            hint(mut v, "controls", "⌘ K", "controls")
+            if !s.capturing() { hint(mut v, "play", "⌘ Return", "play or pause") }
+            return
+        }
         hint(mut v, "play", "⌘ Return", "play or pause")
         hint(mut v, "step", "⌘ .", "step frame")
         hint(mut v, "mute", "⌘ M", if s.muted { "unmute" } else { "mute" })
@@ -132,7 +140,14 @@ pub fn studio_view(mut v: ui.View<Msg>, s: StudioState) {
     }
     // ui delivers raw key-up only to the focused node. The root covers the
     // background. Clickable controls opt in too, except text fields.
-    studio_control(mut v)
+    if s.capturing() {
+        v.on_input({ move event => captured_input(event.kind, event.mods) })
+    } else { studio_control(mut v) }
+}
+
+fn capture_button(mut v: ui.View<Msg>, s: StudioState) {
+    small_button(mut v, "capture", if s.capture { "Keyboard captured · F12" } else { "Capture keyboard · F12" },
+        158.0f32, Msg.ToggleCapture, if s.capture { .Tinted } else { .Quiet })
 }
 
 fn focus_editor(msg: Msg, mut cmds: ui.Cmds<Msg>) {

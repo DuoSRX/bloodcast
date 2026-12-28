@@ -91,3 +91,17 @@ uint32_t bc_menu_studio_data_dir(void) {
             && [files changeCurrentDirectoryPath:dir];
     }
 }
+
+// AppKit handles right clicks itself. Sample both buttons and the pointer
+// together, in the same top-left logical points used by the Studio scene.
+uint32_t bc_menu_pointer(float *xy) {
+    @autoreleasepool {
+        NSWindow *window = NSApp.keyWindow;
+        NSView *view = window.contentView;
+        if (!view || !window.isMainWindow || !NSApp.active) return UINT32_MAX;
+        NSPoint pt = [view convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
+        xy[0] = pt.x;
+        xy[1] = view.isFlipped ? pt.y : NSHeight(view.bounds) - pt.y;
+        return (uint32_t)(NSEvent.pressedMouseButtons & 3);
+    }
+}

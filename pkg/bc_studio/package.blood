@@ -19,7 +19,7 @@ Package {
         macos: Link {
             c_sources: ["c/audio_macos.c", "c/menu_macos.m", "c/gamepad_macos.m", "c/metal_pvr2.m"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
-            frameworks: ["AudioToolbox", "AppKit", "GameController", "Metal", "Foundation"]
+            frameworks: ["AudioToolbox", "AppKit", "GameController", "CoreHaptics", "Metal", "Foundation"]
         }
     }
 }

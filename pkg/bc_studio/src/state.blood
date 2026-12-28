@@ -30,6 +30,11 @@ pub enum Msg {
     EscapeControls
     Listen(u64)
     ResetControls
+    SetPort(u8, bc_core.MapleDeviceKind)
+    SetRumble(bool)
+    SetP2Keyboard(bool)
+    ToggleCapture
+    Keyboard(u8, u8, bool)
     HostKey(str, bool)
     TogglePlay
     StepFrame
@@ -98,7 +103,7 @@ pub enum Msg {
 // is a finished text field or a node that this message removes.
 fn returns_to_pad(msg: Msg) -> bool {
     msg is .CancelName | .Navigate(_) | .Hex(.Open) | .Hex(.Toggle) | .ToggleDebug | .SetDebug(_)
-        | .ToggleControls | .EscapeControls | .FocusPad | .ToggleTheater | .OpenPath | .Browse | .SwapDisc | .GoTo(_) | .Select(_) | .SelectBy(_)
+        | .ToggleControls | .ToggleCapture | .EscapeControls | .FocusPad | .ToggleTheater | .OpenPath | .Browse | .SwapDisc | .GoTo(_) | .Select(_) | .SelectBy(_)
 }
 
 pub struct CpuSnapshot {
@@ -134,7 +139,22 @@ pub struct FunctionList {
     pub scroll: f32 = 0.0f32
 }
 
+struct Firmware {
+    bios: Option<str> = .None
+    flash: Option<str> = .None
+    boot_with_disc: bool = false
+}
+
+fn Firmware.load(f: Firmware, mut m: bc_runtime.DreamcastMachine) -> Option<str> needs { std.sys.Fs } {
+    if f.bios is .Some(path) && m.load_bios_path(path) is .Err { error } { return .Some(error.clone()) }
+    if f.flash is .Some(path) && m.load_flash_path(path) is .Err { error } { return .Some(error.clone()) }
+    if f.boot_with_disc && !m.has_real_bios() { return .Some("--boot-bios requires --bios <path>") }
+    .None
+}
+
 pub struct StudioState {
+    firmware: Firmware = Firmware {}
+    bios_boot: bool = false
     pub program: Program
     nav: Navigation = Navigation {}
     renaming: Option<str> = .None
@@ -158,6 +178,12 @@ pub struct StudioState {
     pub frame: u64 = 0u64
     keymap: KeyMap = KeyMap {}
     controls: Controls = Controls {}
+    capture: bool = false
+    keyboard: bc_core.KeyboardState = bc_core.KeyboardState {}
+    gun: bc_core.LightgunState = bc_core.LightgunState { offscreen: true }
+    p2: bc_core.PadState = bc_core.PadState {}
+    other_pads: [Option<bc_core.PadState>; 3] = [.None; 3]
+    pad_names: [str; 4] = ["", "", "", ""]
     rewind: RewindRing = RewindRing {}
     pub speed: u8 = 1u8
     pub theater: bool = false
@@ -366,7 +392,12 @@ fn StudioState.tick_guest(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
 {
     if s.rewind.held() { return }
     s.sound.samples.clear()
-    if s.run_frames(mut m, count, s.speed == 1u8, s.playing, yield_at) {
+    let presented = s.run_frames(mut m, count, s.speed == 1u8, s.playing, yield_at)
+    s.present_tick(m, presented)
+}
+
+fn StudioState.present_tick(mut s: StudioState, m: bc_runtime.DreamcastMachine, presented: bool) needs { std.tasks.Tasks } {
+    if presented {
         if s.needs_cpu_pixels(m, false) {
             m.render_parallel_into(mut s.viewport.rgba)
             force_opaque(mut s.viewport.rgba)
@@ -379,17 +410,17 @@ pub fn StudioState.advance(mut s: StudioState, mut m: bc_runtime.DreamcastMachin
     if s.run_frames(mut m, count, false) { s.refresh(m, false) } else { s.telemetry(m) }
 }
 
+// The window loop samples hardware between guest frames but presents once.
+fn StudioState.live_frame(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) -> bool needs { std.sys.Fs } {
+    s.run_frames(mut m, 1u64, s.speed == 1u8, true)
+}
+
 // Every completed frame advances the mixer by its own period, heard or not,
 // so voices end on time and a note that lives for one frame is not lost.
 priv fn StudioState.run_frames(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, count: u64, audible: bool,
     live: bool = false, yield_at: u64 = 0xFFFF_FFFF_FFFF_FFFFu64) -> bool needs { std.sys.Fs }
 {
-    let kb = studio_pad_with_triggers(s.buttons, s.l_trigger, s.r_trigger)
-    let pad = match s.hw_pad {
-        .Some(hw) => merge_pad(kb, s.keymap.map_pad(hw))
-        .None => kb
-    }
-    m.set_pad(0u8, pad)
+    s.route_inputs(m)
     let budget = 199999999u64 / m.frame_hz() + 1u64
     let disc = s.program.image.format is .GdiDisc
     // The normal path keeps the runtime's batched fast interpreter. Only
@@ -471,11 +502,13 @@ fn StudioState.reboot(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) ne
     s.measured_fps = 0u64
     s.fault = .None
     s.cut_sound()
-    m.load_binary(s.program.image) catch {
-        trap => {
+    if s.bios_boot {
+        if m.boot_bios() is .Err { error } { s.stop_with(error.clone()); return }
+    } else {
+        m.load_binary(s.program.image) catch { trap => {
             s.stop_with(trap_text(trap))
             return
-        }
+        } }
     }
     if s.tray_open { m.open_disc_tray() }
     m.set_fps60_patch(s.fps60_patch)
@@ -544,6 +577,7 @@ pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, 
         s.notify(.Failure, "Could not read the 128 KB VMU for ${image.name}")
         return
     } }
+    if s.firmware.load(mut next) is .Some(reason) { s.notify(.Failure, reason.clone()); return }
     let program = Program.load(move image, mut next) catch {
         trap => {
             s.notify(.Failure, trap_text(trap))
@@ -551,6 +585,10 @@ pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, 
         }
     }
     next.attach_disc(move disc)
+    let bios_boot = next.has_real_bios() && (s.firmware.boot_with_disc || !(program.image.format is .GdiDisc))
+    if bios_boot && next.boot_bios() is .Err { error } { s.notify(.Failure, error.clone()); return }
+    s.bios_boot = bios_boot
+    s.configure_inputs(next)
     apply_display(mut next, s.enhancements)
     next.set_fps60_patch(s.fps60_patch)
     std.mem.swap(mut m, mut next)
@@ -590,6 +628,9 @@ pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, 
 
 fn StudioState.release_pad(mut s: StudioState) {
     s.rewind.holds = RewindHolds {}
+    s.keyboard = bc_core.KeyboardState {}
+    s.gun = bc_core.LightgunState { offscreen: true }
+    s.p2 = bc_core.PadState {}
     s.buttons = 0xFFFFu16
     s.l_trigger = 0u8
     s.r_trigger = 0u8
@@ -602,7 +643,8 @@ fn neighbor(selected: u64, by: i64, count: u64) -> u64 {
 
 /// Applies one message. `Browse` needs a native dialog and is the shell's job.
 pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: Msg) needs { std.sys.Fs } {
-    if s.controls.open && !(msg is .ToggleControls | .EscapeControls | .Listen(_) | .ResetControls | .HostKey(_, _) | .Resized(_, _) | .DismissNotice | .PadRelease) { return }
+    if s.controls.open && !(msg is .ToggleControls | .EscapeControls | .Listen(_) | .ResetControls
+        | .SetPort(_, _) | .SetRumble(_) | .SetP2Keyboard(_) | .ToggleCapture | .HostKey(_, _) | .Resized(_, _) | .DismissNotice | .PadRelease) { return }
     match msg {
         .ToggleControls => s.toggle_controls()
         .EscapeControls => if s.controls.target.is_some() { s.controls.target = .None }
@@ -610,7 +652,28 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
         .Listen(i) => if s.controls.open && i < INPUT_NAMES.len() { s.controls.target = .Some(i) }
         .ResetControls => if s.controls.open {
             s.keymap = KeyMap {}
+            s.capture = false
+            s.configure_inputs(m)
             s.save_controls()
+        }
+        .SetPort(port, kind) => if s.controls.open && port < 4u8 {
+            s.keymap.ports[port.to_u64()] = kind
+            s.capture = kind is .Keyboard || (s.capture && s.has_device(.Keyboard))
+            s.configure_inputs(m)
+            s.save_controls()
+        }
+        .SetRumble(on) => if s.controls.open {
+            s.keymap.rumble = on
+            s.configure_inputs(m)
+            s.save_controls()
+        }
+        .SetP2Keyboard(on) => if s.controls.open {
+            s.keymap.p2_keyboard = on
+            s.save_controls()
+        }
+        .ToggleCapture => if s.has_device(.Keyboard) { s.toggle_capture() }
+        .Keyboard(usage, mods, up) => if s.capturing() {
+            keyboard_event(mut s.keyboard, usage, mods, up)
         }
         .HostKey(name, up) => s.host_key(mut m, name, up)
         .Rewind(source, held) => s.hold_rewind(mut m, source, held)
@@ -794,6 +857,7 @@ fn StudioState.export(mut s: StudioState, m: bc_runtime.DreamcastMachine, target
 fn StudioState.relift(mut s: StudioState, m: bc_runtime.DreamcastMachine) needs { std.sys.Fs } {
     let sample = bc_runtime.DreamcastMachine.new()
     defer sample.release()
+    if s.firmware.load(mut sample) is .Some(reason) { s.notify(.Failure, reason.clone()); return }
     if !s.disc_path.is_empty() {
         // BCSS restores unpatched RAM. Identify this executable before
         // loading it so the trace can use the live game's projection.

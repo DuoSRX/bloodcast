@@ -900,7 +900,9 @@ priv fn audible(s: StudioState) -> bool {
 }
 
 test "live ticks mix exactly one period of sound per guest frame" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks, AudioHost } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, AudioHost, GamepadHost, MenuHost } {
+        let pad = GamepadPoller.disabled()
+        defer pad.close()
         let m = bc_runtime.DreamcastMachine.new()
         defer m.release()
         let s = session(mut m)?
@@ -909,11 +911,11 @@ test "live ticks mix exactly one period of sound per guest frame" {
         play_tone(m)?
         // A paused studio neither mixes nor plays.
         let pace = Pace {}
-        tick(mut s, mut m, mut pace, player)
+        tick(mut s, mut m, mut pace, player, pad, true)
         assert s.sound.frames() == 0u64
 
         update(mut s, mut m, Msg.TogglePlay)
-        tick(mut s, mut m, mut pace, player)
+        tick(mut s, mut m, mut pace, player, pad, true)
         assert s.frame == 1u64 && s.sound.sample_rate == 48000u32 && s.sound.frames() == 800u64 && audible(s)
         // Each batch replaces the last one, however many frames it caught up.
         s.tick_guest(mut m, 3u64)
@@ -3569,4 +3571,126 @@ test "the app ignores a process serial number and keeps command line paths where
     let other = parse_options(["/b.elf", "--export-dir", "here"])?
     other.anchor("/")
     assert other.binary == .Some("/b.elf") && other.out.is_none() && other.export_dir == "/here"
+}
+
+test "Maple Controls selectors and keyboard capture own host events until F12" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let rig = Rig { state: StudioState.demo(mut m, 1240.0f32, 760.0f32)? }
+        rig.state.playing = true
+        rig.state.pad_names[0] = "Long controller name · DualSense Wireless Controller with a custom name"
+        let w = ui.Window.open(1240.0f32, 760.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+        defer w.close()
+        let scene = focused_scene(rig, mut w, 1240.0f32, 760.0f32)
+        defer scene.close()
+        send(mut scene, mut w, mut rig, mut m, .Focus { id: ui.key("root") })
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, 107i32, 1u32)
+        let dialog = node(["root", "controls", "dialog"])
+        let .Some(box) = scene.rect_of(dialog) else { assert false; return }
+        assert box.y >= 0.0f32 && box.y + box.h <= 760.0f32
+        for i in 0u64..4u64 {
+            let row = dialog.child("ports").child(PORT_NAMES[i])
+            let .Some(name) = scene.rect_of(row.child("controller")) else { assert false; return }
+            let .Some(device) = scene.rect_of(row.child("device")) else { assert false; return }
+            assert name.x + name.w <= device.x && name.h < 21.0f32
+            click(mut scene, mut w, mut rig, mut m, row.child("device").child(device_name(DEVICES[i])))
+            assert rig.state.keymap.ports[i] == DEVICES[i]
+        }
+        click(mut scene, mut w, mut rig, mut m, dialog.child("settings").child("rumble").child("track").child("Off"))
+        assert !rig.state.keymap.rumble && KeyMap.load() == rig.state.keymap
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, ui.engine.HOST_KEY_F12)
+        assert !rig.state.capture && rig.state.controls.open
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, ui.engine.HOST_KEY_F12)
+        assert rig.state.capture && !rig.state.capturing()
+        click(mut scene, mut w, mut rig, mut m, dialog.child("footer").child("done").child("action"))
+        assert rig.state.capturing() && rig.state.playing
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_TEXT, 90i32, 2u32)
+        assert rig.state.keyboard.keys[0] == 29u8 && rig.state.keyboard.modifiers == 2u8
+        assert rig.state.buttons == 0xFFFFu16
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY_UP, 122i32)
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_MODS, 0i32, 1u32)
+        assert rig.state.keyboard.modifiers == 8u8
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, 115i32, 1u32)
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, ui.engine.HOST_KEY_BACKSPACE)
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, ui.engine.HOST_KEY_F5)
+        assert rig.state.keyboard.keys == [22u8, 42u8, 62u8, 0u8, 0u8, 0u8]
+        assert !rig.state.slot_exists[0] && !rig.state.rewind.held()
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, ui.engine.HOST_KEY_F12)
+        assert !rig.state.capturing() && rig.state.keyboard == bc_core.KeyboardState {}
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, 109i32, 1u32)
+        assert rig.state.muted
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, ui.engine.HOST_KEY_F12)
+        assert rig.state.capturing()
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_KEY, 109i32, 1u32)
+        assert rig.state.muted && rig.state.keyboard.keys[0] == 16u8
+        host_key(mut scene, mut w, mut rig, mut m, ui.engine.EV_MODS, 0i32)
+        assert rig.state.keyboard == bc_core.KeyboardState {}
+    }
+}
+
+test "Maple lightgun target follows the actual Studio and Theater image edges" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        for (width, height) in [(1440.0f32, 900.0f32), (1280.0f32, 800.0f32)] {
+            let w = ui.Window.open(width, height, "test", .Dark, .Headless { scale: .Retina2x })
+            defer w.close()
+            let rig = Rig { state: StudioState.demo(mut m, width, height)? }
+            for wide in [false, true] {
+                update(mut rig.state, mut m, Msg.SetWidescreen(wide))
+                rig.state.sync_viewport(mut w)
+                for theater in [false, true] {
+                    rig.state.theater = theater
+                    let scene = focused_scene(rig, mut w, width, height)
+                    defer scene.close()
+                    let stage = if theater { node(["root", "page"]) } else { node(["root", "page", "body", "runtime", "viewport"]) }
+                    let .Some(rect) = scene.rect_of(stage.child("bezel").child("frame")) else { assert false; return }
+                    let target = rig.state.picture_rect()
+                    assert rect.x == target.x && rect.y == target.y && rect.w == target.w && rect.h == target.h
+                }
+            }
+        }
+    }
+}
+
+test "Studio synthetic BootROM and flash survive reset and explicit disc firmware boot" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let rom = std.Vec.zeroed_u8(2097152u64)
+        rom.put_u16_le(0u64, 0xE02Au16)
+        rom.put_u16_le(2u64, 0x0009u16)
+        rom.put_u16_le(4u64, 0xAFFEu16)
+        rom.put_u16_le(6u64, 0x0009u16)
+        std.sys.Fs.write("/bios", rom)?
+        std.sys.Fs.write("/flash", std.Vec.filled(131072u64, 0x57u8))?
+        timing_disc()?
+        for disc in [false, true] {
+            let o = parse_options(["--headless-render", "/image.png", "--frames", "0", "--bios", "/bios", "--flash", "/flash"])?
+            if disc { o.binary = .Some("/timing.gdi"); o.boot_bios = true }
+            let m = bc_runtime.DreamcastMachine.new()
+            defer m.release()
+            let .Some(s) = start(o, mut m) else { assert false; return }
+            warm_up(o, mut s, mut m)
+            assert s.bios_boot && m.has_real_bios() && s.cpu.pc == 0xA000_0000u32
+            assert s.disc_path.is_empty() != disc
+            if !disc { assert s.program.image.name == "Dreamcast BIOS" && s.program.graph.functions.is_empty() }
+            provide { bc_runtime.Bus.Live(m.rt) } {
+                assert bc_core.Bus.read32(0xA020_0000u32)? == 0x5757_5757u32
+            }
+            let _ = m.step_frame(2u64)?
+            assert m.cpu.r[0] == 42u32 && m.cpu.pc == 0xA000_0004u32
+            update(mut s, mut m, Msg.Reset)
+            assert m.cpu.pc == 0xA000_0000u32 && s.cpu.pc == m.cpu.pc
+            if !disc {
+                s.open(mut m, "/timing.gdi")
+                assert !s.bios_boot && m.has_real_bios() && m.cpu.pc == s.program.image.entry_pc
+            }
+        }
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        assert start(parse_options(["--boot-bios"])?, mut m).is_none()
+        assert start(parse_options(["--bios", "/missing"])?, mut m).is_none()
+        assert start(parse_options(["--bios", "/flash"])?, mut m).is_none()
+        assert start(parse_options(["--flash", "/bios"])?, mut m).is_none()
+    }
 }

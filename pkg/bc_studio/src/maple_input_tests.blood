@@ -1,0 +1,201 @@
+namespace bc_studio
+
+// Exercise the actual Maple responses, including device kinds and the
+// guest-visible button/keyboard bytes, without requiring USB hardware.
+priv fn transact(mut m: bc_runtime.DreamcastMachine, port: u8, command: u32, function: u32,
+    data: u32 = 0u32) -> u32 fails { bc_core.GuestTrap }
+{
+    m.ram.write_ram_u32(0u32, 0x8000_0002u32 | (port.to_u32() << 16u32))?
+    m.ram.write_ram_u32(4u32, 0x0C00_0100u32)?
+    m.ram.write_ram_u32(8u32, command)?
+    m.ram.write_ram_u32(12u32, function)?
+    m.ram.write_ram_u32(16u32, data)?
+    provide { bc_runtime.Input.Live(m.rt) } { bc_core.Input.maple_dma(mut m.ram, 0x0C00_0000u32)? }
+    m.ram.read_ram_u32(256u32)?
+}
+
+test "Maple four controllers merge keyboard input independently and tolerate slot holes" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let .Some(s) = start(parse_options(["--p2-keyboard"])?, mut m) else { assert false; return }
+        s.hw_pad = .Some(bc_core.PadState { buttons: 0xFFFDu16 })
+        s.other_pads[0] = .Some(bc_core.PadState { l_trigger: 122u8 })
+        s.other_pads[2] = .Some(bc_core.PadState { joy_x: 23u8, buttons: 0xF7FFu16 })
+        for name in ["Z", "T", "V", "Y"] { update(mut s, mut m, Msg.HostKey(name.clone(), false)) }
+        s.route_inputs(m)
+        provide { bc_runtime.Input.Live(m.rt) } {
+            assert bc_core.Input.poll_pad(0u8).buttons == 0xFFF9u16
+            let p2 = bc_core.Input.poll_pad(1u8)
+            assert p2.buttons == 0xFFEBu16 && p2.joy_y == 0u8 && p2.r_trigger == 255u8 && p2.l_trigger == 122u8
+            assert bc_core.Input.poll_pad(2u8) == bc_core.PadState {}
+            assert bc_core.Input.poll_pad(3u8) == bc_core.PadState { joy_x: 23u8, buttons: 0xF7FFu16 }
+        }
+        update(mut s, mut m, Msg.PadRelease)
+        assert s.p2 == bc_core.PadState {} && s.buttons == 0xFFFFu16
+    }
+}
+
+test "Maple device changes persist with bindings and command line overrides only requested ports" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = StudioState.demo(mut m)?
+        update(mut s, mut m, Msg.ToggleControls)
+        update(mut s, mut m, Msg.SetPort(1u8, .Keyboard))
+        update(mut s, mut m, Msg.SetPort(2u8, .Lightgun))
+        update(mut s, mut m, Msg.SetPort(3u8, .None))
+        update(mut s, mut m, Msg.SetRumble(false))
+        update(mut s, mut m, Msg.Listen(4u64))
+        update(mut s, mut m, Msg.HostKey("C", false))
+        update(mut s, mut m, Msg.ToggleControls)
+        assert s.capturing() && !s.keymap.rumble && s.keymap == KeyMap.load()
+        assert s.keymap.ports == [bc_core.MapleDeviceKind.Controller, .Keyboard, .Lightgun, .None]
+        update(mut s, mut m, Msg.Keyboard(4u8, 2u8, false))
+        s.gun = bc_core.LightgunState { x: 201u16, y: 101u16, buttons: 0xFFFBu16 }
+        s.route_inputs(m)
+        assert transact(mut m, 1u8, 0x0100_2009u32, bc_runtime.FT6_KEYBOARD)? & 255u32 == 8u32
+        assert m.ram.read_ram_u8(264u32) == 2u8 && m.ram.read_ram_u8(266u32) == 4u8
+        assert transact(mut m, 2u8, 0x0100_2009u32, bc_runtime.FT7_LIGHTGUN)? & 255u32 == 8u32
+        assert m.ram.read_ram_u32(264u32)? == 0xFFFBu32
+        assert transact(mut m, 3u8, 0x2001u32, 0u32)? == 0xFFFF_FFFFu32
+        update(mut s, mut m, Msg.ToggleCapture)
+        assert s.keyboard == bc_core.KeyboardState {}
+        let next = bc_runtime.DreamcastMachine.new()
+        defer next.release()
+        let .Some(t) = start(parse_options(["--port-b", "controller", "--rumble"])?, mut next) else { assert false; return }
+        assert t.keymap.rumble && !t.capturing() && t.keymap.keys[4] == "C"
+        assert t.keymap.ports == [bc_core.MapleDeviceKind.Controller, .Controller, .Lightgun, .None]
+        assert KeyMap.load() == s.keymap
+        update(mut s, mut m, Msg.ToggleControls)
+        update(mut s, mut m, Msg.ResetControls)
+        assert s.keymap == KeyMap {} && s.keymap == KeyMap.load()
+        assert transact(mut m, 3u8, 0x2001u32, 0u32)? & 255u32 == 5u32
+    }
+}
+
+test "Maple launch flags distinguish None from an unspecified port and reject mistakes" {
+    let o = parse_options(["--port-a", "none", "--port-b", "lightgun", "--port-c", "keyboard",
+        "--port-d", "controller", "--rumble", "--no-rumble", "--flash", "dc_flash.bin", "--bios", "/boot", "--boot-bios"])?
+    assert o.ports[0] == .Some(bc_core.MapleDeviceKind.None) && o.ports[1] == .Some(bc_core.MapleDeviceKind.Lightgun)
+    assert o.ports[2] == .Some(bc_core.MapleDeviceKind.Keyboard) && o.ports[3] == .Some(bc_core.MapleDeviceKind.Controller)
+    assert o.rumble == .Some(false) && o.boot_bios
+    o.anchor("/home")
+    assert o.flash == .Some("/home/dc_flash.bin") && o.bios == .Some("/boot")
+    assert (try parse_options(["--port-a", "mouse"])) is .Err(.BadValue { .. })
+    assert (try parse_options(["--port-d"])) is .Err(.MissingValue { .. })
+    assert (try parse_options(["--flash"])) is .Err(.MissingValue { .. })
+    assert (try parse_options(["--bios"])) is .Err(.MissingValue { .. })
+    assert KeyMap.parse("rumble=bogus\nport.A=mouse\nport.E=none") == KeyMap {}
+}
+
+test "Maple keyboard HID US letters, digits, punctuation, named keys and six-key rollover" {
+    for i in 0u32..26u32 {
+        assert hid_usage(.Char { ch: i + 65u32 }) == i.to_u8() + 4u8
+        assert hid_usage(.Char { ch: i + 97u32 }) == i.to_u8() + 4u8
+    }
+    for (text, offset) in [("1234567890", 30u8), ("!@#$%^&*()", 30u8), ("-=[]\\", 45u8), ("_+{}|", 45u8),
+        (r#";'`,./"#, 51u8), (":\"~<>?", 51u8)] {
+        for i in 0u64..text.len() { assert hid_usage(.Char { ch: text.byte(i).to_u32() }) == offset + i.to_u8() }
+    }
+    for (key, usage) in [(ui.KeyIn.Enter, 40u8), (.Escape, 41u8), (.Backspace, 42u8), (.Tab, 43u8),
+        (.Space, 44u8), (.Right, 79u8), (.Left, 80u8), (.Down, 81u8), (.Up, 82u8)] {
+        assert hid_usage(key) == usage
+    }
+    assert hid_modifiers(ui.Mods { cmd: true, shift: true, ctrl: true, opt: true }) == 15u8
+    let kb = bc_core.KeyboardState {}
+    for key in 4u8..11u8 { keyboard_event(mut kb, key, 2u8, false) }
+    keyboard_event(mut kb, 5u8, 2u8, false)
+    assert kb.keys == [4u8, 5u8, 6u8, 7u8, 8u8, 9u8] && kb.modifiers == 2u8
+    keyboard_event(mut kb, 6u8, 0u8, true)
+    keyboard_event(mut kb, 12u8, 0u8, false)
+    assert kb.keys == [4u8, 5u8, 7u8, 8u8, 9u8, 12u8] && kb.modifiers == 0u8
+    assert captured_input(.Text { text: "paste" }, ui.Mods {}) is .Take
+}
+
+test "Maple lightgun aims in logical points at 4:3 and 16:9 and clamps misses" {
+    for width in [640.0f32, 854.0f32] {
+        let rect = ui.Rect { x: 100.0f32, y: 10.0f32, w: width, h: 480.0f32 }
+        assert aim(rect, 100.0f32, 10.0f32, 0u32) == bc_core.LightgunState {}
+        assert aim(rect, 100.0f32 + width / 2.0f32, 250.0f32, 1u32) ==
+            bc_core.LightgunState { x: 320u16, y: 240u16, buttons: 0xFFFBu16 }
+        let corner = aim(rect, width + 99.9f32, 489.9f32, 0u32)
+        assert !corner.offscreen && corner.x == 639u16 && corner.y == 479u16
+        let miss = aim(rect, width + 100.0f32, -10.0f32, 1u32)
+        assert miss.offscreen && miss.x == 639u16 && miss.y == 0u16 && miss.buttons == 0xFFFBu16
+        let reload = aim(rect, 200.0f32, 210.0f32, 2u32)
+        assert reload.offscreen && reload.buttons == 0xFFF9u16
+        assert aim(rect, 99.0f32, 490.0f32, 0u32).offscreen
+    }
+    assert aim(ui.Rect.zero(), 1.0f32, 1.0f32, 0u32).offscreen
+}
+
+test "Maple rumble reaches all four motors and silence follows pause, mute, rewind and reset" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = StudioState.demo(mut m)?
+        s.playing = true
+        for port in 0u8..4u8 {
+            assert transact(mut m, port, 0x0200_020Eu32, bc_runtime.FT8_VIBRATION, 0x0020_0701u32)? & 255u32 == 7u32
+            let motor = motor_output(m.rumble(port), s.motors_enabled())
+            assert motor.active && motor.intensity == 255u8 && motor.frequency == 32u8
+        }
+        for msg in [Msg.ToggleMute, Msg.TogglePlay, Msg.Rewind(.Key, true), Msg.ToggleControls] {
+            update(mut s, mut m, msg.clone())
+            for port in 0u8..4u8 { assert motor_output(m.rumble(port), s.motors_enabled()) == bc_core.RumbleState {} }
+            if msg is .Rewind(_, _) { update(mut s, mut m, Msg.Rewind(.Key, false)) }
+            else { update(mut s, mut m, msg.clone()) }
+            assert s.motors_enabled()
+        }
+        update(mut s, mut m, Msg.ToggleControls)
+        update(mut s, mut m, Msg.SetRumble(false))
+        update(mut s, mut m, Msg.ToggleControls)
+        for port in 0u8..4u8 { assert m.rumble(port) == bc_core.RumbleState {} }
+        assert !s.motors_enabled()
+        update(mut s, mut m, Msg.ToggleControls)
+        update(mut s, mut m, Msg.SetRumble(true))
+        update(mut s, mut m, Msg.ToggleControls)
+        assert m.rumble(3u8).active
+        update(mut s, mut m, Msg.Reset)
+        for port in 0u8..4u8 { assert !m.rumble(port).active }
+    }
+}
+
+test "Maple standalone export checks, lints, builds and strictly verifies the signed app" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let .Some(toolkit) = find_toolkit(std.sys.Fs.resolve(".")?) else { assert false; return }
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = StudioState.demo(mut m)?
+        let done = export_project(s.program, m.ram, .Native, temp.path(), toolkit)?
+        let app = "$DEMO_NAME.app"
+        assert std.sys.Fs.read_text("${done.dir}/package.blood")?.contains("CoreHaptics")
+        assert std.sys.Fs.read_text("${done.dir}/c/gamepad_macos.m")? == std.sys.Fs.read_text("$toolkit/bc_studio/c/gamepad_macos.m")?
+        let main = std.sys.Fs.read_text("${done.dir}/src/main.blood")?
+        assert main.contains("pad.sample(") && main.contains("pad.follow_motors(")
+        let commands: Vec<Vec<str>> = [["blood", "check"], ["blood", "lint"], ["sh", "build.sh"],
+            ["codesign", "--verify", "--deep", "--strict", app.clone()]]
+        for args in commands {
+            let cmd = std.sys.argv_command(args)
+            std.sys.in_dir(mut cmd, done.dir)
+            let _ = std.sys.Process.run(cmd)?
+        }
+    }
+}
+
+test "Maple GameController slot stability, haptic callbacks and motor resource lifetimes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let .Some(toolkit) = find_toolkit(std.sys.Fs.resolve(".")?) else { assert false; return }
+        let binary = temp.join("gamepad_tests")?
+        let compile = std.sys.argv_command(["clang", "-std=c11", "-Wall", "-Wextra",
+            "$toolkit/bc_studio/c/gamepad_macos_tests.m", "-framework", "CoreHaptics",
+            "-framework", "GameController", "-framework", "Foundation", "-o", binary.clone()])
+        let _ = std.sys.Process.run(compile)?
+        let _ = std.sys.Process.run(std.sys.command(binary))?
+    }
+}

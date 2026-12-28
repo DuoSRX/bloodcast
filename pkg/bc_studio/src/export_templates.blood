@@ -89,7 +89,7 @@ priv fn Paths.resource(paths: Paths, name: str) -> str needs { std.sys.Fs } {
     std.path.join(paths.resources, name)
 }
 
-priv const USAGE: str = "@NS@ [guest.bin] [--widescreen] [--fps60-patch] [--scale 1|2|4] [--fps 60|120] [--crt] [--aniso 1|16] [--no-aniso] [--hd-textures|--no-hd-textures] [--cpu-render] [--interpret] [--snapshot <frames> <out.png>]"
+priv const USAGE: str = "@NS@ [guest.bin] [--widescreen] [--fps60-patch] [--scale 1|2|4] [--fps 60|120] [--crt] [--aniso 1|16] [--no-aniso] [--hd-textures|--no-hd-textures] [--cpu-render] [--rumble|--no-rumble] [--interpret] [--snapshot <frames> <out.png>]"
 
 struct Options {
     guest: Option<str> = .None
@@ -99,6 +99,7 @@ struct Options {
     aniso: u32 = 16u32
     hd_textures: bool = true
     enh: bc_core.Enhancements = bc_core.Enhancements {}
+    rumble: bool = true
     interpret: bool = false
     cpu_render: bool = false
     shot: Option<(u64, str)> = .None
@@ -121,6 +122,8 @@ priv fn options() -> Option<Options> needs { std.sys.Env } {
                 at = at + 1u64
             }
             "--cpu-render" => o.cpu_render = true
+            "--rumble" => o.rumble = true
+            "--no-rumble" => o.rumble = false
             "--interpret" => o.interpret = true
             "--scale" => {
                 o.enh.res_scale = match std.sys.Env.arg(at) ?? "" {
@@ -186,6 +189,7 @@ struct Player {
     buttons: u16 = 0xFFFFu16
     triggers: [u8; 2] = [0u8; 2]
     running: bool = true
+    focused: bool = true
     fps60_patch: bool
     fps60_active: bool = false
     frame: u64 = 0u64
@@ -265,17 +269,23 @@ priv fn tick(mut p: Player, mut m: bc_runtime.DreamcastMachine, interpret: bool,
     if count == 0u64 { return }
     let period = 1000000000u64 / p.hz
     let kb = studio_pad_with_triggers(p.buttons, p.triggers[0], p.triggers[1])
-    m.set_pad(0u8, merge_pad(kb, pad.poll(0u8) ?? bc_core.PadState {}))
     for i in 0u64..count {
         if i > 0u64 && std.perf.now_ns() >= now + period {
             pace.owed_ns = pace.owed_ns + (count - i) * period
             break
+        }
+        let pads: [Option<bc_core.PadState>; 4] = [.None; 4]
+        let _ = pad.sample(mut pads)
+        for port in 0u8..4u8 {
+            let raw = pads[port.to_u64()] ?? bc_core.PadState {}
+            m.set_pad(port, if port == 0u8 { merge_pad(kb, raw) } else { raw })
         }
         let .Ok(exit) = try run_frame(mut m, interpret) else {
             std.sys.Stdio.eprintln("Guest fault at ${m.cpu.pc}")
             p.running = false
             return
         }
+        pad.follow_motors(m, p.focused && !p.muted)
         p.frame += 1u64
         let sound = m.mix_audio_frames(audio.SR.to_u64() / p.hz)
         if p.speed == 1u8 { player.push_buffer(sound) }
@@ -284,6 +294,13 @@ priv fn tick(mut p: Player, mut m: bc_runtime.DreamcastMachine, interpret: bool,
             p.running = false
             return
         }
+    }
+}
+
+priv fn configure_ports(m: bc_runtime.DreamcastMachine, rumble: bool) {
+    for port in 0u8..4u8 {
+        m.set_port_device(port, .Controller)
+        m.set_rumble_enabled(port, rumble)
     }
 }
 
@@ -310,6 +327,7 @@ priv fn play(mut m: bc_runtime.DreamcastMachine, o: Options, binary: bc_core.Bin
         },
         { _id, p, mut v => draw(mut v, p) },
         { mut p, move msg, mut cmds =>
+            if msg is .Reset | .QuickLoad { pad.follow_motors(m, false) }
             match msg {
                 .Frame => {
                     if focus_screen {
@@ -378,6 +396,7 @@ priv fn play(mut m: bc_runtime.DreamcastMachine, o: Options, binary: bc_core.Bin
                     pace = Pace {}
                 }
                 .QuickLoad => if restore(mut m, paths) {
+                    configure_ports(m, o.rumble)
                     m.set_fps60_patch(p.fps60_patch)
                     p.frame = m.cpu.cycles / (199999999u64 / p.hz + 1u64)
                     if p.saved_frame is .Some(saved) && saved.0 == m.cpu.cycles { p.frame = saved.1 }
@@ -387,6 +406,7 @@ priv fn play(mut m: bc_runtime.DreamcastMachine, o: Options, binary: bc_core.Bin
                     p.running = true
                 }
             }
+            if !p.running || p.muted { pad.follow_motors(m, false) }
         })
     {
         if !menu_ready { menu_ready = MenuHost.free_command_m() != 0u32 }
@@ -394,7 +414,9 @@ priv fn play(mut m: bc_runtime.DreamcastMachine, o: Options, binary: bc_core.Bin
         // The CRT pass follows the window, so a resize redraws even a halted guest.
         let raster = Raster {}
         if runner.window(ui.app.MAIN) is .Some(info) {
-            if !info.focused {
+            p.focused = info.focused
+            if !p.focused {
+                pad.follow_motors(m, false)
                 p.buttons = 0xFFFFu16
                 p.triggers = [0u8; 2]
             }
@@ -476,7 +498,8 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("Cannot load the guest into Dreamcast memory")
             return 1u8
         }
-@ATTACH@        m.set_widescreen(o.widescreen)
+@ATTACH@        configure_ports(m, o.rumble)
+        m.set_widescreen(o.widescreen)
         m.set_fps60_patch(o.fps60_patch)
         try {
             if std.sys.Fs.exists(paths.card)? { m.load_vmu_file(paths.card)? }
@@ -635,7 +658,11 @@ On macOS, double-click `@TITLE@.app` or run `./@NS@`. The app reads its
 resources from the signed bundle. The terminal player looks in the working
 directory first, then beside the executable.
 
-The first connected GameController gamepad controls port A. Arrows or I/J/K/L
+Up to four USB or Bluetooth controllers use ports A–D in connection order.
+Disconnecting one leaves the others in place. Compatible controllers play
+Puru-Puru effects. Use `--no-rumble` to disable feedback.
+
+The keyboard also controls port A. Arrows or I/J/K/L
 move the stick and D-pad. Z/X/A/S map to A/B/X/Y, Q/E hold the triggers and
 Return presses Start.
 
@@ -769,6 +796,7 @@ fi
 if command -v codesign >/dev/null; then
     codesign --force --sign - ./@NS@
     codesign --force --deep --sign - "$app"
+    codesign --verify --deep --strict "$app"
 fi
 echo "Built ./@NS@ and $app"
 "#
@@ -798,7 +826,7 @@ pub const NATIVE_PACKAGE: str = r#"Package {
         macos: Link {
             c_sources: ["c/audio_macos.c", "c/menu_macos.m", "c/gamepad_macos.m", "c/metal_pvr2.m"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
-            frameworks: ["AudioToolbox", "AppKit", "GameController", "Metal", "Foundation"]
+            frameworks: ["AudioToolbox", "AppKit", "GameController", "CoreHaptics", "Metal", "Foundation"]
         }
     }
 }

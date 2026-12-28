@@ -1,0 +1,174 @@
+namespace bc_studio
+
+fn StudioState.has_device(s: StudioState, kind: bc_core.MapleDeviceKind) -> bool {
+    for configured in s.keymap.ports { if configured == kind { return true } }
+    false
+}
+
+fn StudioState.capturing(s: StudioState) -> bool { s.capture && !s.controls.open }
+
+fn StudioState.toggle_capture(mut s: StudioState) {
+    s.release_pad()
+    s.capture = !s.capture
+    s.controls.target = .None
+}
+
+fn StudioState.configure_inputs(s: StudioState, m: bc_runtime.DreamcastMachine) {
+    for port in 0u8..4u8 {
+        m.set_port_device(port, s.keymap.ports[port.to_u64()])
+        m.set_rumble_enabled(port, s.keymap.rumble)
+    }
+}
+
+fn StudioState.motors_enabled(s: StudioState) -> bool {
+    s.playing && !s.muted && !s.rewind.held() && s.keymap.rumble && !s.controls.open
+}
+
+fn StudioState.poll_inputs(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, pad: GamepadPoller)
+    needs { GamepadHost, MenuHost, std.sys.Fs }
+{
+    let pads: [Option<bc_core.PadState>; 4] = [.None; 4]
+    s.gamepad_count = pad.sample(mut pads)
+    s.poll_pad(mut m, pads[0])
+    for i in 1u64..4u64 { s.other_pads[i - 1u64] = pads[i] }
+    if s.controls.open {
+        for i in 0u64..4u64 { s.pad_names[i] = pad.name(i.to_u8()) }
+    } else if s.has_device(.Lightgun) {
+        let pointer: [f32; 2] = [0.0f32; 2]
+        let buttons = MenuHost.pointer(mut pointer)
+        s.gun = if buttons == 0xFFFF_FFFFu32 { bc_core.LightgunState { offscreen: true } }
+            else { aim(s.picture_rect(), pointer[0], pointer[1], buttons) }
+    }
+}
+
+fn StudioState.route_inputs(s: StudioState, m: bc_runtime.DreamcastMachine) {
+    for port in 0u8..4u8 {
+        let i = port.to_u64()
+        match s.keymap.ports[i] {
+            .None => {}
+            .Keyboard => m.set_keyboard(port, s.keyboard)
+            .Lightgun => m.set_lightgun(port, s.gun)
+            .Controller => {
+                if port == 0u8 {
+                    let kb = studio_pad_with_triggers(s.buttons, s.l_trigger, s.r_trigger)
+                    m.set_pad(port, if s.hw_pad is .Some(hw) { merge_pad(kb, s.keymap.map_pad(hw)) } else { kb })
+                } else {
+                    let hw = s.other_pads[i - 1u64] ?? bc_core.PadState {}
+                    if port == 1u8 && s.keymap.p2_keyboard {
+                        let kb = studio_pad_with_triggers(s.p2.buttons, s.p2.l_trigger, s.p2.r_trigger)
+                        m.set_pad(port, merge_pad(kb, hw))
+                    } else { m.set_pad(port, hw) }
+                }
+            }
+        }
+    }
+}
+
+// AppKit sends shifted printable presses as text and base characters on
+// release. Both spellings must refer to the same US keyboard usage.
+fn hid_usage(key: ui.KeyIn) -> u8 {
+    match key {
+        .Enter => 40u8
+        .Escape => 41u8
+        .Backspace => 42u8
+        .Tab => 43u8
+        .Space => 44u8
+        .Insert => 73u8
+        .Home => 74u8
+        .PageUp => 75u8
+        .Delete => 76u8
+        .End => 77u8
+        .PageDown => 78u8
+        .Right => 79u8
+        .Left => 80u8
+        .Down => 81u8
+        .Up => 82u8
+        .F { n } => if n >= 1u8 && n <= 12u8 { 57u8 + n } else { 0u8 }
+        .Char { ch } => {
+            if ch > 126u32 { return 0u8 }
+            let c = std.text.ascii_lower(ch.to_u8())
+            if c >= 'a' && c <= 'z' { return c - 'a' + 4u8 }
+            if c == ' ' { return 44u8 }
+            for (base, shifted, first) in [
+                ("1234567890", "!@#$%^&*()", 30u8),
+                ("-=[]\\", "_+{}|", 45u8),
+                (r#";'`,./"#, ":\"~<>?", 51u8)
+            ] {
+                for i in 0u64..base.len() {
+                    if c == base.byte(i) || c == shifted.byte(i) { return first + i.to_u8() }
+                }
+            }
+            0u8
+        }
+        .Hotkey { .. } => 0u8
+    }
+}
+
+fn hid_modifiers(mods: ui.Mods) -> u8 {
+    (if mods.ctrl { 1u8 } else { 0u8 }) | (if mods.shift { 2u8 } else { 0u8 }) |
+        (if mods.opt { 4u8 } else { 0u8 }) | (if mods.cmd { 8u8 } else { 0u8 })
+}
+
+fn keyboard_event(mut kb: bc_core.KeyboardState, usage: u8, mods: u8, up: bool) {
+    // AppKit can swallow the key-up of a Command chord. Release those
+    // keys on the modifier transition so they cannot get stuck in Maple.
+    if usage == 0u8 && kb.modifiers & 8u8 != 0u8 && mods & 8u8 == 0u8 { kb.keys = [0u8; 6] }
+    kb.modifiers = mods
+    if usage == 0u8 { return }
+    for i in 0u64..6u64 {
+        if kb.keys[i] == usage {
+            if up {
+                for j in i..5u64 { kb.keys[j] = kb.keys[j + 1u64] }
+                kb.keys[5] = 0u8
+            }
+            return
+        }
+        if kb.keys[i] == 0u8 {
+            if !up { kb.keys[i] = usage }
+            return
+        }
+    }
+}
+
+fn captured_input(kind: ui.InputKind, mods: ui.Mods) -> ui.Reply<Msg> {
+    let usage = match kind {
+        .Key { key, repeat } => {
+            if repeat { return .Take }
+            if key is .F { n: 12u8 } { return .Send(Msg.ToggleCapture) }
+            if mods.cmd && key is .Char { ch: 107u32 } { return .Send(Msg.ToggleControls) }
+            hid_usage(key)
+        }
+        .KeyUp { key } => hid_usage(key)
+        .Text { text } => {
+            if text.len() != 1u64 { return .Take }
+            hid_usage(.Char { ch: text.byte(0u64).to_u32() })
+        }
+        .Mods => 0u8
+        .Blur => return .Send(Msg.PadRelease)
+        _ => return .Pass
+    }
+    .Send(Msg.Keyboard(usage, hid_modifiers(mods), kind is .KeyUp { .. }))
+}
+
+fn StudioState.picture_rect(s: StudioState) -> ui.Rect {
+    let at = Layout.of(s.width, s.height, s.theater)
+    let size = fit_picture(at.stage_w - 2.0f32, at.stage_h - 2.0f32, bc_runtime.frame_size(s.enhancements))
+    let inset = center_picture(at.stage_w, at.stage_h, size)
+    let left = if s.theater { 0.0f32 } else { s.width - EDGE - at.right_w + 12.0f32 }
+    let top = if s.theater { THEATER_HEAD_H } else { HEADER_H + 1.0f32 + EDGE + 8.0f32 + CONTROL_H + 6.0f32 }
+    ui.Rect { x: left + inset.left, y: top + inset.top, w: size.w, h: size.h }
+}
+
+fn aim(rect: ui.Rect, x: f32, y: f32, buttons: u32) -> bc_core.LightgunState {
+    let trigger = buttons & 1u32 != 0u32
+    let reload = buttons & 2u32 != 0u32
+    if rect.w <= 0.0f32 || rect.h <= 0.0f32 { return bc_core.LightgunState { offscreen: true } }
+    let u = (x - rect.x) / rect.w
+    let v = (y - rect.y) / rect.h
+    bc_core.LightgunState {
+        x: std.f32.clamp(u * 640.0f32, 0.0f32, 639.0f32).to_u16(),
+        y: std.f32.clamp(v * 480.0f32, 0.0f32, 479.0f32).to_u16(),
+        offscreen: reload || u < 0.0f32 || v < 0.0f32 || u >= 1.0f32 || v >= 1.0f32,
+        buttons: if reload { 0xFFF9u16 } else if trigger { 0xFFFBu16 } else { 0xFFFFu16 }
+    }
+}
