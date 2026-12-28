@@ -1,5 +1,22 @@
 namespace bc_studio
 
+// Both headless output and the live debugger start on the same machine,
+// including any firmware reset and Maple layout selected at launch.
+fn warm_up(o: Options, mut s: StudioState, mut m: bc_runtime.DreamcastMachine) needs { std.sys.Fs } {
+    s.playing = true
+    s.notice = .None
+    for at in o.press_start {
+        if at >= o.frames || !s.playing || s.fault.is_some() { break }
+        if at > s.frame { s.advance(mut m, at - s.frame) }
+        if !s.playing { break }
+        update(mut s, mut m, Msg.PadDown(3u8))
+        let end = std.num.min(at + 4u64, o.frames)
+        if s.fault is .None && end > s.frame { s.advance(mut m, end - s.frame) }
+        update(mut s, mut m, Msg.PadUp(3u8))
+    }
+    if s.playing && s.fault is .None && o.frames > s.frame { s.advance(mut m, o.frames - s.frame) }
+}
+
 // Renders the real studio view through an offscreen pkg/ui window. Used by
 // `--headless-render` and by the tests.
 

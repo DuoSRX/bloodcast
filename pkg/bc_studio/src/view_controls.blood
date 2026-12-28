@@ -10,17 +10,51 @@ priv fn control_row(mut v: ui.View<Msg>, s: StudioState, i: u64) {
         hover_border: .Some(ink(if armed { RUBY } else { 0x43_3C4Cu32 })),
         border_w: 1.0f32, radius: 6.0f32
     })
-    v.row(INPUT_NAMES[i], ui.Box { style, align: .Center, h: fixed(33.0f32), pad: ui.Insets.xy(14.0f32, 0.0f32) }) { mut v =>
+    v.row(INPUT_NAMES[i], ui.Box { style, align: .Center, h: fixed(27.0f32), pad: ui.Insets.xy(14.0f32, 0.0f32) }) { mut v =>
         v.on_click(Msg.Listen(i))
-        v.text_box("action", INPUT_LABELS[i], fixed(160.0f32), .Hug, v.style(text_style(TEXT, sans(PT_TITLE, ui.FACE_MEDIUM))))
+        v.text_box("action", INPUT_LABELS[i], fixed(215.0f32), .Hug, v.style(text_style(TEXT, sans(PT_TITLE, ui.FACE_MEDIUM))))
         if armed {
             write(mut v, "prompt", "Press a key or controller button…", 0xFF_91A3u32, sans(PT_BODY, ui.FACE_SEMIBOLD))
         } else {
-            v.text_box("key", s.keymap.binding(i), fixed(154.0f32), .Hug, v.style(text_style(STEEL_LIGHT, mono(PT_BODY))))
+            v.text_box("key", s.keymap.binding(i), fixed(210.0f32), .Hug, v.style(text_style(STEEL_LIGHT, mono(PT_BODY))))
             write(mut v, "pad", if source == 11u64 { "Unassigned" } else { INPUT_LABELS[source] }, MUTED, sans(PT_BODY))
         }
     }
     studio_control(mut v)
+}
+
+priv fn port_controls(mut v: ui.View<Msg>, s: StudioState) {
+    v.col("ports", ui.Box { gap: 5.0f32 }) { mut v =>
+        for i in 0u64..4u64 {
+            v.row(PORT_NAMES[i], ui.Box { h: fixed(TRACK_H), gap: 10.0f32, align: .Center }) { mut v =>
+                let name = s.pad_names[i].clone()
+                let status = if name.is_empty() { "No controller" } else { fit_label(mut v, name, 192.0f32, sans(PT_BODY)) }
+                v.text_box("port", "Port ${PORT_NAMES[i]}", fixed(42.0f32), .Hug, v.style(text_style(TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))))
+                v.text_box("controller", status, fixed(200.0f32), .Hug,
+                    v.style(text_style(if name.is_empty() { MUTED } else { LCD_LIGHT }, sans(PT_BODY))))
+                segmented(mut v, "device", { mut v =>
+                    for kind in DEVICES {
+                        segment(mut v, device_name(kind), kind == s.keymap.ports[i], Msg.SetPort(i.to_u8(), kind))
+                    }
+                })
+            }
+        }
+    }
+    v.row("settings", ui.Box { gap: 10.0f32, align: .Center, h: fixed(TRACK_H) }) { mut v =>
+        write(mut v, "title", "Puru-Puru rumble", TEXT, sans(PT_BODY, ui.FACE_SEMIBOLD))
+        v.row("rumble", ui.Box { w: fixed(100.0f32) }) { mut v =>
+            segmented(mut v, "track", { mut v =>
+                segment(mut v, "Off", !s.keymap.rumble, Msg.SetRumble(false))
+                segment(mut v, "On", s.keymap.rumble, Msg.SetRumble(true))
+            })
+        }
+        gap(mut v, "space")
+        if s.has_device(.Keyboard) { capture_button(mut v, s) }
+        if s.keymap.ports[1] is .Controller {
+            small_button(mut v, "p2", if s.keymap.p2_keyboard { "P2 keyboard  On" } else { "P2 keyboard  Off" },
+                128.0f32, Msg.SetP2Keyboard(!s.keymap.p2_keyboard), if s.keymap.p2_keyboard { .Tinted } else { .Quiet })
+        }
+    }
 }
 
 fn controls_dialog(mut v: ui.View<Msg>, s: StudioState) {
@@ -30,7 +64,7 @@ fn controls_dialog(mut v: ui.View<Msg>, s: StudioState) {
         radius: 14.0f32, shadow_blur: 36.0f32, shadow_alpha: 0.65f32, shadow_dy: 10.0f32
     })
     v.col("controls", ui.Box { style: shade, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-        v.col("dialog", ui.Box { style: panel, w: fixed(524.0f32), pad: ui.Insets.all(22.0f32), gap: 14.0f32 }) { mut v =>
+        v.col("dialog", ui.Box { style: panel, w: fixed(704.0f32), pad: ui.Insets.all(20.0f32), gap: 10.0f32 }) { mut v =>
             v.row("heading", ui.Box { align: .Center, gap: 10.0f32 }) { mut v =>
                 v.system_symbol("pad", "gamecontroller.fill", 26.0f32, 20.0f32, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: ink(RUBY) })
                 write(mut v, "title", "Controls", TEXT, sans(20.0f32, ui.FACE_BOLD))
@@ -39,12 +73,17 @@ fn controls_dialog(mut v: ui.View<Msg>, s: StudioState) {
                     else { "${plural(s.gamepad_count.to_u64(), "controller", "controllers")} connected" }
                 chip(mut v, "status", status, if s.gamepad_count == 0u32 { STEEL } else { 0x4A_DE80u32 })
             }
-            write(mut v, "hint", "Select a row, then press a key or controller button. Shared bindings swap.", MUTED, sans(PT_BODY))
-            v.col("bindings", ui.Box { gap: 4.0f32 }) { mut v =>
+            port_controls(mut v, s)
+            horizontal_rule(mut v, "rule")
+            v.row("hints", ui.Box { gap: 10.0f32, align: .Center }) { mut v =>
+                write(mut v, "title", "Port A bindings", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
+                write(mut v, "hint", "Select a row, then press a key or controller button. Shared bindings swap.", MUTED, sans(PT_BODY))
+            }
+            v.col("bindings", ui.Box { gap: 3.0f32 }) { mut v =>
                 v.row("labels", ui.Box { h: fixed(22.0f32), pad: ui.Insets.xy(14.0f32, 0.0f32), align: .Center }) { mut v =>
                     let label = v.style(text_style(MUTED, sans(PT_SMALL, ui.FACE_SEMIBOLD)))
-                    v.text_box("input", "Dreamcast", fixed(160.0f32), .Hug, label)
-                    v.text_box("key", "Keyboard", fixed(154.0f32), .Hug, label)
+                    v.text_box("input", "Dreamcast", fixed(215.0f32), .Hug, label)
+                    v.text_box("key", "Keyboard", fixed(210.0f32), .Hug, label)
                     v.text_box("pad", "Controller", .Hug, .Hug, label)
                 }
                 for i in 0u64..INPUT_NAMES.len() { control_row(mut v, s, i) }
@@ -53,7 +92,10 @@ fn controls_dialog(mut v: ui.View<Msg>, s: StudioState) {
                 action_button(mut v, "defaults", "arrow.counterclockwise", "Reset Defaults", 136.0f32, .Quiet, Msg.ResetControls)
                 gap(mut v, "space")
                 let message = if s.controls.write_failed { "Could not save controls" }
-                    else if s.controls.target.is_some() { "Esc to cancel" } else { "Esc to close" }
+                    else if s.controls.target.is_some() { "Esc to cancel" }
+                    else if s.keymap.p2_keyboard && s.keymap.ports[1] is .Controller { "P2 · T/F/G/H move · V/B/N/M · R/Y · Space starts" }
+                    else if s.has_device(.Lightgun) { "Left click to fire · Right click to reload offscreen" }
+                    else { "Esc to close" }
                 write(mut v, "escape", message, if s.controls.write_failed { AMBER } else { MUTED }, sans(PT_BODY))
                 action_button(mut v, "done", "checkmark", "Done", 86.0f32, .Primary, Msg.ToggleControls)
             }

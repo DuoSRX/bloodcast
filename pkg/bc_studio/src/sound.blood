@@ -13,6 +13,7 @@ extern service AudioHost {
 }
 
 extern service MenuHost {
+    fn pointer(@ptr mut xy: [f32]) -> u32 = "bc_menu_pointer"
     fn studio_data_dir() -> u32 = "bc_menu_studio_data_dir"
     fn watch_documents() = "bc_menu_watch_documents"
     fn next_document(mut path: [u8]) -> u64 = "bc_menu_next_document"

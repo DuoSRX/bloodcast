@@ -186,6 +186,7 @@ priv fn code_head(mut v: ui.View<Msg>, s: StudioState, func: bc_core.FunctionIr,
         v.field("name", "Empty restores original", draft, ui.FieldSpec { w: size, h: fixed(FIELD_H), style }, { move text => Msg.EditName(move text) })
         v.on_key(.Enter, ui.Mods {}, Msg.CommitName)
         v.on_key(.Escape, ui.Mods {}, Msg.CancelName)
+        text_input(mut v, s)
         if editing {
             small_button(mut v, "commit", "Save", 58.0f32, Msg.CommitName, .Primary)
             small_button(mut v, "cancel", "Cancel", 66.0f32, Msg.CancelName)
@@ -224,8 +225,8 @@ pub fn code_card(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
         if s.selected >= s.program.graph.functions.len() {
             v.row("head", ui.Box { h: fixed(CODE_HEAD_H), align: .Center, pad: ui.Insets.xy(12.0f32, 0.0f32) }) { mut v => mode_switch(mut v, s) }
             v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0f32 }) { mut v =>
-                write(mut v, "title", "No code recovered", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
-                write(mut v, "hint", "The entry point is outside every executable segment.", MUTED, sans(PT_BODY))
+                write(mut v, "title", if s.bios_boot { "Dreamcast BIOS" } else { "No code recovered" }, TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
+                write(mut v, "hint", if s.bios_boot { "Use Hex to inspect RAM or PVR2 to inspect the display." } else { "The entry point is outside every executable segment." }, MUTED, sans(PT_BODY))
             }
             return
         }

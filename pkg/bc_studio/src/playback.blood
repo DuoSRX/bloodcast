@@ -1,5 +1,24 @@
 namespace bc_studio
 
+// Shared by Studio and the exported player. Take one coherent snapshot of
+// occupied slots, including holes left by disconnected controllers.
+fn GamepadPoller.sample(p: GamepadPoller, mut pads: [Option<bc_core.PadState>; 4]) -> u32 needs { GamepadHost } {
+    let count = p.count()
+    for port in 0u8..4u8 { pads[port.to_u64()] = p.poll(port) }
+    count
+}
+
+fn motor_output(motor: bc_core.RumbleState, enabled: bool) -> bc_core.RumbleState {
+    if enabled && motor.active { motor } else { bc_core.RumbleState {} }
+}
+
+fn GamepadPoller.follow_motors(p: GamepadPoller, m: bc_runtime.DreamcastMachine, enabled: bool) needs { GamepadHost } {
+    for port in 0u8..4u8 {
+        let motor = m.rumble(port)
+        p.drive(port, motor_output(motor, enabled))
+    }
+}
+
 // Renders and window ticks may take longer than one guest frame. Catching up
 // beyond this many frames would only make the next one later still.
 priv const MAX_CATCH_UP: u64 = 3u64

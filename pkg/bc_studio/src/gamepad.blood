@@ -15,8 +15,11 @@ extern service GamepadHost {
         @ptr mut out_r: [u8],
         @ptr mut out_jx: [u8],
         @ptr mut out_jy: [u8],
-    ) -> u32 = "bc_gamepad_poll"
+    ) -> u32 = "bc_gamepad_poll_port"
     fn count(handle: u64) -> u32 = "bc_gamepad_count"
+    fn connected(handle: u64, port: u32) -> u32 = "bc_gamepad_connected"
+    fn name(handle: u64, port: u32, mut out: [u8]) -> u64 = "bc_gamepad_name"
+    fn rumble(handle: u64, port: u32, intensity: f32, frequency: f32, active: u32) = "bc_gamepad_rumble"
     fn close(handle: u64) = "bc_gamepad_close"
 }
 
@@ -35,8 +38,22 @@ pub fn GamepadPoller.disabled() -> GamepadPoller { GamepadPoller {} }
 
 pub fn GamepadPoller.is_live(p: GamepadPoller) -> bool { p.handle != 0u64 }
 
+/// Refresh the slot assignments once at the start of an input sample.
 pub fn GamepadPoller.count(p: GamepadPoller) -> u32 needs { GamepadHost } {
     if p.is_live() { GamepadHost.count(p.handle) } else { 0u32 }
+}
+
+pub fn GamepadPoller.name(p: GamepadPoller, port: u8) -> str needs { GamepadHost } {
+    if !p.is_live() || GamepadHost.connected(p.handle, port.to_u32()) == 0u32 { return "" }
+    let bytes: [u8; 256] = [0u8; 256]
+    let n = GamepadHost.name(p.handle, port.to_u32(), mut bytes)
+    if n == 0u64 { "Gamepad" } else { std.text.from_utf8_lossy(bytes[..n]) }
+}
+
+fn GamepadPoller.drive(p: GamepadPoller, port: u8, motor: bc_core.RumbleState) needs { GamepadHost } {
+    if !p.is_live() { return }
+    GamepadHost.rumble(p.handle, port.to_u32(), motor.intensity.to_f32() / 255.0f32,
+        motor.frequency.to_f32() / 255.0f32, if motor.active { 1u32 } else { 0u32 })
 }
 
 /// Polls physical controller `port` (0..3), returning `None` if disconnected.

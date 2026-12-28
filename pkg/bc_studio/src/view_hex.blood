@@ -40,6 +40,7 @@ priv fn hex_toolbar(mut v: ui.View<Msg>, s: StudioState) {
         v.field("addr", "8C010000", h.addr, ui.FieldSpec { style: field, w: fixed(106.0f32), h: fixed(FIELD_H) }, { move text => Msg.Hex(.Address(move text)) })
         v.on_key(.Enter, ui.Mods {}, Msg.Hex(.Go))
         v.on_key(.Escape, ui.Mods {}, Msg.FocusPad)
+        text_input(mut v, s)
         small_button(mut v, "go", "Go", 38.0f32, Msg.Hex(.Go), .Tinted)
         vertical_rule(mut v, "rule", 16.0f32)
         small_button(mut v, "pc", "PC", 36.0f32, Msg.Hex(.Jump(s.cpu.pc)))
@@ -90,7 +91,8 @@ priv fn hex_row(mut v: ui.View<Msg>, h: HexEditor, row: u64, cell: f32, patched:
     }
 }
 
-priv fn patch_bar(mut v: ui.View<Msg>, h: HexEditor) {
+priv fn patch_bar(mut v: ui.View<Msg>, s: StudioState) {
+    let h: view HexEditor = s.memory
     let inset = ui.Insets.xy(11.0f32, 0.0f32)
     v.row("patch", ui.Box { h: fixed(PATCH_H), align: .Center, gap: 7.0f32, pad: inset }) { mut v =>
         let pc = if parse_hex(h.addr.trim()) is .Some(addr) { hex(ram_address(addr)) } else { "--------" }
@@ -106,6 +108,7 @@ priv fn patch_bar(mut v: ui.View<Msg>, h: HexEditor) {
         v.field("value", "Hex", h.value, ui.FieldSpec { style: field, w: fixed(103.0f32), h: fixed(FIELD_H) }, { move text => Msg.Hex(.Value(move text)) })
         v.on_key(.Enter, ui.Mods {}, Msg.Hex(.Patch))
         v.on_key(.Escape, ui.Mods {}, Msg.FocusPad)
+        text_input(mut v, s)
         small_button(mut v, "apply", "Patch", 66.0f32, Msg.Hex(.Patch), .Primary)
     }
     v.row("edits", ui.Box { h: fixed(EDITS_H), align: .Center, gap: 6.0f32, pad: ui.Insets { left: 12.0f32, right: 11.0f32, bottom: 8.0f32 } }) { mut v =>
@@ -141,5 +144,5 @@ fn hex_inspector(mut v: ui.View<Msg>, s: StudioState, at: Layout) {
     }
     hex_scroll(mut v)
     horizontal_rule(mut v, "bottom")
-    patch_bar(mut v, h)
+    patch_bar(mut v, s)
 }
