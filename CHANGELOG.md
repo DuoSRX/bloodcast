@@ -5,6 +5,29 @@ All notable changes to Bloodcast are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-27
+
+### Added
+
+- **Real Dreamcast BIOS boot & `BCSS` v5 firmware savestates (`pkg/bc_core`, `pkg/bc_sh4`, `pkg/bc_runtime`, `pkg/bc_cli`, `pkg/bc_studio`):** Added optional 2 MiB Dreamcast BootROM (`--bios <path>`, `--boot-bios`) and 128 KiB Flash (`--flash <path>`) execution from `0xA000_0000` with BootROM instruction fetch in `bc_sh4`, a live `HLE`/`BIOS` mode indicator in Studio, and `BCSS` v5 savestates recording SHA-256 firmware identity while staying backward-compatible with v3/v4 snapshots (verified with synthetic 2 MiB BootROM and 128 KiB flash handoff tests).
+- **Clean-room HLE `ROMFONT` bitmap glyphs (`pkg/bc_runtime`):** Populated `0xA010_0020` with clean-room bitmap glyphs covering ASCII, ISO-8859-1 accented Latin, half-width katakana, full-width Latin, space at index 288, and a boxed fallback glyph using zero copyrighted ROM bytes.
+- **4-port Maple multiplayer, Puru-Puru rumble, Keyboard & Lightgun (`pkg/bc_core`, `pkg/bc_runtime`, `pkg/bc_studio`, `pkg/bc_cli`):**
+  - Emulated 4-port Maple device attachment across Ports A–D (`Controller`, `Keyboard`, `Lightgun`, `None`) with per-port Puru-Puru / Jump Pack vibration (`FT8_VIBRATION`), Dreamcast Keyboard (`FT6_KEYBOARD`) with HID usage rollover and LED state, and Dreamcast Lightgun (`FT7_LIGHTGUN`) with SDCKB occupy and PVR2 `SPG_TRIGGER_POS` screen-origin latching.
+  - Added up to 4 simultaneous USB/Bluetooth `GCController` bindings and CoreHaptics (`CHHapticEngine`) Puru-Puru rumble (0 leaks under ASan/UBSan) in Studio and exported `.app` bundles, alongside `⌘K` per-port device configuration (`--port-a..d`, `--rumble` / `--no-rumble`), `F12` Dreamcast keyboard capture, lightgun mouse aiming (respecting 4:3 and 16:9 margins), and optional Port B keyboard bindings (`--p2-keyboard`).
+  - Added 4-port `navigator.getGamepads()` mapping (stable across disconnects), `vibrationActuator` dual-rumble haptics, keyboard capture, and canvas lightgun aiming to the WebGPU browser player.
+- **Zero-FS `.chd` v5 & `.gdi` streaming in the 0-import WebGPU player (`pkg/bc_loader`, `pkg/bc_runtime`, `pkg/bc_cli`):** Added filesystem-free streaming `.chd` v5 and `.gdi` loaders wired into the **1.09 MB** (`1,094,300`-byte), **0-import** WebGPU `.wasm` module, enabling drag-and-drop or file/folder selection of multi-gigabyte `.chd` v5 images and `.gdi` + track folders in the browser via `File.slice()` with a bounded LRU hunk cache, MIL-CD multi-session placement, and silent audio pregaps without loading full discs into Wasm memory.
+- **WebGPU HD texture pack replacement (`pkg/bc_cli`):** Added browser `<HASH16>.png` folder and multi-file texture pack drops, lossless `Dump Tex`, and an `HD Tex` toggle with full GPU mipmap chains, **16× anisotropic filtering**, a 256 MiB upload budget, and device-loss recovery.
+
+### Changed
+
+- **Blood `0.0.25` toolchain upgrade & cross-platform CI (`.github/workflows/ci.yml`, `package.lock`, `CONVENTIONS.md`):** Upgraded the workspace, all 16 locked Blood dependencies (`package.lock` via `blood pkg fetch`), standalone export templates, and CI from Blood `0.0.23` to **Blood `0.0.25`**, and expanded GitHub Actions CI to run both `ubuntu-latest` (cross-platform pure-Blood packages + `./pkg/bc_cli/verify.sh`) and `macos-latest` (full 7-package workspace, Studio Metal tests, `./pkg/bc_cli/verify.sh`, and signed `Bloodcast Studio.app` packaging).
+- **Recompiler register caching, indirect-call inline caching & WinCE stack reuse (`pkg/bc_lift`):** Added bounded intra-function SH-4 register and `T`-flag caching, dynamic indirect-call inline caching (`JSR`/`BSRF`/`JMP`) with matched return continuations, and WinCE stack data-page reuse across flat, compact, and MMU emitters. On Apple M4 Max with Blood `0.0.25` (`--release --opt 3 --lto thin`), **Sega Rally 2** (WinCE 2.0 MMU, 1,200 frames) reached **60.0 FPS** (`60.02` vs. `58.33` prior; `36.35 FPS` at 600 frames) and **Crazy Taxi** gained **+12%** (`344.2 FPS` vs. `307.3` prior), differential-fuzz verified across **2.93M+** trials (`200k` flat+MMU + `2.73M` audit fuzz trials across all 3 emitters) with **0 divergences**.
+- **Workspace, Metal & WebGPU verification:** Expanded automated verification on Blood `0.0.25` to **753/753** workspace tests (**0 lint findings** across all 7 packages), **166/166** Studio & Metal API/shader validation tests (**0 leaks**, including CoreHaptics ASan/UBSan checks), and `./pkg/bc_cli/verify.sh` covering the **1.09 MB** (`1,094,300`-byte), **0-import** WebGPU `.wasm` build across Node ABI, streamed CHD/GDI playback, and real headless Chrome WebGPU HD textures, 16× AF, 4-pad rumble, HID keyboard, lightgun, and mobile layouts.
+
+### Fixed
+
+- **TMU timer synchronization in standalone lifted evaluation (`pkg/bc_lift`):** Synchronized TMU timers to `cpu.cycles` before device accesses in standalone `emit_program`, `eval_steps`, and MAC helpers, matching `bc_sh4.step`.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added
