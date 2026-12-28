@@ -40,7 +40,7 @@ fn linear(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, inst: bc_sh4.Ins
         }
         .Mova { disp } => cpu.r[0] = pc_address(cpu.pc, disp, .Long)
         .Load { addr, width, n } => {
-            let ptr = effective(cpu, addr, width)
+            let ptr = bc_lift.rt.data_address(cpu, effective(cpu, addr, width))
             cpu.r[n.to_u64()] = match width {
                 .Byte => bc_core.mem_read_u8(ram, ptr)?.to_i8().to_i32().to_u32()
                 .Word => bc_core.mem_read_u16(ram, ptr)?.to_i16().to_i32().to_u32()
@@ -49,7 +49,7 @@ fn linear(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, inst: bc_sh4.Ins
             if addr is .PostInc(m) && m != n { cpu.r[m.to_u64()] = ptr + width_bytes(width) }
         }
         .Store { addr, width, m } => {
-            let ptr = effective(cpu, addr, width)
+            let ptr = bc_lift.rt.data_address(cpu, effective(cpu, addr, width))
             let value = cpu.r[m.to_u64()]
             match width {
                 .Byte => bc_core.mem_write_u8(mut ram, ptr, value.to_u8())?

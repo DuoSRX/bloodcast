@@ -114,14 +114,23 @@ fn accumulate(mut cpu: bc_core.CpuState, product: i64, word: bool) {
     }
 }
 
+/// The host charges devices only after a dispatch returns. As in the
+/// interpreter, catch the timers up before any access to the TMU block.
+/// The caller has cycles retired and address translation off.
+@inline(always)
+pub fn data_address(cpu: bc_core.CpuState, addr: u32) -> u32 needs { bc_core.Bus } {
+    if (addr & 0x1FFF_FFC0u32) == 0x1FD8_0000u32 { bc_core.Bus.sync_tmu(cpu.cycles) }
+    addr
+}
+
 @overflow(wrap)
 pub fn mac_w(mut cpu: bc_core.CpuState, ram: bc_core.GuestRam, m: u8, n: u8)
     needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio } fails { bc_core.GuestTrap }
 {
     let first = cpu.r[n.to_u64()]
     let second = if n == m { first + 2u32 } else { cpu.r[m.to_u64()] }
-    let a = bc_core.mem_read_u16(ram, first)?.to_i16().to_i64()
-    let b = bc_core.mem_read_u16(ram, second)?.to_i16().to_i64()
+    let a = bc_core.mem_read_u16(ram, data_address(cpu, first))?.to_i16().to_i64()
+    let b = bc_core.mem_read_u16(ram, data_address(cpu, second))?.to_i16().to_i64()
     cpu.r[n.to_u64()] = first + 2u32
     cpu.r[m.to_u64()] = second + 2u32
     accumulate(mut cpu, a * b, true)
@@ -133,8 +142,8 @@ pub fn mac_l(mut cpu: bc_core.CpuState, ram: bc_core.GuestRam, m: u8, n: u8)
 {
     let first = cpu.r[n.to_u64()]
     let second = if n == m { first + 4u32 } else { cpu.r[m.to_u64()] }
-    let a = bc_core.mem_read_u32(ram, first)?.to_i32().to_i64()
-    let b = bc_core.mem_read_u32(ram, second)?.to_i32().to_i64()
+    let a = bc_core.mem_read_u32(ram, data_address(cpu, first))?.to_i32().to_i64()
+    let b = bc_core.mem_read_u32(ram, data_address(cpu, second))?.to_i32().to_i64()
     cpu.r[n.to_u64()] = first + 4u32
     cpu.r[m.to_u64()] = second + 4u32
     accumulate(mut cpu, a * b, false)
@@ -282,6 +291,11 @@ pub fn SliceMode.read(mode: SliceMode, mut ram: bc_core.GuestRam, addr: u32, siz
     if !(size is 1u32 | 2u32 | 4u32) { return .None }
     let phys = mode.data_phys(mut ram, addr, size, .Read)
     if phys == 0u32 { return .None }
+    read_at(ram, phys, size)
+}
+
+@inline(always)
+priv fn read_at(ram: bc_core.GuestRam, phys: u32, size: u32) -> Option<u32> {
     let at = (phys & bc_core.RAM_MASK).to_u64()
     .Some(match size {
         1u32 => ram.data[at].to_i8().to_i32().to_u32()
@@ -301,6 +315,11 @@ pub fn SliceMode.write(mode: SliceMode, mut ram: bc_core.GuestRam, addr: u32, si
     if !(size is 1u32 | 2u32 | 4u32) { return false }
     let phys = mode.data_phys(mut ram, addr, size, .Write)
     if phys == 0u32 { return false }
+    write_at(mut ram, phys, size, value)
+}
+
+@inline(always)
+priv fn write_at(mut ram: bc_core.GuestRam, phys: u32, size: u32, value: u32) -> bool {
     let at = (phys & bc_core.RAM_MASK).to_u64()
     match size {
         1u32 => ram.data[at] = value.to_u8()
@@ -308,6 +327,72 @@ pub fn SliceMode.write(mode: SliceMode, mut ram: bc_core.GuestRam, addr: u32, si
         _ => std.bytes.store_u32_le_slice(mut ram.data, at, value)
     }
     true
+}
+
+// Return a value directly to a cached destination without aliasing cpu.
+@inline(always)
+pub fn flat_read(ram: bc_core.GuestRam, addr: u32, size: u32) -> Option<u32> {
+    if !(size is 1u32 | 2u32 | 4u32) || !bc_core.is_main_ram(addr) || (addr & (size - 1u32)) != 0u32 ||
+        (addr & bc_core.RAM_MASK).to_u64() + size.to_u64() > ram.data.len() { return .None }
+    read_at(ram, addr, size)
+}
+
+// A tag lives in a single RAM-only match arm. Its translation, privileges
+// and backing length cannot change before the arm exits. Never carry it
+// across an interpreter step, call, or even a local branch.
+@derive(Copy)
+pub struct StackPage {
+    page: u32 = 1u32
+    base: u32 = 0u32
+    writable: bool = false
+}
+
+@inline(always)
+priv fn StackPage.resolve(mut tag: StackPage, mode: SliceMode, mut ram: bc_core.GuestRam,
+    addr: u32, size: u32, access: bc_core.Access) -> u32
+{
+    if !(size is 1u32 | 2u32 | 4u32) || (addr & (size - 1u32)) != 0u32 { return 0u32 }
+    let page = addr & 0xFFFF_FC00u32
+    if page == tag.page && (tag.writable || access is .Read) {
+        if mode.enabled && tag.base < 0x8000_0000u32 { advance_urc(mut ram.mmu) }
+        return tag.base | (addr & 1023u32)
+    }
+    tag.fill(mode, mut ram, addr, size, access)
+}
+
+// Keep the full software TLB lookup out of every inlined stack access.
+// Large WinCE exports have tens of thousands of these sites.
+@inline(never)
+priv fn StackPage.fill(mut tag: StackPage, mode: SliceMode, mut ram: bc_core.GuestRam,
+    addr: u32, size: u32, access: bc_core.Access) -> u32
+{
+    let phys = mode.data_phys(mut ram, addr, size, access)
+    // Accept a short final page for this access only. Natural alignment
+    // proves every cached access lies entirely in the validated page.
+    if phys != 0u32 && (phys & 0x00FF_FC00u32).to_u64() + 1024u64 <= ram.data.len() {
+        tag.page = addr & 0xFFFF_FC00u32
+        tag.base = phys & 0xFFFF_FC00u32
+        tag.writable = access is .Write
+    }
+    phys
+}
+
+@inline(always)
+pub fn StackPage.read(mut tag: StackPage, mode: SliceMode, mut ram: bc_core.GuestRam,
+    addr: u32, size: u32) -> Option<u32>
+{
+    let phys = tag.resolve(mode, mut ram, addr, size, .Read)
+    if phys == 0u32 { return .None }
+    read_at(ram, phys, size)
+}
+
+@inline(always)
+pub fn StackPage.write(mut tag: StackPage, mode: SliceMode, mut ram: bc_core.GuestRam,
+    addr: u32, size: u32, value: u32) -> bool
+{
+    let phys = tag.resolve(mode, mut ram, addr, size, .Write)
+    if phys == 0u32 { return false }
+    write_at(mut ram, phys, size, value)
 }
 
 // A wide FMOV is one aligned translation, including its URC charge.

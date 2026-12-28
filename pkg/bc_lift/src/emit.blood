@@ -15,6 +15,11 @@ struct FunctionSource {
     sliced: bool = false
     mmu: bool = false
     local: Set<u32>
+    regs: Registers = Registers {}
+    pending: u64 = 0u64
+    next_pc: u32 = 0u32
+    stack_page: bool = false
+    dynamic_calls: bool = false
 }
 
 fn line(mut out: FunctionSource, text: str) {
@@ -44,40 +49,55 @@ fn comment(mut out: FunctionSource, slot: bc_core.InsnSlot, hint: u32) {
 }
 
 fn address_text(pc: u32, width: bc_sh4.Width, addr: bc_sh4.Address) -> str {
+    cached_address(Registers {}, pc, width, addr)
+}
+
+priv fn cached_address(regs: Registers, pc: u32, width: bc_sh4.Width, addr: bc_sh4.Address) -> str {
     match addr {
         .Pc(disp) => literal(pc_address(pc, disp, width))
-        .Indirect(r) | .PostInc(r) => "cpu.r[$r]"
-        .PreDec(r) => "cpu.r[$r] - ${width_bytes(width)}u32"
-        .Disp { base, disp } => "cpu.r[$base] + ${disp}u32"
-        .Indexed(r) => "cpu.r[0] + cpu.r[$r]"
+        .Indirect(r) | .PostInc(r) => regs.reg(r)
+        .PreDec(r) => "${regs.reg(r)} - ${width_bytes(width)}u32"
+        .Disp { base, disp } => "${regs.reg(base)} + ${disp}u32"
+        .Indexed(r) => "${regs.reg(0u8)} + ${regs.reg(r)}"
         .Gbr(disp) => "cpu.gbr + ${disp}u32"
     }
 }
 
 fn alu_text(op: bc_sh4.Alu, m: u8, n: u8) -> str {
-    let a = "cpu.r[$n]"
-    let b = "cpu.r[$m]"
+    ordinary_alu(Registers {}, op, m, n)
+}
+
+priv fn ordinary_alu(regs: Registers, op: bc_sh4.Alu, m: u8, n: u8) -> str {
+    let dst = regs.dst(n)
+    let a = regs.reg(n)
+    let b = regs.reg(m)
     match op {
-        .Mov => "$a = $b"
+        .Mov => "$dst = $b"
         .Add => "$a = $a + $b"
         .Sub => "$a = $a - $b"
         .And => "$a = $a & $b"
         .Or => "$a = $a | $b"
         .Xor => "$a = $a ^ $b"
-        .Neg => "$a = 0u32 - $b"
-        .Not => "$a = $b ^ 0xFFFF_FFFFu32"
+        .Neg => "$dst = 0u32 - $b"
+        .Not => "$dst = $b ^ 0xFFFF_FFFFu32"
         .MulL => "cpu.macl = $a * $b"
-        .CmpEq => "cpu.set_t($a == $b)"
-        .CmpHs => "cpu.set_t($a >= $b)"
-        .CmpHi => "cpu.set_t($a > $b)"
-        .CmpGe => "cpu.set_t(${a}.to_i32() >= ${b}.to_i32())"
-        .CmpGt => "cpu.set_t(${a}.to_i32() > ${b}.to_i32())"
-        .Tst => "cpu.set_t(($a & $b) == 0u32)"
-        .Addc | .Addv | .Subc | .Subv | .Shad | .Shld | .Div0s | .Div1 => {
+        .CmpEq => regs.set_flag("$a == $b")
+        .CmpHs => regs.set_flag("$a >= $b")
+        .CmpHi => regs.set_flag("$a > $b")
+        .CmpGe => regs.set_flag("${a}.to_i32() >= ${b}.to_i32()")
+        .CmpGt => regs.set_flag("${a}.to_i32() > ${b}.to_i32()")
+        .Tst => regs.set_flag("($a & $b) == 0u32")
+        .ExtuB => "$dst = $b & 255u32"
+        .ExtuW => "$dst = $b & 65535u32"
+        .ExtsB => "$dst = ${b}.to_i8().to_i32().to_u32()"
+        .ExtsW => "$dst = ${b}.to_i16().to_i32().to_u32()"
+        .SwapB => "$dst = ($b & 0xFFFF_0000u32) | (($b & 255u32) << 8u32) | (($b >> 8u32) & 255u32)"
+        .SwapW => "$dst = ($b << 16u32) | ($b >> 16u32)"
+        .Addc | .Subc | .Addv | .Subv | .Shad | .Shld | .Div0s | .Div1 => {
             let name = match op {
                 .Addc => "addc"
-                .Addv => "addv"
                 .Subc => "subc"
+                .Addv => "addv"
                 .Subv => "subv"
                 .Shad => "shad"
                 .Shld => "shld"
@@ -90,17 +110,63 @@ fn alu_text(op: bc_sh4.Alu, m: u8, n: u8) -> str {
     }
 }
 
+priv fn unary_text(mut out: FunctionSource, op: bc_sh4.Unary, n: u8, pc: u32) -> str {
+    let regs = out.regs
+    let a = regs.reg(n)
+    match op {
+        .Rotcr | .Rotcl => {
+            let old = "rotate_${hex_pc(pc)}"
+            line(mut out, "let $old = $a")
+            if op is .Rotcr {
+                line(mut out, "$a = ($old >> 1u32) | (${regs.carry()} << 31u32)")
+                regs.set_flag("($old & 1u32) != 0u32")
+            } else {
+                line(mut out, "$a = ($old << 1u32) | ${regs.carry()}")
+                regs.set_flag("($old >> 31u32) != 0u32")
+            }
+        }
+        .Shar | .Shlr => {
+            line(mut out, regs.set_flag("($a & 1u32) != 0u32"))
+            if op is .Shar { "$a = (${a}.to_i32() >> 1i32).to_u32()" }
+            else { "$a = $a >> 1u32" }
+        }
+        .Shlr2 => "$a = $a >> 2u32"
+        .Shlr8 => "$a = $a >> 8u32"
+        .Shlr16 => "$a = $a >> 16u32"
+        .Shll8 => "$a = $a << 8u32"
+        .Shll16 => "$a = $a << 16u32"
+        .CmpPz => regs.set_flag("${a}.to_i32() >= 0i32")
+        .CmpPl => regs.set_flag("${a}.to_i32() > 0i32")
+        .Dt => {
+            line(mut out, "$a = $a - 1u32")
+            regs.set_flag("$a == 0u32")
+        }
+        .Shll | .Shal => {
+            line(mut out, regs.set_flag("($a >> 31u32) != 0u32"))
+            "$a = $a << 1u32"
+        }
+        .Shll2 => "$a = $a << 2u32"
+        .Movt => "${regs.dst(n)} = ${regs.carry()}"
+        _ => ""
+    }
+}
+
 fn emit_linear(mut out: FunctionSource, slot: bc_core.InsnSlot) {
     let _ = emit_with_pr(mut out, slot, "cpu.pr")
 }
 
-priv fn mapped_load(ptr: str, size: u32, dst: str) -> str {
-    "$dst = _mode.read(mut ram, $ptr, ${size}u32) ?? { $REFUSE }"
+priv fn mapped_load(ptr: str, size: u32, dst: str, stack: bool) -> str {
+    let read = if stack { "_stack.read(_mode, mut ram" } else { "_mode.read(mut ram" }
+    "$dst = $read, $ptr, ${size}u32) ?? { $REFUSE }"
 }
 
-priv fn mapped_store(ptr: str, size: u32, value: str) -> str {
-    "if !_mode.write(mut ram, $ptr, ${size}u32, $value) { $REFUSE }"
+priv fn mapped_store(ptr: str, size: u32, value: str, stack: bool) -> str {
+    let write = if stack { "_stack.write(_mode, mut ram" } else { "_mode.write(mut ram" }
+    "if !$write, $ptr, ${size}u32, $value) { $REFUSE }"
 }
+
+// Code outside a slice reaches devices directly, with cpu.cycles current.
+priv fn live_address(ptr: str) -> str { "bc_lift.rt.data_address(cpu, $ptr)" }
 
 // False ends the slice at a statically unsupported instruction.
 @overflow(wrap)
@@ -110,54 +176,69 @@ priv fn emit_with_pr(mut out: FunctionSource, slot: bc_core.InsnSlot, pr: str) -
         return true
     }
     let inst = bc_sh4.decode_default(slot.raw)
+    let regs = out.regs
     let text = match inst {
-        .MovImm { imm, n } => "cpu.r[$n] = ${literal(imm.to_i32().to_u32())}"
+        .MovImm { imm, n } => "${regs.dst(n)} = ${literal(imm.to_i32().to_u32())}"
         .AddImm { imm, n } => if imm < 0i8 {
-            "cpu.r[$n] = cpu.r[$n] - ${-imm.to_i32()}u32"
-        } else { "cpu.r[$n] = cpu.r[$n] + ${imm}u32" }
-        .CmpEqImm { imm } => "cpu.set_t(cpu.r[0] == ${literal(imm.to_i32().to_u32())})"
-        .LogicImm { op, imm, memory: false } if out.sliced => match op {
-            .And => "cpu.r[0] = cpu.r[0] & ${imm}u32"
-            .Or => "cpu.r[0] = cpu.r[0] | ${imm}u32"
-            .Xor => "cpu.r[0] = cpu.r[0] ^ ${imm}u32"
-            .Tst => "cpu.set_t((cpu.r[0] & ${imm}u32) == 0u32)"
-        }
-        .Mova { disp } => "cpu.r[0] = ${literal(pc_address(slot.pc, disp, .Long))}"
-        .Load { width, addr, n } => {
-            let ptr = address_text(slot.pc, width, addr)
-            let read = match width {
-                .Byte => "bc_core.mem_read_u8(ram, $ptr)?.to_i8().to_i32().to_u32()"
-                .Word => "bc_core.mem_read_u16(ram, $ptr)?.to_i16().to_i32().to_u32()"
-                .Long => "bc_core.mem_read_u32(ram, $ptr)?"
+            "${regs.reg(n)} = ${regs.reg(n)} - ${-imm.to_i32()}u32"
+        } else { "${regs.reg(n)} = ${regs.reg(n)} + ${imm}u32" }
+        .CmpEqImm { imm } => regs.set_flag("${regs.reg(0u8)} == ${literal(imm.to_i32().to_u32())}")
+        .LogicImm { op, imm, memory: false } => {
+            let a = regs.reg(0u8)
+            match op {
+                .And => "$a = $a & ${imm}u32"
+                .Or => "$a = $a | ${imm}u32"
+                .Xor => "$a = $a ^ ${imm}u32"
+                .Tst => regs.set_flag("($a & ${imm}u32) == 0u32")
             }
+        }
+        .Mova { disp } => "${regs.dst(0u8)} = ${literal(pc_address(slot.pc, disp, .Long))}"
+        .Load { width, addr, n } => {
+            let ptr = cached_address(regs, slot.pc, width, addr)
+            let dst = regs.dst(n)
+            let size = width_bytes(width)
             let load = if out.mmu && addr is .Pc(disp) && (pc_address(slot.pc, disp, width) & PAGE_MASK) == (slot.pc & PAGE_MASK) {
                 let literal_pc = pc_address(slot.pc, disp, width)
                 let at = if direct_page(slot.pc) { "${literal_pc & bc_core.RAM_MASK}u64" }
                     else { "_base + ${literal_pc & 1023u32}u64" }
-                line(mut out, "if ram.data.len() < $at + ${width_bytes(width)}u64 { $REFUSE }")
+                line(mut out, "if ram.data.len() < $at + ${size}u64 { $REFUSE }")
                 if !direct_page(slot.pc) { line(mut out, "_mode.retire_literal(mut ram.mmu)") }
-                if width is .Word { "cpu.r[$n] = std.bytes.load_u16_le(ram.data, $at).to_i16().to_i32().to_u32()" }
-                else { "cpu.r[$n] = std.bytes.load_u32_le(ram.data, $at)" }
-            } else if out.mmu { mapped_load(ptr, width_bytes(width), "cpu.r[$n]") } else if out.sliced {
-                "if !bc_sh4.try_load(mut cpu, ram, $ptr, ${width_bytes(width)}u32, ${n}u64) { $REFUSE }"
-            } else { "cpu.r[$n] = $read" }
+                if width is .Word { "$dst = std.bytes.load_u16_le(ram.data, $at).to_i16().to_i32().to_u32()" }
+                else { "$dst = std.bytes.load_u32_le(ram.data, $at)" }
+            } else if out.mmu { mapped_load(ptr, size, dst, out.stack_page && stack_address(addr)) }
+            else if out.sliced && (regs.mask & gpr(n)) != 0u32 {
+                "$dst = bc_lift.rt.flat_read(ram, $ptr, ${size}u32) ?? { $REFUSE }"
+            } else if out.sliced {
+                "if !bc_sh4.try_load(mut cpu, ram, $ptr, ${size}u32, ${n}u64) { $REFUSE }"
+            } else {
+                let at = if addr is .Pc(_) { ptr } else { live_address(ptr) }
+                match width {
+                    .Byte => "$dst = bc_core.mem_read_u8(ram, $at)?.to_i8().to_i32().to_u32()"
+                    .Word => "$dst = bc_core.mem_read_u16(ram, $at)?.to_i16().to_i32().to_u32()"
+                    .Long => "$dst = bc_core.mem_read_u32(ram, $at)?"
+                }
+            }
             if addr is .PostInc(m) && m != n {
                 line(mut out, load)
-                "$ptr = $ptr + ${width_bytes(width)}u32"
+                "$ptr = $ptr + ${size}u32"
             } else { load }
         }
         .Store { width, addr, m } => {
-            let ptr = address_text(slot.pc, width, addr)
-            let store = if out.mmu { mapped_store(ptr, width_bytes(width), "cpu.r[$m]") } else if out.sliced {
-                "if !bc_sh4.try_store(mut ram, $ptr, ${width_bytes(width)}u32, cpu.r[$m]) { $REFUSE }"
-            } else { match width {
-                .Byte => "bc_core.mem_write_u8(mut ram, $ptr, cpu.r[$m].to_u8())?"
-                .Word => "bc_core.mem_write_u16(mut ram, $ptr, cpu.r[$m].to_u16())?"
-                .Long => "bc_core.mem_write_u32(mut ram, $ptr, cpu.r[$m])?"
-            } }
+            let ptr = cached_address(regs, slot.pc, width, addr)
+            let value = regs.reg(m)
+            let store = if out.mmu { mapped_store(ptr, width_bytes(width), value, out.stack_page && stack_address(addr)) } else if out.sliced {
+                "if !bc_sh4.try_store(mut ram, $ptr, ${width_bytes(width)}u32, $value) { $REFUSE }"
+            } else {
+                let at = live_address(ptr)
+                match width {
+                    .Byte => "bc_core.mem_write_u8(mut ram, $at, ${value}.to_u8())?"
+                    .Word => "bc_core.mem_write_u16(mut ram, $at, ${value}.to_u16())?"
+                    .Long => "bc_core.mem_write_u32(mut ram, $at, $value)?"
+                }
+            }
             if addr is .PreDec(n) {
                 line(mut out, store)
-                "cpu.r[$n] = $ptr"
+                "${regs.reg(n)} = $ptr"
             } else { store }
         }
         .Fload { addr, dst: .Fr(n) } if out.mmu => {
@@ -177,56 +258,25 @@ priv fn emit_with_pr(mut out: FunctionSource, slot: bc_core.InsnSlot, pr: str) -
                 "cpu.r[$n] = $ptr"
             } else { store }
         }
-        .Alu { op: .ExtuB, m, n } if out.sliced => "cpu.r[$n] = cpu.r[$m] & 255u32"
-        .Alu { op: .ExtuW, m, n } if out.sliced => "cpu.r[$n] = cpu.r[$m] & 65535u32"
-        .Alu { op: .ExtsB, m, n } if out.sliced => "cpu.r[$n] = cpu.r[$m].to_i8().to_i32().to_u32()"
-        .Alu { op: .ExtsW, m, n } if out.sliced => "cpu.r[$n] = cpu.r[$m].to_i16().to_i32().to_u32()"
-        .Alu { op: .SwapB, m, n } if out.mmu =>
-            "cpu.r[$n] = (cpu.r[$m] & 0xFFFF_0000u32) | ((cpu.r[$m] & 255u32) << 8u32) | ((cpu.r[$m] >> 8u32) & 255u32)"
-        .Alu { op: .SwapW, m, n } if out.mmu => "cpu.r[$n] = (cpu.r[$m] << 16u32) | (cpu.r[$m] >> 16u32)"
-        .Alu { op: .Negc, m, n } if out.mmu => {
-            // Snapshot both inputs before writing Rn (often the same as Rm).
-            let src = "neg_${hex_pc(slot.pc)}"
-            line(mut out, "let $src = cpu.r[$m].to_u64() + (cpu.sr & 1u32).to_u64()")
-            line(mut out, "cpu.r[$n] = 0u32 - ${src}.to_u32()")
-            "cpu.set_t($src != 0u64)"
+        .Alu { op, m, n } if op is .Addc | .Subc | .Negc => {
+            let a = regs.reg(n)
+            let b = regs.reg(m)
+            // A subtraction with borrow wraps in u64, so the high half
+            // detects both carry and borrow. Snapshot before changing Rn/T.
+            let wide = "wide_${hex_pc(slot.pc)}"
+            let lhs = if op is .Negc { "0u64" } else { "${a}.to_u64()" }
+            let sign = if op is .Addc { "+" } else { "-" }
+            line(mut out, "let $wide = $lhs $sign ${b}.to_u64() $sign ${regs.carry()}.to_u64()")
+            line(mut out, "${regs.dst(n)} = ${wide}.to_u32()")
+            regs.set_flag("$wide > 0xFFFF_FFFFu64")
         }
-        .Alu { op, m, n } => alu_text(op, m, n)
-        .Unary { op, n } => match op {
-            .Rotcr | .Rotcl if out.mmu => {
-                let old = "rotate_${hex_pc(slot.pc)}"
-                line(mut out, "let $old = cpu.r[$n]")
-                if op is .Rotcr {
-                    line(mut out, "cpu.r[$n] = ($old >> 1u32) | (cpu.sr << 31u32)")
-                    "cpu.set_t(($old & 1u32) != 0u32)"
-                } else {
-                    line(mut out, "cpu.r[$n] = ($old << 1u32) | (cpu.sr & 1u32)")
-                    "cpu.set_t(($old >> 31u32) != 0u32)"
-                }
-            }
-            .Shar | .Shlr if out.sliced => {
-                line(mut out, "cpu.set_t((cpu.r[$n] & 1u32) != 0u32)")
-                if op is .Shar { "cpu.r[$n] = (cpu.r[$n].to_i32() >> 1i32).to_u32()" }
-                else { "cpu.r[$n] = cpu.r[$n] >> 1u32" }
-            }
-            .Shlr2 if out.sliced => "cpu.r[$n] = cpu.r[$n] >> 2u32"
-            .Shlr8 if out.sliced => "cpu.r[$n] = cpu.r[$n] >> 8u32"
-            .Shlr16 if out.sliced => "cpu.r[$n] = cpu.r[$n] >> 16u32"
-            .Shll8 if out.sliced => "cpu.r[$n] = cpu.r[$n] << 8u32"
-            .Shll16 if out.sliced => "cpu.r[$n] = cpu.r[$n] << 16u32"
-            .CmpPz if out.sliced => "cpu.set_t(cpu.r[$n].to_i32() >= 0i32)"
-            .CmpPl if out.sliced => "cpu.set_t(cpu.r[$n].to_i32() > 0i32)"
-            .Dt => "bc_lift.rt.dt(mut cpu, ${n}u8)"
-            .Shll | .Shal => "bc_lift.rt.shll(mut cpu, ${n}u8)"
-            .Shll2 => "cpu.r[$n] = cpu.r[$n] << 2u32"
-            .Movt => "cpu.r[$n] = cpu.sr & 1u32"
-            _ => ""
-        }
+        .Alu { op, m, n } => ordinary_alu(regs, op, m, n)
+        .Unary { op, n } => unary_text(mut out, op, n, slot.pc)
         .MacW { m, n } if !out.sliced => "bc_lift.rt.mac_w(mut cpu, ram, ${m}u8, ${n}u8)?"
         .MacL { m, n } if !out.sliced => "bc_lift.rt.mac_l(mut cpu, ram, ${m}u8, ${n}u8)?"
         .Div0u => "bc_lift.rt.div0u(mut cpu)"
-        .Sett => "cpu.set_t(true)"
-        .Clrt => "cpu.set_t(false)"
+        .Sett => regs.set_flag("true")
+        .Clrt => regs.set_flag("false")
         .Sets => "cpu.set_s(true)"
         .Clrs => "cpu.set_s(false)"
         .Ldc { reg: .Gbr, m, memory: false } if out.mmu => "cpu.gbr = cpu.r[$m]"
@@ -247,12 +297,12 @@ priv fn emit_with_pr(mut out: FunctionSource, slot: bc_core.InsnSlot, pr: str) -
         }
         .Sts { reg: .Pr, n, memory: false } => "cpu.r[$n] = $pr"
         .Sts { reg: .Pr, n, memory: true } if out.sliced => {
-            if out.mmu { line(mut out, mapped_store("cpu.r[$n] - 4u32", 4u32, pr)) }
+            if out.mmu { line(mut out, mapped_store("cpu.r[$n] - 4u32", 4u32, pr, out.stack_page && n == 15u8)) }
             else { line(mut out, "if !bc_sh4.try_store(mut ram, cpu.r[$n] - 4u32, 4u32, $pr) { $REFUSE }") }
             "cpu.r[$n] = cpu.r[$n] - 4u32"
         }
         .Lds { reg: .Pr, m, memory: true } if out.sliced => {
-            if out.mmu { line(mut out, mapped_load("cpu.r[$m]", 4u32, "cpu.pr")) }
+            if out.mmu { line(mut out, mapped_load("cpu.r[$m]", 4u32, "cpu.pr", out.stack_page && m == 15u8)) }
             else {
                 line(mut out, "if !bc_core.is_main_ram(cpu.r[$m]) || (cpu.r[$m] & 3u32) != 0u32 { $REFUSE }")
                 line(mut out, "cpu.pr = std.bytes.load_u32_le(ram.data, (cpu.r[$m] & bc_core.RAM_MASK).to_u64())")
@@ -285,6 +335,13 @@ priv fn emit_with_pr(mut out: FunctionSource, slot: bc_core.InsnSlot, pr: str) -
         return true
     }
     if out.sliced && slot.is_delay_slot { return true }
+    mark_written(mut out, inst)
+    if out.sliced {
+        out.wraps = true
+        out.pending = out.pending + 1u64
+        out.next_pc = slot.pc + 2u32
+        return true
+    }
     retire(mut out)
     if !slot.is_delay_slot { line(mut out, "cpu.pc = ${literal(slot.pc + 2u32)}") }
     true
@@ -306,6 +363,8 @@ fn interpreted(block: bc_core.BasicBlock, i: u64, mmu: bool = false) -> bool {
 
 @overflow(wrap)
 fn emit_transfer(mut out: FunctionSource, block: bc_core.BasicBlock, i: u64, hint: u32) {
+    let regs = out.regs
+    finish_registers(mut out)
     let branch = block.insns[i]
     let pc = branch.pc
     let link = literal(pc + 4u32)
@@ -313,7 +372,7 @@ fn emit_transfer(mut out: FunctionSource, block: bc_core.BasicBlock, i: u64, hin
     let delayed = inst.has_delay_slot()
     if delayed && i + 1u64 >= block.insns.len() {
         // Only a taken /S executes the next word as a slot, where it is illegal.
-        let condition = if inst is .BtS { .. } { "cpu.t_flag()" } else { "!cpu.t_flag()" }
+        let condition = if inst is .BtS { .. } { regs.flag() } else { "!${regs.flag()}" }
         line(mut out, "if $condition { return $STEP }")
         retire(mut out)
         line(mut out, "cpu.pc = ${literal(block.end_pc)}")
@@ -327,14 +386,14 @@ fn emit_transfer(mut out: FunctionSource, block: bc_core.BasicBlock, i: u64, hin
     let conditional = block.term is .CondBranch { .. }
     let target = match inst {
         .Bf { disp } | .Bt { disp } | .BfS { disp } | .BtS { disp } => {
-            let condition = if inst is .Bt { .. } | .BtS { .. } { "cpu.t_flag()" } else { "!cpu.t_flag()" }
+            let condition = if inst is .Bt { .. } | .BtS { .. } { regs.flag() } else { "!${regs.flag()}" }
             line(mut out, "let cond = $condition")
             let taken = literal(bc_sh4.branch_target(pc, disp))
             "if cond { $taken } else { ${literal(block.end_pc)} }"
         }
         .Bra { disp } | .Bsr { disp } => literal(bc_sh4.branch_target(pc, disp))
-        .Braf { m } | .Bsrf { m } => "$link + cpu.r[$m]"
-        .Jmp { m } | .Jsr { m } => "cpu.r[$m]"
+        .Braf { m } | .Bsrf { m } => "$link + ${regs.reg(m)}"
+        .Jmp { m } | .Jsr { m } => regs.reg(m)
         .Rts => "cpu.pr"
         .Rte => {
             line(mut out, "if !cpu.md_flag() { return $STEP }")
@@ -419,21 +478,32 @@ fn emit_span(mut out: FunctionSource, block: bc_core.BasicBlock, hint: u32, firs
     for i in first..end {
         let slot = block.insns[i]
         let inst = decode_static(slot.raw)
+        prepare_registers(mut out, block.insns[..end], i, inst, (slot.pc & 1u32) != 0u32)
         comment(mut out, slot, hint)
         if interpreted(block, i) {
+            finish_registers(mut out)
             line(mut out, "return $STEP")
             return
         }
         // Validate just before use: an earlier store or DMA can replace
         // code even within the current block. A store may also set AT,
         // after which only the interpreter translates addresses.
-        line(mut out, "if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != ${opcode(slot.raw)} { return $STEP }")
+        let guard = "if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != ${opcode(slot.raw)}"
+        if out.regs.dirty != 0u32 {
+            // The PC of a recovered word is even. Spill only on the
+            // overlay exit, before the interpreter sees this instruction.
+            line(mut out, "$guard {")
+            write_registers(mut out, "    ")
+            line(mut out, "    return $STEP")
+            line(mut out, "}")
+        } else { line(mut out, "$guard { return $STEP }") }
         if inst.is_branch_or_jump() {
             emit_transfer(mut out, block, i, hint)
             return
         }
         emit_linear(mut out, slot)
     }
+    finish_registers(mut out)
     if end < block.insns.len() { line(mut out, "return .Continue") }
     else if block.term is .Unresolved { .. } { line(mut out, "return .FallbackInterp { pc: cpu.pc }") }
     else { leave(mut out, block) }

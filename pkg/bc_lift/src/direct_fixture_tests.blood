@@ -12,17 +12,16 @@ pub fn fn_8c000000(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 if std.bytes.load_u16_le(ram.data, 0u64) != 0x4f22u16 { return .FallbackInterp { pc: cpu.pc } }
                 if !bc_sh4.try_store(mut ram, cpu.r[15] - 4u32, 4u32, cpu.pr) { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[15] = cpu.r[15] - 4u32
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.pc = 0x8c000002u32
                 entries = entries.wrapping_add(1u64)
                 // 8c000002: bsr 0x8c000010
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000002u32
                 if std.bytes.load_u16_le(ram.data, 2u64) != 0xb005u16 { return .FallbackInterp { pc: cpu.pc } }
                 // 8c000004: sts pr, r1  [delay slot]
                 if std.bytes.load_u16_le(ram.data, 4u64) != 0x012au16 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[1] = 0x8c000006u32
                 cpu.pr = 0x8c000006u32
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 2u64
                 cpu.pc = 0x8c000010u32
                 let elapsed = cpu.cycles.wrapping_sub(start)
                 if _depth >= 32u32 || elapsed >= budget || elapsed >= probe { return .Call { target: 0x8c000010u32, ret_pc: 0x8c000006u32 } }
@@ -40,17 +39,16 @@ pub fn fn_8c000000(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 if !bc_core.is_main_ram(cpu.r[15]) || (cpu.r[15] & 3u32) != 0u32 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.pr = std.bytes.load_u32_le(ram.data, (cpu.r[15] & bc_core.RAM_MASK).to_u64())
                 cpu.r[15] = cpu.r[15] + 4u32
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.pc = 0x8c000008u32
                 entries = entries.wrapping_add(1u64)
                 // 8c000008: rts
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000008u32
                 if std.bytes.load_u16_le(ram.data, 8u64) != 0x000bu16 { return .FallbackInterp { pc: cpu.pc } }
                 let dest = cpu.pr
                 // 8c00000a: add #4, r0  [delay slot]
                 if std.bytes.load_u16_le(ram.data, 10u64) != 0x7004u16 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[0] = cpu.r[0] + 4u32
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 2u64
                 cpu.pc = dest
                 return .Return { target: dest }
             }
@@ -71,17 +69,16 @@ pub fn fn_8c000010(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 if std.bytes.load_u16_le(ram.data, 16u64) != 0x4f22u16 { return .FallbackInterp { pc: cpu.pc } }
                 if !bc_sh4.try_store(mut ram, cpu.r[15] - 4u32, 4u32, cpu.pr) { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[15] = cpu.r[15] - 4u32
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.pc = 0x8c000012u32
                 entries = entries.wrapping_add(1u64)
                 // 8c000012: bsr 0x8c000020
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000012u32
                 if std.bytes.load_u16_le(ram.data, 18u64) != 0xb005u16 { return .FallbackInterp { pc: cpu.pc } }
                 // 8c000014: sts pr, r2  [delay slot]
                 if std.bytes.load_u16_le(ram.data, 20u64) != 0x022au16 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[2] = 0x8c000016u32
                 cpu.pr = 0x8c000016u32
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 2u64
                 cpu.pc = 0x8c000020u32
                 let elapsed = cpu.cycles.wrapping_sub(start)
                 if _depth >= 32u32 || elapsed >= budget || elapsed >= probe { return .Call { target: 0x8c000020u32, ret_pc: 0x8c000016u32 } }
@@ -100,8 +97,7 @@ pub fn fn_8c000010(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 // 8c000018: add #2, r0  [delay slot]
                 if std.bytes.load_u16_le(ram.data, 24u64) != 0x7002u16 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[0] = cpu.r[0] + 2u32
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 2u64
                 entries = entries.wrapping_add(1u64)
                 cpu.pc = dest
                 return .Return { target: dest }
@@ -127,8 +123,7 @@ pub fn fn_8c000020(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 if !bc_core.is_main_ram(cpu.r[15]) || (cpu.r[15] & 3u32) != 0u32 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.pr = std.bytes.load_u32_le(ram.data, (cpu.r[15] & bc_core.RAM_MASK).to_u64())
                 cpu.r[15] = cpu.r[15] + 4u32
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 2u64
                 entries = entries.wrapping_add(1u64)
                 cpu.pc = dest
                 return .Return { target: dest }
@@ -151,8 +146,7 @@ pub fn fn_8c000030(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 // 8c000032: lds r4, pr  [delay slot]
                 if std.bytes.load_u16_le(ram.data, 50u64) != 0x442au16 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.pr = cpu.r[4]
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 2u64
                 entries = entries.wrapping_add(1u64)
                 cpu.pc = 0x8c000038u32
                 let elapsed = cpu.cycles.wrapping_sub(start)
@@ -171,8 +165,7 @@ pub fn fn_8c000030(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 let dest = cpu.pr
                 // 8c000036: nop  [delay slot]
                 if std.bytes.load_u16_le(ram.data, 54u64) != 0x0009u16 { return .FallbackInterp { pc: cpu.pc } }
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 2u64
                 entries = entries.wrapping_add(1u64)
                 cpu.pc = dest
                 return .Return { target: dest }
@@ -196,8 +189,7 @@ pub fn fn_8c000038(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 // 8c00003a: add #8, r0  [delay slot]
                 if std.bytes.load_u16_le(ram.data, 58u64) != 0x7008u16 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[0] = cpu.r[0] + 8u32
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 2u64
                 entries = entries.wrapping_add(1u64)
                 cpu.pc = dest
                 return .Return { target: dest }
@@ -221,8 +213,7 @@ pub fn fn_8c000040(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 if std.bytes.load_u16_le(ram.data, 66u64) != 0x7001u16 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[0] = cpu.r[0] + 1u32
                 cpu.pr = 0x8c000044u32
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 2u64
                 entries = entries.wrapping_add(1u64)
                 cpu.pc = 0x8c000040u32
                 let elapsed = cpu.cycles.wrapping_sub(start)
@@ -241,8 +232,7 @@ pub fn fn_8c000040(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 let dest = cpu.pr
                 // 8c000046: nop  [delay slot]
                 if std.bytes.load_u16_le(ram.data, 70u64) != 0x0009u16 { return .FallbackInterp { pc: cpu.pc } }
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 2u64
                 entries = entries.wrapping_add(1u64)
                 cpu.pc = dest
                 return .Return { target: dest }
@@ -267,8 +257,7 @@ pub fn fn_8c000050(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 if !bc_sh4.try_store(mut ram, cpu.r[15] - 4u32, 4u32, 0x8c000054u32) { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[15] = cpu.r[15] - 4u32
                 cpu.pr = 0x8c000054u32
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 2u64
                 entries = entries.wrapping_add(1u64)
                 cpu.pc = 0x8c000038u32
                 let elapsed = cpu.cycles.wrapping_sub(start)
@@ -287,8 +276,7 @@ pub fn fn_8c000050(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 let dest = cpu.pr
                 // 8c000056: nop  [delay slot]
                 if std.bytes.load_u16_le(ram.data, 86u64) != 0x0009u16 { return .FallbackInterp { pc: cpu.pc } }
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 2u64
                 entries = entries.wrapping_add(1u64)
                 cpu.pc = dest
                 return .Return { target: dest }
@@ -344,8 +332,7 @@ pub fn fn_8c000060(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 if std.bytes.load_u16_le(ram.data, 100u64) != 0xa004u16 { return .FallbackInterp { pc: cpu.pc } }
                 // 8c000066: nop  [delay slot]
                 if std.bytes.load_u16_le(ram.data, 102u64) != 0x0009u16 { return .FallbackInterp { pc: cpu.pc } }
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 2u64
                 entries = entries.wrapping_add(1u64)
                 cpu.pc = 0x8c000070u32
                 let elapsed = cpu.cycles.wrapping_sub(start)
@@ -368,15 +355,14 @@ pub fn fn_8c000070(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 // 8c000070: add #1, r0
                 if ram.data.len() < 116u64 || std.bytes.load_u32_le(ram.data, 112u64) != 0x000b7001u32 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[0] = cpu.r[0] + 1u32
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.pc = 0x8c000072u32
                 entries = entries.wrapping_add(1u64)
                 // 8c000072: rts
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000072u32
                 let dest = cpu.pr
                 // 8c000074: nop  [delay slot]
                 if std.bytes.load_u16_le(ram.data, 116u64) != 0x0009u16 { return .FallbackInterp { pc: cpu.pc } }
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 2u64
                 cpu.pc = dest
                 return .Return { target: dest }
             }
@@ -398,8 +384,7 @@ pub fn fn_8c000078(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 // 8c00007a: add #2, r0  [delay slot]
                 if std.bytes.load_u16_le(ram.data, 122u64) != 0x7002u16 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[0] = cpu.r[0] + 2u32
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 2u64
                 entries = entries.wrapping_add(1u64)
                 cpu.pc = 0x8c000070u32
                 let elapsed = cpu.cycles.wrapping_sub(start)
@@ -422,9 +407,8 @@ pub fn fn_8c000080(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 // 8c000080: add #4, r0
                 if std.bytes.load_u16_le(ram.data, 128u64) != 0x7004u16 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[0] = cpu.r[0] + 4u32
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.pc = 0x8c000082u32
                 entries = entries.wrapping_add(1u64)
+                cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c000082u32
                 let elapsed = cpu.cycles.wrapping_sub(start)
                 if _depth >= 32u32 || elapsed >= budget || elapsed >= probe { return .Continue }
@@ -447,8 +431,7 @@ pub fn fn_8c000082(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 if std.bytes.load_u16_le(ram.data, 130u64) != 0xaff5u16 { return .FallbackInterp { pc: cpu.pc } }
                 // 8c000084: nop  [delay slot]
                 if std.bytes.load_u16_le(ram.data, 132u64) != 0x0009u16 { return .FallbackInterp { pc: cpu.pc } }
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 2u64
                 entries = entries.wrapping_add(1u64)
                 cpu.pc = 0x8c000070u32
                 let elapsed = cpu.cycles.wrapping_sub(start)
@@ -470,18 +453,18 @@ pub fn fn_8c000090(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 3u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c000090: mov.l @(0x8,pc), r8
                 if ram.data.len() < 148u64 || std.bytes.load_u32_le(ram.data, 144u64) != 0x480bd802u32 { return .FallbackInterp { pc: cpu.pc } }
-                if !bc_sh4.try_load(mut cpu, ram, 0x8c00009cu32, 4u32, 8u64) { return .FallbackInterp { pc: cpu.pc } }
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.pc = 0x8c000092u32
+                let r8_0 = bc_lift.rt.flat_read(ram, 0x8c00009cu32, 4u32) ?? { return .FallbackInterp { pc: cpu.pc } }
                 entries = entries.wrapping_add(1u64)
                 // 8c000092: jsr @r8
-                let dest = cpu.r[8]
+                cpu.r[8] = r8_0
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000092u32
+                let dest = r8_0
                 // 8c000094: sts pr, r8  [delay slot]
                 if std.bytes.load_u16_le(ram.data, 148u64) != 0x082au16 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[8] = 0x8c000096u32
                 cpu.pr = 0x8c000096u32
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 2u64
                 cpu.pc = dest
                 if dest != 0x8c000038u32 { return .IndirectCall { target: dest, ret_pc: 0x8c000096u32 } }
                 let elapsed = cpu.cycles.wrapping_sub(start)
@@ -498,15 +481,14 @@ pub fn fn_8c000090(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 // 8c000096: lds r5, pr
                 if ram.data.len() < 154u64 || std.bytes.load_u32_le(ram.data, 150u64) != 0x000b452au32 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.pr = cpu.r[5]
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.pc = 0x8c000098u32
                 entries = entries.wrapping_add(1u64)
                 // 8c000098: rts
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c000098u32
                 let dest = cpu.pr
                 // 8c00009a: nop  [delay slot]
                 if std.bytes.load_u16_le(ram.data, 154u64) != 0x0009u16 { return .FallbackInterp { pc: cpu.pc } }
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 2u64
                 cpu.pc = dest
                 return .Return { target: dest }
             }
@@ -525,18 +507,18 @@ pub fn fn_8c0000a0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 3u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c0000a0: mov #-110, r8
                 if ram.data.len() < 164u64 || std.bytes.load_u32_le(ram.data, 160u64) != 0x0803e892u32 { return .FallbackInterp { pc: cpu.pc } }
-                cpu.r[8] = 0xffffff92u32
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.pc = 0x8c0000a2u32
+                let r8_0 = 0xffffff92u32
                 entries = entries.wrapping_add(1u64)
                 // 8c0000a2: bsrf r8
-                let dest = 0x8c0000a6u32 + cpu.r[8]
+                cpu.r[8] = r8_0
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c0000a2u32
+                let dest = 0x8c0000a6u32 + r8_0
                 // 8c0000a4: sts pr, r8  [delay slot]
                 if std.bytes.load_u16_le(ram.data, 164u64) != 0x082au16 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.r[8] = 0x8c0000a6u32
                 cpu.pr = 0x8c0000a6u32
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 2u64
                 cpu.pc = dest
                 if dest != 0x8c000038u32 { return .IndirectCall { target: dest, ret_pc: 0x8c0000a6u32 } }
                 let elapsed = cpu.cycles.wrapping_sub(start)
@@ -553,15 +535,14 @@ pub fn fn_8c0000a0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
                 // 8c0000a6: lds r5, pr
                 if ram.data.len() < 170u64 || std.bytes.load_u32_le(ram.data, 166u64) != 0x000b452au32 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.pr = cpu.r[5]
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.pc = 0x8c0000a8u32
                 entries = entries.wrapping_add(1u64)
                 // 8c0000a8: rts
+                cpu.cycles = cpu.cycles + 1u64
+                cpu.pc = 0x8c0000a8u32
                 let dest = cpu.pr
                 // 8c0000aa: nop  [delay slot]
                 if std.bytes.load_u16_le(ram.data, 170u64) != 0x0009u16 { return .FallbackInterp { pc: cpu.pc } }
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 2u64
                 cpu.pc = dest
                 return .Return { target: dest }
             }
@@ -579,40 +560,35 @@ pub fn fn_8c0000b0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam, budget:
             0x8c0000b0u32 => {
                 if limit.saturating_sub(cpu.cycles.wrapping_sub(start)) < 8u64 { return if limit < budget { .Continue } else { .FallbackInterp { pc: cpu.pc } } }
                 // 8c0000b0: shll8 r0
+                let r0_0 = cpu.r[0]
                 if ram.data.len() < 184u64 || std.bytes.load_u64_le(ram.data, 176u64) != 0x4015401140284018u64 { return .FallbackInterp { pc: cpu.pc } }
-                cpu.r[0] = cpu.r[0] << 8u32
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.pc = 0x8c0000b2u32
+                r0_0 = r0_0 << 8u32
                 entries = entries.wrapping_add(1u64)
                 // 8c0000b2: shll16 r0
-                cpu.r[0] = cpu.r[0] << 16u32
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.pc = 0x8c0000b4u32
+                r0_0 = r0_0 << 16u32
                 // 8c0000b4: cmp/pz r0
-                cpu.set_t(cpu.r[0].to_i32() >= 0i32)
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.pc = 0x8c0000b6u32
+                let t_0 = r0_0.to_i32() >= 0i32
                 // 8c0000b6: cmp/pl r0
-                cpu.set_t(cpu.r[0].to_i32() > 0i32)
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.pc = 0x8c0000b8u32
+                t_0 = r0_0.to_i32() > 0i32
                 // 8c0000b8: xor #0xff, r0
+                cpu.r[0] = r0_0
+                cpu.set_t(t_0)
+                cpu.cycles = cpu.cycles + 4u64
+                cpu.pc = 0x8c0000b8u32
                 if ram.data.len() < 188u64 || std.bytes.load_u32_le(ram.data, 184u64) != 0xcb20caffu32 { return .FallbackInterp { pc: cpu.pc } }
-                cpu.r[0] = cpu.r[0] ^ 255u32
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.pc = 0x8c0000bau32
+                r0_0 = r0_0 ^ 255u32
                 // 8c0000ba: or #0x20, r0
-                cpu.r[0] = cpu.r[0] | 32u32
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.pc = 0x8c0000bcu32
+                r0_0 = r0_0 | 32u32
                 // 8c0000bc: rts
+                cpu.r[0] = r0_0
+                cpu.cycles = cpu.cycles + 2u64
+                cpu.pc = 0x8c0000bcu32
                 if std.bytes.load_u16_le(ram.data, 188u64) != 0x000bu16 { return .FallbackInterp { pc: cpu.pc } }
                 let dest = cpu.pr
                 // 8c0000be: tst #0x20, r0  [delay slot]
                 if std.bytes.load_u16_le(ram.data, 190u64) != 0xc820u16 { return .FallbackInterp { pc: cpu.pc } }
                 cpu.set_t((cpu.r[0] & 32u32) == 0u32)
-                cpu.cycles = cpu.cycles + 1u64
-                cpu.cycles = cpu.cycles + 1u64
+                cpu.cycles = cpu.cycles + 2u64
                 cpu.pc = dest
                 return .Return { target: dest }
             }

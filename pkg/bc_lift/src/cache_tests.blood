@@ -1,0 +1,395 @@
+namespace bc_lift
+
+// Run exactly the same instruction streams at flat and translated PCs.
+// R0 selects a callback. All targets overwrite R8 in the caller's slot.
+priv fn cache_image(base: u32) -> bc_core.BinaryImage {
+    let words = std.Vec.filled<u16>(384u64, 0u16)
+    // CMP/HI, ADDC, SUBC, ROTCL, SHAL, BF. The two paths merge at MOVT.
+    put_words(mut words, 0u64, [0x3126u16, 0x312Eu16, 0x321Au16, 0x4224u16, 0x4120u16,
+        0x8B01u16, 0x7005u16, 0x4024u16, 0x0529u16, RTS, 0x312Eu16])
+    put_words(mut words, 0x20u64, [0x301Cu16, 0x302Cu16, 0x4310u16, 0x8BFBu16, RTS, 0x0029u16])
+    // A dirty prefix followed by a faulting load or a store in a JSR slot.
+    put_words(mut words, 0x40u64, [0x7101u16, 0x4124u16, 0x312Eu16, 0x6142u16, 0x7104u16, RTS, 0x4124u16])
+    put_words(mut words, 0x50u64, [0x7101u16, 0x4124u16, 0x312Eu16, 0x480Bu16, 0x2412u16, RTS, NOP])
+    for (at, raw) in [(0x60u64, 0x450Eu16), (0x70u64, 0x4507u16)] {
+        put_words(mut words, at, [0x7101u16, 0x4124u16, 0x312Eu16, raw, 0x7104u16, 0x4124u16, RTS, 0x0129u16])
+    }
+    put_words(mut words, 0x80u64, [0x7101u16, 0x4124u16, 0x312Eu16, 0x002Bu16, 0x7104u16])
+    put_words(mut words, 0x90u64, [0x1F10u16, 0x1F21u16, 0x53F1u16, 0x51F0u16, 0x312Eu16, 0x2F16u16, RTS, 0x64F6u16])
+    // MOV.L literal,R8 / SHLL2 R0 / MOV.L @(R0,R8),R8 / transfer.
+    // Object bounds keep a relative zero entry from naming the return PC.
+    let symbols: Vec<bc_core.Symbol> = []
+    for (at, raw, count) in [(0xA0u32, 0x480Bu16, 4u32), (0xD0u32, 0x0803u16, 3u32), (0x100u32, 0x482Bu16, 2u32)] {
+        put_words(mut words, at.to_u64(), [0xD803u16, 0x4008u16, 0x088Eu16, raw, 0x082Au16, 0x492Au16, RTS, 0x7401u16])
+        let table = base + at + 20u32
+        put_words(mut words, at.to_u64() + 16u64, [table.to_u16(), (table >> 16u32).to_u16()])
+        symbols.push(bc_core.Symbol { name: "callbacks", addr: table, size: count * 4u32, kind: .Object })
+        for i in 0u32..count {
+            let target = base + 0x180u32 + i * 8u32
+            let value = if raw == 0x0803u16 { target - (base + at + 10u32) } else { target }
+            put_words(mut words, (at + 20u32 + i * 4u32).to_u64(), [value.to_u16(), (value >> 16u32).to_u16()])
+        }
+    }
+    // No recovered destination. The same live R8 is called on each trip.
+    put_words(mut words, 0x130u64, [0x480Bu16, 0x7001u16, 0x4310u16, 0x8BFBu16, 0x492Au16, RTS, NOP])
+    put_words(mut words, 0x140u64, [0x312Eu16, 0x4124u16, 0x8D01u16, 0x4100u16, 0x7101u16, RTS, 0x0129u16])
+    put_words(mut words, 0x150u64, [0x7101u16, 0x4124u16, 0x312Eu16, TRAP])
+    put_words(mut words, 0x160u64, [0x7101u16, 0x4124u16, 0x312Eu16, 0x001Bu16, RTS, NOP])
+    put_words(mut words, 0x170u64, [0x51F0u16, 0x52F1u16, 0x1F22u16, RTS, 0x53F2u16])
+    for i in 0u16..5u16 {
+        put_words(mut words, 0x180u64 + i.to_u64() * 8u64, [0x7401u16 + i, RTS, 0x7701u16])
+    }
+    // A callback that can invalidate its own first instruction.
+    put_words(mut words, 0x1A8u64, [0x2411u16, RTS, 0x7701u16])
+    // A reproducible pool of additional ALU streams, composed in random
+    // orders below with the call, carry, stack and loop blocks.
+    let rng = std.rand.seeded(300u64)
+    let ops = [0x300Eu16, 0x300Au16, 0x300Cu16, 0x3008u16, 0x200Au16, 0x2008u16, 0x3003u16,
+        0x600Au16, 0x600Bu16, 0x600Cu16, 0x6007u16, 0x6008u16, 0x6009u16, 0x3007u16]
+    for i in 0u64..16u64 {
+        let start = 256u64 + i * 8u64
+        for j in 0u64..8u64 {
+            words[start + j] = ops[rng.below(ops.len())] | (rng.below(4u64).to_u16() << 8u16) |
+                (rng.below(4u64).to_u16() << 4u16)
+        }
+        words[start + 6u64] = RTS
+    }
+    let image = test_image(words)
+    image.entry_pc = base
+    image.segments[0].vaddr = base
+    image.symbols = symbols
+    image
+}
+
+priv fn cache_roots(base: u32) -> Vec<u32> {
+    let roots: Vec<u32> = []
+    for off in [0x20u32, 0x40u32, 0x50u32, 0x60u32, 0x70u32, 0x80u32, 0x90u32, 0xA0u32, 0xD0u32,
+        0x100u32, 0x130u32, 0x140u32, 0x150u32, 0x160u32, 0x170u32, 0x1A8u32] { roots.push(base + off) }
+    // Split the BSRF continuation into another group. JSR stays local.
+    roots.push(base + 0xDAu32)
+    for i in 0u32..5u32 { roots.push(base + 0x180u32 + i * 8u32) }
+    for i in 0u32..16u32 { roots.push(base + 0x200u32 + i * 16u32) }
+    roots
+}
+
+test "cache fixtures are exactly the emitted flat, MMU and trapping programs" {
+    for base in [BASE, USER] {
+        let image = cache_image(base)
+        let roots = cache_roots(base)
+        let ram = arena()
+        let graph = if base == USER { recover_from_mapped_code([], base, roots, .Some(image.clone()))? }
+            else {
+                bc_core.load_image_into_ram(image, mut ram)?
+                recover_program_with_seeds(image, ram, roots)?
+            }
+        assert graph.functions[8].calls.len() == 4u64 && graph.functions[9].calls.len() == 3u64
+        assert graph.functions[10].blocks[0].term is .IndirectJump { table: .Some(t), .. } && t.targets.len() == 2u64
+        let source = if base == USER { emit_counted_disc_mmu(graph, "bc_lift.cache_mapped") }
+            else { emit_counted_disc(graph, "bc_lift.cache_flat") }
+        assert source.contains("let r1_") && source.contains("let t_") && source.contains("_last_entry = resolve_group(dest)")
+        assert source.contains("else if dest == ${literal(base + 0x198u32)}")
+        assert source.contains("return fn_${hex_pc(base + 0xDAu32)}(mut cpu, mut ram, budget - spent")
+        if base == USER { assert source.contains("_stack.read(") && source.contains("_stack.write(") }
+        let file = if base == USER { "cache_mapped_tests.blood" } else { "cache_flat_tests.blood" }
+        provide { std.sys.Host } { assert fixture_current(file, source.strip_suffix("\n") ?? source)? }
+        if base == BASE {
+            graph.functions.retain { f => f.entry_pc >= BASE + 0x40u32 && f.entry_pc <= BASE + 0x80u32 }
+            let precise = emit_program(graph, ram, "bc_lift.cache_precise")
+            provide { std.sys.Host } { assert fixture_current("cache_precise_tests.blood", precise)? }
+        }
+    }
+}
+
+priv fn cache_ram(base: u32) -> bc_core.GuestRam fails { bc_core.MmuFault } {
+    let ram = if base == USER { mmu_ram() } else { arena() }
+    let image = cache_image(base)
+    ram.data.copy_from_slice(0u64, image.segments[0].data, 0u64, image.segments[0].data.len())
+    if base == USER { warm(mut ram)? }
+    ram
+}
+
+priv fn cache_cpu(base: u32, off: u32) -> bc_core.CpuState {
+    let cpu = bc_core.CpuState.new(base + off)
+    cpu.sr = bc_core.SR_MD | 0xF1u32
+    cpu.pr = base + 0x380u32
+    cpu.r[9] = cpu.pr
+    cpu.r[1] = 0x8000_0001u32
+    cpu.r[2] = 0xFFFF_FFFFu32
+    cpu.r[8] = base + 0x180u32
+    cpu.r[15] = if base == USER { HEAP + 64u32 } else { DATA + 64u32 }
+    cpu
+}
+
+priv fn cached_dispatch(base: u32, mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam,
+    mut entries: u64, budget: u64 = 64u64, probe: u64 = 64u64) -> bc_core.StepExit
+{
+    if base == USER { bc_lift.cache_mapped.dispatch(mut cpu, mut ram, budget, probe, mut entries) }
+    else { bc_lift.cache_flat.dispatch(mut cpu, mut ram, budget, probe, mut entries) }
+}
+
+test "cache JSR, BSRF and JMP hit each table entry or miss to the captured live PC" {
+    for base in [BASE, USER] {
+        for (off, count) in [(0xA0u32, 4u32), (0xD0u32, 3u32), (0x100u32, 2u32)] {
+            for i in 0u32..(count + 1u32) {
+                let ram = cache_ram(base)?
+                let cpu = cache_cpu(base, off)
+                let link = cpu.pc + 10u32
+                let jump = off == 0x100u32
+                let miss = i == count
+                let target = base + 0x180u32 + i * 8u32
+                if miss {
+                    // Change only the data, with another compiled target.
+                    ram.write_ram_u32(BASE + off + 20u32, if off == 0xD0u32 { target - link } else { target })?
+                } else { cpu.r[0] = i }
+                let c = cpu.clone()
+                let r = ram.clone()
+                let entries = 0u64
+                let exit = cached_dispatch(base, mut cpu, mut ram, mut entries)
+                assert cpu.r[8] == if jump { c.pr } else { link }
+                if miss {
+                    assert cpu.pc == target && entries == 1u64 && cpu.cycles == 5u64
+                    if jump { assert exit == bc_core.StepExit.IndirectJump { target } }
+                    else { assert exit == bc_core.StepExit.IndirectCall { target, ret_pc: link } }
+                    let resumed = cached_dispatch(base, mut cpu, mut ram, mut entries)
+                    assert resumed == bc_core.StepExit.Return { target: cpu.pr }
+                } else {
+                    assert exit == bc_core.StepExit.Return { target: c.pr }
+                    assert entries == if jump { 2u64 } else { 3u64 }
+                    assert cpu.r[4] == i + if jump { 1u32 } else { 2u32 }
+                }
+                assert replay(cpu, ram, mut c, mut r)?
+            }
+        }
+    }
+}
+
+test "cache dynamic calls loop through matched RTS and reject a self-modified callee" {
+    for base in [BASE, USER] {
+        for patch in [false, true] {
+            let ram = cache_ram(base)?
+            let cpu = cache_cpu(base, 0x130u32)
+            cpu.r[3] = 4u32
+            if patch {
+                cpu.r[8] = base + 0x1A8u32
+                cpu.r[4] = cpu.r[8]
+                cpu.r[1] = NOP.to_u32()
+            }
+            let c = cpu.clone()
+            let r = ram.clone()
+            let entries = 0u64
+            let exit = cached_dispatch(base, mut cpu, mut ram, mut entries)
+            if patch {
+                assert exit == bc_core.StepExit.FallbackInterp { pc: cpu.r[8] } && entries == 4u64
+            } else {
+                assert exit == bc_core.StepExit.Return { target: c.pr } && entries == 13u64
+                assert cpu.r[0] == 4u32 && cpu.r[4] == 4u32 && cpu.r[7] == 4u32
+            }
+            assert replay(cpu, ram, mut c, mut r)?
+        }
+    }
+}
+
+test "cache dirty GPR and carry survive a mid-block trap and a JSR slot rollback" {
+    for off in [0x40u32, 0x50u32] {
+        let ram = cache_ram(BASE)?
+        let cpu = cache_cpu(BASE, off)
+        cpu.r[4] = DATA + 1u32
+        let c = cpu.clone()
+        let r = ram.clone()
+        provide { bc_core.StubHw } {
+            let a = try bc_lift.cache_precise.dispatch(mut cpu, mut ram)
+            let b = try bc_sh4.run_steps(mut c, mut r, 4u64)
+            assert a is .Err(bc_core.GuestTrap.AlignmentFault { .. }) && a == b
+        }
+        assert cpu == c && ram.data == r.data && cpu.cycles == 3u64 && cpu.pc == BASE + off + 6u32
+        assert !cpu.in_delay_slot && cpu.delay_target == 0u32
+    }
+}
+
+test "cache LDC, LDC.L and RTE flush before swapping banks and use the new bank afterwards" {
+    for off in [0x60u32, 0x70u32, 0x80u32] {
+        let ram = cache_ram(BASE)?
+        let cpu = cache_cpu(BASE, off)
+        cpu.ssr = bc_core.SR_MD | bc_core.SR_RB
+        cpu.spc = cpu.pr
+        cpu.r_bank[1] = 0x1234u32
+        cpu.r[5] = if off == 0x70u32 { DATA } else { cpu.ssr }
+        ram.write_ram_u32(DATA, cpu.ssr)?
+        let c = cpu.clone()
+        let r = ram.clone()
+        provide { bc_core.StubHw } {
+            let a = bc_lift.cache_precise.dispatch(mut cpu, mut ram)?
+            let b = bc_sh4.run_steps(mut c, mut r, if off == 0x80u32 { 4u64 } else { 7u64 })?
+            assert a == b
+        }
+        assert cpu == c && cpu.r_bank[1] != 0x1234u32 && cpu.r[1] != cpu.r_bank[1]
+        if off == 0x80u32 { assert cpu.r[1] == 0x1238u32 }
+    }
+}
+
+test "cache MMU refusal followed by a data fault or mode switch preserves the retired prefix" {
+    for off in [0x40u32, 0x50u32, 0x60u32, 0x70u32, 0x80u32, 0x150u32, 0x160u32] {
+        let ram = cache_ram(USER)?
+        let cpu = cache_cpu(USER, off)
+        cpu.r[4] = HEAP + 1024u32
+        cpu.ssr = bc_core.SR_MD | bc_core.SR_RB
+        cpu.r[5] = if off == 0x70u32 { HEAP } else { cpu.ssr }
+        ram.write_ram_u32(BASE + 3072u32, cpu.ssr)?
+        let c = cpu.clone()
+        let r = ram.clone()
+        let entries = 0u64
+        let exit = cached_dispatch(USER, mut cpu, mut ram, mut entries)
+        assert exit == bc_core.StepExit.FallbackInterp { pc: USER + off + 6u32 }
+        assert entries == 1u64 && cpu.cycles == 3u64 && replay(cpu, ram, mut c, mut r)?
+        provide { bc_core.StubHw } {
+            let got = bc_sh4.step(mut cpu, mut ram)?
+            let want = bc_sh4.step(mut c, mut r)?
+            assert got == want
+        }
+        assert cpu == c && same_mmu(ram.mmu, r.mmu) && ram.data == r.data
+        if off <= 0x50u32 {
+            assert ram.mmu.tea == HEAP + 1024u32 && cpu.spc == USER + off + 6u32
+            assert ram.mmu.expevt == if off == 0x40u32 { 0x40u32 } else { 0x60u32 }
+        }
+    }
+}
+
+test "cache stack page hits respect protection, exact URC, page ends, aliases and short RAM" {
+    for sp in [HEAP + 32u32, HEAP + 1020u32, HEAP + 2u32, BASE + 512u32, 0xAC00_0200u32] {
+        for flags in [0x164u32, 0x144u32, 0x160u32] {
+            for off in [0x90u32, 0x170u32] {
+                let ram = mmu_ram()
+                let image = cache_image(USER)
+                ram.data.copy_from_slice(0u64, image.segments[0].data, 0u64, image.segments[0].data.len())
+                ram.mmu.utlb[3] = mapping(HEAP, 3072u32, flags)
+                warm(mut ram)?
+                ram.mmu.mmucr = (ram.mmu.mmucr & 0xFC00_0001u32) | (4u32 << 18u32) | (2u32 << 10u32)
+                let cpu = cache_cpu(USER, off)
+                cpu.r[15] = sp
+                let c = cpu.clone()
+                let r = ram.clone()
+                let entries = 0u64
+                let exit = cached_dispatch(USER, mut cpu, mut ram, mut entries)
+                if sp == HEAP + 32u32 && flags != 0x164u32 {
+                    assert exit is .FallbackInterp { .. } && cpu.cycles == if off == 0x90u32 { 0u64 } else { 2u64 }
+                }
+                if sp == HEAP + 1020u32 && flags == 0x164u32 { assert cpu.cycles == 1u64 }
+                assert replay(cpu, ram, mut c, mut r)?
+            }
+        }
+    }
+    let ram = cache_ram(USER)?
+    ram.data.truncate(3108u64)
+    let cpu = cache_cpu(USER, 0x170u32)
+    cpu.r[15] = HEAP + 32u32
+    let entries = 0u64
+    let exit = cached_dispatch(USER, mut cpu, mut ram, mut entries)
+    assert exit == bc_core.StepExit.FallbackInterp { pc: USER + 0x172u32 } && cpu.cycles == 1u64
+}
+
+// Compose independently selected programs, keeping registers, carry,
+// scratch data and MMU state live across the sequence. Start with a
+// complete compiled ALU stream so even a trial with short subsequent
+// deadlines executes a nonempty sequence. Replay after *each* dispatch,
+// before any state can be overwritten by another program.
+priv fn cache_fuzz(base: u32, seed: u64) -> str fails { bc_core.GuestTrap, bc_core.MmuFault } {
+    let rng = std.rand.seeded(seed)
+    let ram = cache_ram(base)?
+    let r = ram.clone()
+    let offsets = [0u32, 0x20u32, 0x40u32, 0x90u32, 0xA0u32, 0xD0u32, 0x100u32, 0x130u32, 0x140u32, 0x170u32]
+    let data = if base == USER { HEAP } else { DATA }
+    for trial in 0u64..100_000u64 {
+        let cpu = cache_cpu(base, 0u32)
+        for i in 0u64..16u64 { cpu.r[i] = rng.next().to_u32() }
+        for i in 0u64..8u64 { cpu.r_bank[i] = rng.next().to_u32() }
+        cpu.sr = (rng.next().to_u32() & bc_core.SR_WRITE_MASK) | bc_core.SR_MD
+        cpu.cycles = 0u64.wrapping_sub(rng.below(128u64))
+        cpu.pr = rng.next().to_u32()
+        cpu.r[9] = cpu.pr
+        let c = cpu.clone()
+        let entries = rng.next()
+        if base == USER {
+            ram.mmu.mmucr = (ram.mmu.mmucr & 0xFC00_0001u32) | (rng.next().to_u32() & 0x00FC_FC00u32)
+            r.mmu.mmucr = ram.mmu.mmucr
+        }
+        for part in 0u64..(4u64 + rng.below(5u64)) {
+            let off = if part == 0u64 || rng.below(4u64) == 0u64 { 0x200u32 + rng.below(16u64).to_u32() * 16u32 }
+                else { offsets[rng.below(offsets.len())] }
+            cpu.pc = base + off
+            if off == 0x20u32 || off == 0x130u32 { cpu.r[3] = 1u32 + rng.below(6u64).to_u32() }
+            if off == 0x40u32 { cpu.r[4] = data + rng.below(32u64).to_u32() * 4u32 }
+            if off == 0x90u32 || off == 0x170u32 { cpu.r[15] = data + 4u32 + rng.below(24u64).to_u32() * 4u32 }
+            if off == 0x130u32 { cpu.r[8] = base + 0x180u32 + rng.below(5u64).to_u32() * 8u32 }
+            if off == 0xA0u32 || off == 0xD0u32 || off == 0x100u32 {
+                let count = if off == 0xA0u32 { 4u64 } else if off == 0xD0u32 { 3u64 } else { 2u64 }
+                cpu.r[0] = rng.below(count).to_u32()
+                let target = base + 0x180u32 + rng.below(5u64).to_u32() * 8u32
+                let value = if off == 0xD0u32 { target - (cpu.pc + 10u32) } else { target }
+                let addr = BASE + off + 20u32 + cpu.r[0] * 4u32
+                ram.write_ram_u32(addr, value)?
+                r.write_ram_u32(addr, value)?
+            }
+            c.pc = cpu.pc
+            c.r = cpu.r
+            let budget = if part == 0u64 || rng.below(3u64) != 0u64 { 64u64 } else { rng.below(36u64) }
+            let start = cpu.cycles
+            let exit = cached_dispatch(base, mut cpu, mut ram, mut entries, budget, rng.below(65u64))
+            let used = cpu.cycles.wrapping_sub(start)
+            if used > budget || (part == 0u64 && used != 8u64) || (exit is .FallbackInterp { pc } && pc != cpu.pc) ||
+                !replay(cpu, ram, mut c, mut r)? {
+                return "seed $seed trial $trial part $part offset $off cycles $used budget $budget"
+            }
+        }
+    }
+    ""
+}
+
+test "cache flat 100k randomized compiled sequences match bc_sh4" {
+    assert cache_fuzz(BASE, 0xCA4Eu64)? == ""
+}
+
+test "cache MMU 100k randomized compiled sequences match bc_sh4" {
+    assert cache_fuzz(USER, 0xA11Cu64)? == ""
+}
+
+test "cache overlay guard commits the dirty prefix before executing the replacement" {
+    for patch in [2u32, 4u32] {
+        let ram = cache_ram(BASE)?
+        let cpu = cache_cpu(BASE, 0x40u32)
+        ram.write_ram_u16(cpu.pc + patch, 0x311Eu16)?
+        let c = cpu.clone()
+        let r = ram.clone()
+        provide { bc_core.StubHw } {
+            let got = bc_lift.cache_precise.dispatch(mut cpu, mut ram)?
+            let want = bc_sh4.run_steps(mut c, mut r, 1u64 + patch.to_u64() / 2u64)?
+            assert got == want && cpu == c && ram.data == r.data
+        }
+    }
+}
+
+test "cache polymorphic call deadlines and early return to an unlisted continuation" {
+    for base in [BASE, USER] {
+        for off in [0xA0u32, 0xD0u32] {
+            for limit in 5u64..12u64 {
+                let ram = cache_ram(base)?
+                let cpu = cache_cpu(base, off)
+                cpu.r[0] = 1u32
+                cpu.cycles = 0u64.wrapping_sub(6u64)
+                let c = cpu.clone()
+                let r = ram.clone()
+                let entries = 0u64
+                let exit = cached_dispatch(base, mut cpu, mut ram, mut entries, 64u64, limit)
+                assert !(exit is .FallbackInterp { .. }) && replay(cpu, ram, mut c, mut r)?
+                let spent = cpu.cycles.wrapping_sub(0u64.wrapping_sub(6u64))
+                assert spent == if limit < 8u64 { 5u64 } else if limit < 11u64 { 8u64 } else { 11u64 }
+            }
+        }
+        let cpu = cache_cpu(base, 0x130u32)
+        cpu.r[8] = base + 0x3C0u32
+        let ram = cache_ram(base)?
+        let entries = 0u64
+        let miss = cached_dispatch(base, mut cpu, mut ram, mut entries)
+        assert miss == bc_core.StepExit.FallbackInterp { pc: cpu.r[8] }
+        assert entries == 1u64 && cpu.cycles == 2u64 && cpu.pr == base + 0x134u32
+    }
+}
