@@ -28,6 +28,7 @@ typedef struct {
     BCMotorSignal *signal;
     float intensity, frequency;
     BOOL playing;
+    NSTimeInterval retry_at;
 } BcSlot;
 
 typedef struct {
@@ -44,6 +45,11 @@ static uint8_t trigger_u8(float value) {
     if (!(value == value) || value <= 0.0f) return 0;
     if (value >= 1.0f) return 255;
     return clamp_u8(lroundf(value * 255.0f));
+}
+
+// Core Haptics parameters run from 0 to 1. NaN becomes silence.
+static float unit(float value) {
+    return value > 0.0f ? fminf(value, 1.0f) : 0.0f;
 }
 
 static void map_stick(float raw_x, float raw_y, uint8_t *out_jx, uint8_t *out_jy) {
@@ -80,6 +86,7 @@ static void clear_slot(BcSlot *slot) {
     close_motor(slot);
     [slot->controller release];
     slot->controller = nil;
+    slot->retry_at = 0;
 }
 
 // Reconcile once per input sample. Removing B never moves C or D, even
@@ -183,32 +190,43 @@ static BOOL open_motor(BcSlot *slot, GCDeviceHaptics *haptics) {
     return slot->player != nil;
 }
 
+// Starting an engine blocks on the haptics server. When a new one fails,
+// wait before the next attempt instead of stalling every video frame.
+static void motor_failed(BcSlot *slot, BOOL fresh) {
+    close_motor(slot);
+    if (fresh) slot->retry_at = NSProcessInfo.processInfo.systemUptime + 1;
+}
+
 void bc_gamepad_rumble(uint64_t handle, uint32_t port, float intensity, float frequency, uint32_t active) {
     BcSlot *slot = slot_at(handle, port);
     if (!slot || !slot->controller) return;
+    intensity = unit(intensity);
+    frequency = unit(frequency);
     @autoreleasepool {
         if (slot->signal.invalid) close_motor(slot);
-        if (!active || !(intensity > 0)) {
+        if (!active || intensity == 0) {
             if (slot->playing && ![slot->player stopAtTime:CHHapticTimeImmediate error:NULL]) close_motor(slot);
             slot->playing = NO;
             return;
         }
         if (slot->playing && slot->intensity == intensity && slot->frequency == frequency) return;
-        if (!slot->player) {
+        BOOL fresh = !slot->player;
+        if (fresh) {
+            if (NSProcessInfo.processInfo.systemUptime < slot->retry_at) return;
             GCDeviceHaptics *haptics = slot->controller.haptics;
             if (!haptics) return;
-            if (!open_motor(slot, haptics)) { close_motor(slot); return; }
+            if (!open_motor(slot, haptics)) { motor_failed(slot, YES); return; }
         }
         CHHapticDynamicParameter *strength = [[[CHHapticDynamicParameter alloc]
             initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl value:intensity relativeTime:0] autorelease];
         CHHapticDynamicParameter *tone = [[[CHHapticDynamicParameter alloc]
             initWithParameterID:CHHapticDynamicParameterIDHapticSharpnessControl value:frequency relativeTime:0] autorelease];
         if (!slot->playing) {
-            if (![slot->player startAtTime:CHHapticTimeImmediate error:NULL]) { close_motor(slot); return; }
+            if (![slot->player startAtTime:CHHapticTimeImmediate error:NULL]) { motor_failed(slot, fresh); return; }
             slot->playing = YES;
         }
         if (![slot->player sendParameters:@[strength, tone] atTime:CHHapticTimeImmediate error:NULL]) {
-            close_motor(slot);
+            motor_failed(slot, fresh);
             return;
         }
         slot->intensity = intensity;

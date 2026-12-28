@@ -1,0 +1,290 @@
+namespace bc_studio
+
+// Adversarial checks of Maple input, keyboard capture and firmware boot.
+
+// MOV #42,R0 / NOP / BRA self / NOP at the reset vector.
+priv fn write_bios(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rom = std.Vec.zeroed_u8(2097152u64)
+    rom.put_u16_le(0u64, 0xE02Au16)
+    rom.put_u16_le(2u64, 0x0009u16)
+    rom.put_u16_le(4u64, 0xAFFEu16)
+    rom.put_u16_le(6u64, 0x0009u16)
+    std.sys.Fs.write(path, rom)?
+}
+
+test "Audit an ELF opened beside a BIOS runs instead of the firmware" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        write_bios("/bios")?
+        std.sys.Fs.write("/game.elf", demo_elf())?
+        for boot in [false, true] {
+            let args: Vec<str> = ["--bios", "/bios", "/game.elf"]
+            if boot { args.push("--boot-bios") }
+            let m = bc_runtime.DreamcastMachine.new()
+            defer m.release()
+            let .Some(s) = start(parse_options(args)?, mut m) else { assert false; return }
+            assert m.cpu.pc == s.program.image.entry_pc && !s.bios_boot && m.has_real_bios()
+            update(mut s, mut m, Msg.StepFrame)
+            assert s.fault.is_none() && s.frame == 1u64
+            update(mut s, mut m, Msg.Reset)
+            assert m.cpu.pc == s.program.image.entry_pc
+        }
+    }
+}
+
+test "Audit unusable BIOS files keep the running firmware session intact" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        write_bios("/bios")?
+        for (bad, size) in [("/zero", 0u64), ("/short", 2097151u64), ("/big", 100000000u64)] {
+            std.sys.Fs.write(bad, std.Vec.zeroed_u8(size))?
+        }
+        std.sys.Fs.make_dir_all("/dir")?
+        std.sys.Fs.write("/game.elf", demo_elf())?
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let .Some(s) = start(parse_options(["--bios", "/bios"])?, mut m) else { assert false; return }
+        assert s.bios_live
+        let before = m.save_state()
+        for bad in ["/zero", "/short", "/big", "/dir", "/missing"] {
+            s.firmware.bios = .Some(bad.clone())
+            s.open(mut m, "/game.elf")
+            assert s.notice is .Some(note) && note.tone == NoticeTone.Failure && note.text.contains(bad)
+            assert s.program.image.name == "Dreamcast BIOS" && s.bios_boot
+        }
+        assert m.save_state() == before
+        update(mut s, mut m, Msg.Reset)
+        assert m.cpu.pc == 0xA000_0000u32
+    }
+}
+
+test "Audit the firmware badge follows savestates while Reset keeps the launch mode" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        write_bios("/bios")?
+        timing_disc()?
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let .Some(s) = start(parse_options(["--bios", "/bios", "--boot-bios", "/timing.gdi"])?, mut m) else { assert false; return }
+        assert s.bios_boot && s.bios_live
+        update(mut s, mut m, Msg.QuickSave)
+        let other = bc_runtime.DreamcastMachine.new()
+        defer other.release()
+        let .Some(t) = start(parse_options(["--bios", "/bios", "/timing.gdi"])?, mut other) else { assert false; return }
+        assert !t.bios_live
+        t.rewind.push(0u64, other.save_state())
+        let hle = t.rewind.pop() ?? RewindMoment { frame: 0u64, bytes: [] }
+        update(mut t, mut other, Msg.QuickLoad)
+        assert t.bios_live && other.cpu.pc == 0xA000_0000u32
+        t.rewind.push(0u64, move hle.bytes)
+        t.frame = 1u64
+        update(mut t, mut other, Msg.Rewind(.Key, true))
+        update(mut t, mut other, Msg.Rewind(.Key, false))
+        assert !t.bios_live
+        update(mut t, mut other, Msg.QuickLoad)
+        update(mut t, mut other, Msg.Reset)
+        assert !t.bios_live && other.cpu.pc == t.program.image.entry_pc
+        // Without that BIOS the state is refused, for a reason that is true.
+        let plain = bc_runtime.DreamcastMachine.new()
+        defer plain.release()
+        let .Some(u) = start(parse_options(["/timing.gdi"])?, mut plain) else { assert false; return }
+        update(mut u, mut plain, Msg.QuickLoad)
+        assert u.notice is .Some(note) && note.text == "Quicksave belongs to a different disc or BIOS"
+    }
+}
+
+test "Audit lightgun ignores clicks that start on Studio controls" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = StudioState.demo(mut m)?
+        let rect = s.picture_rect()
+        let x = rect.x + rect.w / 2.0f32
+        let y = rect.y + rect.h / 2.0f32
+        let below = rect.y + rect.h + 20.0f32
+        s.point_gun(x, below, 0u32)
+        for buttons in [1u32, 2u32, 3u32] {
+            // Pressing Play, or dragging from it onto the picture, is no shot.
+            s.point_gun(x, below, buttons)
+            assert s.gun.offscreen && s.gun.buttons == 0xFFFFu16
+            s.point_gun(x, y, buttons)
+            assert !s.gun.offscreen && s.gun.buttons == 0xFFFFu16
+            s.point_gun(x, y, 0u32)
+        }
+        s.point_gun(x, y, 1u32)
+        assert s.gun == bc_core.LightgunState { x: 320u16, y: 240u16, buttons: 0xFFFBu16 }
+        // A shot dragged off the picture stays held until the button is up.
+        s.point_gun(x, below, 1u32)
+        assert s.gun.offscreen && s.gun.buttons == 0xFFFBu16
+        s.point_gun(x, below, 0u32)
+        assert s.gun.buttons == 0xFFFFu16
+        s.point_gun(x, y, 2u32)
+        assert s.gun.offscreen && s.gun.buttons == 0xFFF9u16
+        // The click that brings the window forward must be pressed again.
+        update(mut s, mut m, Msg.PadRelease)
+        s.point_gun(x, y, 1u32)
+        assert s.gun.buttons == 0xFFFFu16
+        s.point_gun(x, y, 0u32)
+        s.point_gun(x, y, 1u32)
+        assert s.gun.buttons == 0xFFFBu16
+    }
+}
+
+test "Audit lightgun hits the drawn pixel in 4:3 and unpatched 16:9" {
+    provide { std.sys.MemFs } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let s = StudioState.demo(mut m)?
+        for left in [0u32, 96u32, 608u32] {
+            provide { bc_runtime.Pvr.Live(m.rt) } {
+                bc_core.Pvr.ta_submit_32([0x8000_0000u32, 0xE000_0000u32, 0x2010_0000u32, 0u32, 0u32, 0u32, 0u32, 0u32])?
+                for i in 0u32..4u32 {
+                    let x = left + (i & 1u32) * 32u32
+                    let y = 200u32 + (i >> 1u32) * 32u32
+                    bc_core.Pvr.ta_submit_32([if i == 3u32 { 0xF000_0000u32 } else { 0xE000_0000u32 },
+                        std.f32.to_bits(x.to_f32()), std.f32.to_bits(y.to_f32()), std.f32.to_bits(1.0f32), 0u32, 0u32, 0xFFFF_FFFFu32, 0u32])?
+                }
+                bc_core.Pvr.ta_submit_32([0u32; 8])?
+                bc_core.Pvr.reg_write(bc_runtime.PVR_STARTRENDER, 1u32)?
+            }
+            for wide in [false, true] {
+                update(mut s, mut m, Msg.SetWidescreen(wide))
+                assert !s.widescreen_patch_active
+                let pixels = m.framebuffer_rgba()
+                let size = bc_runtime.frame_size(m.enhancements)
+                // Find the square on row 216, then point at its middle.
+                let first = size.width
+                let last = 0u32
+                for x in 0u32..size.width {
+                    let at = ((216u32 * size.width + x) * 4u32).to_u64()
+                    if pixels[at] == 255u8 && pixels[at + 1u64] == 255u8 && pixels[at + 2u64] == 255u8 {
+                        first = std.num.min(first, x)
+                        last = x
+                    }
+                }
+                assert last - first == 31u32
+                let rect = s.picture_rect()
+                let u = (first + 16u32).to_f32() / size.width.to_f32()
+                s.point_gun(rect.x + rect.w * u, rect.y + rect.h * 0.45f32, 0u32)
+                let want = left.to_f32() + 16.0f32
+                assert !s.gun.offscreen && std.f32.abs(s.gun.x.to_f32() - want) <= 1.0f32
+            }
+        }
+        // The guest raster does not reach the sides of the wide picture. The
+        // projection patch stretches it over all of them.
+        let rect = s.picture_rect()
+        s.point_gun(rect.x + 4.0f32, rect.y + 40.0f32, 0u32)
+        assert s.gun.offscreen
+        s.widescreen_patch_active = true
+        s.point_gun(rect.x + 4.0f32, rect.y + 40.0f32, 0u32)
+        assert !s.gun.offscreen && s.gun.x < 10u16
+    }
+}
+
+// Moves the focus the way run_window does, before reducing each message.
+priv fn shell_send(mut scene: ui.Scene<Msg>, mut w: ui.Window, mut rig: Rig, mut m: bc_runtime.DreamcastMachine, move input: ui.Input)
+    needs { ui.WindowHost, std.sys.Fs }
+{
+    let next = move input
+    for _ in 0u64..4u64 {
+        scene.input_with(mut rig, next, { rig, mut v => studio_view(mut v, rig.state) }, { mut rig, move msg, move cmds =>
+            rig.inbox.push(move msg)
+            move cmds
+        })
+        let inbox = std.mem.replace(mut rig.inbox, [])
+        let home = false
+        for msg in move inbox {
+            if rig.state.holds_focus(msg) { home = true }
+            update(mut rig.state, mut m, move msg)
+        }
+        scene.invalidate()
+        let _ = scene.step_host_with(rig, mut w, { rig, mut v => studio_view(mut v, rig.state) })
+        if !home { return }
+        next = .Focus { id: ui.key("root") }
+    }
+}
+
+test "Audit clicking a text field releases the captured keyboard" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        for memory in [false, true] {
+            let fields = if memory {
+                let code = node(["root", "page", "body", "workbench", "columns", "code"])
+                [code.child("jump").child("addr"), code.child("patch").child("value")]
+            } else { [node(["root", "page", "header", "path"]),
+                node(["root", "page", "body", "workbench", "columns", "rail", "functions", "head", "filter"])] }
+            let rig = Rig { state: StudioState.demo(mut m)? }
+            rig.state.keymap.ports[1] = .Keyboard
+            if memory { update(mut rig.state, mut m, Msg.Hex(.Open)) }
+            let w = ui.Window.open(1440.0f32, 900.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+            defer w.close()
+            let scene = focused_scene(rig, mut w, 1440.0f32, 900.0f32)
+            defer scene.close()
+            for field in fields {
+                rig.state.capture = true
+                shell_send(mut scene, mut w, mut rig, mut m, .Focus { id: ui.key("root") })
+                update(mut rig.state, mut m, Msg.Keyboard(4u8, 0u8, false))
+                assert rig.state.capturing() && rig.state.keyboard.keys[0] == 4u8
+                let .Some(at) = scene.rect_of(field) else { assert false; return }
+                shell_send(mut scene, mut w, mut rig, mut m, .Down { x: at.x + 20.0f32, y: at.y + at.h / 2.0f32 })
+                shell_send(mut scene, mut w, mut rig, mut m, .Up { x: at.x + 20.0f32, y: at.y + at.h / 2.0f32 })
+                assert !rig.state.capture && rig.state.keyboard == bc_core.KeyboardState {}
+                shell_send(mut scene, mut w, mut rig, mut m, .Commit { text: "7" })
+                assert rig.state.path.contains("7") || rig.state.filter.contains("7") ||
+                    rig.state.memory.addr.contains("7") || rig.state.memory.value.contains("7")
+                rig.state.path = ""
+                rig.state.filter = ""
+                rig.state.memory.value = ""
+                rig.state.memory.addr = ""
+            }
+        }
+    }
+}
+
+test "Audit Theater still names a fault while a keyboard is attached" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let m = bc_runtime.DreamcastMachine.new()
+        defer m.release()
+        let rig = Rig { state: StudioState.demo(mut m)? }
+        rig.state.keymap.ports[0] = .Keyboard
+        rig.state.theater = true
+        let w = ui.Window.open(1440.0f32, 900.0f32, "test", .Dark, .Headless { scale: .Scale1x })
+        defer w.close()
+        let title = node(["root", "page", "top", "title"])
+        for fault in [false, true] {
+            if fault { rig.state.fault = .Some("Guest halted at 0x8C010000") }
+            let scene = focused_scene(rig, mut w, 1440.0f32, 900.0f32)
+            defer scene.close()
+            assert scene.rect_of(title.child("badge")).is_some() == fault
+            assert scene.rect_of(title.child("capture")).is_some() != fault
+        }
+    }
+}
+
+test "Audit one damaged byte in the controls file keeps the other settings" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("saves")?
+        let bytes: Vec<u8> = []
+        bytes.push_bytes(b"A=C\nport.B=Lightgun\nport.\xC3=Keyboard\nB=\xFF\nport.C=99\nrumble=false\nport.D=None\r\nport.")
+        std.sys.Fs.write("saves/controls.txt", bytes)?
+        let map = KeyMap.load()
+        assert map.keys[4] == "C" && map.keys[5] == "X" && !map.rumble
+        assert map.ports == [bc_core.MapleDeviceKind.Controller, .Lightgun, .Controller, .None]
+    }
+}
+
+test "Audit random controls files parse to a complete layout" (seed: u64) {
+    let words = ["port.", "pad.", "A", "Up", "Rewind", "=", "==", "None", "Keyboard", "F12", "F", "F0", "F99", "\n", "\r", " ", "é", "\u{0}", "rumble", "true", "port.A", "pad.L"]
+    let state = seed
+    for _ in 0u64..200u64 {
+        let text = std.text.Builder.new()
+        for _ in 0u64..60u64 {
+            state = std.hash.mix64(state.wrapping_add(0x9E37_79B9_7F4A_7C15u64))
+            text.push_str(words[state % words.len()])
+        }
+        let map = KeyMap.parse(text.finish())
+        for i in 0u64..12u64 {
+            assert map.pad[i] < 12u64
+            for j in 0u64..i { assert map.keys[i] != map.keys[j] && map.pad[i] != map.pad[j] }
+        }
+        assert KeyMap.parse(map.serialize()) == map
+    }
+}

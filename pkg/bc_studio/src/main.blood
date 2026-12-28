@@ -320,7 +320,7 @@ priv fn run_window(gpu: MetalRenderer, o: Options, mut s: StudioState, mut m: bc
             let executing = (msg is .Tick && state.playing) || msg is .StepFrame
             if editing || msg is .Hex(.Pick(_)) { initial_focus = false }
             focus_editor(msg, mut cmds)
-            if (initial_focus && msg is .Tick) || returns_to_pad(msg) || state.capturing() {
+            if (initial_focus && msg is .Tick) || state.holds_focus(msg) {
                 cmds.focus(ui.key("root"))
                 initial_focus = false
             }

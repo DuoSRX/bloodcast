@@ -46,6 +46,7 @@ priv fn functions_card(mut v: ui.View<Msg>, s: StudioState, list_h: f32) {
             v.field("filter", "Filter by name or address", s.filter, ui.FieldSpec { h: fixed(FIELD_H), style: field }, { move text => Msg.FilterChanged(move text) })
             v.on_key(.Enter, ui.Mods {}, Msg.FocusPad)
             v.on_key(.Escape, ui.Mods {}, Msg.FocusPad)
+            text_input(mut v, s)
         }
         horizontal_rule(mut v, "rule")
         if s.functions.visible.len() == 0u64 {
@@ -87,7 +88,7 @@ priv fn registers_card(mut v: ui.View<Msg>, s: StudioState) {
         v.row("title", ui.Box { h: fixed(18.0f32), align: .Center }) { mut v =>
             write(mut v, "name", "SH-4 registers", TEXT, sans(PT_TITLE, ui.FACE_SEMIBOLD))
             gap(mut v, "space")
-            chip(mut v, "firmware", if s.bios_boot { "BIOS" } else { "HLE" }, if s.bios_boot { LCD_LIGHT } else { STEEL })
+            chip(mut v, "firmware", if s.bios_live { "BIOS" } else { "HLE" }, if s.bios_live { LCD_LIGHT } else { STEEL })
         }
         v.row("a", ui.Box { gap: 6.0f32 }) { mut v =>
             register(mut v, "pc", "PC", hex(c.pc), true)

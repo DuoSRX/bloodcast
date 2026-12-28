@@ -186,6 +186,7 @@ priv fn code_head(mut v: ui.View<Msg>, s: StudioState, func: bc_core.FunctionIr,
         v.field("name", "Empty restores original", draft, ui.FieldSpec { w: size, h: fixed(FIELD_H), style }, { move text => Msg.EditName(move text) })
         v.on_key(.Enter, ui.Mods {}, Msg.CommitName)
         v.on_key(.Escape, ui.Mods {}, Msg.CancelName)
+        text_input(mut v, s)
         if editing {
             small_button(mut v, "commit", "Save", 58.0f32, Msg.CommitName, .Primary)
             small_button(mut v, "cancel", "Cancel", 66.0f32, Msg.CancelName)

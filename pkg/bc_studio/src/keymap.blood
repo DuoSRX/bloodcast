@@ -174,7 +174,8 @@ fn KeyMap.parse(text: str) -> KeyMap {
 fn KeyMap.load() -> KeyMap needs { std.sys.Fs } {
     let stat = std.sys.Fs.stat(CONTROLS_PATH) ?? return KeyMap {}
     if stat.len > 8192u64 { return KeyMap {} }
-    KeyMap.parse(std.sys.Fs.read_text(CONTROLS_PATH) ?? "")
+    // A damaged byte spoils its own line, not every binding.
+    KeyMap.parse(std.text.from_utf8_lossy(std.sys.Fs.read(CONTROLS_PATH) ?? return KeyMap {}))
 }
 
 fn StudioState.save_controls(mut s: StudioState) needs { std.sys.Fs } {

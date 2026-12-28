@@ -36,8 +36,7 @@ fn StudioState.poll_inputs(mut s: StudioState, mut m: bc_runtime.DreamcastMachin
     } else if s.has_device(.Lightgun) {
         let pointer: [f32; 2] = [0.0f32; 2]
         let buttons = MenuHost.pointer(mut pointer)
-        s.gun = if buttons == 0xFFFF_FFFFu32 { bc_core.LightgunState { offscreen: true } }
-            else { aim(s.picture_rect(), pointer[0], pointer[1], buttons) }
+        if buttons == 0xFFFF_FFFFu32 { s.lower_gun() } else { s.point_gun(pointer[0], pointer[1], buttons) }
     }
 }
 
@@ -159,16 +158,37 @@ fn StudioState.picture_rect(s: StudioState) -> ui.Rect {
     ui.Rect { x: left + inset.left, y: top + inset.top, w: size.w, h: size.h }
 }
 
-fn aim(rect: ui.Rect, x: f32, y: f32, buttons: u32) -> bc_core.LightgunState {
+// Forget a press that is still down, so it cannot fire when aiming resumes.
+fn StudioState.lower_gun(mut s: StudioState) {
+    s.gun = bc_core.LightgunState { offscreen: true }
+    s.gun_held = 0u32
+    s.pointer_down = 3u32
+}
+
+// A press belongs to the gun only when it starts on the picture. Clicks on
+// Studio's own controls must not reach the guest as off-screen reloads.
+fn StudioState.point_gun(mut s: StudioState, x: f32, y: f32, buttons: u32) {
+    let rect = s.picture_rect()
+    let over = x >= rect.x && y >= rect.y && x < rect.x + rect.w && y < rect.y + rect.h
+    let pressed = if over { (buttons ^ s.pointer_down) & buttons } else { 0u32 }
+    s.gun_held = (s.gun_held | pressed) & buttons
+    s.pointer_down = buttons
+    // An unpatched game keeps its 640 pixels in the middle of a 16:9 picture.
+    // The projection patch squeezes the whole picture into them instead.
+    let inset = if s.widescreen_patch_active { 0u32 } else { bc_runtime.frame_size(s.enhancements).inset }
+    s.gun = aim(rect, x, y, s.gun_held, inset.to_f32())
+}
+
+fn aim(rect: ui.Rect, x: f32, y: f32, buttons: u32, inset: f32 = 0.0f32) -> bc_core.LightgunState {
     let trigger = buttons & 1u32 != 0u32
     let reload = buttons & 2u32 != 0u32
     if rect.w <= 0.0f32 || rect.h <= 0.0f32 { return bc_core.LightgunState { offscreen: true } }
-    let u = (x - rect.x) / rect.w
-    let v = (y - rect.y) / rect.h
+    let px = (x - rect.x) / rect.w * (640.0f32 + 2.0f32 * inset) - inset
+    let py = (y - rect.y) / rect.h * 480.0f32
     bc_core.LightgunState {
-        x: std.f32.clamp(u * 640.0f32, 0.0f32, 639.0f32).to_u16(),
-        y: std.f32.clamp(v * 480.0f32, 0.0f32, 479.0f32).to_u16(),
-        offscreen: reload || u < 0.0f32 || v < 0.0f32 || u >= 1.0f32 || v >= 1.0f32,
+        x: std.f32.clamp(px, 0.0f32, 639.0f32).to_u16(),
+        y: std.f32.clamp(py, 0.0f32, 479.0f32).to_u16(),
+        offscreen: reload || px < 0.0f32 || py < 0.0f32 || px >= 640.0f32 || py >= 480.0f32,
         buttons: if reload { 0xFFF9u16 } else if trigger { 0xFFFBu16 } else { 0xFFFFu16 }
     }
 }

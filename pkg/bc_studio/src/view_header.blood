@@ -58,6 +58,7 @@ pub fn header(mut v: ui.View<Msg>, s: StudioState) {
         v.field("path", "Path to .elf, .bin, .gdi or .chd", s.path, ui.FieldSpec { w: fixed(if s.disc_path.is_empty() { 238.0f32 } else { std.f32.clamp(s.width - 1110.0f32, 130.0f32, 238.0f32) }), h: fixed(FIELD_H), style: field }, { move text => Msg.PathChanged(move text) })
         v.on_key(.Enter, ui.Mods {}, Msg.OpenPath)
         v.on_key(.Escape, ui.Mods {}, Msg.FocusPad)
+        text_input(mut v, s)
         action_button(mut v, "open", "folder", "Open", 78.0f32, .Quiet, if s.path.len() == 0u64 { Msg.Browse } else { Msg.OpenPath })
         vertical_rule(mut v, "rule2", 30.0f32)
         action_button(mut v, "native", "shippingbox.fill", "Export Native", 132.0f32, .Primary, Msg.Export(.Native))

@@ -150,6 +150,19 @@ fn capture_button(mut v: ui.View<Msg>, s: StudioState) {
         158.0f32, Msg.ToggleCapture, if s.capture { .Tinted } else { .Quiet })
 }
 
+// Clicking a text field ends keyboard capture. Otherwise the next message
+// would send the focus, and everything typed, back to the guest.
+fn text_input(mut v: ui.View<Msg>, s: StudioState) {
+    if !s.capturing() { return }
+    v.on_input({ move event => if event.kind is .Focus { ui.Reply.Send(Msg.ReleaseCapture) } else { ui.Reply.Pass } })
+}
+
+// A captured keyboard keeps the focus on the guest, except while it moves
+// into a text field. The root loses it first and reports that as a release.
+fn StudioState.holds_focus(s: StudioState, msg: Msg) -> bool {
+    returns_to_pad(msg) || (s.capturing() && !(msg is .Rename | .Hex(.Pick(_)) | .PadRelease | .ReleaseCapture))
+}
+
 fn focus_editor(msg: Msg, mut cmds: ui.Cmds<Msg>) {
     if !(msg is .Rename | .Hex(.Pick(_))) { return }
     let code = ui.key("root").child("page").child("body").child("workbench").child("columns").child("code")

@@ -34,6 +34,7 @@ pub enum Msg {
     SetRumble(bool)
     SetP2Keyboard(bool)
     ToggleCapture
+    ReleaseCapture
     Keyboard(u8, u8, bool)
     HostKey(str, bool)
     TogglePlay
@@ -154,7 +155,10 @@ fn Firmware.load(f: Firmware, mut m: bc_runtime.DreamcastMachine) -> Option<str>
 
 pub struct StudioState {
     firmware: Firmware = Firmware {}
+    // Whether Reset boots the firmware. A savestate can switch the running
+    // guest to the other mode, which only the badge follows.
     bios_boot: bool = false
+    bios_live: bool = false
     pub program: Program
     nav: Navigation = Navigation {}
     renaming: Option<str> = .None
@@ -181,6 +185,9 @@ pub struct StudioState {
     capture: bool = false
     keyboard: bc_core.KeyboardState = bc_core.KeyboardState {}
     gun: bc_core.LightgunState = bc_core.LightgunState { offscreen: true }
+    // Mouse buttons in the last sample, and those pressed on the picture.
+    pointer_down: u32 = 3u32
+    gun_held: u32 = 0u32
     p2: bc_core.PadState = bc_core.PadState {}
     other_pads: [Option<bc_core.PadState>; 3] = [.None; 3]
     pad_names: [str; 4] = ["", "", "", ""]
@@ -329,6 +336,11 @@ pub fn StudioState.notify(mut s: StudioState, tone: NoticeTone, move text: str, 
     s.notices = s.notices + 1u64
 }
 
+// The HLE boot ROM holds only the font, so its reset vector reads as zero.
+priv fn firmware_mapped(m: bc_runtime.DreamcastMachine) -> bool {
+    provide { bc_runtime.Bus.Live(m.rt) } { (bc_core.Bus.read32(0xA000_0000u32) ?? 0u32) != 0u32 }
+}
+
 // Pulls registers, console and pixels out of the machine for display.
 fn StudioState.refresh(mut s: StudioState, m: bc_runtime.DreamcastMachine, force: bool = true) {
     if s.needs_cpu_pixels(m, force) { s.software_frame(m) }
@@ -376,6 +388,7 @@ fn StudioState.telemetry(mut s: StudioState, m: bc_runtime.DreamcastMachine) {
     s.widescreen_patch_active = m.widescreen_patch_active()
     s.fps60_active = m.fps60_patch_active()
     s.tray_open = m.disc_tray_open()
+    s.bios_live = firmware_mapped(m)
     s.bios_calls = m.bios_calls
     s.sectors_read = m.sectors_read
     s.cpu = CpuSnapshot {
@@ -585,7 +598,8 @@ pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, 
         }
     }
     next.attach_disc(move disc)
-    let bios_boot = next.has_real_bios() && (s.firmware.boot_with_disc || !(program.image.format is .GdiDisc))
+    // Firmware can start a disc, but it would wipe an ELF or BIN from RAM.
+    let bios_boot = s.firmware.boot_with_disc && program.image.format is .GdiDisc && next.has_real_bios()
     if bios_boot && next.boot_bios() is .Err { error } { s.notify(.Failure, error.clone()); return }
     s.bios_boot = bios_boot
     s.configure_inputs(next)
@@ -629,7 +643,7 @@ pub fn StudioState.open(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, 
 fn StudioState.release_pad(mut s: StudioState) {
     s.rewind.holds = RewindHolds {}
     s.keyboard = bc_core.KeyboardState {}
-    s.gun = bc_core.LightgunState { offscreen: true }
+    s.lower_gun()
     s.p2 = bc_core.PadState {}
     s.buttons = 0xFFFFu16
     s.l_trigger = 0u8
@@ -672,6 +686,7 @@ pub fn update(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, move msg: 
             s.save_controls()
         }
         .ToggleCapture => if s.has_device(.Keyboard) { s.toggle_capture() }
+        .ReleaseCapture => if s.capture { s.toggle_capture() }
         .Keyboard(usage, mods, up) => if s.capturing() {
             keyboard_event(mut s.keyboard, usage, mods, up)
         }

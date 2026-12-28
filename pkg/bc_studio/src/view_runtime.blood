@@ -44,11 +44,11 @@ priv fn player_title(mut v: ui.View<Msg>, s: StudioState, width: f32) {
         let size = if wide { "${s.viewport.w} × ${s.viewport.h}  ·  " } else { "" }
         let speed = if s.speed > 1u8 { "${s.speed}×  ·  " } else { "" }
         // Theater has no status bar, so a stopped guest says why up here.
-        if s.theater && s.has_device(.Keyboard) { capture_button(mut v, s) }
-        else if s.rewind.held() {
+        if s.rewind.held() {
             write(mut v, "badge", if s.rewind.history.is_empty() { "History start" } else { "Rewinding" }, RUBY, sans(PT_BODY))
         }
         else if s.theater && s.fault is .Some(reason) { write(mut v, "badge", reason, AMBER, sans(PT_BODY)) }
+        else if s.theater && s.has_device(.Keyboard) { capture_button(mut v, s) }
         else if width < 450.0f32 {
             let hz = if s.playing && s.measured_fps > 0u64 { s.measured_fps } else { s.enhancements.fps_cap.to_u64() }
             let label = if s.speed > 1u8 { "$renderer  ${s.speed}×  $hz" } else { "$renderer  $hz fps" }

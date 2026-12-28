@@ -116,6 +116,12 @@ fn StudioState.quick_save(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
     }
 }
 
+// The runtime reports either mismatch alike. Only version 5 records a BIOS.
+priv fn names_firmware(path: str) -> bool needs { std.sys.Fs } {
+    let state = std.sys.Fs.read(path) ?? return false
+    state.len() >= 8u64 && std.bytes.load_u32_le(state, 4u64) >= 5u32
+}
+
 fn StudioState.quick_load(mut s: StudioState, mut m: bc_runtime.DreamcastMachine) needs { std.sys.Fs } {
     if !s.flush_vmu(mut m) { return }
     let path = load_path(s.program.image.name, s.save_slot)
@@ -134,7 +140,7 @@ fn StudioState.quick_load(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
         }
         err => {
             let message = match err {
-                .DiscMismatch => "Quicksave belongs to a different disc"
+                .DiscMismatch => if names_firmware(path) { "Quicksave belongs to a different disc or BIOS" } else { "Quicksave belongs to a different disc" }
                 .UnsupportedVersion => "Unsupported quicksave version"
                 .BadMagic | .Corrupt => "Quicksave is damaged"
             }
