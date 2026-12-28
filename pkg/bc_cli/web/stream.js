@@ -10,14 +10,24 @@ function allocate(e, size) {
   return requireOk(e.blood_alloc(size, 16) >>> 0, 'Disc buffer allocation failed');
 }
 
+// Release a scratch span on every exit, except after a trap. A trap
+// abandons the instance, including its allocator.
+function scratch(e, size, use) {
+  const ptr = allocate(e, size);
+  let trapped = false;
+  try { return use(ptr); }
+  catch (error) {
+    trapped = error instanceof WebAssembly.RuntimeError;
+    throw error;
+  } finally { if (!trapped) e.blood_free(ptr, size); }
+}
+
 export function sendBytes(e, data, call) {
   if (!data.length) return call(0, 0);
-  const ptr = allocate(e, data.length);
-  new Uint8Array(e.memory.buffer, ptr, data.length).set(data);
-  const status = call(ptr, data.length);
-  // A trap abandons the instance, including its allocator.
-  e.blood_free(ptr, data.length);
-  return status;
+  return scratch(e, data.length, ptr => {
+    new Uint8Array(e.memory.buffer, ptr, data.length).set(data);
+    return call(ptr, data.length);
+  });
 }
 
 async function range(file, offset, length) {
@@ -29,18 +39,20 @@ async function range(file, offset, length) {
   return bytes;
 }
 
-const pathOf = file => (file.webkitRelativePath || file.name).toLowerCase();
+// Names on a Mac volume may be decomposed (NFD) while the descriptor is not.
+const fold = name => name.normalize('NFC').toLowerCase();
+const pathOf = file => fold(file.webkitRelativePath || file.name);
 function trackFile(files, descriptor, name) {
   const dir = pathOf(descriptor).replace(/[^/]+$/, '');
   const parts = [];
-  for (const part of name.toLowerCase().split(/[\\/]/)) {
+  for (const part of fold(name).split(/[\\/]/)) {
     if (part === '..') {
       requireOk(parts.length, 'Invalid GDI track path');
       parts.pop();
     } else if (part && part !== '.') parts.push(part);
   }
   const exact = files.filter(f => pathOf(f) === dir + parts.join('/'));
-  const matches = exact.length ? exact : files.filter(f => !f.webkitRelativePath && f.name.toLowerCase() === parts.at(-1));
+  const matches = exact.length ? exact : files.filter(f => !f.webkitRelativePath && fold(f.name) === parts.at(-1));
   requireOk(matches.length === 1 && matches[0] !== descriptor, 'Missing or ambiguous GDI track: ' + name);
   return matches[0];
 }
@@ -51,10 +63,10 @@ async function gdi(e, id, file, files) {
   const tracks = [];
   for (let i = 0; i < e.bc_gdi_track_count(id); i++) {
     const length = e.bc_gdi_track_name(id, i, 0, 0);
-    const ptr = allocate(e, length);
-    e.bc_gdi_track_name(id, i, ptr, length);
-    const name = new TextDecoder().decode(new Uint8Array(e.memory.buffer, ptr, length));
-    e.blood_free(ptr, length);
+    const name = scratch(e, length, ptr => {
+      e.bc_gdi_track_name(id, i, ptr, length);
+      return new TextDecoder().decode(new Uint8Array(e.memory.buffer, ptr, length));
+    });
     const track = trackFile(files, file, name);
     const start = e.bc_gdi_track_fad(id, i), size = e.bc_gdi_sector_size(id, i);
     const offset = Number(e.bc_gdi_sector_offset(id, i, start));
@@ -104,11 +116,10 @@ async function chd(e, id, file, cache) {
       }
     }
     cache.set(index, hunk);
-    const ptr = allocate(e, 2352);
-    const len = e.bc_chd_extract_sector(id, fad, hunk.ptr, hunk.size, ptr, 2352);
-    const result = len && consume(ptr, len);
-    e.blood_free(ptr, 2352);
-    return result;
+    return scratch(e, 2352, ptr => {
+      const len = e.bc_chd_extract_sector(id, fad, hunk.ptr, hunk.size, ptr, 2352);
+      return len && consume(ptr, len);
+    });
   }
   const pvd = e.bc_chd_session_fad(id);
   if (pvd) requireOk(await sector(pvd, false, (p, n) => e.bc_chd_place_session(id, p, n)), 'Invalid CD session');

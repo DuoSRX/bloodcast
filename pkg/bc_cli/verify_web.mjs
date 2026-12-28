@@ -147,6 +147,9 @@ function spy(loseDevice) {
   const {slice, arrayBuffer} = File.prototype;
   File.prototype.slice = function (offset, end) {
     trackReads.push([this.name, offset, end - offset]);
+    if (window.badRead && this.name === 'track 01.bin' && offset >= badRead) {
+      return {arrayBuffer: () => new Promise((_, reject) => setTimeout(() => reject(new Error('Media removed')), 400))};
+    }
     return slice.apply(this, arguments);
   };
   File.prototype.arrayBuffer = function () {
@@ -154,6 +157,14 @@ function spy(loseDevice) {
     return arrayBuffer.apply(this, arguments);
   };
   window.ports = [];
+  window.seen = new Set();
+  window.shots = new Set();
+  window.devices = 0;
+  const {submit} = GPUQueue.prototype;
+  GPUQueue.prototype.submit = function () {
+    submit.apply(this, arguments);
+    if (window.brittle) device.destroy();
+  };
   window.mips = window.af = window.levels = 0;
   const {createSampler, createTexture} = GPUDevice.prototype;
   GPUDevice.prototype.createSampler = function (desc) {
@@ -175,11 +186,11 @@ function spy(loseDevice) {
     const e = {...(await instantiate(...args)).instance.exports};
     const {bc_reset, bc_set_pad_full, bc_advance, bc_load_state, blood_free} = e;
     e.bc_reset = id => { resets++; return bc_reset(id); };
-    e.bc_set_pad_full = (id, ...values) => { window.pad = ports[0] = values; bc_set_pad_full(id, ...values); };
+    e.bc_set_pad_full = (id, ...values) => { window.pad = ports[0] = values; seen.add(values[0]); bc_set_pad_full(id, ...values); };
     const {bc_set_pad_port, bc_set_keyboard, bc_set_lightgun, bc_scene_tex_id_hi} = e;
     e.bc_set_pad_port = (id, i, ...args) => { ports[i] = args; bc_set_pad_port(id, i, ...args); };
     e.bc_set_keyboard = (id, i, ...args) => { window.keyboard = [i, ...args]; bc_set_keyboard(id, i, ...args); };
-    e.bc_set_lightgun = (id, i, ...args) => { window.gun = [i, ...args]; bc_set_lightgun(id, i, ...args); };
+    e.bc_set_lightgun = (id, i, ...args) => { window.gun = [i, ...args]; shots.add(gun.join()); bc_set_lightgun(id, i, ...args); };
     e.bc_scene_tex_id_hi = (id, i) => {
       const hi = bc_scene_tex_id_hi(id, i);
       window.hash = [hi, e.bc_scene_tex_id_lo(id, i)].map(n => (n >>> 0).toString(16).padStart(8, '0')).join('').toUpperCase();
@@ -199,6 +210,7 @@ function spy(loseDevice) {
   const {requestDevice} = GPUAdapter.prototype;
   GPUAdapter.prototype.requestDevice = async function (...args) {
     window.device = await requestDevice.apply(this, args);
+    devices++;
     if (loseDevice) device.destroy();
     return device;
   };
@@ -458,6 +470,9 @@ try {
   await key('keyDown', 'MetaLeft', 'Meta', 4);
   await key('keyUp', 'MetaLeft', 'Meta');
   check('Command does not strand a held key', await run('pad[0]') === 0xffff);
+  await run(`seen.clear();
+    for (const type of ['keydown', 'keyup']) document.body.dispatchEvent(new KeyboardEvent(type, {code: 'Enter', key: 'Enter', bubbles: true}));`);
+  check('a tap shorter than a frame still reaches the guest and releases', await until('seen.has(0xfff7) && pad[0] === 0xffff'));
   await run('document.querySelector("#pause").focus()');
   await key('keyDown', 'Enter');
   await key('keyUp', 'Enter');
@@ -603,6 +618,19 @@ try {
   state = await run('floorPixel()');
   check('mipless guest ignores unset D and samples the minified purple checkerboard',
     state[0] >= 110 && state[0] <= 131 && state[1] === 0 && Math.abs(state[0] - state[2]) <= 2, state);
+  // Any PNG shape gets a complete chain with no validation error, which
+  // would drop to Canvas.
+  for (const [w, h, count] of [[1, 1, 1], [300, 200, 9], [1024, 512, 11], [7, 1000, 10]]) {
+    await run(`(async () => {
+      const canvas = new OffscreenCanvas(${w}, ${h}), ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#00ff00';
+      ctx.fillRect(0, 0, ${w}, ${h});
+      levels = 0;
+      upload(hash + '.png', await canvas.convertToBlob());
+    })()`);
+    check(`${w}x${h} HD texture`, await until(`levels === ${count}`) && (await run('floorPixel()')).join() === afterHD.join()
+      && await text('#backend') === 'WebGPU', await run('levels'));
+  }
   await click('#pause');
 
   // Observe actual File.slice calls, including post-boot BIOS DMA.
@@ -616,6 +644,17 @@ try {
     const reads = trackReads.filter(r => r[0] === 'track 01.bin');
     return reads.length === 6 && reads.every(r => r[2] === 2352) && reads.at(-1)[1] === 13 + 22 * 2352;
   })()`));
+  // Reset while a read is about to fail, then put the media back.
+  await run(`badRead = 13 + 21 * 2352; trackReads.length = 0; document.querySelector('#guest-name').textContent = '';
+    files({${set.join(',')}, '._demo.gdi': new Uint8Array(4096)}, '#folder-file')`);
+  check('Finder sidecars do not hide the disc', await until('trackReads.some(r => r[0] === "track 01.bin" && r[1] >= badRead)'), await text('#notice'));
+  await run("window.resets = 0; document.querySelector('#reset').click()");
+  check('a failed read does not cancel Reset', await until('resets === 1'));
+  check('a failed read pauses with its reason', await until(`document.querySelector('#status').textContent === 'Paused' &&
+    document.querySelector('#notice').textContent === 'Media removed'`), [await text('#status'), await text('#notice')]);
+  await run('badRead = 0');
+  await click('#pause');
+  check('playback resumes at the same sector', await streamed('demo.gdi'), await text('#notice'));
   await run(`upload('demo.chd', ${asBlob(chdImage())})`);
   check('CHD drop, session adjustment, DMA and pregap', await streamed('demo.chd'), await text('#notice'));
   check('three compressed hunks for the entire CHD session', await run("trackReads.filter(r => r[0] === 'demo.chd' && r[1] >= 2048).length === 3"));
@@ -634,14 +673,27 @@ try {
       buttons: Array.from({length: 16}, (_, j) => ({pressed: j === i, value: j === 6 ? (i + 1) / 4 : 0})),
       vibrationActuator: {playEffect(type, options) { vibes.push({type, i, ...options}); return Promise.resolve('complete'); }},
     }));
+    window.pads = pads;
     navigator.getGamepads = () => pads;
   })()`);
   check('four pads map independently', await until('ports.map(p=>p[0]).join() === "65531,65533,64511,65023" && ports.map(p=>p[1]).join() === "64,128,191,255"'), await run('ports'));
   await run(`upload('motors.bin', ${asBlob(mapleGuest(false, true))})`);
   check('guest Maple commands drive four dual-rumble actuators', await until(`[0,1,2,3].every(i => vibes.some(v =>
     v.i === i && v.type === 'dual-rumble' && v.duration > 0 && v.strongMagnitude === Math.floor(255 * (i+1) / 7) / 255 && v.weakMagnitude > 0))`), await run('vibes.slice(0,4)'));
+  check('reset stops the motors at once', await run(`(() => {
+    vibes.length = 0;
+    document.querySelector('#reset').click();
+    return vibes.length === 4 && vibes.every(v => !v.duration);
+  })()`), await run('vibes'));
+  await until('[0,1,2,3].every(i => vibes.some(v => v.i === i && v.duration))');
   await click('#pause');
   check('pause cancels all four effects', await run('vibes.slice(-4).length === 4 && vibes.slice(-4).every(v => !v.duration && !v.strongMagnitude && !v.weakMagnitude)'));
+  await run('[pads[0], pads[2]] = [null, null]');
+  check('a disconnect leaves the other pads on their ports', await until('ports.map(p => p[0]).join() === "65535,65533,65535,65023"'), await run('ports'));
+  await run("pads.push({id: 'Late', axes: [], buttons: [{pressed: true}]}, {id: 'Odd', connected: true, axes: [0,0], buttons: [{}, {pressed: true}], vibrationActuator: {}})");
+  check('new pads fill the free ports, with no or partial haptics', await until('ports.map(p => p[0]).join() === "65531,65533,65533,65023"')
+    && await text('#status') === 'Paused', await run('ports'));
+  await run('pads.length = 0');
   await run(`for (const [i, mode] of [[1,2],[2,3]]) {
     const port = document.querySelector('#port-' + i);
     port.selectedIndex = mode;
@@ -660,6 +712,38 @@ try {
   await send('Input.dispatchMouseEvent', {type: 'mousePressed', ...aim, button: 'left', buttons: 1, clickCount: 1});
   check('lightgun trigger and 640x480 aim', await until('gun[0] === 2 && gun[1] === 65531 && Math.abs(gun[2]-320) <= 1 && Math.abs(gun[3]-240) <= 1 && !gun[4]'), await run('gun'));
   await send('Input.dispatchMouseEvent', {type: 'mouseReleased', ...aim, button: 'left', clickCount: 1});
+  await key('keyDown', 'KeyB', 'b');
+  await run("window.dispatchEvent(new Event('blur'))");
+  check('losing focus releases keys and the trigger', await until("keyboard.slice(1).every(k => !k) && gun[1] === 65535 && gun[4] === 1"), await run('[keyboard, gun]'));
+  await key('keyUp', 'KeyB', 'b');
+  await run(`Object.defineProperty(navigator, 'platform', {value: 'MacIntel', configurable: true});
+    window.dispatchEvent(new KeyboardEvent('keydown', {code: 'CapsLock', key: 'CapsLock'}))`);
+  check('a Mac Caps Lock press ends without a keyup', await until('keyboard[2] === 57') && await until('keyboard[2] === 0'), await run('keyboard'));
+  // The 4:3 game sits in the middle of a 16:9 picture.
+  await run("document.querySelector('#wide').click()");
+  const spot = (x, y) => run(`(() => {
+    const canvas = document.querySelector('.video canvas:not([hidden])'), r = canvas.getBoundingClientRect(), scale = r.height / 480;
+    const at = {clientX: r.x + r.width / 2 + (${x} - 320) * scale, clientY: r.y + (${y} + .5) * scale, pointerId: 1, bubbles: true};
+    shots.clear();
+    canvas.dispatchEvent(new PointerEvent('pointerdown', {...at, buttons: 1}));
+    canvas.dispatchEvent(new PointerEvent('pointerup', {...at, buttons: 0}));
+    return Math.abs(r.width / r.height - 854 / 480) < .02;
+  })()`);
+  check('a tap at a 16:9 position fires once at its 4:3 coordinate', await spot(100, 50) &&
+    await until("[...shots].some(s => /^2,65531,(99|100|101),(49|50|51),0$/.test(s)) && gun[1] === 65535"), await run('[...shots]'));
+  check('the widescreen margin is offscreen', await spot(-60, 50) && await until("[...shots].some(s => /^2,65531,.*,1$/.test(s))"), await run('[...shots]'));
+  await run(`document.querySelector('#wide').click();
+    for (const [i, mode] of [[0,3],[1,1],[2,1]]) {
+      const port = document.querySelector('#port-' + i);
+      port.selectedIndex = mode;
+      port.dispatchEvent(new Event('change'));
+    }`);
+  await key('keyDown', 'Enter');
+  check('Start works on a gun in port 1', await until('gun[0] === 0 && gun[1] === 0xfff7'), await run('gun'));
+  await key('keyUp', 'Enter');
+  await run(`const port = document.querySelector('#port-0');
+    port.selectedIndex = 1;
+    port.dispatchEvent(new Event('change'));`)
 
   await run(`(() => {
     const bios = new Uint8Array(2097152);
@@ -689,6 +773,15 @@ try {
   check('a GPU error falls back to Canvas', await until('document.querySelector("#gpu").hidden'));
 
   await load();
+  await run('brittle = true');
+  await sleep(2600);
+  check('a GPU that always fails is not recovered in a loop', await run('devices') === 2 && await text('#backend') === 'Canvas'
+    && await text('#status') === 'Running', await run('devices'));
+  await run('brittle = false');
+  await click('#retry-gpu');
+  check('Retry WebGPU still recovers', await until("document.querySelector('#backend').textContent === 'WebGPU'"));
+
+  await load();
   await run('window.trap = true');
   check('a Wasm trap stops the player', await until('document.querySelector("#status").textContent === "Stopped"'));
   await sleep(200);
@@ -704,11 +797,13 @@ try {
   await run("document.querySelector('.ports').open = true");
   state = await run('[document.querySelector("#gpu").getBoundingClientRect().height, document.documentElement.scrollWidth]');
   check('a landscape phone fits the whole picture', state[0] <= 390 && state[1] <= 844, state);
-  await send('Emulation.setDeviceMetricsOverride', {width: 360, height: 780, deviceScaleFactor: 2, mobile: true});
-  state = await run(`[document.documentElement, ...document.querySelectorAll('.files, .ports, .pack, aside section, .row, .mapping, .controls')].map(el =>
-    [el.className, el.scrollWidth, el.clientWidth])`);
-  check('narrow screen keeps all controls and LCD inside the panel', state[0][1] <= 360 &&
-    state.every(([,w,c]) => w <= c), state);
+  for (const width of [320, 360]) {
+    await send('Emulation.setDeviceMetricsOverride', {width, height: 780, deviceScaleFactor: 2, mobile: true});
+    state = await run(`[document.documentElement, ...document.querySelectorAll('.files, .ports, .pack, aside section, .row, .mapping, .controls')].map(el =>
+      [el.className, el.scrollWidth, el.clientWidth])`);
+    check(width + ' px screen keeps all controls and LCD inside the panel', state[0][1] <= width &&
+      state.every(([,w,c]) => w <= c), state);
+  }
   socket.close();
 } finally {
   chrome.removeAllListeners('exit');

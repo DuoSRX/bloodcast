@@ -623,3 +623,32 @@ test "run boots a 2 MiB firmware ROM and reads its 128 KiB flash at reset" {
         assert missing.is_none()
     }
 }
+
+test "every firmware and disc failure names its file or cause" {
+    provide { std.sys.MemFs } {
+        let rom = std.Vec.filled(2097152u64, 0u8)
+        rom.put_u32_le(0u64, 0x0009_001Bu32)
+        std.sys.Fs.write("boot", rom)?
+        std.sys.Fs.write("bad.gdi", b"garbage")?
+        std.sys.Fs.write("lost.gdi", b"1\n1 0 4 2048 gone.bin 0\n")?
+        for (line, code, cause) in [
+            ("run --bios nope", 2u8, "nope"),
+            ("run --bios bad.gdi", 2u8, "Expected 2097152 bytes in bad.gdi"),
+            ("run --bios boot --flash nope", 2u8, "nope"),
+            ("run --bios boot --flash boot", 2u8, "Expected 131072 bytes in boot"),
+            ("run --flash boot", 2u8, "131072"),
+            ("run nope.gdi --bios boot", 1u8, "nope.gdi"),
+            ("run nope.chd --bios boot", 1u8, "nope.chd"),
+            ("run lost.gdi --bios boot", 1u8, "gone.bin"),
+            ("run bad.gdi --bios boot", 1u8, "GDI track list"),
+            ("run bad.gdi", 1u8, "GDI track list"),
+            ("run nope.elf", 1u8, "nope.elf"),
+            ("run boot --bios boot", 2u8, "GDI or CHD"),
+        ] {
+            let (text, status) = attempt(line.split(" "))
+            assert status == code && text.contains(cause)
+        }
+        let (output, status) = attempt(["run", "--bios", "boot"])
+        assert status == 0u8 && output.is_empty()
+    }
+}

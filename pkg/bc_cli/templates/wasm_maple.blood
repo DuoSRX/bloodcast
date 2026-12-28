@@ -10,13 +10,13 @@ pub fn bc_set_port_device(id: u64, port: u32, kind: u32) {
         3u32 => .Lightgun
         _ => return
     }
-    std.hot.with_box<Player, ()>(id, { p => p.machine.set_port_device(port.to_u8(), device) })
+    let _ = std.hot.try_with_box<Player, ()>(id, { p => p.machine.set_port_device(port.to_u8(), device) })
 }
 
 @export("bc_set_keyboard")
 pub fn bc_set_keyboard(id: u64, port: u32, modifiers: u32, k0: u32, k1: u32, k2: u32, k3: u32, k4: u32, k5: u32) {
     if port >= 4u32 { return }
-    std.hot.with_box<Player, ()>(id, { p =>
+    let _ = std.hot.try_with_box<Player, ()>(id, { p =>
         p.machine.set_keyboard(port.to_u8(), bc_core.KeyboardState {
             modifiers: modifiers.to_u8(), keys: [k0.to_u8(), k1.to_u8(), k2.to_u8(), k3.to_u8(), k4.to_u8(), k5.to_u8()]
         })
@@ -26,7 +26,7 @@ pub fn bc_set_keyboard(id: u64, port: u32, modifiers: u32, k0: u32, k1: u32, k2:
 @export("bc_set_lightgun")
 pub fn bc_set_lightgun(id: u64, port: u32, buttons: u32, x: u32, y: u32, offscreen: u32) {
     if port >= 4u32 { return }
-    std.hot.with_box<Player, ()>(id, { p =>
+    let _ = std.hot.try_with_box<Player, ()>(id, { p =>
         p.machine.set_lightgun(port.to_u8(), bc_core.LightgunState {
             buttons: buttons.to_u16(), x: x.to_u16(), y: y.to_u16(),
             offscreen: offscreen != 0u32 || x >= 640u32 || y >= 480u32
@@ -37,16 +37,16 @@ pub fn bc_set_lightgun(id: u64, port: u32, buttons: u32, x: u32, y: u32, offscre
 @export("bc_set_rumble_enabled")
 pub fn bc_set_rumble_enabled(id: u64, port: u32, enabled: u32) {
     if port >= 4u32 { return }
-    std.hot.with_box<Player, ()>(id, { p => p.machine.set_rumble_enabled(port.to_u8(), enabled != 0u32) })
+    let _ = std.hot.try_with_box<Player, ()>(id, { p => p.machine.set_rumble_enabled(port.to_u8(), enabled != 0u32) })
 }
 
 // Little-endian bytes: active, intensity (0..255), frequency, reserved.
 @export("bc_get_rumble")
 pub fn bc_get_rumble(id: u64, port: u32) -> u32 {
     if port >= 4u32 { return 0u32 }
-    std.hot.with_box<Player, u32>(id, { p =>
+    std.hot.try_with_box<Player, u32>(id, { p =>
         let motor = p.machine.rumble(port.to_u8())
         if !motor.active { return 0u32 }
         1u32 | (motor.intensity.to_u32() << 8u32) | (motor.frequency.to_u32() << 16u32)
-    })
+    }) ?? 0u32
 }

@@ -709,7 +709,7 @@ export async function display(gpuCanvas, cpuCanvas, badge, e, base, size, refres
   const toggle = document.querySelector('#crt');
   const retry = document.querySelector('#retry-gpu');
   const hd = document.querySelector('#hd');
-  let draw, device, shown = false, crt = false, recovering = false;
+  let draw, device, shown = false, crt = false, recovering = false, recovered = -Infinity;
   function fallback(reason) {
     draw = null;
     pack.releaseDevice();
@@ -738,9 +738,14 @@ export async function display(gpuCanvas, cpuCanvas, badge, e, base, size, refres
         const running = Boolean(draw);
         fallback(reason);
         if (shown) refresh();
-        // One automatic attempt per live device. A failure during
-        // initialization leaves Canvas running with a manual retry.
-        if (running) setTimeout(connect, 750);
+        // One automatic attempt per incident. A failure during
+        // initialization, or again within ten seconds, leaves Canvas
+        // running with a manual retry. A scene that always fails must not
+        // compile every pipeline and upload every texture in a loop.
+        if (running && performance.now() - recovered > 10000) {
+          recovered = performance.now();
+          setTimeout(connect, 750);
+        }
       }
       current.lost.then(lost);
       current.addEventListener('uncapturederror', event => lost(event.error));

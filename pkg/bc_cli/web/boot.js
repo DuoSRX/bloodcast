@@ -17,7 +17,11 @@ const gamepadBits = [[0, 4], [1, 2], [2, 1024], [3, 512], [9, 8],
   [12, 16], [13, 32], [14, 64], [15, 128]];
 
 function controller() {
+  // A quick tap may be released before the next poll. Keep every press for
+  // at least 50 ms so that the guest cannot miss it.
   const held = new Map();
+  const press = (key, bit) => held.set(key, {bit, until: performance.now() + 50, up: false});
+  const release = key => { if (held.has(key)) held.get(key).up = true; };
   const device = peripherals(), motors = haptics();
   const buttons = [...document.querySelectorAll('[data-bit]')];
   const indicator = $('#gamepad');
@@ -26,45 +30,64 @@ function controller() {
     if (e.code.startsWith('Arrow') && e.target.matches('input,select')) return;
     if (e.code === 'Enter' && e.target.matches('button,summary,select')) return;
     e.preventDefault();
-    held.set(e.code, keys[e.code]);
+    press(e.code, keys[e.code]);
   });
   window.addEventListener('keyup', e => {
     // macOS sends no keyup for keys released while Command is down.
     if (e.key === 'Meta') held.clear();
-    else held.delete(e.code);
+    else release(e.code);
   });
   window.addEventListener('blur', () => held.clear());
   for (const button of buttons) {
     button.onpointerdown = e => {
       e.preventDefault();
       button.setPointerCapture(e.pointerId);
-      held.set(e.pointerId, Number(button.dataset.bit));
+      press(e.pointerId, Number(button.dataset.bit));
     };
-    button.onlostpointercapture = e => held.delete(e.pointerId);
+    button.onlostpointercapture = e => release(e.pointerId);
     button.oncontextmenu = e => e.preventDefault();
   }
   let poll = Boolean(navigator.getGamepads), connected;
+  // A pad keeps its Maple port until it disconnects. Closing the gaps left
+  // by the others would hand one player's controller to the next.
+  const slots = [-1, -1, -1, -1];
+  function assign(list) {
+    for (let port = 0; port < 4; port++) if (!list[slots[port]]) slots[port] = -1;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i] && !slots.includes(i) && slots.includes(-1)) slots[slots.indexOf(-1)] = i;
+    }
+    return slots.map(i => list[i]);
+  }
+  function digital(pad) {
+    let bits = 0;
+    if (pad) for (const [i, bit] of gamepadBits) if (pad.buttons[i]?.pressed) bits |= bit;
+    return bits;
+  }
   function update(e, id, paused) {
     let pads = [];
     if (poll) {
       try {
-        pads = Array.from(navigator.getGamepads()).filter(p => p && p.connected !== false).slice(0, 4);
+        pads = assign(Array.from(navigator.getGamepads(), p => p?.connected === false ? null : p));
       } catch (error) {
         poll = false;
         console.warn('Gamepad access unavailable', error);
       }
     }
-    const names = pads.map(p => p.id).join(' · ');
+    const live = pads.filter(Boolean), names = live.map(p => p.id).join(' · ');
     if (connected !== names) {
       connected = names;
-      indicator.textContent = pads.length ? pads.length + ' gamepad' + (pads.length > 1 ? 's' : '') + ' connected' : 'Keyboard / touch';
+      indicator.textContent = live.length ? live.length + ' gamepad' + (live.length > 1 ? 's' : '') + ' connected' : 'Keyboard / touch';
       indicator.title = names;
-      indicator.classList.toggle('connected', Boolean(pads.length));
+      indicator.classList.toggle('connected', Boolean(live.length));
     }
     let bits = 0;
-    for (const bit of held.values()) bits |= bit;
+    const now = performance.now();
+    for (const [key, {bit, until, up}] of held) {
+      bits |= bit;
+      if (up && now >= until) held.delete(key);
+    }
     for (let i = 0; i < 4; i++) {
-      const controller = device(e, id, i);
+      const controller = device(e, id, i, (i ? 0 : bits) | digital(pads[i]));
       motors.poll(e, id, i, pads[i], paused || !controller);
       if (controller) padState(e, id, i, i ? 0 : bits, pads[i]);
       else if (!i) for (const button of buttons) button.classList.remove('held');
@@ -76,7 +99,7 @@ function controller() {
     let x = axis(64, 128), y = axis(16, 32);
     let left = bits & 65536 ? 255 : 0, right = bits & 131072 ? 255 : 0;
     if (pad) {
-      for (const [i, bit] of gamepadBits) if (pad.buttons[i]?.pressed) bits |= bit;
+      bits |= digital(pad);
       left = Math.max(left, Math.round(255 * (pad.buttons[6]?.value || 0)));
       right = Math.max(right, Math.round(255 * (pad.buttons[7]?.value || 0)));
       const dx = pad.axes[0] || 0, dy = pad.axes[1] || 0;
@@ -333,7 +356,7 @@ function fileControls(e, id, base, drive, pack, refresh, restored, fail) {
     drive.busy = true;
     notice.classList.remove('error');
     try {
-      if (drive.reading) await drive.reading;
+      await drive.reading?.catch(() => {});
       if (!controls.disabled) notice.textContent = await action();
     } catch (error) {
       if (error instanceof WebAssembly.RuntimeError) return fail(error);
@@ -435,7 +458,9 @@ function fileControls(e, id, base, drive, pack, refresh, restored, fail) {
     started(file.name);
     return 'Streaming ' + file.name + (rom ? ' · BIOS' : '');
   }
-  async function open(files, kind) {
+  async function open(picked, kind) {
+    // Finder leaves "._name" sidecars beside every file on a FAT volume.
+    const files = picked.filter(f => !f.name.startsWith('._'));
     const [file] = files;
     if (!file) return 'No files selected';
     if (kind === 'png' || kind === 'pack' || (kind === 'guest' && files.some(f => /\.png$/i.test(f.name)) &&
@@ -532,7 +557,7 @@ async function boot() {
   }
   function pause(value) {
     paused = value;
-    if (value) pad.silence();
+    pad.silence();
     $('#pause-label').textContent = paused ? 'Play' : 'Pause';
     $('#pause').classList.toggle('paused', paused);
     status.textContent = paused ? 'Paused' : 'Running';
@@ -562,8 +587,10 @@ async function boot() {
     if (dead) return location.reload();
     if (drive.busy) return;
     drive.busy = true;
+    pad.silence();
     try {
-      if (drive.reading) await drive.reading;
+      // The frame loop reports a failed read. It must not cancel the reset.
+      await drive.reading?.catch(() => {});
       const result = e.bc_reset(id);
       if (result === NEED_SECTORS) await drive.source.boot(drive.scrambled);
       else if (!result) throw new Error('The guest could not restart');

@@ -29,21 +29,36 @@ export function peripherals() {
     return select;
   });
   const held = new Set();
-  let shot = [65535, 0, 0, 1];
+  // Buttons (active low), X, Y and offscreen. A tap can begin and end between
+  // two polls, so hold each shot long enough for the guest to see it.
+  let shot, fired, until;
+  function release() {
+    shot = [65535, 0, 0, 1];
+    until = 0;
+  }
+  release();
   const has = kind => ports.some(p => p.selectedIndex === kind);
   for (const select of ports) select.addEventListener('change', () => {
     held.clear();
-    shot = [65535, 0, 0, 1];
+    release();
     video.classList.toggle('aim', has(3));
   });
+  // macOS reports Caps Lock as keydown when it turns on and keyup when it
+  // turns off. The guest expects a complete press for either.
+  function lock(e) {
+    if (e.code !== 'CapsLock' || !/^Mac/.test(navigator.platform)) return false;
+    held.add(usage.get(e.code));
+    setTimeout(() => held.delete(usage.get(e.code)), 100);
+    return true;
+  }
   window.addEventListener('keydown', e => {
     if (!has(2) || !usage.has(e.code) || e.target.matches?.('select,input,button,summary')) return;
-    held.add(usage.get(e.code));
+    if (!lock(e)) held.add(usage.get(e.code));
     if (!e.metaKey) e.preventDefault();
   }, true);
   window.addEventListener('keyup', e => {
     if (e.key === 'Meta') held.clear();
-    else held.delete(usage.get(e.code));
+    else if (!has(2) || !lock(e)) held.delete(usage.get(e.code));
   });
   function aim(event) {
     if (!has(3)) return;
@@ -57,16 +72,18 @@ export function peripherals() {
     const off = x < 0 || y < 0 || x >= 640 || y >= 480 || (event.buttons & 2);
     shot = [event.buttons & 3 ? 0xfffb : 0xffff, x, y, Number(Boolean(off))];
     if (event.type === 'pointerdown') {
+      fired = shot;
+      until = performance.now() + 50;
       event.preventDefault();
       video.setPointerCapture(event.pointerId);
     }
   }
   for (const type of ['pointermove', 'pointerdown', 'pointerup']) video.addEventListener(type, aim);
-  function release() { shot = [65535, 0, 0, 1]; }
-  video.onpointercancel = video.onpointerleave = release;
+  video.onpointercancel = release;
+  video.onpointerleave = () => { shot = [65535, 0, 0, 1]; };
   video.oncontextmenu = event => { if (has(3)) event.preventDefault(); };
   window.addEventListener('blur', () => { held.clear(); release(); });
-  return (e, id, port) => {
+  return (e, id, port, buttons) => {
     const kind = ports[port].selectedIndex;
     e.bc_set_port_device(id, port, kind);
     if (kind === 2) {
@@ -78,7 +95,11 @@ export function peripherals() {
       }
       while (codes.length < 6) codes.push(0);
       e.bc_set_keyboard(id, port, modifiers, ...codes);
-    } else if (kind === 3) e.bc_set_lightgun(id, port, ...shot);
+    } else if (kind === 3) {
+      // The gun has its own D-pad, B and Start, needed to join a game.
+      const [trigger, ...at] = performance.now() < until ? fired : shot;
+      e.bc_set_lightgun(id, port, trigger & ~(buttons & 0xfe), ...at);
+    }
     return kind === 1;
   };
 }

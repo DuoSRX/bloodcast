@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import {chdImage, firmware, gdiSet, mapleGuest} from './verify_guest.mjs';
 import {streamDisc, sendBytes, NEED_SECTORS} from './web/stream.js';
+import {dumpTextures} from './web/textures.js';
+import {crc32, inflateSync} from 'node:zlib';
 
 export async function verifyStream(e, base, size) {
   const id = e.bc_init(base);
@@ -142,5 +144,80 @@ export async function verifyStream(e, base, size) {
     assert.equal(serial(), 'W');
   }
   e.bc_release(id);
+  await verifyHost(e, base, size, id);
   console.log('Streamed compressed CHD v5, bounded LRU, MIL-CD, silent pregap, GDI, atomic DMA, firmware, Maple ports and motors passed');
+}
+
+// Mistakes a host can make must cost it one refused call, not the instance.
+async function verifyHost(e, base, size, stale) {
+  const live = e.bc_init(base);
+  const own = new Set(['bc_init', 'bc_output_size', 'bc_wgsl', 'bc_wgsl_len', 'bc_wgsl_ptr']);
+  const names = Object.keys(e).filter(name => name.startsWith('bc_') && !own.has(name));
+  assert.ok(names.length > 70);
+  for (const id of [0n, stale, 0x123456789abcn, -1n]) {
+    for (const name of names) {
+      const args = Array(Math.max(0, e[name].length - 1)).fill(0);
+      const result = e[name](id, ...args);
+      const refusal = name === 'bc_gdi_sector_offset' ? -1n : /_(sector_hunk|hunk_location)$/.test(name) ? -1 : 0;
+      assert.ok(result === undefined || Number(result) === Number(refusal), name + ' refuses handle ' + id + ' with ' + result);
+    }
+  }
+  assert.equal(e.bc_step_frame(live, base, size), 1, 'a stale handle leaves other players running');
+  // Out of order: nothing is open, pending or mounted.
+  for (const name of ['bc_chd_need_len', 'bc_chd_session_fad', 'bc_stream_pending_count', 'bc_gdi_track_count']) assert.equal(e[name](live), 0);
+  assert.equal(e.bc_chd_hunk_location(live, -1), -1);
+  assert.equal(e.bc_chd_copy_hunk(live, 0, 0), 0);
+  assert.equal(e.bc_stream_boot(live, 0), 0);
+  e.bc_release(live);
+
+  // Scratch buffers survive no exit except a trap, which loses the heap.
+  let used = 0;
+  const heap = {memory: e.memory, blood_alloc(n, align) { used += n; return e.blood_alloc(n, align); },
+    blood_free(ptr, n) { used -= n; e.blood_free(ptr, n); }};
+  assert.throws(() => sendBytes(heap, Buffer.alloc(4096), () => { throw new Error('host callback'); }), /host callback/);
+  assert.equal(used, 0, 'a host error releases its input buffer');
+  assert.throws(() => sendBytes(heap, Buffer.alloc(16), () => { throw new WebAssembly.RuntimeError('unreachable'); }));
+  assert.equal(used, 16, 'a trapped allocator is never called again');
+
+  // CRLF, mixed case, a decomposed accent, and an offset past 4 GiB.
+  const id = e.bc_init(base), set = gdiSet();
+  const text = set['demo.gdi'].toString().replaceAll('\n', '\r\n').replace('track 01.bin', 'PIST\u00c9 01.BIN');
+  const audio = new File([set['audio.raw']], 'Audio.RAW'), data = new File([set['track 01.bin']], 'piste\u0301 01.bin');
+  const reader = streamDisc(e, id);
+  await reader.mount(new File([text], 'Demo.GDI'), [data, audio]);
+  await reader.boot(false);
+  reader.close();
+  const far = 5 * 2 ** 32 + 13, reads = [];
+  const huge = {name: data.name, size: far + set['track 01.bin'].length - 13, slice(from, to) {
+    reads.push(from);
+    return new Blob([set['track 01.bin'].subarray(from - far + 13, to - far + 13)]);
+  }};
+  await reader.mount(new File([text.replace('" 13', '" ' + far)], 'huge.gdi'), [huge, audio]);
+  await reader.boot(false);
+  assert.ok(reads.length > 3 && reads.every(at => at >= far && (at - far) % 2352 === 0), 'offsets keep their high word');
+  reader.close();
+  const half = new File([set['track 01.bin'].subarray(0, 13 + 18 * 2352)], data.name);
+  await reader.mount(new File([text], 'half.gdi'), [half, audio]);
+  await assert.rejects(reader.boot(false), /Truncated disc/);
+  reader.close();
+  await assert.rejects(reader.mount(new File([text.replace('" 13', '" 9000000000000000000')], 'past.gdi'), [data, audio]), /Empty GDI track/);
+  e.bc_release(id);
+
+  // A dump keeps the color under transparent texels, and the full hash.
+  const pixels = Buffer.from([200, 100, 50, 0, 201, 7, 3, 1, 9, 8, 7, 255, 1, 2, 3, 128, 5, 6, 7, 0, 255, 255, 255, 2]);
+  const memory = new WebAssembly.Memory({initial: 1}), files = {};
+  new Uint8Array(memory.buffer).set(pixels, 64);
+  const guest = {memory, bc_extract_scene: () => 1, bc_scene_tex_count: () => 2, bc_scene_tex_id_hi: () => -0x7ffffff2,
+    bc_scene_tex_id_lo: () => 0xab, bc_scene_tex_width: () => 3, bc_scene_tex_height: () => 2, bc_scene_tex_ptr: () => 64};
+  assert.equal(await dumpTextures(guest, 0, (name, blob) => { files[name] = blob; }), 1);
+  assert.deepEqual(Object.keys(files), ['8000000E000000AB.png']);
+  const png = Buffer.from(await files['8000000E000000AB.png'].arrayBuffer());
+  assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20), png[24], png[25]], [3, 2, 8, 6]);
+  for (let at = 8; at < png.length; at += png.readUInt32BE(at) + 12) {
+    const end = at + 8 + png.readUInt32BE(at);
+    assert.equal(png.readUInt32BE(end), crc32(png.subarray(at + 4, end)));
+  }
+  const rows = inflateSync(png.subarray(41, 41 + png.readUInt32BE(33)));
+  assert.deepEqual(rows, Buffer.concat([Buffer.alloc(1), pixels.subarray(0, 12), Buffer.alloc(1), pixels.subarray(12)]));
+  assert.equal(await dumpTextures({...guest, bc_scene_tex_count: () => 0}, 0), 0);
 }

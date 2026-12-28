@@ -221,18 +221,61 @@ fn execute(args: [str]) -> str needs { std.sys.Fs }
     ""
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs }
-    fails { std.sys.IoError, bc_core.GuestTrap, bc_loader.LoadError, std.NotFound }
-{
-    try {
-        let output = execute(std.os.args())?
-        std.sys.Stdio.write_out(output)?
-        0u8
-    } catch {
-        Usage { message } => {
-            std.sys.Stdio.eprintln("bloodcast: $message")
-            2u8
-        }
-        _ => ?
+fn trap_text(trap: bc_core.GuestTrap) -> str {
+    match trap {
+        .AlignmentFault { addr, size } => "unaligned $size-byte access at 0x${hex(addr)}"
+        .UnmappedRead { addr, .. } => "read from unmapped address 0x${hex(addr)}"
+        .UnmappedWrite { addr, .. } => "write to unmapped address 0x${hex(addr)}"
+        .IllegalInstruction { pc, .. } => "illegal instruction at 0x${hex(pc)}"
+        .DelaySlotIllegal { pc, .. } => "branch inside a delay slot at 0x${hex(pc)}"
+        .FpuException { pc } => "FPU exception at 0x${hex(pc)}"
+        .DivisionByZero { pc } => "division by zero at 0x${hex(pc)}"
+        .UnimplementedOpcode { pc, .. } => "unsupported opcode at 0x${hex(pc)}"
+        .StepBudgetExceeded { pc } => "step budget exceeded at 0x${hex(pc)}"
+        .HostFault { addr, .. } => "device fault at 0x${hex(addr)}"
     }
+}
+
+fn io_text(kind: std.sys.IoKind, path: str) -> str {
+    let reason = match kind {
+        .NotFound => "no such file or directory"
+        .Denied | .NotPermitted => "permission denied"
+        .Exists => "it already exists"
+        .IsDir => "it is a directory"
+        .NotDir => "a parent is not a directory"
+        .UnexpectedEof => "it is truncated"
+        _ => "input or output failed"
+    }
+    "Cannot access $path: $reason"
+}
+
+// Every failure ends in one line naming its cause. Code 2 means that the
+// request was wrong and 1 that a valid request failed.
+fn attempt(args: [str]) -> (str, u8) needs { std.sys.Fs } {
+    try {
+        (execute(args)?, 0u8)
+    } catch {
+        Usage { message } => (message, 2u8)
+        std.sys.IoError { kind, path } => (io_text(kind, path), 1u8)
+        std.NotFound { .. } => ("The built-in demo is incomplete", 1u8)
+        bc_loader.LoadError.TooShort => bad_input("it is truncated")
+        bc_loader.LoadError.BadMagic => bad_input("it has no recognized header")
+        bc_loader.LoadError.NotElf32 => bad_input("it is not a 32-bit ELF")
+        bc_loader.LoadError.NotLittleEndian => bad_input("it is not little-endian")
+        bc_loader.LoadError.NotSh4 { machine } => bad_input("it targets machine $machine, not SH-4")
+        bc_loader.LoadError.MalformedHeader => bad_input("its header is malformed")
+        bc_loader.LoadError.InvalidSegment => bad_input("a segment does not fit in memory")
+        bc_loader.LoadError.MalformedGdi => bad_input("its GDI track list is malformed")
+        bc_loader.LoadError.MissingBootBinary => bad_input("it has no boot binary")
+        bc_loader.LoadError.UnsupportedSectorSize { size } => bad_input("sector size $size is not supported")
+        trap => ("The guest stopped: ${trap_text(trap)}", 1u8)
+    }
+}
+
+fn bad_input(reason: str) -> (str, u8) { ("Cannot load the input: $reason", 1u8) }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let (text, code) = attempt(std.os.args())
+    if code == 0u8 { std.sys.Stdio.write_out(text)? } else { std.sys.Stdio.eprintln("bloodcast: $text") }
+    code
 }

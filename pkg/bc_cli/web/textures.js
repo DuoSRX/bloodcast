@@ -97,6 +97,34 @@ export function hdUploader(device) {
   };
 }
 
+// Encode straight-alpha RGBA directly. A 2D canvas premultiplies, which
+// erases the color under transparent texels and rounds it under faint ones,
+// and a guest that ignores texture alpha still displays that color.
+const crcTable = Uint32Array.from({length: 256}, (_, n) => {
+  for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1;
+  return n;
+});
+function chunk(name, data) {
+  const bytes = new Uint8Array(data.length + 12), view = new DataView(bytes.buffer);
+  view.setUint32(0, data.length);
+  for (let i = 0; i < 4; i++) bytes[4 + i] = name.charCodeAt(i);
+  bytes.set(data, 8);
+  let crc = -1;
+  for (let i = 4; i < data.length + 8; i++) crc = crcTable[(crc ^ bytes[i]) & 255] ^ (crc >>> 8);
+  view.setUint32(data.length + 8, ~crc);
+  return bytes;
+}
+async function encode(width, height, rows) {
+  const header = new Uint8Array(13), view = new DataView(header.buffer);
+  view.setUint32(0, width);
+  view.setUint32(4, height);
+  header.set([8, 6], 8); // 8-bit RGBA
+  const stream = new Blob([rows]).stream().pipeThrough(new CompressionStream('deflate'));
+  const data = new Uint8Array(await new Response(stream).arrayBuffer());
+  return new Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', header), chunk('IDAT', data),
+    chunk('IEND', new Uint8Array())], {type: 'image/png'});
+}
+
 export async function dumpTextures(e, id, download) {
   // Snapshot all guest base levels before the first await. Animation can
   // then continue while the browser encodes the PNGs.
@@ -108,9 +136,11 @@ export async function dumpTextures(e, id, download) {
     seen.add(hash);
     const w = e.bc_scene_tex_width(id, i), h = e.bc_scene_tex_height(id, i);
     const ptr = e.bc_scene_tex_ptr(id, i) >>> 0;
-    const canvas = new OffscreenCanvas(w, h);
-    canvas.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(e.memory.buffer, ptr, w * h * 4), w, h), 0, 0);
-    pending.push(canvas.convertToBlob({type: 'image/png'}).then(blob => download(hash + '.png', blob)));
+    const pixels = new Uint8Array(e.memory.buffer, ptr, w * h * 4), stride = w * 4;
+    // Each row starts with filter type 0.
+    const rows = new Uint8Array((stride + 1) * h);
+    for (let y = 0; y < h; y++) rows.set(pixels.subarray(y * stride, (y + 1) * stride), y * (stride + 1) + 1);
+    pending.push(encode(w, h, rows).then(blob => download(hash + '.png', blob)));
   }
   await Promise.all(pending);
   return pending.length;

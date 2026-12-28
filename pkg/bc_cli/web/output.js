@@ -11,6 +11,7 @@ export function bindOutput(wasm) {
   function buffer(id, key, size) {
     if (!size) return 0;
     const slots = buffers.get(id);
+    if (!slots) return 0; // Released, like every export's refusal
     let slot = slots.get(key);
     if (!slot || slot.size < size) {
       if (slot) {
@@ -29,7 +30,7 @@ export function bindOutput(wasm) {
     if (ptr && fn(id, ...args, ptr, size) !== size) throw new Error('Invalid ' + key + ' output');
     return ptr;
   }
-  const meta = id => buffers.get(id).get('scene')?.ptr || 0;
+  const meta = id => buffers.get(id)?.get('scene')?.ptr || 0;
   return {
     ...wasm,
     bc_init(base) {
@@ -38,6 +39,7 @@ export function bindOutput(wasm) {
       return id;
     },
     bc_release(id) {
+      if (!buffers.has(id)) return;
       for (const {ptr, size} of buffers.get(id).values()) wasm.blood_free(ptr, size);
       buffers.delete(id);
       wasm.bc_release(id);
@@ -60,7 +62,7 @@ export function bindOutput(wasm) {
       copy(id, 'snapshot', size, wasm.bc_copy_state);
       return size;
     },
-    bc_state_ptr: id => buffers.get(id).get('snapshot')?.ptr || 0,
+    bc_state_ptr: id => buffers.get(id)?.get('snapshot')?.ptr || 0,
     bc_vmu_bytes_ptr: id => copy(id, 'card', 131072, wasm.bc_copy_vmu),
     bc_vmu_lcd_ptr: id => copy(id, 'lcd', 1536, wasm.bc_copy_lcd),
     bc_extract_scene(id) {
