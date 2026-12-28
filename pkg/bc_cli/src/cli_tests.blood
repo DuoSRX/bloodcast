@@ -241,13 +241,17 @@ test "export-native and export-wasm include the emitted program, host, runtime a
                 let wasm = std.sys.Fs.read_text("$dir/src/wasm_entry.blood")?
                 assert wasm.contains("@export(\"bc_step_frame\")") && wasm.contains("PVR2_WGSL_SOURCE")
                 assert wasm.contains("@export(\"bc_extract_scene\")") && wasm.contains("@export(\"bc_set_pad_full\")")
-                for symbol in ["bc_load_guest", "bc_load_state", "bc_save_state", "bc_state_ptr", "bc_load_vmu",
-                    "bc_vmu_bytes_ptr", "bc_vmu_lcd_revision", "bc_vmu_lcd_active", "bc_vmu_lcd_ptr",
-                    "bc_scene_tex_is_bump", "bc_scene_tex_mip_levels", "bc_scene_tex_mip_ptr", "bc_scene_tex_mip_len"] {
+                for symbol in ["bc_load_guest", "bc_load_state", "bc_save_state", "bc_copy_state", "bc_load_vmu",
+                    "bc_copy_vmu", "bc_vmu_lcd_revision", "bc_vmu_lcd_active", "bc_copy_lcd",
+                    "bc_scene_tex_is_bump", "bc_scene_tex_mip_levels", "bc_copy_texture", "bc_scene_tex_mip_len"] {
                     assert wasm.contains("@export(\"$symbol\")")
                 }
                 assert wasm.contains("frame.translucent_autosort") && wasm.contains("c.mip_d_adjust")
                 assert wasm.contains("bc_loader.load_auto") && !wasm.contains("std.sys.Fs")
+                let stream = std.sys.Fs.read_text("$dir/src/wasm_stream.blood")?
+                let maple = std.sys.Fs.read_text("$dir/src/wasm_maple.blood")?
+                assert stream.contains("parse_chd_stream_header") && stream.contains("parse_gdi_text")
+                assert maple.contains("bc_set_keyboard") && maple.contains("bc_get_rumble")
                 let effects = std.sys.Fs.read_text("$dir/web/effects.js")?
                 assert effects.contains("fn gather(") && effects.contains("fn resolve(") && effects.contains("fn phosphor(")
                 let display = std.sys.Fs.read_text("$dir/web/display.js")?
@@ -593,5 +597,29 @@ test "a traced CHD that enables AT mid-frame compiles and executes counted MMU d
         std.sys.in_dir(mut play, dir)
         let log = std.sys.Process.run(play)?.stderr
         assert log.contains("mapped block entries") && !log.contains("\n0 mapped block entries")
+    }
+}
+
+test "run boots a 2 MiB firmware ROM and reads its 128 KiB flash at reset" {
+    provide { std.sys.MemFs } {
+        let rom = std.Vec.filled(2097152u64, 0u8)
+        // Print the first flash byte to SCIF from the reset vector.
+        rom.put_u32_le(0u64, 0x6010_D102u32)
+        rom.put_u32_le(4u64, 0x2100_D102u32)
+        rom.put_u32_le(8u64, 0x0009_001Bu32)
+        rom.put_u32_le(12u64, 0xA020_0000u32)
+        rom.put_u32_le(16u64, 0xFFE8_000Cu32)
+        std.sys.Fs.write("boot", rom)?
+        std.sys.Fs.write("flash", std.Vec.filled(131072u64, 87u8))?
+        assert execute(["run", "--bios", "boot", "--flash", "flash"])? == "W"
+        std.sys.Fs.write("disc.gdi", b"1\n1 0 4 2048 track.bin 0\n")?
+        std.sys.Fs.write("track.bin", std.Vec.filled(2048u64, 0u8))?
+        assert execute(["run", "disc.gdi", "--bios", "boot", "--flash", "flash"])? == "W"
+        let invalid: Option<str> = try execute(["run", "--bios", "flash"])
+        assert invalid.is_none()
+        let invalid_flash: Option<str> = try execute(["run", "--bios", "boot", "--flash", "boot"])
+        assert invalid_flash.is_none()
+        let missing: Option<str> = try execute(["run", "--bios"])
+        assert missing.is_none()
     }
 }

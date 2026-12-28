@@ -2,12 +2,14 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {raw, dualGuest} from './verify_guest.mjs';
+import {verifyStream} from './verify_stream.mjs';
+import {bindOutput} from './web/output.js';
 import {prepare} from './web/display.js';
 
 const bytes = readFileSync(process.argv[2]);
 const mod = await WebAssembly.compile(bytes);
 assert.deepEqual(WebAssembly.Module.imports(mod), []);
-const {exports: e} = new WebAssembly.Instance(mod, {});
+const e = bindOutput(new WebAssembly.Instance(mod, {}).exports);
 e.__wasm_call_ctors?.();
 const size = e.bc_output_size();
 const base = e.blood_alloc(size, 16) >>> 0;
@@ -17,6 +19,7 @@ const shader = readText(base, e.bc_wgsl(base, e.bc_wgsl_len()));
 assert.match(shader, /@vertex fn vs_main/);
 assert.match(shader, /@fragment fn fs_main/);
 assert.equal(readText(e.bc_wgsl_ptr() >>> 0, e.bc_wgsl_len()), shader);
+assert.equal(e.bc_wgsl(base, 8), 8);
 
 function scene(id, wide = false, scale = 1, wire = false) {
   assert.equal(e.bc_extract_scene(id), 1);
@@ -122,6 +125,11 @@ assert.equal(e.bc_audio_len(id), 1600);
 const audio = new Float32Array(e.memory.buffer, e.bc_audio_ptr(id), 1600);
 assert.ok(audio.every(Number.isFinite) && audio.some(x => Math.abs(x) > 0.1));
 const hash = scene(id);
+assert.equal(e.bc_copy_scene(id, base, 579), 0);
+assert.equal(e.bc_copy_texture(id, 0, 1, base, 1023), 0);
+assert.equal(e.bc_copy_texture(id, -1, 0, base, size), 0);
+assert.equal(e.bc_copy_vmu(id, base, 131071), 0);
+assert.equal(e.bc_copy_lcd(id, base, 1535), 0);
 assert.ok(!first.equals(step(id)), 'the second frame should rotate');
 assert.equal(scene(id), hash, 'animation must keep the texture cache warm');
 // Include distinct ARGB bounds in register order (max, min), a signed
@@ -339,6 +347,7 @@ function cycle(times) {
 const settled = cycle(30);
 assert.ok(cycle(90) - settled < 4 << 20, 'switching guests and states must not leak');
 e.bc_release(id);
+await verifyStream(e, base, size);
 e.blood_free(base, size);
 console.log('BCSS v3, 128 KiB VMU, Maple LCD, BIN/ELF reload, dual-volume flags, autosort, bump and full mip chain passed');
 console.log('Wasm', bytes.length, 'bytes, 0 imports, SCIF, RGBA', [...first.subarray(center, center + 4)],

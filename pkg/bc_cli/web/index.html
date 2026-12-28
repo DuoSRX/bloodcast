@@ -41,8 +41,17 @@
   .files { padding: 0; margin: 0; min-width: 0; }
   .guest, .storage, .card { display: flex; align-items: center; gap: 14px; }
   .guest, .storage { padding: 14px 16px; }
-  .guest { background: var(--well); border-bottom: 1px solid var(--edge); }
-  .guest-info { min-width: 0; flex: 1; }
+  .guest { flex-wrap: wrap; gap: 8px; background: var(--well); border-bottom: 1px solid var(--edge); }
+  .guest-info { min-width: 0; flex: 1 1 210px; }
+  .guest-actions, .pack { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .guest-actions { max-width: 100%; }
+  .pack button, #retry-gpu { min-height: 32px; padding: 5px 8px; font-size: 12px; }
+  .pack { margin-top: 6px; }
+  button[hidden] { display: none; }
+  .aim canvas { cursor: crosshair; touch-action: none; }
+  .ports { margin-top: 16px; border-top: 1px solid var(--edge); }
+  .ports summary { padding-inline: 0 4px; }
+  .ports p { margin: 5px 0; color: var(--muted); font-size: 12px; }
   #guest-name { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; }
   #notice, .guest label, #lcd-status { font: 11px/1.5 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
   #notice.error { color: #ff98a9; }
@@ -183,9 +192,13 @@
       <div class="guest">
         <div class="guest-info">
           <strong id="guest-name">Bundled guest</strong>
-          <span id="notice" role="status">Drop an SH-4 .elf or .bin here</span>
+          <span id="notice" role="status">Drop ELF, BIN, CHD, GDI with tracks, or firmware</span>
         </div>
-        <button id="open-guest"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18V5h7l2 3h9v3M3 19l3-8h16l-3 8z"/></svg>Open guest</button>
+        <div class="guest-actions">
+          <button id="open-guest"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18V5h7l2 3h9v3M3 19l3-8h16l-3 8z"/></svg>Open guest</button>
+          <button id="open-folder" title="Select a disc folder with its tracks">Folder</button>
+          <button id="boot-bios" title="Load dc_boot.bin and optional dc_flash.bin using Open guest" disabled>Boot BIOS</button>
+        </div>
         <label title="Descramble a raw KOS boot file"><input type="checkbox" id="scrambled">Scrambled BIN</label>
       </div>
       <div class="storage">
@@ -205,7 +218,10 @@
           <div class="lcd"><canvas id="lcd" width="48" height="32" role="img" aria-label="VMU A1 LCD"></canvas></div>
         </div>
       </div>
-      <input type="file" id="guest-file" accept=".elf,.bin" hidden>
+      <input type="file" id="guest-file" accept=".elf,.bin,.gdi,.chd,.raw,.iso" multiple hidden>
+      <input type="file" id="folder-file" multiple webkitdirectory hidden>
+      <input type="file" id="png-file" accept=".png" multiple hidden>
+      <input type="file" id="pack-file" multiple webkitdirectory hidden>
       <input type="file" id="state-file" accept=".bcss" hidden>
       <input type="file" id="vmu-file" accept=".vmu" hidden>
     </fieldset>
@@ -239,6 +255,12 @@
         <span>L / R triggers</span><kbd>Q E</kbd>
         <span>Start</span><kbd>Enter</kbd>
       </div>
+      <details class="ports">
+        <summary>Maple ports &amp; rumble</summary>
+        <div id="ports"></div>
+        <label class="row">Rumble <input id="rumble" type="checkbox" checked></label>
+        <p>Keyboard mode captures up to six keys. Aim at the picture and click to fire. Right-click for an offscreen shot.</p>
+      </details>
     </section>
     <section class="panel">
       <h2><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4m-5 0h10"/></svg>Display</h2>
@@ -252,6 +274,13 @@
       <label class="row">Frame cap <select id="fps"><option value="60">60 FPS</option><option value="120">120 FPS</option></select></label>
       <label class="row">16:9 widescreen <input type="checkbox" id="wide"></label>
       <label class="row">Wireframe <input type="checkbox" id="wire"></label>
+      <label class="row">HD Tex <input type="checkbox" id="hd" disabled></label>
+      <div class="pack">
+        <button id="load-png">Load HD PNGs</button>
+        <button id="load-pack" title="Select a texture pack folder">Folder</button>
+        <button id="dump-tex">Dump Tex</button>
+        <button id="retry-gpu" hidden>Retry WebGPU</button>
+      </div>
     </section>
   </aside>
 </main>

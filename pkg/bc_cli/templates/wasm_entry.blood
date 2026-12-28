@@ -9,22 +9,11 @@ const HEADER: u32 = (16u32 + 128u32 + 1u32) * 4u32
 const VERTEX_STRIDE: u32 = 52u32
 const DRAW_STRIDE: u32 = 56u32
 
-// Both ends of this C ABI adapter are defined here. The linker resolves the
-// symbol locally (no host imports). Only expose static bytes or player-owned
-// heap buffers that remain alive until the next frame, extraction or reset.
-extern service Memory {
-    fn address(bytes: [u8]) -> u32 = "bc_span_ptr"
-}
-
-@export("bc_span_ptr")
-pub fn bc_span_ptr(ptr: std.ffi.Ptr<u8>, _len: std.ffi.CSize) -> u32 { ptr.raw().to_u32() }
-
 struct Scene {
     packed: Vec<u8> = []
     vertices: u32 = 0u32
     calls: u32 = 0u32
     textures: Vec<bc_runtime.GpuTexture> = []
-    mip_chain: Vec<u8> = []
     direct: Vec<u8> = []
 }
 
@@ -36,9 +25,12 @@ linear struct Player {
     serial: u32 = 0u32
     samples: u32 = 0u32
     guest: Option<bc_core.BinaryImage> = .None
+    media: Media = Media {}
+    firmware: bool = false
+    streaming: bool = false
+    scrambled: bool = false
+    remaining: u64 = 0u64
     snapshot: Vec<u8> = []
-    card: Vec<u8> = []
-    lcd: Vec<u8> = []
 }
 
 fn close(move player: Player) {
@@ -75,11 +67,14 @@ fn Player.invalidate(mut p: Player) {
     p.scene = Scene {}
     p.serial = 0u32
     p.samples = 0u32
+    p.remaining = 0u64
 }
 
 @export("bc_reset")
 pub fn bc_reset(id: u64) -> u32 {
     std.hot.with_box_mut<Player, u32>(id, { mut p =>
+        if p.firmware { return p.boot_firmware() }
+        if p.streaming { return p.boot_disc(p.scrambled) }
         // The machine loader preserves the card and increments LCD revision.
         let ready: Option<()> = if p.guest is .Some(image) {
             try p.machine.load_binary(image)
@@ -103,6 +98,10 @@ pub fn bc_load_guest(id: u64, bytes: [u8], format: u32) -> u32 {
     let p = std.hot.box_take<Player>(id)
     let ready: Option<()> = try p.machine.load_binary(image)
     if ready.is_some() {
+        p.machine.attach_disc(.None)
+        p.media = Media {}
+        p.firmware = false
+        p.streaming = false
         p.guest = .Some(move image)
         p.invalidate()
     }
@@ -118,11 +117,11 @@ pub fn bc_save_state(id: u64) -> u32 {
     })
 }
 
-@export("bc_state_ptr")
-pub fn bc_state_ptr(id: u64) -> u32 needs { Memory } {
-    std.hot.with_box<Player, u32>(id, { p =>
-        if p.snapshot.is_empty() { 0u32 } else { Memory.address(p.snapshot) }
-    })
+@export("bc_copy_state")
+pub fn bc_copy_state(id: u64, mut dst: [u8]) -> u32 {
+    let p = std.hot.box_take<Player>(id)
+    defer std.hot.box_put(id, move p)
+    copy_output(mut dst, p.snapshot)
 }
 
 @export("bc_load_state")
@@ -135,12 +134,11 @@ pub fn bc_load_state(id: u64, bytes: [u8]) -> u32 {
     })
 }
 
-@export("bc_vmu_bytes_ptr")
-pub fn bc_vmu_bytes_ptr(id: u64) -> u32 needs { Memory } {
-    std.hot.with_box_mut<Player, u32>(id, { mut p =>
-        p.card = p.machine.vmu_bytes()
-        Memory.address(p.card)
-    })
+@export("bc_copy_vmu")
+pub fn bc_copy_vmu(id: u64, mut dst: [u8]) -> u32 {
+    let p = std.hot.box_take<Player>(id)
+    defer std.hot.box_put(id, move p)
+    copy_output(mut dst, p.machine.vmu_bytes())
 }
 
 @export("bc_load_vmu")
@@ -160,18 +158,24 @@ pub fn bc_vmu_lcd_active(id: u64) -> u32 {
     std.hot.with_box<Player, u32>(id, { p => if p.machine.vmu_lcd_active() { 1u32 } else { 0u32 } })
 }
 
-@export("bc_vmu_lcd_ptr")
-pub fn bc_vmu_lcd_ptr(id: u64) -> u32 needs { Memory } {
-    std.hot.with_box_mut<Player, u32>(id, { mut p =>
-        p.lcd = p.machine.vmu_lcd_pixels()
-        Memory.address(p.lcd)
-    })
+@export("bc_copy_lcd")
+pub fn bc_copy_lcd(id: u64, mut dst: [u8]) -> u32 {
+    let p = std.hot.box_take<Player>(id)
+    defer std.hot.box_put(id, move p)
+    copy_output(mut dst, p.machine.vmu_lcd_pixels())
 }
 
 fn Player.advance(mut p: Player) -> bc_core.StepExit fails { bc_core.GuestTrap } {
-    if p.guest.is_some() {
-        let budget = 199999999u64 / p.machine.frame_hz() + 1u64
-        return p.machine.step_frame(budget)?
+    if p.guest.is_some() || p.streaming || p.firmware {
+        let budget = if p.remaining == 0u64 { 199999999u64 / p.machine.frame_hz() + 1u64 } else { p.remaining }
+        let before = p.machine.cpu.cycles
+        let result = p.machine.step_frame(budget)?
+        // A CD-DA miss can occur partway through a frame. Only spend
+        // the remaining cycles on retry, even if several sectors miss.
+        p.remaining = if p.machine.pending_stream_request().is_some() {
+            std.num.max(1u64, budget.saturating_sub(p.machine.cpu.cycles - before))
+        } else { 0u64 }
+        return result
     }
     step(mut p.machine)?
 }
@@ -183,6 +187,10 @@ pub fn bc_advance(id: u64, mut output: [u8]) -> u32 {
     if output.len() < CAPACITY.to_u64() { return 0u32 }
     let p = std.hot.box_take<Player>(id)
     let result = try p.advance()
+    if p.machine.pending_stream_request().is_some() {
+        std.hot.box_put(id, move p)
+        return NEED_SECTORS
+    }
     let log = p.machine.scif_output()
     p.serial = std.slice.copy_bytes(mut output[..AUDIO.to_u64()], log).to_u32()
     std.hot.box_put(id, move p)
@@ -224,7 +232,7 @@ pub fn bc_audio_mix(id: u64, mut output: [u8]) -> u32 {
 @export("bc_step_frame")
 pub fn bc_step_frame(id: u64, mut output: [u8]) -> u32 {
     let status = bc_advance(id, mut output)
-    if status != 0u32 {
+    if status != 0u32 && status != NEED_SECTORS {
         bc_render_frame(id, mut output)
         let _ = bc_audio_mix(id, mut output)
     }
@@ -242,8 +250,14 @@ fn analog(value: u32) -> u8 { std.num.clamp(value.to_i32(), 0i32, 255i32).to_u8(
 
 @export("bc_set_pad_full")
 pub fn bc_set_pad_full(id: u64, buttons: u32, l_trigger: u32, r_trigger: u32, joy_x: u32, joy_y: u32) {
+    bc_set_pad_port(id, 0u32, buttons, l_trigger, r_trigger, joy_x, joy_y)
+}
+
+@export("bc_set_pad_port")
+pub fn bc_set_pad_port(id: u64, port: u32, buttons: u32, l_trigger: u32, r_trigger: u32, joy_x: u32, joy_y: u32) {
+    if port >= 4u32 { return }
     std.hot.with_box<Player, ()>(id, { p =>
-        p.machine.set_pad(0u8, bc_core.PadState {
+        p.machine.set_pad(port.to_u8(), bc_core.PadState {
             buttons: buttons.to_u16(), l_trigger: analog(l_trigger), r_trigger: analog(r_trigger),
             joy_x: analog(joy_x), joy_y: analog(joy_y)
         })
@@ -264,10 +278,8 @@ pub fn bc_set_enhancements(id: u64, wide: u32, scale: u32, fps: u32, wire: u32) 
 }
 
 @export("bc_fb_ptr")
-pub fn bc_fb_ptr(id: u64) -> u32 needs { Memory } {
-    std.hot.with_box<Player, u32>(id, { p =>
-        if p.scene.direct.is_empty() { p.base + FB } else { Memory.address(p.scene.direct) }
-    })
+pub fn bc_fb_ptr(id: u64) -> u32 {
+    std.hot.with_box<Player, u32>(id, { p => p.base + FB })
 }
 
 @export("bc_fb_len")
@@ -303,17 +315,14 @@ pub fn bc_audio_len(id: u64) -> u32 { std.hot.with_box<Player, u32>(id, { p => p
 @export("bc_wgsl_len")
 pub fn bc_wgsl_len() -> u32 { bc_runtime.PVR2_WGSL_SOURCE.len().to_u32() }
 
-@export("bc_wgsl_ptr")
-pub fn bc_wgsl_ptr() -> u32 needs { Memory } { Memory.address(bc_runtime.PVR2_WGSL_SOURCE) }
-
 @export("bc_wgsl")
 pub fn bc_wgsl(mut dst: [u8]) -> u32 {
     std.slice.copy_bytes(mut dst, bc_runtime.PVR2_WGSL_SOURCE).to_u32()
 }
 
 // Explicit LE words keep the wire format independent of Blood record padding.
-// A single allocation is reused across frames. Decoded textures stay in their
-// original allocations so even a large warm texture needs no staging copy.
+// A single allocation is reused across frames. Decoded textures are
+// copied out separately, only on a host cache miss or explicit dump.
 fn Scene.pack(mut s: Scene, move frame: bc_runtime.GpuScene) -> u32 {
     s.packed.clear()
     s.direct = []
@@ -360,13 +369,23 @@ pub fn bc_extract_scene(id: u64) -> u32 {
     })
 }
 
-fn Scene.address(s: Scene, offset: u32) -> u32 needs { Memory } {
-    if s.packed.is_empty() { 0u32 } else { Memory.address(s.packed) + offset }
+fn copy_output(mut dst: [u8], bytes: [u8]) -> u32 {
+    if dst.len() < bytes.len() { return 0u32 }
+    std.slice.copy_bytes(mut dst, bytes).to_u32()
 }
 
-@export("bc_scene_meta_ptr")
-pub fn bc_scene_meta_ptr(id: u64) -> u32 needs { Memory } {
-    std.hot.with_box<Player, u32>(id, { p => p.scene.address(0u32) })
+@export("bc_copy_direct")
+pub fn bc_copy_direct(id: u64, mut dst: [u8]) -> u32 {
+    let p = std.hot.box_take<Player>(id)
+    defer std.hot.box_put(id, move p)
+    copy_output(mut dst, p.scene.direct)
+}
+
+@export("bc_copy_scene")
+pub fn bc_copy_scene(id: u64, mut dst: [u8]) -> u32 {
+    let p = std.hot.box_take<Player>(id)
+    defer std.hot.box_put(id, move p)
+    copy_output(mut dst, p.scene.packed)
 }
 
 @export("bc_scene_meta_len")
@@ -374,18 +393,8 @@ pub fn bc_scene_meta_len(id: u64) -> u32 {
     std.hot.with_box<Player, u32>(id, { p => if p.scene.packed.is_empty() { 0u32 } else { HEADER } })
 }
 
-@export("bc_scene_vertices_ptr")
-pub fn bc_scene_vertices_ptr(id: u64) -> u32 needs { Memory } {
-    std.hot.with_box<Player, u32>(id, { p => p.scene.address(HEADER) })
-}
-
 @export("bc_scene_vertices_len")
 pub fn bc_scene_vertices_len(id: u64) -> u32 { std.hot.with_box<Player, u32>(id, { p => p.scene.vertices }) }
-
-@export("bc_scene_calls_ptr")
-pub fn bc_scene_calls_ptr(id: u64) -> u32 needs { Memory } {
-    std.hot.with_box<Player, u32>(id, { p => p.scene.address(HEADER + p.scene.vertices) })
-}
 
 @export("bc_scene_calls_len")
 pub fn bc_scene_calls_len(id: u64) -> u32 { std.hot.with_box<Player, u32>(id, { p => p.scene.calls }) }
@@ -424,11 +433,6 @@ pub fn bc_scene_tex_width(id: u64, i: u32) -> u32 { texture_field(id, i, { t => 
 @export("bc_scene_tex_height")
 pub fn bc_scene_tex_height(id: u64, i: u32) -> u32 { texture_field(id, i, { t => t.height }) }
 
-@export("bc_scene_tex_ptr")
-pub fn bc_scene_tex_ptr(id: u64, i: u32) -> u32 needs { Memory } {
-    texture_field(id, i, { t => Memory.address(t.rgba) })
-}
-
 @export("bc_scene_tex_len")
 pub fn bc_scene_tex_len(id: u64, i: u32) -> u32 { texture_field(id, i, { t => t.rgba.len().to_u32() }) }
 
@@ -451,17 +455,21 @@ pub fn bc_scene_tex_mip_len(id: u64, i: u32) -> u32 {
     })
 }
 
-// Stage a contiguous largest-to-smallest chain only on a host cache miss.
-// The next mip_ptr may reuse this span. Single-level textures stay zero-copy.
-@export("bc_scene_tex_mip_ptr")
-pub fn bc_scene_tex_mip_ptr(id: u64, i: u32) -> u32 needs { Memory } {
-    std.hot.with_box_mut<Player, u32>(id, { mut p =>
-        if i.to_u64() >= p.scene.textures.len() { return 0u32 }
-        let t: view bc_runtime.GpuTexture = p.scene.textures[i.to_u64()]
-        if t.mip_levels.is_empty() { return Memory.address(t.rgba) }
-        p.scene.mip_chain.clear()
-        p.scene.mip_chain.append_copy(t.rgba)
-        for level in t.mip_levels { p.scene.mip_chain.append_copy(level) }
-        Memory.address(p.scene.mip_chain)
-    })
+// Copy the base level or the whole largest-to-smallest chain.
+@export("bc_copy_texture")
+pub fn bc_copy_texture(id: u64, i: u32, chain: u32, mut dst: [u8]) -> u32 {
+    let p = std.hot.box_take<Player>(id)
+    defer std.hot.box_put(id, move p)
+    if i.to_u64() >= p.scene.textures.len() { return 0u32 }
+    let t: view bc_runtime.GpuTexture = p.scene.textures[i.to_u64()]
+    let n = t.rgba.len()
+    if chain != 0u32 {
+        for level in t.mip_levels { n = n + level.len() }
+    }
+    if dst.len() < n { return 0u32 }
+    let at = std.slice.copy_bytes(mut dst, t.rgba)
+    if chain != 0u32 {
+        for level in t.mip_levels { at = at + std.slice.copy_bytes(mut dst[at..], level) }
+    }
+    at.to_u32()
 }

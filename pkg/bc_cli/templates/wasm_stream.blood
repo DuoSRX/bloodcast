@@ -1,0 +1,290 @@
+namespace game
+
+// Open returns 0 (invalid), 1 (mounted) or 2 (read the exact range).
+// Step, reset and boot return 3 for sector I/O, reserving 2 for Halt.
+const NEED_SECTORS: u32 = 3u32
+
+struct IndexRead {
+    head: Vec<u8>
+    size: u64
+    ranges: Vec<Vec<u8>> = []
+}
+
+struct Media {
+    opening: Option<IndexRead> = .None
+    offset: u64 = 0u64
+    length: u32 = 0u32
+    chd: Option<bc_loader.ChdStreamMeta> = .None
+    gdi: bc_loader.GdiDisc = bc_loader.GdiDisc {}
+    decoded: Vec<u8> = []
+}
+
+// The loader reads the map and linked metadata in a deterministic order.
+// Replay only those ranges on retry. A failed read with no new request
+// means the loader rejected the input. Never retain any host slices.
+fn Player.poll_index(mut p: Player, move index: IndexRead) -> u32 {
+    let next = 0u64
+    let offset = 0u64
+    let length = 0u32
+    let parsed: Option<bc_loader.ChdStreamMeta> = try bc_loader.parse_chd_stream_header(index.head, index.size, { at, n =>
+        if next == index.ranges.len() {
+            offset = at
+            length = n.to_u32()
+            fail bc_loader.LoadError.TooShort
+        }
+        next = next + 1u64
+        index.ranges[next - 1u64].clone()
+    })
+    let .Some(meta) = move parsed else {
+        p.media.offset = offset
+        p.media.length = length
+        if length == 0u32 { return 0u32 }
+        p.media.opening = .Some(move index)
+        return 2u32
+    }
+    let mounted: Option<()> = try p.machine.attach_stream_disc(meta.tracks(), meta.total_sectors(), meta.is_cd())
+    if mounted.is_none() { return 0u32 }
+    p.media = Media { chd: .Some(move meta) }
+    1u32
+}
+
+@export("bc_chd_open_begin")
+pub fn bc_chd_open_begin(id: u64, lo: u32, hi: u32, head: [u8]) -> u32 {
+    let size = lo.to_u64() | (hi.to_u64() << 32u64)
+    std.hot.with_box_mut<Player, u32>(id, { mut p =>
+        p.media.opening = .None
+        p.media.length = 0u32
+        if head.len() != 124u64 || size < 124u64 { return 0u32 }
+        p.poll_index(IndexRead { head: std.slice.to_vec(head), size })
+    })
+}
+
+@export("bc_chd_feed_range")
+pub fn bc_chd_feed_range(id: u64, data: [u8]) -> u32 {
+    std.hot.with_box_mut<Player, u32>(id, { mut p =>
+        let .Some(index) = p.media.opening.take() else { return 0u32 }
+        if data.len() != p.media.length.to_u64() { p.media.length = 0u32; return 0u32 }
+        index.ranges.push(std.slice.to_vec(data))
+        p.poll_index(move index)
+    })
+}
+
+@export("bc_chd_need_off_lo")
+pub fn bc_chd_need_off_lo(id: u64) -> u32 {
+    std.hot.with_box<Player, u32>(id, { p => p.media.offset.to_u32() })
+}
+
+@export("bc_chd_need_off_hi")
+pub fn bc_chd_need_off_hi(id: u64) -> u32 {
+    std.hot.with_box<Player, u32>(id, { p => (p.media.offset >> 32u64).to_u32() })
+}
+
+@export("bc_chd_need_len")
+pub fn bc_chd_need_len(id: u64) -> u32 {
+    std.hot.with_box<Player, u32>(id, { p => p.media.length })
+}
+
+// The host reads block 16 of the last data session using the original
+// physical mapping before the loader corrects any missing MIL-CD gap.
+@export("bc_chd_session_fad")
+pub fn bc_chd_session_fad(id: u64) -> u32 {
+    std.hot.with_box<Player, u32>(id, { p =>
+        let .Some(meta) = p.media.chd else { return 0u32 }
+        let tracks = meta.tracks()
+        if !meta.is_cd() || tracks.len() < 2u64 { return 0u32 }
+        let last: view bc_loader.GdiTrack = tracks[tracks.len() - 1u64]
+        if last.ctrl == 0u32 || last.lba + 16u32 >= meta.total_sectors() { return 0u32 }
+        last.start_fad() + 16u32
+    })
+}
+
+@export("bc_chd_place_session")
+pub fn bc_chd_place_session(id: u64, pvd: [u8]) -> u32 {
+    if pvd.len() != 2048u64 { return 0u32 }
+    std.hot.with_box_mut<Player, u32>(id, { mut p =>
+        let .Some(meta) = p.media.chd.take() else { return 0u32 }
+        meta.place_session(pvd)
+        let mounted: Option<()> = try p.machine.attach_stream_disc(meta.tracks(), meta.total_sectors(), meta.is_cd())
+        p.media.chd = .Some(move meta)
+        if mounted.is_some() { 1u32 } else { 0u32 }
+    })
+}
+
+@export("bc_chd_sector_hunk")
+pub fn bc_chd_sector_hunk(id: u64, fad: u32) -> i32 {
+    std.hot.with_box<Player, i32>(id, { p =>
+        let .Some(meta) = p.media.chd else { return -1i32 }
+        let index: Option<u64> = try meta.chd_sector_hunk(fad)
+        if index is .Some(i) { i.to_i32() } else { -1i32 }
+    })
+}
+
+// Publish the location through the same offset and length registers as
+// open. Return the codec slot, 4 for stored/sparse, or -1 on failure.
+@export("bc_chd_hunk_location")
+pub fn bc_chd_hunk_location(id: u64, index: u32) -> i32 {
+    std.hot.with_box_mut<Player, i32>(id, { mut p =>
+        if p.media.opening.is_some() { return -1i32 }
+        let .Some(meta) = p.media.chd else { return -1i32 }
+        let (at, n, codec) = meta.chd_hunk_location(index.to_u64()) ?? { return -1i32 }
+        p.media.offset = at
+        p.media.length = n
+        codec.to_i32()
+    })
+}
+
+@export("bc_chd_decode_hunk")
+pub fn bc_chd_decode_hunk(id: u64, index: u32, raw: [u8]) -> u32 {
+    std.hot.with_box_mut<Player, u32>(id, { mut p =>
+        p.media.decoded.clear()
+        let .Some(meta) = p.media.chd else { return 0u32 }
+        p.media.decoded = meta.decode_chd_hunk(index.to_u64(), raw) ?? { return 0u32 }
+        p.media.decoded.len().to_u32()
+    })
+}
+
+@export("bc_chd_copy_hunk")
+pub fn bc_chd_copy_hunk(id: u64, mut dst: [u8]) -> u32 {
+    let p = std.hot.box_take<Player>(id)
+    defer std.hot.box_put(id, move p)
+    if dst.len() < p.media.decoded.len() { return 0u32 }
+    std.slice.copy_bytes(mut dst, p.media.decoded).to_u32()
+}
+
+@export("bc_chd_extract_sector")
+pub fn bc_chd_extract_sector(id: u64, fad: u32, decoded: [u8], mut dst: [u8]) -> u32 {
+    let p = std.hot.box_take<Player>(id)
+    defer std.hot.box_put(id, move p)
+    let .Some(meta) = p.media.chd else { return 0u32 }
+    let data = meta.chd_sector(fad, decoded) ?? { return 0u32 }
+    if dst.len() < data.len() { return 0u32 }
+    std.slice.copy_bytes(mut dst, data).to_u32()
+}
+
+// A GDI has no lead-out field. The picker tightens this upper bound
+// once it has resolved the final track's filename and measured the file.
+@export("bc_gdi_mount")
+pub fn bc_gdi_mount(id: u64, text: [u8]) -> u32 {
+    let disc = bc_loader.parse_gdi_text(text) ?? { return 0u32 }
+    let p = std.hot.box_take<Player>(id)
+    let mounted: Option<()> = try p.machine.attach_stream_disc(disc.tracks, 0xFFFFFFu32 - 150u32)
+    if mounted.is_some() { p.media = Media { gdi: move disc } }
+    std.hot.box_put(id, move p)
+    if mounted.is_some() { 1u32 } else { 0u32 }
+}
+
+@export("bc_gdi_set_leadout")
+pub fn bc_gdi_set_leadout(id: u64, sectors: u32) -> u32 {
+    std.hot.with_box_mut<Player, u32>(id, { mut p =>
+        let mounted: Option<()> = try p.machine.attach_stream_disc(p.media.gdi.tracks, sectors)
+        if mounted.is_some() { 1u32 } else { 0u32 }
+    })
+}
+
+@export("bc_gdi_track_count")
+pub fn bc_gdi_track_count(id: u64) -> u32 {
+    std.hot.with_box<Player, u32>(id, { p => p.media.gdi.tracks.len().to_u32() })
+}
+
+@export("bc_gdi_track_name")
+pub fn bc_gdi_track_name(id: u64, i: u32, mut dst: [u8]) -> u32 {
+    let p = std.hot.box_take<Player>(id)
+    defer std.hot.box_put(id, move p)
+    if i.to_u64() >= p.media.gdi.tracks.len() { return 0u32 }
+    let name = p.media.gdi.tracks[i.to_u64()].filename
+    if dst.len() >= name.len() { let _ = std.slice.copy_bytes(mut dst, name) }
+    name.len().to_u32()
+}
+
+@export("bc_gdi_track_fad")
+pub fn bc_gdi_track_fad(id: u64, i: u32) -> u32 {
+    std.hot.with_box<Player, u32>(id, { p =>
+        if i.to_u64() >= p.media.gdi.tracks.len() { return 0u32 }
+        p.media.gdi.tracks[i.to_u64()].start_fad()
+    })
+}
+
+@export("bc_gdi_sector_size")
+pub fn bc_gdi_sector_size(id: u64, i: u32) -> u32 {
+    std.hot.with_box<Player, u32>(id, { p =>
+        if i.to_u64() >= p.media.gdi.tracks.len() { return 0u32 }
+        p.media.gdi.tracks[i.to_u64()].sector_size
+    })
+}
+
+@export("bc_gdi_sector_offset")
+pub fn bc_gdi_sector_offset(id: u64, i: u32, fad: u32) -> u64 {
+    std.hot.with_box<Player, u64>(id, { p =>
+        if i.to_u64() >= p.media.gdi.tracks.len() { return std.u64.MAX }
+        p.media.gdi.tracks[i.to_u64()].sector_offset(fad) ?? std.u64.MAX
+    })
+}
+
+fn Player.boot_disc(mut p: Player, scrambled: bool) -> u32 {
+    let ready = p.machine.boot_stream_disc(scrambled) ?? { return 0u32 }
+    if !ready { return NEED_SECTORS }
+    p.firmware = false
+    p.streaming = true
+    p.scrambled = scrambled
+    p.guest = .None
+    p.invalidate()
+    1u32
+}
+
+@export("bc_stream_boot")
+pub fn bc_stream_boot(id: u64, scrambled: u32) -> u32 {
+    std.hot.with_box_mut<Player, u32>(id, { mut p => p.boot_disc(scrambled != 0u32) })
+}
+
+@export("bc_stream_pending_fad")
+pub fn bc_stream_pending_fad(id: u64) -> u32 {
+    std.hot.with_box<Player, u32>(id, { p =>
+        if p.machine.pending_stream_request() is .Some(req) { req.fad } else { 0u32 }
+    })
+}
+
+@export("bc_stream_pending_count")
+pub fn bc_stream_pending_count(id: u64) -> u32 {
+    std.hot.with_box<Player, u32>(id, { p =>
+        if p.machine.pending_stream_request() is .Some(req) { req.count } else { 0u32 }
+    })
+}
+
+@export("bc_stream_pending_audio")
+pub fn bc_stream_pending_audio(id: u64) -> u32 {
+    std.hot.with_box<Player, u32>(id, { p =>
+        if p.machine.pending_stream_request() is .Some(req) && req.audio { 1u32 } else { 0u32 }
+    })
+}
+
+@export("bc_stream_provide_sector")
+pub fn bc_stream_provide_sector(id: u64, fad: u32, data: [u8]) -> u32 {
+    std.hot.with_box_mut<Player, u32>(id, { mut p =>
+        let ok: Option<()> = try p.machine.provide_stream_sector(fad, data)
+        if ok.is_some() { 1u32 } else { 0u32 }
+    })
+}
+
+@export("bc_load_bios")
+pub fn bc_load_bios(id: u64, data: [u8]) -> u32 {
+    std.hot.with_box_mut<Player, u32>(id, { mut p => if p.machine.load_bios_bytes(data).is_ok() { 1u32 } else { 0u32 } })
+}
+
+@export("bc_load_flash")
+pub fn bc_load_flash(id: u64, data: [u8]) -> u32 {
+    std.hot.with_box_mut<Player, u32>(id, { mut p => if p.machine.load_flash_bytes(data).is_ok() { 1u32 } else { 0u32 } })
+}
+
+fn Player.boot_firmware(mut p: Player) -> u32 {
+    if p.machine.boot_bios().is_err() { return 0u32 }
+    p.guest = .None
+    p.firmware = true
+    p.streaming = false
+    p.invalidate()
+    1u32
+}
+
+@export("bc_boot_bios")
+pub fn bc_boot_bios(id: u64) -> u32 {
+    std.hot.with_box_mut<Player, u32>(id, { mut p => p.boot_firmware() })
+}

@@ -1,3 +1,4 @@
+import {hdUploader, textureHash} from './textures.js';
 import {gatherShader, transparency, phosphor} from './effects.js';
 
 // Bind the draw table as per-instance vertex attributes. firstInstance
@@ -85,12 +86,18 @@ fn turn(value: f32) -> f32 {
 
 // Interpolate U/W, V/W and 1/W linearly. The quotient rule gives the
 // derivative at this pixel even when its quad straddles the horizon.
-fn mipLevel(v: Varyings, d: Draw) -> vec2f {
+fn footprint(v: Varyings, d: Draw) -> mat2x2f {
   let st = v.uv * v.invW;
-  let scale = vec2f(textureDimensions(tex)) * (f32(d.mipAdjust) * 0.25 / max(v.invW, 1e-20));
+  let scale = f32(d.mipAdjust & 255u) * 0.25 / max(v.invW, 1e-20);
   let dx = (dpdx(st) - v.uv * dpdx(v.invW)) * scale;
   let dy = (dpdy(st) - v.uv * dpdy(v.invW)) * scale;
-  if (textureNumLevels(tex) == 1u) { return vec2f(0, 1); }
+  return mat2x2f(dx, dy);
+}
+fn mipLevel(f: mat2x2f, d: Draw) -> vec2f {
+  if (d.texIndex < 0 || (textureNumLevels(tex) == 1u && (d.tsp & 0x4000u) == 0u)) { return vec2f(0, 1); }
+  let size = vec2f(textureDimensions(tex));
+  let dx = f[0] * size;
+  let dy = f[1] * size;
   // Match Metal's small correction for interpolation just below a power of two.
   let D = sqrt(max(dot(dx, dx), dot(dy, dy))) * 1.0005;
   let bits = select(0x3f800000u, bitcast<u32>(D), D >= 1.0);
@@ -107,7 +114,8 @@ fn shade(v: Varyings, front: bool, gathering: bool) -> vec4f {
   let dy = dpdy(v.bary);
   let d = Draw(v.material.x, v.material.z, v.material.w, bitcast<i32>(v.bounds.x), v.bounds.y,
                v.bounds.zw, v.sampling.xy, v.sampling.z, v.sampling.w & 1u);
-  let mip = mipLevel(v, d);
+  let f = footprint(v, d);
+  let mip = mipLevel(f, d);
   let mode = (d.pcw >> 16u) & 3u;
   if (mode >= 2u) {
     let p = v.pos.xy * screen.pixel - vec2f(screen.inset, 0);
@@ -125,7 +133,14 @@ fn shade(v: Varyings, front: bool, gathering: bool) -> vec4f {
     let fog = (d.tsp >> 22u) & 3u;
     if (fog == 3u) { c = vec4f(argb(screen.fogRam).rgb, fogFactor(v.invW)); }
     if (d.texIndex >= 0) {
-      var t = textureSampleLevel(tex, smp, clamp(v.uv, vec2f(-65536), vec2f(65536)), mip.x);
+      let uv = clamp(v.uv, vec2f(-65536), vec2f(65536));
+      var t: vec4f;
+      if ((d.mipAdjust & 256u) != 0u) {
+        let limit = vec2f(65536);
+        t = textureSampleGrad(tex, smp, uv, clamp(f[0], -limit, limit), clamp(f[1], -limit, limit));
+      } else {
+        t = textureSampleLevel(tex, smp, uv, mip.x);
+      }
       if (d.bump != 0u) {
         let elevation = turn(t.r) * 1.570796327;
         let delta = (turn(t.g) - turn(offset.b)) * 6.283185307;
@@ -282,7 +297,8 @@ function pipelines(device, format, depthStencil, groups, oit, receiverLayout) {
   return get;
 }
 
-function materials(device, layout) {
+function materials(device, layout, pack) {
+  let uploadHD;
   const textures = new Map(), samplers = new Map();
   let total = 0;
   function upload(width, height, rgba, mipLevelCount = 1) {
@@ -301,7 +317,12 @@ function materials(device, layout) {
   }
   const white = upload(1, 1, new Uint8Array([255, 255, 255, 255]));
   function lookup(e, id, i) {
-    const key = (BigInt(e.bc_scene_tex_id_hi(id, i) >>> 0) << 32n) | BigInt(e.bc_scene_tex_id_lo(id, i) >>> 0);
+    const key = textureHash(e, id, i);
+    const image = pack?.get(key);
+    if (image) {
+      uploadHD ??= hdUploader(device);
+      return image.gpu ??= uploadHD(image);
+    }
     let entry = textures.get(key);
     if (entry) textures.delete(key);
     else {
@@ -324,14 +345,15 @@ function materials(device, layout) {
     }
   }
   function bind(entry = white, tsp = 0) {
-    const key = (tsp >>> 13) & 63;
+    const key = ((tsp >>> 13) & 63) | (entry.hd ? 64 : 0);
     if (entry.groups.has(key)) return entry.groups.get(key);
     if (!samplers.has(key)) {
       const wrap = (clamp, mirror) => tsp & clamp ? 'clamp-to-edge' : tsp & mirror ? 'mirror-repeat' : 'repeat';
-      const filter = tsp & 0x6000 ? 'linear' : 'nearest';
+      const filter = entry.hd || (tsp & 0x6000) ? 'linear' : 'nearest';
       samplers.set(key, device.createSampler({
         addressModeU: wrap(0x10000, 0x40000), addressModeV: wrap(0x8000, 0x20000),
-        minFilter: filter, magFilter: filter, mipmapFilter: 'nearest',
+        minFilter: filter, magFilter: filter, mipmapFilter: entry.hd ? 'linear' : 'nearest',
+        ...(entry.hd && {maxAnisotropy: 16}),
       }));
     }
     const group = device.createBindGroup({layout, entries: [
@@ -377,7 +399,7 @@ export function prepare(vertices, calls, threshold) {
 // With alpha one, these factors replace the destination outright.
 const replaces = tsp => [1, 4].includes(tsp >>> 29) && [0, 5].includes((tsp >>> 26) & 7);
 
-export async function webgpu(canvas, device, format, adapterLimits = device.limits) {
+export async function webgpu(canvas, device, format, adapterLimits = device.limits, pack) {
   const context = canvas.getContext('webgpu');
   if (!context) throw new Error('WebGPU canvas unavailable');
   context.configure({device, format, alphaMode: 'opaque'});
@@ -402,7 +424,7 @@ export async function webgpu(canvas, device, format, adapterLimits = device.limi
   ]});
   const pipeline = pipelines(device, format, depthStencil, groups, oit, receiverLayout);
   await pipeline(0, 0xc0000000, 0, false, 0, true);
-  const material = materials(device, textureLayout);
+  const material = materials(device, textureLayout, pack);
   const uniforms = new Float32Array(16 + 128);
   const words = new Uint32Array(uniforms.buffer);
   const screen = device.createBuffer({size: uniforms.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
@@ -486,6 +508,14 @@ export async function webgpu(canvas, device, format, adapterLimits = device.limi
     // Presorted feedback needs raster-order framebuffer fetch.
     if (feedback && !sort) return false;
     const textures = Array.from({length: textureCount}, (_, i) => material.lookup(e, id, i));
+    // Only the GPU copy carries the AF flag. Non-mipmapped guests
+    // leave the D adjustment undefined. Studio uses neutral D = 4.
+    for (let j = 0; j < calls.length; j += drawWords) {
+      const index = calls[j + 6];
+      if (!textures[index]?.hd) continue;
+      if (e.bc_scene_tex_mip_levels(id, index) === 1) calls[j + 12] = 4;
+      if (!(calls[j + 13] & 1)) calls[j + 12] |= 256;
+    }
     const vertices = new Float32Array(e.memory.buffer, verticesAt, verticesLen / 4);
     const {data, maxInvW} = prepare(vertices, calls, threshold);
     uniforms.set([
@@ -674,48 +704,65 @@ export async function webgpu(canvas, device, format, adapterLimits = device.limi
 }
 
 // Keep both contexts alive. A guest can switch from scanout to TA at any time.
-export async function display(gpuCanvas, cpuCanvas, badge, e, id, base, size, refresh) {
+export async function display(gpuCanvas, cpuCanvas, badge, e, base, size, refresh, pack) {
   const context = cpuCanvas.getContext('2d', {alpha: false});
   const toggle = document.querySelector('#crt');
-  let draw, device, failed = false, shown = false, crt = false;
+  const retry = document.querySelector('#retry-gpu');
+  const hd = document.querySelector('#hd');
+  let draw, device, shown = false, crt = false, recovering = false;
   function fallback(reason) {
-    if (failed) return;
-    failed = true;
-    toggle.disabled = true;
-    toggle.setAttribute('aria-pressed', 'false');
     draw = null;
+    pack.releaseDevice();
+    toggle.disabled = hd.disabled = true;
+    retry.hidden = !navigator.gpu;
+    toggle.setAttribute('aria-pressed', 'false');
+    crt = false;
     console.warn('WebGPU unavailable, using Canvas', reason);
-    // Frees the cached textures, buffers and attachments right away.
-    device?.destroy();
+    const previous = device;
+    device = null;
+    previous?.destroy();
   }
-  // Loss arrives between frames, possibly while paused. Replace the picture.
-  function lost(reason) {
-    if (failed) return;
-    fallback(reason);
-    if (shown) refresh();
-  }
-  if (navigator.gpu) {
+  async function connect() {
+    if (recovering || draw) return;
+    recovering = true;
+    retry.disabled = true;
     try {
       const adapter = await navigator.gpu.requestAdapter();
       if (!adapter) throw new Error('WebGPU adapter unavailable');
-      device = await adapter.requestDevice({
+      const current = await adapter.requestDevice({
         requiredFeatures: [floatStencil].filter(name => adapter.features.has(name)),
       });
-      device.lost.then(lost);
-      device.addEventListener('uncapturederror', event => lost(event.error));
-      const renderer = await webgpu(gpuCanvas, device, navigator.gpu.getPreferredCanvasFormat(), adapter.limits);
-      // A device can be lost while its first pipeline is still compiling.
-      if (!failed) draw = renderer;
+      device = current;
+      function lost(reason) {
+        if (device !== current) return;
+        const running = Boolean(draw);
+        fallback(reason);
+        if (shown) refresh();
+        // One automatic attempt per live device. A failure during
+        // initialization leaves Canvas running with a manual retry.
+        if (running) setTimeout(connect, 750);
+      }
+      current.lost.then(lost);
+      current.addEventListener('uncapturederror', event => lost(event.error));
+      const renderer = await webgpu(gpuCanvas, current, navigator.gpu.getPreferredCanvasFormat(), adapter.limits, pack);
+      if (device === current) {
+        draw = renderer;
+        toggle.disabled = hd.disabled = false;
+        retry.hidden = true;
+        if (shown) refresh();
+      }
     } catch (error) { fallback(error); }
+    finally { recovering = false; retry.disabled = false; }
   }
-  toggle.disabled = !draw;
+  if (navigator.gpu) await connect();
+  retry.onclick = connect;
   toggle.onclick = () => {
     crt = !crt;
     toggle.setAttribute('aria-pressed', String(crt));
     if (shown) refresh();
   };
   window.addEventListener('keydown', event => {
-    if (event.code === 'KeyC' && !event.repeat && !event.metaKey && !event.ctrlKey && !event.altKey) toggle.click();
+    if (!event.defaultPrevented && event.code === 'KeyC' && !event.repeat && !event.metaKey && !event.ctrlKey && !event.altKey) toggle.click();
   });
   // The browser snaps each edge of the canvas box to a device pixel, on a
   // grid of 1/64. Rounding the width instead is often one pixel off, and the
@@ -734,12 +781,12 @@ export async function display(gpuCanvas, cpuCanvas, badge, e, id, base, size, re
     if (gpuCanvas.width !== width || gpuCanvas.height !== height) refresh();
   }
   window.addEventListener('resize', relayout);
-  if (draw) {
+  if (navigator.gpu) {
     const observer = new ResizeObserver(relayout);
     try { observer.observe(gpuCanvas, {box: 'device-pixel-content-box'}); }
     catch { observer.observe(gpuCanvas); } // Safari
   }
-  function present() {
+  function present(id) {
     shown = true;
     const w = e.bc_fb_width(id), h = e.bc_fb_height(id);
     function resize(canvas, width = w, height = h) {
