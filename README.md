@@ -1,10 +1,8 @@
 <p align="center"><img src="assets/logo.png" width="720" alt="Bloodcast"></p>
 
-<h1 align="center">Your Sega Dreamcast discs, recompiled.</h1>
-
 <p align="center">
-  Build native Apple Silicon <code>.app</code> bundles or WebGPU browser players with zero Wasm imports.<br>
-  Bloodcast is written in 100% <code>unsafe</code>-free <a href="https://blood-lang.org">Blood</a>.
+  <strong>Sega Dreamcast (SH-4) static binary recompiler and workbench in <code>unsafe</code>-free <a href="https://blood-lang.org">Blood</a>.</strong><br>
+  Turn Dreamcast discs into native Apple Silicon <code>.app</code> bundles or zero-import WebGPU <code>.wasm</code> builds.
 </p>
 
 <p align="center">
