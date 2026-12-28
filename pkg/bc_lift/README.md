@@ -106,7 +106,9 @@ their slots have independent dispatch entries.
 A translated code tag also proves a unique readable UTLB mapping. A
 PC-relative literal on that page uses the same physical base and charges
 one UTLB access, including at the URB wrap boundary. Other translated
-data accesses use the normal software data tags. An aligned wide FMOV
+data accesses use the normal software data tags. Within one block,
+repeated R15 accesses to the same 1 KiB page reuse its translation. Each
+still checks alignment and write permission and charges URC. An aligned wide FMOV
 translates both words together and transfers their raw bits in register
 order. P1/P2 main RAM bypasses both TLBs in privileged mode.
 
@@ -138,9 +140,16 @@ each continuation that retires at least one instruction.
   Long blocks split at 64 instructions, keeping a delayed transfer and its
   slot together. A group can run up to 64 local blocks per invocation.
   BSR, branches and fallthroughs to known leaders can invoke another
-  group directly. JSR and BSRF take this path when the function has one
-  recovered call target and the live destination matches. A matching RTS
-  can resume a local continuation in the caller.
+  group directly. JSR and BSRF test up to four recovered call targets
+  against the live destination. With none or more, a call whose return
+  point is in the same group looks its destination up once and reuses that
+  entry while the target repeats. The callee still checks its own PC and
+  opcodes. A matching RTS can resume the caller's continuation.
+- Straight-line runs of up to 16 instructions keep reused registers and T
+  in locals. They are written back before every guard, memory access,
+  transfer or helper that may refuse, trap or swap register banks.
+- Standalone code from `emit_program` and `eval_steps` accesses devices
+  directly. It catches the TMU up to `cpu.cycles` first, like `bc_sh4.step`.
 - Each direct call or cross-group jump consumes one of 32 native nesting
   levels. Nested groups and resumed callers share the original cycle and
   poll deadlines. On a depth limit or unexpected return, dispatch resumes
@@ -162,8 +171,8 @@ each continuation that retires at least one instruction.
 
 The tests compile and execute `src/fixture_tests.blood`,
 `src/audit_fixture_tests.blood`, `src/compact_fixture_tests.blood`,
-`src/direct_fixture_tests.blood` and `src/mmu_fixture_tests.blood`,
-checking each against fresh emitter output. The MMU tests replay retired
+`src/direct_fixture_tests.blood`, `src/mmu_fixture_tests.blood` and
+`src/cache_{flat,mapped,precise}_tests.blood`, checking each against fresh emitter output. The MMU tests replay retired
 prefixes with `bc_sh4.step`, comparing the CPU, RAM, entry counts and
 architectural TLB state. After an intentional emitter change regenerate
 the fixtures from the workspace root and rerun the tests.

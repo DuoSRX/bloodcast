@@ -1,0 +1,101 @@
+namespace bc_lift
+
+// Model a free-running TMU. Reads return the clock of the last catch-up and
+// writes mix it with the stored value, so a missing or late sync is visible.
+priv struct TimerLog {
+    clock: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    stored: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+}
+
+priv fn TimerLog.now(t: TimerLog) -> u64 { t.clock.load(.Relaxed) }
+priv fn TimerLog.set(t: TimerLog, cycles: u64) { t.clock.store(cycles, .Relaxed) }
+priv fn TimerLog.last_store(t: TimerLog) -> u64 { t.stored.load(.Relaxed) }
+priv fn TimerLog.write(t: TimerLog, value: u32) {
+    t.stored.store(t.now() * 65536u64 + (value & 65535u32).to_u64(), .Relaxed)
+}
+
+priv layer Bus.Timer(t: view TimerLog): bc_core.Bus {
+    fn read8(_addr: u32) -> u8 { t.now().to_u8() }
+    fn read16(_addr: u32) -> u16 { t.now().to_u16() }
+    fn read32(_addr: u32) -> u32 { t.now().to_u32() }
+    fn write8(_addr: u32, val: u8) { t.write(val.to_u32()) }
+    fn write16(_addr: u32, val: u16) { t.write(val.to_u32()) }
+    fn write32(_addr: u32, val: u32) { t.write(val) }
+    fn sq_burst(_dest_addr: u32, _words: [u32; 8]) {}
+    fn vblank_poll() -> bool { false }
+    fn sync_tmu(cycles: u64) { t.set(cycles) }
+}
+
+priv struct TimerRun { cpu: bc_core.CpuState, clock: u64, log: u64 }
+
+// Backend 0 is the interpreter, 1 the IR evaluator and 2 compiled code.
+priv fn timer_run(off: u32, addr: u32, steps: u64, backend: u64) -> TimerRun fails { bc_core.GuestTrap, bc_core.MmuFault } {
+    let ram = cache_ram(BASE)?
+    let graph = recover_program_with_seeds(cache_image(BASE), ram, cache_roots(BASE))?
+    let cpu = cache_cpu(BASE, off)
+    cpu.cycles = 1000u64
+    cpu.r[4] = addr
+    let timer = TimerLog {}
+    provide { Bus.Timer(timer), bc_core.Pvr.Stub, bc_core.Audio.Stub, bc_core.Input.Stub } {
+        let _ = if backend == 0u64 { bc_sh4.run_steps(mut cpu, mut ram, steps)? }
+            else if backend == 1u64 { eval_steps(graph, mut cpu, mut ram, steps)? }
+            else { bc_lift.cache_precise.dispatch(mut cpu, mut ram)? }
+    }
+    TimerRun { cpu, clock: timer.now(), log: timer.last_store() }
+}
+
+test "wave1b: lifted timer accesses catch the TMU up to the live cycle count" {
+    // A load in the middle of a block and a store in a JSR slot, through
+    // the P4 registers and their area 7 mirror.
+    for addr in [0xFFD8_000Cu32, 0x1FD8_000Cu32] {
+        for (off, steps, synced) in [(0x40u32, 6u64, 1003u64), (0x50u32, 4u64, 1004u64)] {
+            let want = timer_run(off, addr, steps, 0u64)?
+            assert want.clock == synced
+            for backend in 1u64..3u64 {
+                let got = timer_run(off, addr, steps, backend)?
+                assert got.cpu == want.cpu && got.clock == synced && got.log == want.log
+            }
+        }
+    }
+}
+
+test "wave1b: inline MAC reads catch the TMU up before either operand" {
+    for (raw, word) in [(0x052Fu16, false), (0x452Fu16, true)] {
+        let ram = arena()
+        ram.write_ram_u16(BASE, raw)?
+        let cpu = bc_core.CpuState.new(BASE)
+        cpu.cycles = 77u64
+        cpu.r[2] = 0xFFD8_0008u32
+        cpu.r[5] = 0xFFD8_000Cu32
+        let want = cpu.clone()
+        let timer = TimerLog {}
+        provide { Bus.Timer(timer), bc_core.Pvr.Stub, bc_core.Audio.Stub, bc_core.Input.Stub } {
+            let _ = bc_sh4.step(mut want, mut ram)?
+            assert want.macl == 77u32 * 77u32
+            timer.set(0u64)
+            if word { bc_lift.rt.mac_w(mut cpu, ram, 2u8, 5u8)? } else { bc_lift.rt.mac_l(mut cpu, ram, 2u8, 5u8)? }
+        }
+        assert cpu.macl == want.macl && cpu.mach == want.mach && cpu.r == want.r
+    }
+}
+
+test "wave1b: cached indirect recursion stops at the nesting cap and every deadline" {
+    for base in [BASE, USER] {
+        for budget in [1u64, 2u64, 3u64, 17u64, 65u64, 66u64, 4096u64] {
+            for probe in [0u64, 2u64, 31u64, 4096u64] {
+                let ram = cache_ram(base)?
+                let cpu = cache_cpu(base, 0x130u32)
+                // JSR @R8 names itself, so no level ever returns.
+                cpu.r[8] = cpu.pc
+                let entries = 0u64
+                let exit = cached_dispatch(base, mut cpu, mut ram, mut entries, budget, probe)
+                let levels = std.num.min(33u64, std.num.min(budget / 2u64, std.num.max(1u64, probe / 2u64)))
+                assert cpu.cycles == levels * 2u64 && entries == levels && cpu.pc == base + 0x130u32
+                assert cpu.r[0] == levels.to_u32()
+                if levels == 33u64 {
+                    assert exit == bc_core.StepExit.IndirectCall { target: cpu.pc, ret_pc: base + 0x134u32 }
+                }
+            }
+        }
+    }
+}

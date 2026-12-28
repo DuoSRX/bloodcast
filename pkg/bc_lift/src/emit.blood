@@ -165,6 +165,9 @@ priv fn mapped_store(ptr: str, size: u32, value: str, stack: bool) -> str {
     "if !$write, $ptr, ${size}u32, $value) { $REFUSE }"
 }
 
+// Code outside a slice reaches devices directly, with cpu.cycles current.
+priv fn live_address(ptr: str) -> str { "bc_lift.rt.data_address(cpu, $ptr)" }
+
 // False ends the slice at a statically unsupported instruction.
 @overflow(wrap)
 priv fn emit_with_pr(mut out: FunctionSource, slot: bc_core.InsnSlot, pr: str) -> bool {
@@ -207,11 +210,14 @@ priv fn emit_with_pr(mut out: FunctionSource, slot: bc_core.InsnSlot, pr: str) -
                 "$dst = bc_lift.rt.flat_read(ram, $ptr, ${size}u32) ?? { $REFUSE }"
             } else if out.sliced {
                 "if !bc_sh4.try_load(mut cpu, ram, $ptr, ${size}u32, ${n}u64) { $REFUSE }"
-            } else { match width {
-                .Byte => "$dst = bc_core.mem_read_u8(ram, $ptr)?.to_i8().to_i32().to_u32()"
-                .Word => "$dst = bc_core.mem_read_u16(ram, $ptr)?.to_i16().to_i32().to_u32()"
-                .Long => "$dst = bc_core.mem_read_u32(ram, $ptr)?"
-            } }
+            } else {
+                let at = if addr is .Pc(_) { ptr } else { live_address(ptr) }
+                match width {
+                    .Byte => "$dst = bc_core.mem_read_u8(ram, $at)?.to_i8().to_i32().to_u32()"
+                    .Word => "$dst = bc_core.mem_read_u16(ram, $at)?.to_i16().to_i32().to_u32()"
+                    .Long => "$dst = bc_core.mem_read_u32(ram, $at)?"
+                }
+            }
             if addr is .PostInc(m) && m != n {
                 line(mut out, load)
                 "$ptr = $ptr + ${size}u32"
@@ -222,11 +228,14 @@ priv fn emit_with_pr(mut out: FunctionSource, slot: bc_core.InsnSlot, pr: str) -
             let value = regs.reg(m)
             let store = if out.mmu { mapped_store(ptr, width_bytes(width), value, out.stack_page && stack_address(addr)) } else if out.sliced {
                 "if !bc_sh4.try_store(mut ram, $ptr, ${width_bytes(width)}u32, $value) { $REFUSE }"
-            } else { match width {
-                .Byte => "bc_core.mem_write_u8(mut ram, $ptr, ${value}.to_u8())?"
-                .Word => "bc_core.mem_write_u16(mut ram, $ptr, ${value}.to_u16())?"
-                .Long => "bc_core.mem_write_u32(mut ram, $ptr, $value)?"
-            } }
+            } else {
+                let at = live_address(ptr)
+                match width {
+                    .Byte => "bc_core.mem_write_u8(mut ram, $at, ${value}.to_u8())?"
+                    .Word => "bc_core.mem_write_u16(mut ram, $at, ${value}.to_u16())?"
+                    .Long => "bc_core.mem_write_u32(mut ram, $at, $value)?"
+                }
+            }
             if addr is .PreDec(n) {
                 line(mut out, store)
                 "${regs.reg(n)} = $ptr"

@@ -41,7 +41,7 @@ pub fn fn_8c000040(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 cpu.set_t(t_0)
                 // 8c000046: mov.l @r4, r1
                 if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6142u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
-                r1_0 = bc_core.mem_read_u32(ram, cpu.r[4])?
+                r1_0 = bc_core.mem_read_u32(ram, bc_lift.rt.data_address(cpu, cpu.r[4]))?
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c000048u32
                 // 8c000048: add #4, r1
@@ -145,7 +145,7 @@ pub fn fn_8c000050(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                     cpu.delay_target = 0u32
                 }
                 // 8c000058: mov.l r1, @r4  [delay slot]
-                bc_core.mem_write_u32(mut ram, cpu.r[4], cpu.r[1])?
+                bc_core.mem_write_u32(mut ram, bc_lift.rt.data_address(cpu, cpu.r[4]), cpu.r[1])?
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = target
                 return .IndirectCall { target, ret_pc: 0x8c00005au32 }

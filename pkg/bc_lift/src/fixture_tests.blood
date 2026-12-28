@@ -357,7 +357,7 @@ pub fn fn_8c000050(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 cpu.r[1] = r1_0
                 // 8c000054: mov.w @(r0,r1), r2
                 if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x021du16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
-                let r2_0 = bc_core.mem_read_u16(ram, r0_0 + r1_0)?.to_i16().to_i32().to_u32()
+                let r2_0 = bc_core.mem_read_u16(ram, bc_lift.rt.data_address(cpu, r0_0 + r1_0))?.to_i16().to_i32().to_u32()
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c000056u32
                 cpu.r[2] = r2_0
@@ -538,12 +538,12 @@ pub fn fn_8c000090(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 cpu.r[2] = r2_0
                 // 8c000094: mov.l r1, @r4
                 if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x2412u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
-                bc_core.mem_write_u32(mut ram, r4_0, r1_0)?
+                bc_core.mem_write_u32(mut ram, bc_lift.rt.data_address(cpu, r4_0), r1_0)?
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c000096u32
                 // 8c000096: mov.l @r4+, r3
                 if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x6346u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
-                let r3_0 = bc_core.mem_read_u32(ram, r4_0)?
+                let r3_0 = bc_core.mem_read_u32(ram, bc_lift.rt.data_address(cpu, r4_0))?
                 r4_0 = r4_0 + 4u32
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c000098u32
@@ -551,7 +551,7 @@ pub fn fn_8c000090(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 cpu.r[4] = r4_0
                 // 8c000098: mov.l r2, @-r4
                 if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x2426u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
-                bc_core.mem_write_u32(mut ram, r4_0 - 4u32, r2_0)?
+                bc_core.mem_write_u32(mut ram, bc_lift.rt.data_address(cpu, r4_0 - 4u32), r2_0)?
                 r4_0 = r4_0 - 4u32
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c00009au32

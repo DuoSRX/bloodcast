@@ -772,7 +772,7 @@ pub fn fn_8c000080(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 cpu.r[0] = r0_0
                 // 8c00008a: mov.b @(r0,r1), r0
                 if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x001cu16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
-                r0_0 = bc_core.mem_read_u8(ram, r0_0 + cpu.r[1])?.to_i8().to_i32().to_u32()
+                r0_0 = bc_core.mem_read_u8(ram, bc_lift.rt.data_address(cpu, r0_0 + cpu.r[1]))?.to_i8().to_i32().to_u32()
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c00008cu32
                 // 8c00008c: extu.b r0, r0
@@ -983,7 +983,7 @@ pub fn fn_8c0000ac(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
                 cpu.r[0] = r0_0
                 // 8c0000b6: mov.w @(r0,r1), r2
                 if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x021du16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
-                let r2_0 = bc_core.mem_read_u16(ram, r0_0 + cpu.r[1])?.to_i16().to_i32().to_u32()
+                let r2_0 = bc_core.mem_read_u16(ram, bc_lift.rt.data_address(cpu, r0_0 + cpu.r[1]))?.to_i16().to_i32().to_u32()
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c0000b8u32
                 cpu.r[2] = r2_0
@@ -1083,7 +1083,7 @@ pub fn fn_8c0000d0(mut cpu: bc_core.CpuState, mut ram: bc_core.GuestRam) -> bc_c
             0x8c0000d0u32 => {
                 // 8c0000d0: mov.w r1, @r6
                 if ram.mmu.enabled() || ram.read_ram_u16(cpu.pc)? != 0x2611u16 { return bc_lift.rt.step_fallback(mut cpu, mut ram)? }
-                bc_core.mem_write_u16(mut ram, cpu.r[6], cpu.r[1].to_u16())?
+                bc_core.mem_write_u16(mut ram, bc_lift.rt.data_address(cpu, cpu.r[6]), cpu.r[1].to_u16())?
                 cpu.cycles = cpu.cycles + 1u64
                 cpu.pc = 0x8c0000d2u32
                 // 8c0000d2: add #1, r0

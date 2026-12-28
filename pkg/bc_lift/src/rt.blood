@@ -114,14 +114,23 @@ fn accumulate(mut cpu: bc_core.CpuState, product: i64, word: bool) {
     }
 }
 
+/// The host charges devices only after a dispatch returns. As in the
+/// interpreter, catch the timers up before any access to the TMU block.
+/// The caller has cycles retired and address translation off.
+@inline(always)
+pub fn data_address(cpu: bc_core.CpuState, addr: u32) -> u32 needs { bc_core.Bus } {
+    if (addr & 0x1FFF_FFC0u32) == 0x1FD8_0000u32 { bc_core.Bus.sync_tmu(cpu.cycles) }
+    addr
+}
+
 @overflow(wrap)
 pub fn mac_w(mut cpu: bc_core.CpuState, ram: bc_core.GuestRam, m: u8, n: u8)
     needs { bc_core.Bus, bc_core.Pvr, bc_core.Audio } fails { bc_core.GuestTrap }
 {
     let first = cpu.r[n.to_u64()]
     let second = if n == m { first + 2u32 } else { cpu.r[m.to_u64()] }
-    let a = bc_core.mem_read_u16(ram, first)?.to_i16().to_i64()
-    let b = bc_core.mem_read_u16(ram, second)?.to_i16().to_i64()
+    let a = bc_core.mem_read_u16(ram, data_address(cpu, first))?.to_i16().to_i64()
+    let b = bc_core.mem_read_u16(ram, data_address(cpu, second))?.to_i16().to_i64()
     cpu.r[n.to_u64()] = first + 2u32
     cpu.r[m.to_u64()] = second + 2u32
     accumulate(mut cpu, a * b, true)
@@ -133,8 +142,8 @@ pub fn mac_l(mut cpu: bc_core.CpuState, ram: bc_core.GuestRam, m: u8, n: u8)
 {
     let first = cpu.r[n.to_u64()]
     let second = if n == m { first + 4u32 } else { cpu.r[m.to_u64()] }
-    let a = bc_core.mem_read_u32(ram, first)?.to_i32().to_i64()
-    let b = bc_core.mem_read_u32(ram, second)?.to_i32().to_i64()
+    let a = bc_core.mem_read_u32(ram, data_address(cpu, first))?.to_i32().to_i64()
+    let b = bc_core.mem_read_u32(ram, data_address(cpu, second))?.to_i32().to_i64()
     cpu.r[n.to_u64()] = first + 4u32
     cpu.r[m.to_u64()] = second + 4u32
     accumulate(mut cpu, a * b, false)
