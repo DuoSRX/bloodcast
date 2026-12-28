@@ -1,6 +1,6 @@
 # Bloodcast CLI
 
-Build with Blood 0.0.23 from the workspace root. The demo has no SDK, BIOS
+Build with Blood 0.0.25 from the workspace root. The demo has no SDK, BIOS
 or disc dependencies. It writes `Bloodcast KOS Demo Ready` to SCIF.
 
 ```sh
@@ -171,7 +171,8 @@ start at the game's working directory. Large exports split the lifted
 source across several files in the same namespace. ELF and raw exports
 without a disc embed their segments and boot with the same registers and
 BIOS vectors as `run`, except that a traced MMU export also uses `guest.bin`
-and the counted host. Wasm exports do not mount tracks.
+and the counted host. Wasm exports bundle no disc. The browser player
+streams one that you open in the page.
 
 ```sh
 out=$(mktemp -d)
@@ -212,6 +213,10 @@ retriggers the chime. Press Unmute or interact with the player to enable
 uses a bounded PCM ring with ScriptProcessor or scheduled buffer playback
 available on older browsers.
 
+Up to four gamepads fill the lowest free Maple ports. Each keeps its port
+until it disconnects. A light gun aims with the pointer and also accepts the
+D-pad, B and Start from that port's gamepad, or the keyboard on port 1.
+
 ### Switching guests and saving progress
 
 Drop a trusted Dreamcast SH-4 `.elf` or `.bin` anywhere on the page, or click
@@ -219,8 +224,9 @@ Drop a trusted Dreamcast SH-4 `.elf` or `.bin` anywhere on the page, or click
 KOS binary, check **Scrambled BIN** before opening it. Scrambling has no
 signature. ELF files must be little-endian SH-4 ELF32. The browser reads
 the file locally into memory, with a 64 MiB file limit. Loadable segments
-must fit in the Dreamcast's 16 MiB RAM. The player has no host file access
-for GDI tracks or CHD streaming. Use a native export for those games.
+must fit in the Dreamcast's 16 MiB RAM. Open a CHD, or a GDI together with
+its tracks, to stream only the requested sectors. **Folder** selects a whole
+disc folder. Track names match without regard to case or accent encoding.
 
 The bundled guest runs its lifted code. Dropped guests use the interpreter.
 **Reset** restarts the current guest and keeps the card. Reloading the page
@@ -269,7 +275,8 @@ replays use software rendering, as do unknown modes and inside draws
 without their outside half.
 
 The badge shows the active renderer. Unavailable or lost devices fall back
-to Canvas. The frame cap controls guest timing. A slower display may present
+to Canvas. The player reconnects once by itself. After a second failure
+within ten seconds, use **Retry WebGPU**. The frame cap controls guest timing. A slower display may present
 several guest steps together.
 
 ### Wasm interface
@@ -293,6 +300,11 @@ The cdylib has zero imports. See [boot.js](web/boot.js) for a host example.
    of the original runtime shader, also available via `bc_wgsl_ptr()`.
 4. `bc_reset(id)` reboots in place and keeps the display settings. Call
    `bc_release(id)` once per machine and `blood_free(base, size)` when done.
+
+Every export refuses a null, released or unknown handle with its failure
+value and leaves other players running. Pointer and length arguments must
+describe spans inside linear memory. The Wasm engine traps on any other span,
+and a player interrupted by a trap refuses all later calls.
 
 ### File and LCD interface
 

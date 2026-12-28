@@ -1,7 +1,7 @@
 // Drive an exported player in headless Chrome with real WebGPU:
 //   CHROME=<binary> node verify_web.mjs <export>/web
 // Scenes go through the same ABI the guest exposes, then through the page.
-import {raw, dualGuest} from './verify_guest.mjs';
+import {raw, dualGuest, mapleGuest, chdImage, gdiSet, firmware} from './verify_guest.mjs';
 import {spawn} from 'node:child_process';
 import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
 import {createServer} from 'node:http';
@@ -15,7 +15,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // Runs in the page. Every accessor call detaches the previous memory views,
 // exactly like an allocation inside the guest that grows its memory.
-function harness(D) {
+function harness(D, bindOutput) {
   const memory = new WebAssembly.Memory({initial: 64});
   const bits = value => new Uint32Array(new Float32Array([value]).buffer)[0];
   function abi({w = 640, h = 480, inset = 0, bg = 0xff000000, wire = 0, shadow = 0, threshold = 0, autosort = 0, calls, textures = [],
@@ -91,7 +91,8 @@ function harness(D) {
     return data && points.map(([x, y]) => [...data.slice((y * w + x) * 4, (y * w + x) * 4 + 3)]);
   };
   window.dualParity = async bytes => {
-    const {instance: {exports: e}} = await WebAssembly.instantiate(await (await fetch('/game.wasm')).arrayBuffer(), {});
+    const {instance} = await WebAssembly.instantiate(await (await fetch('/game.wasm')).arrayBuffer(), {});
+    const e = bindOutput(instance.exports);
     e.__wasm_call_ctors?.();
     const size = e.bc_output_size(), base = e.blood_alloc(size, 16) >>> 0, id = e.bc_init(base);
     const ptr = e.blood_alloc(bytes.length, 16) >>> 0;
@@ -111,7 +112,8 @@ function harness(D) {
   };
   // Share of pixels where WebGPU and the software renderer visibly disagree.
   window.parity = async () => {
-    const {instance: {exports: e}} = await WebAssembly.instantiate(await (await fetch('/game.wasm')).arrayBuffer(), {});
+    const {instance} = await WebAssembly.instantiate(await (await fetch('/game.wasm')).arrayBuffer(), {});
+    const e = bindOutput(instance.exports);
     e.__wasm_call_ctors?.();
     const size = e.bc_output_size(), base = e.blood_alloc(size, 16) >>> 0, id = e.bc_init(base);
     e.bc_step_frame(id, base, size);
@@ -131,14 +133,52 @@ function spy(loseDevice) {
   // Capture Blob URLs before a download reaches the host filesystem.
   window.downloads = {};
   HTMLAnchorElement.prototype.click = function () { downloads[this.download] = this.href; };
-  window.upload = (name, data, picker) => {
+  window.upload = (name, data, picker) => window.files({[name]: data}, picker);
+  window.files = (entries, picker) => {
     const dataTransfer = new DataTransfer();
-    dataTransfer.items.add(new File([data], name));
+    for (const [name, data] of Object.entries(entries)) dataTransfer.items.add(new File([data], name));
     if (picker) {
       const input = document.querySelector(picker);
       input.files = dataTransfer.files;
       input.dispatchEvent(new Event('change', {bubbles: true}));
     } else window.dispatchEvent(new DragEvent('drop', {dataTransfer, cancelable: true}));
+  };
+  window.trackReads = [];
+  const {slice, arrayBuffer} = File.prototype;
+  File.prototype.slice = function (offset, end) {
+    trackReads.push([this.name, offset, end - offset]);
+    if (window.badRead && this.name === 'track 01.bin' && offset >= badRead) {
+      return {arrayBuffer: () => new Promise((_, reject) => setTimeout(() => reject(new Error('Media removed')), 400))};
+    }
+    return slice.apply(this, arguments);
+  };
+  File.prototype.arrayBuffer = function () {
+    if (/\.(chd|gdi|raw)$|^track/i.test(this.name)) throw new Error('Attempt to read an entire disc file');
+    return arrayBuffer.apply(this, arguments);
+  };
+  window.ports = [];
+  window.seen = new Set();
+  window.shots = new Set();
+  window.devices = 0;
+  const {submit} = GPUQueue.prototype;
+  GPUQueue.prototype.submit = function () {
+    submit.apply(this, arguments);
+    if (window.brittle) device.destroy();
+  };
+  window.mips = window.af = window.levels = 0;
+  const {createSampler, createTexture} = GPUDevice.prototype;
+  GPUDevice.prototype.createSampler = function (desc) {
+    if (desc?.maxAnisotropy === 16 && desc.mipmapFilter === 'linear') af++;
+    return createSampler.apply(this, arguments);
+  };
+  GPUDevice.prototype.createTexture = function (desc) {
+    if (desc.label === 'HD replacement') levels = desc.mipLevelCount;
+    return createTexture.apply(this, arguments);
+  };
+  const {beginRenderPass} = GPUCommandEncoder.prototype;
+  GPUCommandEncoder.prototype.beginRenderPass = function (desc) {
+    if (desc.label === 'HD mipmap') mips++;
+    return beginRenderPass.apply(this, arguments);
   };
   const {instantiate} = WebAssembly;
   window.resets = window.traps = 0;
@@ -146,7 +186,16 @@ function spy(loseDevice) {
     const e = {...(await instantiate(...args)).instance.exports};
     const {bc_reset, bc_set_pad_full, bc_advance, bc_load_state, blood_free} = e;
     e.bc_reset = id => { resets++; return bc_reset(id); };
-    e.bc_set_pad_full = (id, ...values) => { window.pad = values; bc_set_pad_full(id, ...values); };
+    e.bc_set_pad_full = (id, ...values) => { window.pad = ports[0] = values; seen.add(values[0]); bc_set_pad_full(id, ...values); };
+    const {bc_set_pad_port, bc_set_keyboard, bc_set_lightgun, bc_scene_tex_id_hi} = e;
+    e.bc_set_pad_port = (id, i, ...args) => { ports[i] = args; bc_set_pad_port(id, i, ...args); };
+    e.bc_set_keyboard = (id, i, ...args) => { window.keyboard = [i, ...args]; bc_set_keyboard(id, i, ...args); };
+    e.bc_set_lightgun = (id, i, ...args) => { window.gun = [i, ...args]; shots.add(gun.join()); bc_set_lightgun(id, i, ...args); };
+    e.bc_scene_tex_id_hi = (id, i) => {
+      const hi = bc_scene_tex_id_hi(id, i);
+      window.hash = [hi, e.bc_scene_tex_id_lo(id, i)].map(n => (n >>> 0).toString(16).padStart(8, '0')).join('').toUpperCase();
+      return hi;
+    };
     e.bc_advance = (...values) => {
       if (window.trap) { traps++; throw new WebAssembly.RuntimeError('unreachable'); }
       return bc_advance(...values);
@@ -161,6 +210,7 @@ function spy(loseDevice) {
   const {requestDevice} = GPUAdapter.prototype;
   GPUAdapter.prototype.requestDevice = async function (...args) {
     window.device = await requestDevice.apply(this, args);
+    devices++;
     if (loseDevice) device.destroy();
     return device;
   };
@@ -170,7 +220,7 @@ const server = createServer((request, response) => {
   const path = request.url === '/' ? '/index.html' : request.url;
   if (path === '/harness.html') {
     response.setHeader('content-type', 'text/html');
-    return response.end(`<body><script type="module">import * as D from './display.js'; (${harness})(D); window.ready = true;</script>`);
+    return response.end(`<body><script type="module">import * as D from './display.js'; import {bindOutput} from './output.js'; (${harness})(D, bindOutput); window.ready = true;</script>`);
   }
   try {
     const body = readFileSync(join(root, path));
@@ -420,6 +470,9 @@ try {
   await key('keyDown', 'MetaLeft', 'Meta', 4);
   await key('keyUp', 'MetaLeft', 'Meta');
   check('Command does not strand a held key', await run('pad[0]') === 0xffff);
+  await run(`seen.clear();
+    for (const type of ['keydown', 'keyup']) document.body.dispatchEvent(new KeyboardEvent(type, {code: 'Enter', key: 'Enter', bubbles: true}));`);
+  check('a tap shorter than a frame still reaches the guest and releases', await until('seen.has(0xfff7) && pad[0] === 0xffff'));
   await run('document.querySelector("#pause").focus()');
   await key('keyDown', 'Enter');
   await key('keyUp', 'Enter');
@@ -497,6 +550,220 @@ try {
   check('a device lost while paused repaints with Canvas', await until('document.querySelector("#gpu").hidden'));
   check('the badge follows the renderer', await text('#backend') === 'Canvas');
 
+  // Capture the actual rendered demo floor in the same task as presentation.
+  // The canvas swap chain can be cleared between animation frames.
+  await load();
+  await click('#pause');
+  await run(`window.floorPixel = () => {
+    const canvas = document.querySelector('#gpu');
+    const target = new OffscreenCanvas(1, 1).getContext('2d');
+    document.querySelector('#hd').dispatchEvent(new Event('change'));
+    target.drawImage(canvas, 320, 458, 1, 1, 0, 0, 1, 1);
+    return [...target.getImageData(0, 0, 1, 1).data];
+  }`);
+  const beforeHD = await run('floorPixel()');
+  await run("document.querySelector('#dump-tex').click()");
+  check('dump names the guest PNG with the exact hash', await until('downloads[hash + ".png"]'));
+  check('dump contains the decoded 16x16 base texture', await run(`(async () => {
+    const png = await createImageBitmap(await (await fetch(downloads[hash + '.png'])).blob());
+    const ctx = new OffscreenCanvas(16, 16).getContext('2d');
+    ctx.drawImage(png, 0, 0);
+    return png.width === 16 && png.height === 16 && ctx.getImageData(0,0,1,1).data.join() === '255,93,123,255';
+  })()`));
+  await run(`(async () => {
+    const canvas = new OffscreenCanvas(128, 64), ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#00ff00';
+    ctx.fillRect(0, 0, 128, 64);
+    window.hdFile = await canvas.convertToBlob();
+    upload(hash.toLowerCase() + '.PNG', hdFile, '#png-file');
+  })()`);
+  check('HD PNG loaded', await until('document.querySelector("#notice").textContent.includes("Loaded 1 HD")'));
+  const afterHD = await run('floorPixel()');
+  check('HD green replaces actual GPU floor', await text('#backend') === 'WebGPU' && beforeHD[0] > 0 &&
+    afterHD[0] === 0 && afterHD[1] > 200 && afterHD[2] === 0, {beforeHD, afterHD});
+  state = await run('[levels, mips, af]');
+  check('128x64 HD created eight levels, seven GPU blits and 16x AF', state[0] === 8 && state[1] === 7 && state[2] > 0, state);
+  await run(`document.querySelector('#hd').click()`);
+  check('HD off restores original pixels', (await run('floorPixel()')).join() === beforeHD.join());
+  await run(`document.querySelector('#hd').click(); upload(hash + '.png', hdFile.slice(0, 28))`);
+  check('truncated PNG refused without replacing a good image', await until('document.querySelector("#notice").classList.contains("error")')
+    && (await run('floorPixel()')).join() === afterHD.join() && await text('#status') === 'Paused');
+  await run(`(async () => {
+    const header = await hdFile.slice(0, 24).arrayBuffer();
+    const view = new DataView(header);
+    view.setUint32(16, 8192);
+    view.setUint32(20, 8192);
+    const original = window.createImageBitmap;
+    window.attempted = false;
+    window.createImageBitmap = (...args) => { attempted = true; return original(...args); };
+    files({[hash + '.png']: header, 'no-hash.png': hdFile}, '#pack-file');
+  })()`);
+  check('reject over-budget chains and bad filenames before decoding', await until('document.querySelector("#notice").textContent.includes("Skipped 2")')
+    && await run('!attempted') && (await run('floorPixel()')).join() === afterHD.join());
+  await run('device.destroy()');
+  check('device loss kept the HD source while Canvas took over', await until('document.querySelector("#gpu").hidden && document.querySelector("#hd").disabled'));
+  check('new device repopulated the chain while paused', await until('mips === 14 && !document.querySelector("#gpu").hidden')
+    && (await run('floorPixel()')).join() === afterHD.join());
+  // A mipless guest has D=0 in this scene. Minifying a high-frequency
+  // replacement must still reach neutral-bias mip levels, not alias level 0.
+  await run(`(async () => {
+    const canvas = new OffscreenCanvas(1024, 1024), ctx = canvas.getContext('2d');
+    const pixels = ctx.createImageData(1024, 1024);
+    const words = new Uint32Array(pixels.data.buffer);
+    for (let i = 0; i < words.length; i++) words[i] = (i ^ (i >> 10)) & 1 ? 0xff0000ff : 0xffff0000;
+    ctx.putImageData(pixels, 0, 0);
+    upload(hash + '.png', await canvas.convertToBlob());
+  })()`);
+  check('checkerboard drop reached the full 1024 chain', await until('levels === 11'));
+  state = await run('floorPixel()');
+  check('mipless guest ignores unset D and samples the minified purple checkerboard',
+    state[0] >= 110 && state[0] <= 131 && state[1] === 0 && Math.abs(state[0] - state[2]) <= 2, state);
+  // Any PNG shape gets a complete chain with no validation error, which
+  // would drop to Canvas.
+  for (const [w, h, count] of [[1, 1, 1], [300, 200, 9], [1024, 512, 11], [7, 1000, 10]]) {
+    await run(`(async () => {
+      const canvas = new OffscreenCanvas(${w}, ${h}), ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#00ff00';
+      ctx.fillRect(0, 0, ${w}, ${h});
+      levels = 0;
+      upload(hash + '.png', await canvas.convertToBlob());
+    })()`);
+    check(`${w}x${h} HD texture`, await until(`levels === ${count}`) && (await run('floorPixel()')).join() === afterHD.join()
+      && await text('#backend') === 'WebGPU', await run('levels'));
+  }
+  await click('#pause');
+
+  // Observe actual File.slice calls, including post-boot BIOS DMA.
+  const asBlob = data => `Uint8Array.from(atob('${data.toString('base64')}'), c => c.charCodeAt(0))`;
+  const set = Object.entries(gdiSet()).map(([name, bytes]) => JSON.stringify(name) + ':' + asBlob(bytes));
+  await run(`files({${set.join(',')}}, '#guest-file')`);
+  const streamed = name => until(`document.querySelector('#guest-name').textContent === '${name}' &&
+    document.querySelector('#serial').textContent === 'OK'`);
+  check('GDI picker boot and two-sector DMA', await streamed('demo.gdi'), await text('#notice'));
+  check('GDI slices use the offset, 2352 stride and only requested sectors', await run(`(() => {
+    const reads = trackReads.filter(r => r[0] === 'track 01.bin');
+    return reads.length === 6 && reads.every(r => r[2] === 2352) && reads.at(-1)[1] === 13 + 22 * 2352;
+  })()`));
+  // Reset while a read is about to fail, then put the media back.
+  await run(`badRead = 13 + 21 * 2352; trackReads.length = 0; document.querySelector('#guest-name').textContent = '';
+    files({${set.join(',')}, '._demo.gdi': new Uint8Array(4096)}, '#folder-file')`);
+  check('Finder sidecars do not hide the disc', await until('trackReads.some(r => r[0] === "track 01.bin" && r[1] >= badRead)'), await text('#notice'));
+  await run("window.resets = 0; document.querySelector('#reset').click()");
+  check('a failed read does not cancel Reset', await until('resets === 1'));
+  check('a failed read pauses with its reason', await until(`document.querySelector('#status').textContent === 'Paused' &&
+    document.querySelector('#notice').textContent === 'Media removed'`), [await text('#status'), await text('#notice')]);
+  await run('badRead = 0');
+  await click('#pause');
+  check('playback resumes at the same sector', await streamed('demo.gdi'), await text('#notice'));
+  await run(`upload('demo.chd', ${asBlob(chdImage())})`);
+  check('CHD drop, session adjustment, DMA and pregap', await streamed('demo.chd'), await text('#notice'));
+  check('three compressed hunks for the entire CHD session', await run("trackReads.filter(r => r[0] === 'demo.chd' && r[1] >= 2048).length === 3"));
+  for (const [name, bytes] of [['broken.chd', Buffer.alloc(128)], ['broken.gdi', Buffer.from('1\n1 0 4 2048 missing.bin 0')]]) {
+    await run(`upload('${name}', ${asBlob(bytes)})`);
+    check(name + ' leaves running stream intact', await until('document.querySelector("#notice").classList.contains("error")') &&
+      await text('#guest-name') === 'demo.chd' && await text('#status') === 'Running', await text('#notice'));
+  }
+  await click('#reset');
+  check('streams reset after rejected media', await streamed('demo.chd'));
+
+  await run(`(() => {
+    window.vibes = [];
+    const pads = Array.from({length: 4}, (_, i) => ({
+      id: 'Pad ' + i, axes: [0,0], mapping: 'standard',
+      buttons: Array.from({length: 16}, (_, j) => ({pressed: j === i, value: j === 6 ? (i + 1) / 4 : 0})),
+      vibrationActuator: {playEffect(type, options) { vibes.push({type, i, ...options}); return Promise.resolve('complete'); }},
+    }));
+    window.pads = pads;
+    navigator.getGamepads = () => pads;
+  })()`);
+  check('four pads map independently', await until('ports.map(p=>p[0]).join() === "65531,65533,64511,65023" && ports.map(p=>p[1]).join() === "64,128,191,255"'), await run('ports'));
+  await run(`upload('motors.bin', ${asBlob(mapleGuest(false, true))})`);
+  check('guest Maple commands drive four dual-rumble actuators', await until(`[0,1,2,3].every(i => vibes.some(v =>
+    v.i === i && v.type === 'dual-rumble' && v.duration > 0 && v.strongMagnitude === Math.floor(255 * (i+1) / 7) / 255 && v.weakMagnitude > 0))`), await run('vibes.slice(0,4)'));
+  check('reset stops the motors at once', await run(`(() => {
+    vibes.length = 0;
+    document.querySelector('#reset').click();
+    return vibes.length === 4 && vibes.every(v => !v.duration);
+  })()`), await run('vibes'));
+  await until('[0,1,2,3].every(i => vibes.some(v => v.i === i && v.duration))');
+  await click('#pause');
+  check('pause cancels all four effects', await run('vibes.slice(-4).length === 4 && vibes.slice(-4).every(v => !v.duration && !v.strongMagnitude && !v.weakMagnitude)'));
+  await run('[pads[0], pads[2]] = [null, null]');
+  check('a disconnect leaves the other pads on their ports', await until('ports.map(p => p[0]).join() === "65535,65533,65535,65023"'), await run('ports'));
+  await run("pads.push({id: 'Late', axes: [], buttons: [{pressed: true}]}, {id: 'Odd', connected: true, axes: [0,0], buttons: [{}, {pressed: true}], vibrationActuator: {}})");
+  check('new pads fill the free ports, with no or partial haptics', await until('ports.map(p => p[0]).join() === "65531,65533,65533,65023"')
+    && await text('#status') === 'Paused', await run('ports'));
+  await run('pads.length = 0');
+  await run(`for (const [i, mode] of [[1,2],[2,3]]) {
+    const port = document.querySelector('#port-' + i);
+    port.selectedIndex = mode;
+    port.dispatchEvent(new Event('change'));
+  }`);
+  await key('keyDown', 'ShiftLeft', 'Shift', 8);
+  await key('keyDown', 'KeyC', 'C', 8);
+  check('keyboard mode captures HID and suppresses the CRT shortcut', await run(`keyboard.join() === '1,2,6,0,0,0,0,0' &&
+    document.querySelector('#crt').getAttribute('aria-pressed') === 'false'`), await run('keyboard'));
+  await key('keyUp', 'KeyC', 'C');
+  await key('keyUp', 'ShiftLeft', 'Shift');
+  const aim = await run(`(() => {
+    const r = document.querySelector('.video canvas:not([hidden])').getBoundingClientRect();
+    return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+  })()`);
+  await send('Input.dispatchMouseEvent', {type: 'mousePressed', ...aim, button: 'left', buttons: 1, clickCount: 1});
+  check('lightgun trigger and 640x480 aim', await until('gun[0] === 2 && gun[1] === 65531 && Math.abs(gun[2]-320) <= 1 && Math.abs(gun[3]-240) <= 1 && !gun[4]'), await run('gun'));
+  await send('Input.dispatchMouseEvent', {type: 'mouseReleased', ...aim, button: 'left', clickCount: 1});
+  await key('keyDown', 'KeyB', 'b');
+  await run("window.dispatchEvent(new Event('blur'))");
+  check('losing focus releases keys and the trigger', await until("keyboard.slice(1).every(k => !k) && gun[1] === 65535 && gun[4] === 1"), await run('[keyboard, gun]'));
+  await key('keyUp', 'KeyB', 'b');
+  await run(`Object.defineProperty(navigator, 'platform', {value: 'MacIntel', configurable: true});
+    window.dispatchEvent(new KeyboardEvent('keydown', {code: 'CapsLock', key: 'CapsLock'}))`);
+  check('a Mac Caps Lock press ends without a keyup', await until('keyboard[2] === 57') && await until('keyboard[2] === 0'), await run('keyboard'));
+  // The 4:3 game sits in the middle of a 16:9 picture.
+  await run("document.querySelector('#wide').click()");
+  const spot = (x, y) => run(`(() => {
+    const canvas = document.querySelector('.video canvas:not([hidden])'), r = canvas.getBoundingClientRect(), scale = r.height / 480;
+    const at = {clientX: r.x + r.width / 2 + (${x} - 320) * scale, clientY: r.y + (${y} + .5) * scale, pointerId: 1, bubbles: true};
+    shots.clear();
+    canvas.dispatchEvent(new PointerEvent('pointerdown', {...at, buttons: 1}));
+    canvas.dispatchEvent(new PointerEvent('pointerup', {...at, buttons: 0}));
+    return Math.abs(r.width / r.height - 854 / 480) < .02;
+  })()`);
+  check('a tap at a 16:9 position fires once at its 4:3 coordinate', await spot(100, 50) &&
+    await until("[...shots].some(s => /^2,65531,(99|100|101),(49|50|51),0$/.test(s)) && gun[1] === 65535"), await run('[...shots]'));
+  check('the widescreen margin is offscreen', await spot(-60, 50) && await until("[...shots].some(s => /^2,65531,.*,1$/.test(s))"), await run('[...shots]'));
+  await run(`document.querySelector('#wide').click();
+    for (const [i, mode] of [[0,3],[1,1],[2,1]]) {
+      const port = document.querySelector('#port-' + i);
+      port.selectedIndex = mode;
+      port.dispatchEvent(new Event('change'));
+    }`);
+  await key('keyDown', 'Enter');
+  check('Start works on a gun in port 1', await until('gun[0] === 0 && gun[1] === 0xfff7'), await run('gun'));
+  await key('keyUp', 'Enter');
+  await run(`const port = document.querySelector('#port-0');
+    port.selectedIndex = 1;
+    port.dispatchEvent(new Event('change'));`)
+
+  await run(`(() => {
+    const bios = new Uint8Array(2097152);
+    bios.set([${[...firmware().subarray(0,20)]}]);
+    files({'dc_boot.bin': bios, 'dc_flash.bin': new Uint8Array(131072).fill(87)});
+  })()`);
+  check('firmware drop boots through the flash-mapped reset vector', await until(`document.querySelector('#serial').textContent === 'W' &&
+    document.querySelector('#status').textContent === 'Guest halted' && !document.querySelector('#boot-bios').disabled`));
+  await run("upload('dc_boot.bin', new Uint8Array(123))");
+  check('wrong BIOS size gives a notice', await until('document.querySelector("#notice").textContent.includes("2048 KiB")'));
+
+  // KOS permutation for a 256-byte input. The DMA descriptor lives
+  // in block 1, making it observable if the player skips descrambling.
+  const padded = Buffer.alloc(256);
+  raw.copy(padded);
+  const scrambled = Buffer.concat([0, 5, 3, 7, 4, 1, 6, 2].map(i => padded.subarray(i * 32, i * 32 + 32)));
+  await run(`document.querySelector('#scrambled').checked = true; upload('1ST_READ.BIN', ${asBlob(scrambled)})`);
+  check('scrambled BIN drop after firmware boot still writes the real VMU LCD',
+    await until('document.querySelector("#lcd-status").textContent === "Live"'));
+
   await load(true);
   check('a device lost during startup uses Canvas', await text('#backend') === 'Canvas');
   await load();
@@ -504,6 +771,15 @@ try {
   await run('void device.createBuffer({size: 4, usage: 0xffffff})');
   check('a GPU error releases the device', await until('Promise.race([device.lost, new Promise(resolve => setTimeout(resolve, 50))])'));
   check('a GPU error falls back to Canvas', await until('document.querySelector("#gpu").hidden'));
+
+  await load();
+  await run('brittle = true');
+  await sleep(2600);
+  check('a GPU that always fails is not recovered in a loop', await run('devices') === 2 && await text('#backend') === 'Canvas'
+    && await text('#status') === 'Running', await run('devices'));
+  await run('brittle = false');
+  await click('#retry-gpu');
+  check('Retry WebGPU still recovers', await until("document.querySelector('#backend').textContent === 'WebGPU'"));
 
   await load();
   await run('window.trap = true');
@@ -518,13 +794,16 @@ try {
   await click('#pause');
   check('Restart recovers from a trapped load', await until('document.querySelector("#status").textContent === "Running"'));
   await send('Emulation.setDeviceMetricsOverride', {width: 844, height: 390, deviceScaleFactor: 1, mobile: false});
+  await run("document.querySelector('.ports').open = true");
   state = await run('[document.querySelector("#gpu").getBoundingClientRect().height, document.documentElement.scrollWidth]');
   check('a landscape phone fits the whole picture', state[0] <= 390 && state[1] <= 844, state);
-  await send('Emulation.setDeviceMetricsOverride', {width: 360, height: 780, deviceScaleFactor: 2, mobile: true});
-  check('narrow screen keeps file controls and LCD inside the panel', await run(`(() => {
-    const files = document.querySelector('.files');
-    return files.scrollWidth <= files.clientWidth && document.documentElement.scrollWidth <= 360;
-  })()`));
+  for (const width of [320, 360]) {
+    await send('Emulation.setDeviceMetricsOverride', {width, height: 780, deviceScaleFactor: 2, mobile: true});
+    state = await run(`[document.documentElement, ...document.querySelectorAll('.files, .ports, .pack, aside section, .row, .mapping, .controls')].map(el =>
+      [el.className, el.scrollWidth, el.clientWidth])`);
+    check(width + ' px screen keeps all controls and LCD inside the panel', state[0][1] <= width &&
+      state.every(([,w,c]) => w <= c), state);
+  }
   socket.close();
 } finally {
   chrome.removeAllListeners('exit');
@@ -535,4 +814,4 @@ try {
   rmSync(profile, {recursive: true, force: true, maxRetries: 5});
 }
 if (failures) process.exit(1);
-console.log('WebGPU dual-volume software parity, bump, mip, trilinear, OIT, overflow, CRT, LCD, files, input, device loss and trap recovery passed');
+console.log('WebGPU HD pixels, 16x AF, device recovery, CHD/GDI DMA, 4-pad rumble, HID, lightgun, dual-volume parity, bump, mip, trilinear, OIT, overflow, CRT, LCD, files, input, device loss and trap recovery passed');

@@ -144,6 +144,8 @@ fn export_package(dir: str, image: bc_core.BinaryImage, source: str, kind: Expor
     let cli = "$root/pkg/bc_cli"
     let templates = "$cli/templates"
     let manifest = std.sys.Fs.read_text("$templates/package.blood") ?? fail Usage { message: "Cannot load package template" }
+    // Blood 0.0.25 requires the generated game's export allowlist for
+    // @export. No foreign dependencies, imports or callbacks are linked.
     let target = if wasm { "ffi: Ffi { symbols: [\"bc_*\"] }" } else { "entry: \"game.main\"" }
     std.sys.Fs.make_dir_all("$dir/src")?
     copy_runtime(root, dir)?
@@ -156,9 +158,13 @@ fn export_package(dir: str, image: bc_core.BinaryImage, source: str, kind: Expor
         write_disc_guest(dir, image, disc)?
     }
     if wasm {
-        copy_file("$templates/wasm_entry.blood", "$dir/src/wasm_entry.blood")?
+        for file in ["wasm_entry.blood", "wasm_stream.blood", "wasm_maple.blood"] {
+            copy_file("$templates/$file", "$dir/src/$file")?
+        }
         std.sys.Fs.make_dir_all("$dir/web")?
-        for file in ["index.html", "boot.js", "display.js", "effects.js"] { copy_file("$cli/web/$file", "$dir/web/$file")? }
+        for file in ["index.html", "boot.js", "display.js", "effects.js", "stream.js", "textures.js", "maple.js", "output.js"] {
+            copy_file("$cli/web/$file", "$dir/web/$file")?
+        }
     } else {
         copy_file("$templates/build.sh", "$dir/build.sh")?
         if embedded { copy_file("$templates/main.blood", "$dir/src/main.blood")? }

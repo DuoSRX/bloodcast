@@ -6,6 +6,8 @@ struct RunOptions {
     frames: u64 = 1u64
     png: str = ""
     trace: str = ""
+    bios: str = ""
+    flash: str = ""
     seeds_out: str = ""
     press_start: Vec<u64> = []
     pad: u16 = 65535u16
@@ -65,6 +67,8 @@ fn run_options(args: [str], mode: Mode) -> RunOptions fails { Usage } {
         match opt {
             "-o" if mode is .Trace => run.seeds_out = argument(args, mut i)?
             "--frames" => run.frames = frame_count(argument(args, mut i)?)?
+            "--bios" if mode is .Run && run.bios.is_empty() => run.bios = argument(args, mut i)?
+            "--flash" if mode is .Run && run.flash.is_empty() => run.flash = argument(args, mut i)?
             "--trace" if mode is .Run => run.trace = argument(args, mut i)?
             "--press-start" => run.press_start.push(frame_number(argument(args, mut i)?)?)
             "--png" => run.png = argument(args, mut i)?

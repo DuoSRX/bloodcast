@@ -12,6 +12,17 @@ trap 'rm -rf "$tmp"' EXIT
 cli="$tmp/bloodcast"
 elf=fixtures/kos_demo.elf
 blood build bc_cli.main -o "$cli"
+# Exercise native firmware reset, including the command-line size diagnostics.
+node --input-type=module - "$tmp" <<'JS'
+import {firmware} from './pkg/bc_cli/verify_guest.mjs';
+import {writeFileSync} from 'node:fs';
+writeFileSync(process.argv[2] + '/dc_boot.bin', firmware());
+writeFileSync(process.argv[2] + '/dc_flash.bin', Buffer.alloc(131072, 87));
+JS
+test "$("$cli" run --bios "$tmp/dc_boot.bin" --flash "$tmp/dc_flash.bin")" = W
+if "$cli" run --bios "$tmp/dc_flash.bin" 2> "$tmp/bios-error"; then exit 1; else test $? = 2; fi
+grep -q 'Expected 2097152 bytes' "$tmp/bios-error"
+echo 'Native BIOS reset, flash read and invalid ROM rejection passed'
 "$cli" make-demo -o "$tmp/rebuilt.elf"
 cmp "$elf" "$tmp/rebuilt.elf"
 file "$elf"
@@ -66,6 +77,11 @@ for engine in --lifted --interp --interpret; do
     grep -x 'Guest trap 42' "$tmp/log"
     grep '1 frames, ' "$tmp/log"
 done
+# A self-linked foreign declaration would evade the Wasm import check.
+if grep -En 'extern service|std\.(ffi|Unsafe)|@c_fn' "$tmp"/wasm/src/*.blood; then
+    echo 'Unexpected foreign or unchecked interface in generated guest' >&2
+    exit 1
+fi
 (cd "$tmp/wasm" && blood check && blood lint && blood build game --target wasm32-unknown-unknown --emit cdylib -o web/game.wasm)
 for script in "$tmp"/wasm/web/*.js; do node --check "$script"; done
 node pkg/bc_cli/verify.mjs "$tmp/wasm/web/game.wasm"
