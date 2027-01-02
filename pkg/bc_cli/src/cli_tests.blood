@@ -293,7 +293,7 @@ test "trace sees consecutive BSR, BSRF, JSR and tail JMP destinations before slo
         let m = bc_runtime.DreamcastMachine.new()
         defer m.release()
         let _ = load_machine(mut m, path, false)?
-        let limited = trace_disc_calls(mut m, 1u64, .None, 2u64)?
+        let limited = bc_runtime.trace_disc_calls(mut m, 1u64, .None, 2u64)?
         assert limited.len() == 2u64 && limited[1] == ENTRY + 18u32
         let missing: Option<str> = try execute(["trace", path.clone()])
         assert missing.is_none()
@@ -301,14 +301,14 @@ test "trace sees consecutive BSR, BSRF, JSR and tail JMP destinations before slo
 }
 
 test "call recording excludes switch cases and BIOS stubs, and deduplicates repeated calls" {
-    let calls = CallRecorder { targets: std.Set.new<u32>(), limit: 4u64 }
+    let calls = bc_runtime.CallRecorder { targets: std.Set.new<u32>(), limit: 4u64 }
     let ram = bc_core.GuestRam.new()
     let cpu = bc_core.CpuState.new(ENTRY)
     ram.write_ram_u16(ENTRY + 2u32, NOP)?
     provide { bc_core.StubHw } {
         for op in [0x0123u16, 0x410Bu16, 0x410Bu16, 0x412Bu16] {
             cpu.pc = ENTRY
-            cpu.r[1] = if op == 0x0123u16 { 4u32 } else if op == 0x412Bu16 { BIOS_STUB } else { ENTRY + 16u32 }
+            cpu.r[1] = if op == 0x0123u16 { 4u32 } else if op == 0x412Bu16 { bc_runtime.TRACE_BIOS_STUB } else { ENTRY + 16u32 }
             ram.write_ram_u16(ENTRY, op)?
             let _ = calls.step(mut cpu, mut ram)
         }
@@ -461,7 +461,7 @@ test "standalone hosts boot through the machine loader with untrusted section na
 }
 
 test "trace snapshots U0 and P3 instructions without changing TLB state and keeps evicted pages" {
-    let calls = CallRecorder { targets: std.Set.new(), limit: 10u64 }
+    let calls = bc_runtime.CallRecorder { targets: std.Set.new(), limit: 10u64 }
     let ram = bc_core.GuestRam.new()
     let cpu = bc_core.CpuState.new(0x0001_0010u32)
     cpu.set_sr(bc_core.SR_MD)
@@ -497,7 +497,7 @@ test "trace snapshots U0 and P3 instructions without changing TLB state and keep
     assert std.bytes.load_u16_le(calls.pages[1].bytes, 16u64) == 0xE12Du16
     // A user fetch of P3 and a mapping to VRAM must both be refused.
     cpu.set_sr(0u32)
-    assert trace_address(cpu, ram) == 0u32
+    assert bc_runtime.trace_address(cpu, ram) == 0u32
     cpu.pc = 0x0001_0010u32
     ram.mmu.utlb[0] = bc_core.TlbEntry { pteh: 0x0001_0007u32, ptel: 0x0400_0164u32 }
     let _ = calls.step(mut cpu, mut ram)
@@ -505,7 +505,7 @@ test "trace snapshots U0 and P3 instructions without changing TLB state and keep
 }
 
 test "each program mapped at one virtual address gets a root even when it is entered by RTS or the target list is full" {
-    let calls = CallRecorder { targets: std.Set.new(), limit: 2u64 }
+    let calls = bc_runtime.CallRecorder { targets: std.Set.new(), limit: 2u64 }
     let ram = bc_core.GuestRam.new()
     let cpu = bc_core.CpuState.new(0x0001_0010u32)
     cpu.set_sr(bc_core.SR_MD)
@@ -531,7 +531,7 @@ test "each program mapped at one virtual address gets a root even when it is ent
 }
 
 test "a call survives the TLB miss on its target, but never seeds an address that stays unmapped" {
-    let calls = CallRecorder { targets: std.Set.new(), limit: 10u64 }
+    let calls = bc_runtime.CallRecorder { targets: std.Set.new(), limit: 10u64 }
     let ram = bc_core.GuestRam.new()
     let cpu = bc_core.CpuState.new(0x0001_0000u32)
     cpu.set_sr(bc_core.SR_MD)

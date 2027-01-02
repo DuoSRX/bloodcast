@@ -239,7 +239,7 @@ fn export_traced(path: str, scrambled: bool, dir: str, override_path: str,
     if image.format is .GdiDisc {
         if disc.is_empty() { disc = std.sys.Fs.resolve(path)? }
     } else if !disc.is_empty() { m.attach_disc_path(disc)? }
-    let calls = CallRecorder { targets: std.Set.new<u32>(), limit: 16384u64 }
+    let calls = bc_runtime.CallRecorder { targets: std.Set.new<u32>(), limit: 16384u64 }
     record_calls(mut m, options, mut calls)?
     if calls.trap is .Some(code) { fail Usage { message: "Guest trap $code during export trace" } }
     let observed = calls.targets.len()
@@ -247,10 +247,14 @@ fn export_traced(path: str, scrambled: bool, dir: str, override_path: str,
     for pc in seeds { let _ = calls.targets.insert(pc) }
     for pc in calls.roots { let _ = calls.targets.insert(pc) }
     if calls.mapped != 0u64 {
-        let graph = bc_lift.recover_from_mapped_code(calls.pages, image.entry_pc, calls.targets.items_view(), .Some(image.clone()))?
+        let pages: Vec<bc_lift.MappedCodeRegion> = []
+        for page in move calls.pages {
+            pages.push(bc_lift.MappedCodeRegion { vaddr: page.vaddr, bytes: move page.bytes })
+        }
+        let graph = bc_lift.recover_from_mapped_code(pages, image.entry_pc, calls.targets.items_view(), .Some(image.clone()))?
         let virtual = 0u64
         for f in graph.functions {
-            if translated_pc(f.entry_pc) { virtual = virtual + 1u64 }
+            if bc_runtime.translated_pc(f.entry_pc) { virtual = virtual + 1u64 }
         }
         let source = bc_lift.emit_counted_disc_mmu(graph, "game.lifted")
         export_package(dir, image, source, .Mapped, disc)?

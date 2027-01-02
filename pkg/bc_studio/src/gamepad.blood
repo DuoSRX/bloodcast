@@ -1,9 +1,7 @@
 namespace bc_studio
 
 // Hardware gamepad discovery and polling over macOS GameController.framework,
-// plus pure axis conversion and keyboard/controller merge helpers.
-
-pub const STICK_DEADZONE: f32 = 0.12f32
+// plus keyboard/controller merge helpers.
 
 extern service GamepadHost {
     fn open() -> u64 = "bc_gamepad_open"
@@ -32,9 +30,6 @@ pub linear struct GamepadPoller {
 pub fn GamepadPoller.open() -> GamepadPoller needs { GamepadHost } {
     GamepadPoller { handle: GamepadHost.open() }
 }
-
-/// A poller that never touches hardware controllers (for tests and headless renders).
-pub fn GamepadPoller.disabled() -> GamepadPoller { GamepadPoller {} }
 
 pub fn GamepadPoller.is_live(p: GamepadPoller) -> bool { p.handle != 0u64 }
 
@@ -78,28 +73,6 @@ pub fn GamepadPoller.poll(p: GamepadPoller, port: u8) -> Option<bc_core.PadState
 pub fn GamepadPoller.close(move p: GamepadPoller) needs { GamepadHost } {
     let GamepadPoller { handle } = move p
     if handle != 0u64 { GamepadHost.close(handle) }
-}
-
-priv fn clamp_axis_byte(v: f32) -> u8 {
-    let rounded = std.f32.round(v)
-    if rounded <= 0.0f32 { 0u8 }
-    else if rounded >= 255.0f32 { 255u8 }
-    else { rounded.to_u8() }
-}
-
-/// Converts normalized GameController stick axes (-1.0..+1.0, +Y = UP) into
-/// Dreamcast stick bytes (0..255, center 128, 0 = UP) with a radial deadzone.
-pub fn stick_axes_to_bytes(raw_x: f32, raw_y: f32) -> (u8, u8) {
-    let x = if raw_x == raw_x { raw_x } else { 0.0f32 }
-    let y = if raw_y == raw_y { raw_y } else { 0.0f32 }
-    let mag = std.f32.sqrt(x * x + y * y)
-    let (sx, sy) = if mag <= STICK_DEADZONE {
-        (0.0f32, 0.0f32)
-    } else {
-        let scaled = std.f32.min((mag - STICK_DEADZONE) / (1.0f32 - STICK_DEADZONE), 1.0f32)
-        ((x / mag) * scaled, (y / mag) * scaled)
-    }
-    (clamp_axis_byte(128.0f32 + sx * 127.0f32), clamp_axis_byte(128.0f32 - sy * 127.0f32))
 }
 
 /// Returns true when a Dreamcast stick byte pair is deflected outside the deadzone.

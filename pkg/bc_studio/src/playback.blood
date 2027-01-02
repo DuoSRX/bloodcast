@@ -78,7 +78,7 @@ fn picture_raster(w: f32, h: f32, scale: f32, size: bc_runtime.FrameSize) -> Ras
 }
 
 /// Controller bit for a host key in Studio or the native player.
-pub fn pad_bit(key: ui.KeyIn) -> Option<u8> {
+priv fn pad_bit(key: ui.KeyIn) -> Option<u8> {
     match key {
         .Up => .Some(4u8)
         .Down => .Some(5u8)
@@ -101,7 +101,7 @@ pub fn pad_bit(key: ui.KeyIn) -> Option<u8> {
 }
 
 /// Analog trigger side for a host key (`Q` = 0 / L, `E` = 1 / R).
-pub fn trigger_of(key: ui.KeyIn) -> Option<u8> {
+priv fn trigger_of(key: ui.KeyIn) -> Option<u8> {
     match key {
         .Char { ch } => match ch {
             113u32 | 81u32 => .Some(0u8)
@@ -137,7 +137,7 @@ fn host_input(kind: ui.InputKind, mods: ui.Mods, send: |ui.KeyIn, bool| -> ui.Re
 }
 
 // Exported players use the stock Dreamcast layout.
-fn pad_input(kind: ui.InputKind, mods: ui.Mods) -> ui.Reply<Msg> {
+priv fn pad_input(kind: ui.InputKind, mods: ui.Mods) -> ui.Reply<Msg> {
     host_input(kind, mods, { key, up => default_key(key, up) })
 }
 

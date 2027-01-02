@@ -5,6 +5,17 @@ All notable changes to Bloodcast are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2027-01-02
+
+### Changed
+
+- **Blood `0.0.30` toolchain upgrade (`.github/workflows/ci.yml`, `package.lock`, `CONVENTIONS.md`, `README.md`, `pkg/bc_cli/README.md`):** Upgraded the workspace, all 16 locked Blood dependencies (`package.lock` via `blood pkg update && blood pkg fetch`), CI defaults (`ubuntu-latest` and `macos-latest`), and documentation from Blood `0.0.25` to **Blood `0.0.30`**.
+- **Shared call-trace recording (`pkg/bc_runtime`, `pkg/bc_cli`, `pkg/bc_studio`):** Moved `CallRecorder`, `trace_address`, `translated_pc`, and `trace_disc_calls` into `pkg/bc_runtime` and removed `pkg/bc_studio`'s dependency on `pkg/bc_cli` so `bc_cli.main` is a standalone root binary entry under Blood `0.0.30`'s service-wiring rules.
+
+### Fixed
+
+- **Blood `0.0.30` ownership & lint compliance (`pkg/bc_cli`, `pkg/bc_studio`):** Updated `bc_cli.main` to provide `std.sys.Host`, added an explicit `.clone()` for owned `if`-branch string extraction in `pkg/bc_studio/src/studio_tests.blood`, and moved test-only helpers out of public binary exports so all 7 packages and standalone native/Wasm exports pass `blood check`, `blood lint` (**0 lint findings**), **753/753** workspace tests, Studio native `.app` export, `scripts/package_macos_app.sh`, and `./pkg/bc_cli/verify.sh` (**918,440-byte**, 0-import WebGPU `.wasm` + headless Chrome WebGPU checks).
+
 ## [0.3.0] - 2026-12-27
 
 ### Added

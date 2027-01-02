@@ -8,7 +8,7 @@
 <p align="center">
   <a href="https://github.com/DuoSRX/bloodcast/actions/workflows/ci.yml"><img src="https://github.com/DuoSRX/bloodcast/actions/workflows/ci.yml/badge.svg" alt="Bloodcast CI"></a>
   <a href="https://github.com/DuoSRX/bloodcast/releases/latest"><img src="https://img.shields.io/github/v/release/DuoSRX/bloodcast?color=e11d48" alt="Latest release"></a>
-  <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/Blood-0.0.25-e11d48" alt="Blood 0.0.25"></a>
+  <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/Blood-0.0.30-e11d48" alt="Blood 0.0.30"></a>
   <img src="https://img.shields.io/badge/code-unsafe--free-238636" alt="unsafe-free">
   <a href="#exports"><img src="https://img.shields.io/badge/Wasm-0%20imports-654ff0" alt="0-import Wasm"></a>
   <a href="#benchmarks"><img src="https://img.shields.io/badge/tests-753%20passing-238636" alt="753 tests passing"></a>
@@ -71,7 +71,7 @@ Open `render_frame` in the [bundled demo](#quick-start) to see how the crystal i
 ### Native apps and WebGPU
 
 - **Launch from Finder** by double-clicking a locally signed macOS `.app` that reads your original disc image.
-- **The browser demo** pairs one 1.09 MB, zero-import `.wasm` module with WebGPU HD textures and 48 kHz Web Audio.
+- **The browser demo** pairs one 897 KB, zero-import `.wasm` module with WebGPU HD textures and 48 kHz Web Audio.
 - **Stream from disk** as you play, even with multi-gigabyte `.chd` v5 images and `.gdi` track folders.
 
 ### Recompiler Studio
@@ -128,7 +128,7 @@ FPS is the median of three native CLI runs from boot. Function counts compare st
 
 ### Install and verify
 
-Install [Blood 0.0.25](https://blood-lang.org) and the Xcode Command Line Tools on an Apple Silicon Mac running macOS 15 or later. Run these commands from the checkout root.
+Install [Blood 0.0.30](https://blood-lang.org) and the Xcode Command Line Tools on an Apple Silicon Mac running macOS 15 or later. Run these commands from the checkout root.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"

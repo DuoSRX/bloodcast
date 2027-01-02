@@ -1,6 +1,6 @@
 # Bloodcast CLI
 
-Build with Blood 0.0.25 from the workspace root. The demo has no SDK, BIOS
+Build with Blood 0.0.30 from the workspace root. The demo has no SDK, BIOS
 or disc dependencies. It writes `Bloodcast KOS Demo Ready` to SCIF.
 
 ```sh

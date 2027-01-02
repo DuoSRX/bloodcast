@@ -66,10 +66,6 @@ fn MetalRenderer.sorted(g: MetalRenderer) -> bool needs { MetalHost } {
     g.is_live() && MetalHost.sorted(g.handle) != 0u32
 }
 
-fn MetalRenderer.uploads(g: MetalRenderer) -> u32 needs { MetalHost } {
-    if g.is_live() { MetalHost.uploads(g.handle) } else { 0u32 }
-}
-
 // Display pixels behind the picture. The CRT pass draws at this size so that
 // the window never rescales its scanlines. Empty turns the pass off.
 @derive(Copy, Eq)

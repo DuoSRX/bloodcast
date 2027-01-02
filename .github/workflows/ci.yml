@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      BLOOD_VERSION: ${{ vars.BLOOD_VERSION || '0.0.25' }}
+      BLOOD_VERSION: ${{ vars.BLOOD_VERSION || '0.0.30' }}
       BLOOD_INSTALL_URL: ${{ vars.BLOOD_INSTALL_URL || 'https://github.com/anomalyco/blood/releases/download' }}
     steps:
       - uses: actions/checkout@v4
@@ -62,7 +62,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 60
     env:
-      BLOOD_VERSION: ${{ vars.BLOOD_VERSION || '0.0.25' }}
+      BLOOD_VERSION: ${{ vars.BLOOD_VERSION || '0.0.30' }}
       BLOOD_INSTALL_URL: ${{ vars.BLOOD_INSTALL_URL || 'https://github.com/anomalyco/blood/releases/download' }}
     steps:
       - uses: actions/checkout@v4

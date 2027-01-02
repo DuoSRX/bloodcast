@@ -397,18 +397,6 @@ fn StudioState.telemetry(mut s: StudioState, m: bc_runtime.DreamcastMachine) {
     s.console = m.scif_output().lines()
 }
 
-// Sample the pad once per batch, stop early on an execution breakpoint
-// and rasterize only the last presentation before returning to the UI.
-fn StudioState.tick_guest(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, count: u64,
-    yield_at: u64 = 0xFFFF_FFFF_FFFF_FFFFu64)
-    needs { std.sys.Fs, std.tasks.Tasks }
-{
-    if s.rewind.held() { return }
-    s.sound.samples.clear()
-    let presented = s.run_frames(mut m, count, s.speed == 1u8, s.playing, yield_at)
-    s.present_tick(m, presented)
-}
-
 fn StudioState.present_tick(mut s: StudioState, m: bc_runtime.DreamcastMachine, presented: bool) needs { std.tasks.Tasks } {
     if presented {
         if s.needs_cpu_pixels(m, false) {
@@ -430,6 +418,12 @@ fn StudioState.live_frame(mut s: StudioState, mut m: bc_runtime.DreamcastMachine
 
 // Every completed frame advances the mixer by its own period, heard or not,
 // so voices end on time and a note that lives for one frame is not lost.
+priv fn run_studio_frames(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, count: u64, audible: bool,
+    live: bool = false, yield_at: u64 = 0xFFFF_FFFF_FFFF_FFFFu64) -> bool needs { std.sys.Fs }
+{
+    s.run_frames(mut m, count, audible, live, yield_at)
+}
+
 priv fn StudioState.run_frames(mut s: StudioState, mut m: bc_runtime.DreamcastMachine, count: u64, audible: bool,
     live: bool = false, yield_at: u64 = 0xFFFF_FFFF_FFFF_FFFFu64) -> bool needs { std.sys.Fs }
 {

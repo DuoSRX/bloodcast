@@ -2,7 +2,6 @@ Package {
     name: "bc_studio"
     entry: "bc_studio.main"
     deps: [
-        Dep { name: "bc_cli", source: .Path { path: "../bc_cli" }, caps: [.Fs] },
         Dep { name: "bc_core", source: .Path { path: "../bc_core" } },
         Dep { name: "bc_sh4", source: .Path { path: "../bc_sh4" } },
         Dep { name: "bc_loader", source: .Path { path: "../bc_loader" } },

@@ -93,7 +93,7 @@ fn DiscTrace.run(mut t: DiscTrace, mut m: bc_runtime.DreamcastMachine, frames: u
             let _ = m.mix_audio_frames(48000u64 / m.frame_hz())
             stopped = exit is .Halt | .Trap { .. }
         } else {
-            let found = bc_cli.trace_disc_calls(mut m, 1u64, if pressed { .Some(0u64) } else { .None }, MAX_ROOTS)?
+            let found = bc_runtime.trace_disc_calls(mut m, 1u64, if pressed { .Some(0u64) } else { .None }, MAX_ROOTS)?
             for pc in found {
                 if t.roots.len() == MAX_ROOTS { break }
                 let _ = t.roots.insert(pc)

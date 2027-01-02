@@ -26,6 +26,10 @@ priv fn MetalRenderer.live(g: MetalRenderer) -> bool needs { std.test.Asserts, M
     g.is_live()
 }
 
+priv fn MetalRenderer.uploads(g: MetalRenderer) -> u32 needs { MetalHost } {
+    if g.is_live() { MetalHost.uploads(g.handle) } else { 0u32 }
+}
+
 priv fn check_pixels(m: bc_runtime.DreamcastMachine, gpu: MetalRenderer, mut pixels: Vec<u8>,
     display: MetalDisplay = MetalDisplay {})
     needs { std.test.Asserts, MetalHost, bc_core.Pvr, std.sys.Fs } fails { bc_core.GuestTrap }

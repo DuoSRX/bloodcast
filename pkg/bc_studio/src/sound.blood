@@ -33,18 +33,10 @@ pub fn AudioPlayer.open(sample_rate: u32 = audio.SR) -> AudioPlayer needs { Audi
     AudioPlayer { handle: AudioHost.open(sample_rate) }
 }
 
-/// A player that never touches the audio hardware.
-pub fn AudioPlayer.disabled() -> AudioPlayer { AudioPlayer {} }
-
 pub fn AudioPlayer.is_live(p: AudioPlayer) -> bool { p.handle != 0u64 }
 
 pub fn AudioPlayer.push_buffer(p: AudioPlayer, buf: audio.Buffer) needs { AudioHost } {
     if p.is_live() && buf.samples.len() > 0u64 { AudioHost.push(p.handle, buf.samples) }
-}
-
-/// Stereo frames waiting to be played.
-pub fn AudioPlayer.queued_frames(p: AudioPlayer) -> u64 needs { AudioHost } {
-    if p.is_live() { AudioHost.queued_frames(p.handle) } else { 0u64 }
 }
 
 pub fn AudioPlayer.set_muted(mut p: AudioPlayer, muted: bool) needs { AudioHost } {
